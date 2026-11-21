@@ -6333,6 +6333,49 @@ begin
       end;
 end;
 
+// GDI widths at lfHeight=-1000 are hinted (e.g. Verdana "i" = 272 instead of
+// 274 from its hmtx table), but PDF/A 6.2.11.5 requires the /Widths to match
+// the embedded font program: measure at the em size (1 font unit = 1 pixel,
+// nothing for hinting to round) and scale each advance to 1/1000 em into abcB
+// - returns false if the caller should use the GDI widths at lfHeight=-1000
+function GetCharAbcWidthsUnhinted(DC: HDC; const LogFont: TLogFontW;
+  EmSquare: cardinal; var W: array of TABC): boolean;
+var
+  lf: TLogFontW;
+  font, old: HFONT;
+  p: PABC;
+  i: PtrInt;
+begin
+  result := false;
+  if (EmSquare = 0) or
+     (EmSquare = 1000) then
+    exit; // no TrueType metrics, or the widths are already font units
+  lf := LogFont;
+  lf.lfHeight := -integer(EmSquare);
+  {$ifdef FPC}
+  font := CreateFontIndirectW(@lf);
+  {$else}
+  font := CreateFontIndirectW(lf);
+  {$endif FPC}
+  if font = 0 then
+    exit;
+  old := SelectObject(DC, font);
+  result := GetCharABCWidthsA(DC, 32, 31 + length(W), W[0]);
+  SelectObject(DC, old);
+  DeleteObject(font);
+  if not result then
+    exit;
+  p := @W[0];
+  for i := 0 to high(W) do
+  begin
+    p^.abcB := (cardinal(p^.abcA + integer(p^.abcB) + p^.abcC) * 1000 +
+      EmSquare shr 1) div EmSquare;
+    p^.abcA := 0;
+    p^.abcC := 0;
+    inc(p);
+  end;
+end;
+
 constructor TPdfFontTrueType.Create(ADoc: TPdfDocument; AFontIndex: integer;
   AStyle: TPdfFontStyles; const ALogFont: TLogFontW; AWinAnsiFont: TPdfFontTrueType);
 var
@@ -6396,7 +6439,8 @@ begin
     GetOutlineTextMetrics(fDoc.fDC, SizeOf(fOTM), @fOTM);
     GetMem(fWinAnsiWidth, SizeOf(fWinAnsiWidth^));
     SetLength(W, 224);
-    GetCharABCWidthsA(fDoc.fDC, 32, 255, W[0]);
+    if not GetCharAbcWidthsUnhinted(fDoc.fDC, ALogFont, fOTM.otmEMSquare, W) then
+      GetCharABCWidthsA(fDoc.fDC, 32, 255, W[0]);
     with W[0] do
       fDefaultWidth := cardinal(abcA + integer(abcB) + abcC);
     if fM.tmPitchAndFamily and TMPF_FIXED_PITCH = 0 then
