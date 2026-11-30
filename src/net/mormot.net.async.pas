@@ -1015,6 +1015,13 @@ type
   end;
   PHttpAsyncClientConnection = ^THttpAsyncClientConnection;
 
+  /// result of trying to append a chunk to an asynchronous HTTP response
+  THttpAsyncChunkResult = (
+    acrClosed,       // no matching open response
+    acrAccepted,     // sent or queued: caller may release its data
+    acrBackpressure, // not queued: retry later (busy or output queue full)
+    acrInvalid);     // invalid pointer or length
+
   /// handle one HTTP server connection to our non-blocking THttpAsyncServer
   THttpAsyncServerConnection = class(THttpAsyncConnection)
   protected
@@ -1051,6 +1058,7 @@ type
     function DoHeaders: TPollAsyncSocketOnReadWrite;
     function DoRequest: TPollAsyncSocketOnReadWrite;
     function DoResponse(res: TPollAsyncSocketOnReadWrite): TPollAsyncSocketOnReadWrite;
+    function WriteChunk(Data: pointer; Len: integer): boolean;
     procedure DoAfterResponse;
   public
     /// reuse this instance for a new incoming connection
@@ -1145,6 +1153,8 @@ type
     function GetConnectionsActive: cardinal; override;
     function GetExecuteState: THttpServerExecuteState; override;
     function GetBanned: THttpAcceptBan; override;
+    function LockChunkConnection(Handle: TConnectionAsyncHandle;
+      State: THttpRequestState; out Conn: THttpAsyncServerConnection): THttpAsyncChunkResult;
     procedure AppendHttpDate(var Dest: TRawByteStringBuffer); override;
     // the main thread will Send output packets in the background
     procedure DoExecute; override;
@@ -1163,6 +1173,29 @@ type
     procedure AsyncResponse(Handle: TConnectionAsyncHandle;
       const Content, ContentType: RawUtf8; Status: cardinal = HTTP_SUCCESS;
       const CustomHeaders: RawUtf8 = ''); override;
+    /// start a streamed response after Request() returned HTTP_ASYNCRESPONSE
+    // - call from a producer outside Request(), using the request's AsyncHandle
+    // - HTTP/1.1 uses chunked encoding; HTTP/1.0 uses connection close
+    // - the connection is always closed at the end; no automatic compression
+    // - false if not waiting for a response, invalid parameters, busy or failed
+    // - a busy connection or pending interim response may be retried later
+    function AsyncResponseStart(Handle: TConnectionAsyncHandle;
+      Status: cardinal; const ContentType: RawUtf8;
+      const CustomHeaders: RawUtf8 = ''): boolean;
+    /// send or queue one chunk without waiting for the client
+    // - acrBackpressure means nothing was queued: retry later with the same data
+    // - at most one frame may be pending, also safe with IOCP overlapped writes
+    // - chunks must be no larger than ASYNC_CHUNK_MAXPENDING - 16 bytes
+    // - use a single logical producer per response, or serialize its events
+    function AsyncResponseChunk(Handle: TConnectionAsyncHandle;
+      Data: pointer; Len: PtrInt): THttpAsyncChunkResult;
+    /// finish an open stream, or close immediately without the terminating chunk
+    // - false if not streaming, busy or failed; true if end/abort was accepted
+    function AsyncResponseEnd(Handle: TConnectionAsyncHandle;
+      Aborted: boolean = false): boolean;
+    /// number of bytes in the user-space output queue of an open stream
+    // - returns -1 if not streaming/closed, -2 if the connection lock is busy
+    function AsyncResponsePending(Handle: TConnectionAsyncHandle): PtrInt;
     /// access async connections to any remote HTTP server
     // - will reuse the threads pool and sockets polling of this instance
     function Clients: THttpAsyncClientConnections;
@@ -1189,6 +1222,10 @@ type
       read fAsync;
   end;
 
+
+const
+  /// maximum pending frame size of an asynchronous chunked HTTP response (bytes)
+  ASYNC_CHUNK_MAXPENDING = 256 shl 10;
 
 implementation
 
@@ -4747,14 +4784,18 @@ begin
         begin
           fOwner.DoLog(sllWarning, 'OnRead: close connection after % (before=%)',
             [HTTP_STATE[fHttp.State], HTTP_STATE[previous]], self);
-          case fHttp.State of
-            hrsErrorPayloadTooLarge:
-              result := DoReject(HTTP_PAYLOADTOOLARGE);
-            hrsErrorContentStreamWrite: // e.g. ENOSPC on spool file
-              result := DoReject(HTTP_INSUFFICIENTSTORAGE);
+          if (rfAsynchronous in fHttp.ResponseFlags) and
+             (previous in [hrsSendChunked, hrsSendChunkedEnd, hrsResponseDone]) then
+            result := soClose // don't send another HTTP response within the stream
           else
-            result := DoReject(HTTP_BADREQUEST);
-          end;
+            case fHttp.State of
+              hrsErrorPayloadTooLarge:
+                result := DoReject(HTTP_PAYLOADTOOLARGE);
+              hrsErrorContentStreamWrite: // e.g. ENOSPC on spool file
+                result := DoReject(HTTP_INSUFFICIENTSTORAGE);
+            else
+              result := DoReject(HTTP_BADREQUEST);
+            end;
         end;
       end;
       if pWrite in fPipelineState then
@@ -4813,14 +4854,21 @@ begin
   result := soClose; // on error, shutdown and clear the connection
   if fOwner.fSockets = nil then
     fHttp.State := hrsErrorMisuse;
-  if fHttp.State in [hrsGetBodyChunkedHexFirst .. hrsWaitAsyncProcessing] then
+  if fHttp.State in [hrsGetBodyChunkedHexFirst .. hrsSendChunkedEnd] then
   begin
-    // the request is still being received or processed, so this write can
-    // only be the end of the "100 Continue" interim response, when DoHeaders
-    // could not send it at once: nothing to release yet - the final response
-    // will trigger its own AfterWrite()
+    // interim "100 Continue", delayed response or an open chunked response
     result := soContinue;
-    exit;
+    if fHttp.State <> hrsSendChunkedEnd then
+      exit; // more data may be supplied by the producer
+    // end was requested while a frame was pending: the output is now drained
+    fHttp.State := hrsResponseDone;
+    if not (rfHttp10 in fHttp.ResponseFlags) and
+       (PCardinal(fHttp.CommandMethod)^ <> HEAD_32) then
+    begin
+      fWr.Append(@LAST_CHUNK, SizeOf(LAST_CHUNK));
+      exit; // send the terminator, then AfterWrite will finalize the response
+    end;
+    result := soClose; // HTTP/1.0 or HEAD: no terminating chunk
   end;
   // compute next step
   if fHttp.State = hrsSendBody then
@@ -5196,6 +5244,28 @@ begin
       // see THttpServer.Process() for the blocking equivalency of this async code
 end;
 
+function THttpAsyncServerConnection.WriteChunk(Data: pointer; Len: integer): boolean;
+var
+  tmp: PRawByteStringBuffer;
+  hex: TShort15;
+begin // caller acquired the lock and checked Data, Len, HEAD and fWr.Len
+  if not (rfHttp10 in fHttp.ResponseFlags) then
+  begin
+    // same reusable buffer and framing as THttpServerRequest.SendChunk()
+    tmp := @fHttp.Process;
+    tmp^.Reserve(Len + 64);
+    hex[0] := #0;
+    AppendShortIntHex(Len, hex);
+    tmp^.AppendShort(hex);
+    tmp^.AppendCRLF;
+    tmp^.Append(Data, Len);
+    tmp^.AppendCRLF;
+    Data := tmp^.Buffer;
+    Len := tmp^.Len;
+  end;
+  result := fOwner.fSockets.WriteNoClose(self, Data, Len, 0);
+end;
+
 procedure THttpAsyncServerConnection.DoAfterResponse;
 var
   ctx: TOnHttpServerAfterResponseContext;
@@ -5438,6 +5508,192 @@ begin
     end;
   finally
     c.UnLock({LockWrite=}false); // unless CloseConnection set c := nil
+  end;
+end;
+
+function THttpAsyncServer.LockChunkConnection(Handle: TConnectionAsyncHandle;
+  State: THttpRequestState; out Conn: THttpAsyncServerConnection): THttpAsyncChunkResult;
+begin
+  result := acrClosed;
+  Conn := nil;
+  if (fAsync = nil) or
+     fShutdownInProgress then
+    exit;
+  // same read lock as AsyncResponse(): serializes HTTP processing and writes
+  Conn := fAsync.ConnectionFindAndWaitLock(Handle, {LockWriter=}false, 0);
+  if Conn = nil then
+  begin
+    if fAsync.ConnectionFind(Handle) <> nil then
+      result := acrBackpressure; // busy, not necessarily closed
+    exit;
+  end;
+  // outbound HTTP connections may also be tracked by fAsync
+  if not Conn.InheritsFrom(THttpAsyncServerConnection) or
+     Conn.IsClosed or
+     (ifSeparateWLock in Conn.fInternalFlags) or
+     (Conn.fHttp.State <> State) or
+     not (rfAsynchronous in Conn.fHttp.ResponseFlags) then
+  begin
+    Conn.UnLock(false);
+    Conn := nil;
+    exit;
+  end;
+  result := acrAccepted;
+end;
+
+function THttpAsyncServer.AsyncResponseStart(Handle: TConnectionAsyncHandle;
+  Status: cardinal; const ContentType, CustomHeaders: RawUtf8): boolean;
+var
+  c: THttpAsyncServerConnection;
+  pc: TPollAsyncConnection absolute c;
+  output: PRawByteStringBuffer;
+begin
+  result := false;
+  if (Status < HTTP_SUCCESS) or
+     (Status > 599) or
+     (Status = HTTP_NOCONTENT) or
+     (Status = HTTP_RESETCONTENT) or
+     (Status = HTTP_PARTIALCONTENT) or
+     (Status = HTTP_NOTMODIFIED) or
+     ((ContentType <> '') and (ContentType[1] = '!')) then
+    exit;
+  if LockChunkConnection(Handle, hrsWaitAsyncProcessing, c) <> acrAccepted then
+    exit;
+  try
+    if (c.fHttp.CommandMethod = 'CONNECT') or
+       (c.fWr.Len <> 0) then
+      exit; // interim output may still be owned by IOCP
+    try
+      c.fRequest.RespStatus := Status;
+      c.fRequest.OutContentStreamDiscard;
+      c.fRequest.OutContent := '';
+      c.fRequest.ErrorMessage := '';
+      c.fRequest.OutContentType := ContentType;
+      if CustomHeaders <> '' then
+        c.fRequest.OutCustomHeaders := CustomHeaders;
+      c.fHttp.ResponseFlags := c.fHttp.ResponseFlags -
+        [rfAcceptRange, rfWantRange, rfRange];
+      // one stream per TCP connection: no stale producer can address a new stream
+      include(c.fHttp.HeaderFlags, hfConnectionClose);
+      c.fRd.Reset; // discard any already received pipelined input
+      output := c.fRequest.SetupResponse(c.fHttp, {compressgz=}-1,
+        fAsync.fSockets.fSendBufferSize, {chunked=}true);
+      c.fRespStatus := Status;
+      // WriteNoClose may call AfterWrite immediately: don't finalize yet
+      c.fHttp.State := hrsSendChunked;
+      result := (output^.Len <= ASYNC_CHUNK_MAXPENDING) and
+        fAsync.fSockets.WriteNoClose(pc, output^.Buffer, output^.Len, 0);
+    except
+      fAsync.fSockets.CloseConnection(pc, 'AsyncResponseStart raised');
+      raise;
+    end;
+    if not result then
+      fAsync.fSockets.CloseConnection(pc, 'AsyncResponseStart failed');
+  finally
+    c.UnLock(false); // CloseConnection may have set c := nil
+  end;
+end;
+
+function THttpAsyncServer.AsyncResponseChunk(Handle: TConnectionAsyncHandle;
+  Data: pointer; Len: PtrInt): THttpAsyncChunkResult;
+var
+  c: THttpAsyncServerConnection;
+  pc: TPollAsyncConnection absolute c;
+begin
+  result := acrInvalid;
+  if (Len < 0) or
+     (Len > ASYNC_CHUNK_MAXPENDING - 16) or
+     ((Len <> 0) and (Data = nil)) then
+    exit;
+  result := LockChunkConnection(Handle, hrsSendChunked, c);
+  if result <> acrAccepted then
+    exit;
+  try
+    if (Len = 0) or
+       (PCardinal(c.fHttp.CommandMethod)^ = HEAD_32) then
+      exit;
+    // IOCP may still own fWr.Buffer: don't append/reallocate pending output
+    if c.fWr.Len <> 0 then
+      result := acrBackpressure
+    else
+      try
+        if not c.WriteChunk(Data, Len) then
+        begin
+          result := acrClosed;
+          fAsync.fSockets.CloseConnection(pc, 'AsyncResponseChunk failed');
+        end;
+      except
+        fAsync.fSockets.CloseConnection(pc, 'AsyncResponseChunk raised');
+        raise;
+      end;
+  finally
+    c.UnLock(false);
+  end;
+end;
+
+function THttpAsyncServer.AsyncResponseEnd(Handle: TConnectionAsyncHandle;
+  Aborted: boolean): boolean;
+var
+  c: THttpAsyncServerConnection;
+  pc: TPollAsyncConnection absolute c;
+begin
+  result := false;
+  if LockChunkConnection(Handle, hrsSendChunked, c) = acrAccepted then
+  try
+    try
+      if Aborted then
+      begin
+        fAsync.fSockets.CloseConnection(pc, 'AsyncResponseEnd aborted');
+        result := true;
+        exit;
+      end;
+      if c.fWr.Len <> 0 then
+      begin
+        // AfterWrite will send the terminator once the current frame drains
+        c.fHttp.State := hrsSendChunkedEnd;
+        result := true;
+        exit;
+      end;
+      // send the last chunk while AfterWrite still sees an open stream
+      if not (rfHttp10 in c.fHttp.ResponseFlags) and
+         (PCardinal(c.fHttp.CommandMethod)^ <> HEAD_32) then
+        if not fAsync.fSockets.WriteNoClose(c, @LAST_CHUNK, SizeOf(LAST_CHUNK), 0) then
+        begin
+          fAsync.fSockets.CloseConnection(pc, 'AsyncResponseEnd failed');
+          exit;
+        end;
+      c.fHttp.State := hrsResponseDone;
+      result := true;
+      if c.fWr.Len = 0 then
+      begin
+        // direct send already drained: perform the usual completion once
+        fAsync.fSockets.DoAfterWrite('AsyncResponseEnd', c);
+        fAsync.fSockets.CloseConnection(pc, 'AsyncResponseEnd ended');
+      end; // otherwise ProcessWrite will finalize and close after draining fWr
+    except
+      if c <> nil then
+        fAsync.fSockets.CloseConnection(pc, 'AsyncResponseEnd raised');
+      raise;
+    end;
+  finally
+    c.UnLock(false);
+  end;
+end;
+
+function THttpAsyncServer.AsyncResponsePending(Handle: TConnectionAsyncHandle): PtrInt;
+var
+  c: THttpAsyncServerConnection;
+begin
+  result := -1;
+  case LockChunkConnection(Handle, hrsSendChunked, c) of
+    acrBackpressure:
+      result := -2;
+    acrAccepted:
+      try
+        result := c.fWr.Len;
+      finally
+        c.UnLock(false);
+      end;
   end;
 end;
 

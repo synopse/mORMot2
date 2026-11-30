@@ -302,6 +302,8 @@ type
     hrsGetBodyContentLengthNext,
     hrsWaitProcessing,
     hrsWaitAsyncProcessing,
+    hrsSendChunked,
+    hrsSendChunkedEnd,
     hrsSendBody,
     hrsResponseDone,
     hrsUpgraded,
@@ -941,7 +943,7 @@ type
     fAuthenticationStatus: THttpServerRequestAuthentication; // 8-bit
     fInternalFlags: set of (ifUrlParamPosSet, ifRespSent);   // 8-bit
     fOutContentStreamOpt: THttpOutStreamOptions;             // 8-bit
-    fRespStatus: integer;
+    fRespStatus: integer;                                    // 32-bit
     fConnectionThread: TThread;
     fConnectionOpaque: PHttpServerConnectionOpaque;
     fUrlParamPos: PUtf8Char; // may be set by TUriTreeNode.LookupParam

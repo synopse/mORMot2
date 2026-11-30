@@ -393,10 +393,10 @@ type
   THttpServerRequest = class(THttpServerRequestAbstract)
   protected
     fServer: THttpServerGeneric;
-    fConnectionAsyncHandle: TConnectionAsyncHandle;
-    fChunkedState: THttpServerChunkedState;
-    fChunkedSocket: TObject; // THttpServerSocket set by THttpServer.Process
+    fConnectionAsyncHandle: TConnectionAsyncHandle; // 32-bit
+    fChunkedState: THttpServerChunkedState;         // 8-bit
     fErrorMessage: string;
+    fChunkedSocket: TObject;  // THttpServerSocket set by THttpServer.Process
     fTempWriter: TJsonWriter; // reused between SetOutJson() calls
     function GetFullUrl: RawUtf8; virtual;
     procedure DoPurgeHeaders;
@@ -420,7 +420,8 @@ type
     destructor Destroy; override;
     /// prepare one reusable HTTP State Machine for sending the response
     function SetupResponse(var Context: THttpRequestContext;
-      CompressGz, MaxSizeAtOnce: integer): PRawByteStringBuffer;
+      CompressGz, MaxSizeAtOnce: integer;
+      Chunked: boolean = false): PRawByteStringBuffer;
     /// send status and headers now, then stream a body during Request()
     // - uses RespStatus, OutContentType and OutCustomHeaders; any OutContent
     // is sent as the first chunk; status and headers must not change afterwards
@@ -879,6 +880,8 @@ const
   HTTP_10_FLAGS: array[{http10=}boolean] of THttpServerRequestFlags = (
     [],
     [hsrHttp10]);
+
+  LAST_CHUNK: array[0..4] of byte = (ord('0'), 13, 10, 13, 10);
 
 /// some pre-computed CryptCertOpenSsl[caaRS256].New key for Windows
 // - the associated password is 'pass'
@@ -2389,7 +2392,7 @@ const
     'HTTP/1.0 ');
 
 function THttpServerRequest.SetupResponse(var Context: THttpRequestContext;
-  CompressGz, MaxSizeAtOnce: integer): PRawByteStringBuffer;
+  CompressGz, MaxSizeAtOnce: integer; Chunked: boolean): PRawByteStringBuffer;
 var
   P: PUtf8Char;
   c: PShort31;
@@ -2440,10 +2443,10 @@ begin
   // append (and sanitize CRLF) custom headers from Request() method
   P := pointer(OutCustomHeaders);
   if P <> nil then
-    Context.HeadAddCustom(P, P + PStrLen(P - _STRLEN)^, fChunkedState <> hcrNone);
+    Context.HeadAddCustom(P, P + PStrLen(P - _STRLEN)^, Chunked);
   P := pointer(Context.ResponseHeaders);
   if P <> nil then // e.g. 'WWW-Authenticate: #####'#13#10
-    Context.HeadAddCustom(P, P + PStrLen(P - _STRLEN)^, fChunkedState <> hcrNone);
+    Context.HeadAddCustom(P, P + PStrLen(P - _STRLEN)^, Chunked);
   // generic headers
   if not (hhServer in Context.HeadCustom) then
     h^.Append(fServer.fRequestHeaders); // Server: and X-Powered-By:
@@ -2457,8 +2460,7 @@ begin
   else
     Context.ContentType := fOutContentType;
   fOutContent := ''; // dec RefCnt to release body memory ASAP
-  result := Context.CompressContentAndFinalizeHead(MaxSizeAtOnce,
-    fChunkedState <> hcrNone); // set State
+  result := Context.CompressContentAndFinalizeHead(MaxSizeAtOnce, Chunked); // set State
   // now TAsyncConnectionsSockets.Write(result) should be called
 end;
 
@@ -2475,7 +2477,8 @@ begin
      (fOutContentType = STATICFILE_CONTENT_TYPE) or
      (fErrorMessage <> '') or
      ((fRespStatus <> 0) and
-      ((fRespStatus < HTTP_SUCCESS) or (fRespStatus > 599) or
+      ((fRespStatus < HTTP_SUCCESS) or
+       (fRespStatus > 599) or
        (fRespStatus = HTTP_NOCONTENT) or
        (fRespStatus = HTTP_RESETCONTENT) or
        (fRespStatus = HTTP_PARTIALCONTENT) or
@@ -2493,7 +2496,7 @@ begin
   fChunkedState := hcrStarted;
   try
     output := SetupResponse(sock.Http, {compressgz=}-1,
-      THttpServer(fServer).fServerSendBufferSize);
+      THttpServer(fServer).fServerSendBufferSize, {chunked=}true);
     if not sock.TrySndLow(output.Buffer, output.Len) then
     begin
       EndChunkedResponse;
@@ -2547,9 +2550,6 @@ begin
   if not result then
     EndChunkedResponse;
 end;
-
-const
-  LAST_CHUNK: array[0..4] of byte = (ord('0'), 13, 10, 13, 10);
 
 procedure THttpServerRequest.EndChunkedResponse(Aborted: boolean);
 var
