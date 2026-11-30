@@ -3827,7 +3827,7 @@ var
   utf8: PUtf8Table;
   {$endif CPUX86NOTPIC}
 label
-  trunc;
+  ok, trunc;
 begin
   {$ifndef CPUX86NOTPIC}
   utf8 := @UTF8_TABLE;
@@ -3842,35 +3842,30 @@ begin
       begin
         dec(maxUtf16);
         if maxUtf16 <> 0 then
-          continue;
-trunc:  SetLength(text, source - pointer(text));
+          continue;     // fast path
+ok:     SetLength(text, source - pointer(text));
         result := true; // reached end of requested UTF-16 input size
         exit;
       end
       else if c > UTF8_MAX then
-        break // UTF8_ZERO or outside of RFC 3629 / Unicode range
-      else
+        break; // UTF8_ZERO or outside of RFC 3629 / Unicode range
+      start := source - 1;
+      dec(maxUtf16, 1 + ord(c = UTF8_NEED_UTF16_SURROGATES));
+      if maxUtf16 < 0 then
       begin
-        start := source - 1;
-        dec(maxUtf16, 1 + ord(c = UTF8_NEED_UTF16_SURROGATES));
-        if maxUtf16 < 0 then
-        begin
-          source := start; // not enough place for this UTF-8 codepoint
-          goto trunc;
-        end;
-        // check valid UTF-8 content
-        repeat
-          if byte(source^) and $c0 <> $80 then
-          begin
-            source := start; // stop before invalid input content
-            goto trunc;
-          end;
-          inc(source);
-          dec(c);
-        until c = 0;
-        if maxUtf16 = 0 then
-          goto trunc; // reached end of requested UTF-16 input size
+trunc:  SetLength(text, start - pointer(text)); // truncated codepoint
+        result := true; // not enough place for this UTF-8 codepoint
+        exit;
       end;
+      // check valid UTF-8 content
+      repeat
+        if byte(source^) and $c0 <> $80 then
+          goto trunc;
+        inc(source);
+        dec(c);
+      until c = 0;
+      if maxUtf16 = 0 then
+        goto ok; // reached end of requested UTF-16 input size
     until false;
   result := false;
 end;

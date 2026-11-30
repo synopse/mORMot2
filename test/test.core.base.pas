@@ -8974,6 +8974,12 @@ begin
   U1 := 'ab' + copy(U, 1, 2) + 'cd';
   Check(Utf8TruncateToUnicodeLength(U1, 4));
   CheckEqual(U1, 'ab', 'no partial invalid sequence');
+  U1 := U;
+  Check(Utf8TruncateToUnicodeLength(U1, 1), 'Supplementary character at the beginning');
+  CheckEqual(U1, '');
+  U1 := 'ab' + copy(U, 1, 2);
+  Check(Utf8TruncateToUnicodeLength(U1, 3), 'Incomplete sequence at end of string');
+  CheckEqual(U1, 'ab');
   SetLength(res, 10);
   PB := pointer(res);
   PB := ToVarString(U, PB);
