@@ -2530,7 +2530,7 @@ type
     procedure Clear; virtual;
     /// sort in-place all RawUtf8 items, following fCaseSensitive flag
     // - any associated Objects[] would also be moved in synch
-    procedure Sort;
+    procedure Sort(aComparer: TUtf8Compare = nil);
     /// find a RawUtf8 item in the stored Strings[] list
     // - this search is case sensitive if fCaseSensitive flag was set (which
     // is the default)
@@ -4513,9 +4513,10 @@ begin
   SetCapacity(0); // will also call Changed
 end;
 
-procedure TRawUtf8List.Sort;
+procedure TRawUtf8List.Sort(aComparer: TUtf8Compare);
 var
   obj: TIntegerDynArray;
+  covalues: pointer;
   tmp: TObjectDynArray;
   i: PtrInt;
 begin
@@ -4524,12 +4525,16 @@ begin
   try
     if fCount <= 1 then
       exit; // nothing to sort
+    covalues := nil;
     if fObjects <> nil then
     begin
       SetLength(obj, fCount);
       FillIncreasing(pointer(obj), 0, fCount); // synchronize fObjects[obj[i]]
+      covalues := @obj;
     end;
-    QuickSortRawUtf8(fValue, fCount, @obj, StrCompByCase[not (fCaseSensitive in fFlags)]);
+    if not Assigned(aComparer) then
+      aComparer := StrCompByCase[not (fCaseSensitive in fFlags)];
+    QuickSortRawUtf8(fValue, fCount, covalues, aComparer);
     RehashChanged;
     if obj = nil then
       exit; // no fObjects[] to synchronize

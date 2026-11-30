@@ -5284,6 +5284,13 @@ begin
   CheckEqual(ip4, 0);
   Check(not IPToCardinalRaw('127.0.00', ip4));
   CheckEqual(ip4, 0);
+  Check(not IPToCardinalRaw('1..3.4', ip4));
+  Check(not IPToCardinalRaw('.2.3.4', ip4));
+  Check(not IPToCardinalRaw('1.2.3.', ip4));
+  Check(not IPToCardinalRaw('www.dev.example.com', ip4));
+  Check(not IPToCardinalRaw('1.2.3.4.example.com', ip4));
+  Check(not IPToCardinalRaw('4294967296.1.2.3', ip4));
+  Check(not IPToCardinalRaw('18446744073709551616.1.2.3', ip4));
   // validate the receiving interface of UDP frames
   Check(NewSocket(cLocalhost, '0', nlUdp, {bind=}true,
     100, 100, 100, 0, srv, @addr) = nrOk, 'udp bind');
