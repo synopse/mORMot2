@@ -2536,6 +2536,7 @@ begin
             if Terminated then
               break;
             if (read.fPending.Count = 0) and
+               (read.SubscribeCount = 0) and
                (read.Count = 0) then
               // there is no connection any more: wait for next accept
               fEvent.WaitForEver
@@ -4399,7 +4400,14 @@ begin
             result := NotifyStateChange(hcsAfterSendHeaders);
             if (result = soContinue) and
                fOwner.fSockets.SubscribeConnection('connect', self, pseRead) then
+            begin
+              {$ifndef USE_WINIOCP}
+              // outgoing connections may subscribe while the read poll is idle
+              if fOwner.fThreadReadPoll <> nil then
+                fOwner.fThreadReadPoll.fEvent.SetEvent;
+              {$endif USE_WINIOCP}
               result := soDone; // register read + caller will unregister write
+            end;
           end;
         end;
     end;
