@@ -5564,8 +5564,8 @@ begin
         (sub.UnsubscribeCount <> 0))then
       fOnLog(sllTrace, 'PollForPendingEvents sub=% unsub=%',
         [sub.SubscribeCount, sub.UnsubscribeCount], self);
-    // ensure subscribe + unsubscribe pairs are ignored
-    if not fUnsubscribeShutdownSocket then
+    // cancel pending subscribe + unsubscribe pairs before polling
+    if sub.SubscribeCount <> 0 then
       for u := 0 to sub.UnsubscribeCount - 1 do
       begin
         sock := sub.Unsubscribe[u];
@@ -5577,6 +5577,8 @@ begin
                 [pointer(sock)], self);
             sub.Unsubscribe[u] := nil; // mark both no op
             sub.Subscribe[s].socket := nil;
+            if fUnsubscribeShutdownSocket then
+              sock.ShutdownAndClose({rdwr=}false);
             break;
           end;
       end;
