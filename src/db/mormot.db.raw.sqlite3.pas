@@ -7649,8 +7649,16 @@ begin
      (fPassword = '') then
   begin
     result := sqlite3.open_v2(pointer(u), fDB, fOpenV2Flags, 'unix-excl');
-    if result <> SQLITE_OK then // may be 'unix-excl' is not supported by the library
+    if result <> SQLITE_OK then // 'unix-excl' may not supported by the library
+    begin
+      if fDB <> 0 then
+      begin
+        // can return a non-null database handle even when opening the database fails
+        sqlite3.close(fDB);
+        fDB := 0;
+      end;
       result := sqlite3.open_v2(pointer(u), fDB, fOpenV2Flags, nil);
+    end;
   end
   else
   {$else}
