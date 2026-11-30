@@ -658,7 +658,7 @@ begin
   err := fSettings.GuessInterface(fMac);
   if err <> '' then
     EHttpPeerCache.RaiseUtf8('%.Create: %', [self, err]);
-  IPToCardinal(fMac.IP, fIP4);
+  IPToCardinal(fMac.IP, fIP4); // reject also 127.0.0.1
   IPToCardinal(fMac.NetMask, fMaskIP4);
   IPToCardinal(fMac.Broadcast, fBroadcastIP4);
   UInt32ToUtf8(fSettings.Port, fPort);
@@ -1976,7 +1976,7 @@ begin
     else
     begin
       // pcfBearer for regular request in broadcasting mode
-      if not IPToCardinal(aRemoteIP, ip4) then
+      if not IPToCardinal(aRemoteIP, ip4) then // reject also 127.0.0.1
         include(err, eIp1)
       else if fInstable.IsBanned(ip4) then // banned from RejectInstablePeersMin
         include(err, eBanned);

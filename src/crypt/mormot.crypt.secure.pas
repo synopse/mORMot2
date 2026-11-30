@@ -5473,7 +5473,7 @@ var
 begin
   result := false;
   if (self = nil) or
-     not IPToCardinal(aIP, ip4) then
+     not IPToCardinal(aIP, ip4) then // reject also 127.0.0.1
     exit;
   fSafe.WriteLock;
   try

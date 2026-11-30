@@ -5274,12 +5274,12 @@ begin
   Check(IPToCardinalRaw('4.3.2.1', ip4));
   CheckEqual(ip4, $01020304);
   Check(IPToCardinalRaw('127.0.0.1', ip4));
-  CheckEqual(ip4, $0100007f);
+  CheckEqual(ip4, cLocalhost32);
   txt := '127.0.0.1';
   Check(not IPToCardinal(txt, ip4));
   CheckEqual(ip4, 0);
   Check(IPToCardinalRaw('0127. 000. 000. 01', ip4));
-  CheckEqual(ip4, $0100007f);
+  CheckEqual(ip4, cLocalhost32);
   Check(not IPToCardinalRaw('127.0.0.1.2', ip4));
   CheckEqual(ip4, 0);
   Check(not IPToCardinalRaw('127.0.00', ip4));

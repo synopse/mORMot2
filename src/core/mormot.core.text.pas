@@ -8986,31 +8986,39 @@ end;
 
 function IPToCardinalRaw(aIP: PUtf8Char; out aValue: cardinal): boolean;
 var
-  i, c: PtrUInt;
+  i, v, c: PtrUInt;
   b: array[0..3] of byte;
 begin
   aValue := 0;
   result := false;
   if aIP = nil then
     exit;
-  for i := 0 to 2 do
-  begin
-    aIP := GotoNextNotSpace(aIP);
-    c := GetNextItemCardinalStrict(aIP);
-    if c > 255 then
+  i := 0;
+  repeat
+    while aIP^ in [#1 .. ' '] do
+      inc(aIP);
+    v := ord(aIP^) - ord('0');
+    if v > 9 then
       exit;
+    c := 0;
+    repeat
+      c := c * 10 + v;
+      if c > 255 then
+        exit; // reject out of range as mormot.net.sock's NetIsIP4()
+      inc(aIP);
+      v := ord(aIP^) - ord('0');
+    until v > 9;
     b[i] := c;
-    if (aIP = nil) or
-       (aIP^ <> '.') then
+    if i = 3 then
+      if aIP^ = #0 then
+        break
+      else
+        exit;
+    if aIP^ <> '.' then
       exit;
     inc(aIP);
-  end;
-  aIP := GotoNextNotSpace(aIP);
-  c := GetNextItemCardinalStrict(aIP);
-  if (c > 255) or
-     (aIP <> nil) then
-    exit;
-  b[3] := c;
+    inc(i);
+  until false;
   aValue := PCardinal(@b)^;
   result := true;
 end;
@@ -9026,7 +9034,7 @@ begin
       (PCardinalArray(aIP)[1] = HOST_127_4) and  // 0.0.
       (PWordArray(aIP)[4] = ord('1'))) or        // 1
      (not IPToCardinalRaw(aIP, ip4)) or
-     (ip4 = $0100007f) then
+     (ip4 = $0100007f) then                      // cLocalhost32
     exit;
   aValue := ip4;
   result := true;
