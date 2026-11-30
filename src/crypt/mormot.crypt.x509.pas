@@ -488,11 +488,11 @@ procedure AddExt(var result: TAsnObject; const oid, value: RawByteString;
 
 /// append one X.509 v3 Certificate extension CSV value per known TXExtension
 procedure AddExtCsv(var result: TAsnObject; xe: TXExtension;
-  const csv: RawUtf8; critical: boolean = false); overload;
+  const csv: RawUtf8; critical: boolean = false; checkip: boolean = false); overload;
 
 /// append one X.509 extension CSV value per raw OID
 procedure AddExtCsv(var result: TAsnObject; const oid: RawByteString;
-  csv: PUtf8Char; critical: boolean = false); overload;
+  csv: PUtf8Char; critical: boolean = false; checkip: boolean = false); overload;
 
 /// append one X.509 v3 Certificate extension array values per known TXExtension
 procedure AddExtArray(var result: TAsnObject; xe: TXExtension;
@@ -2037,19 +2037,33 @@ begin
 end;
 
 procedure AddExtCsv(var result: TAsnObject; const oid: RawByteString;
-  csv: PUtf8Char; critical: boolean);
+  csv: PUtf8Char; critical, checkip: boolean);
 var
   seq: TAsnObject;
+  one: RawUtf8;
+  ip4, ctx: cardinal;
 begin
   while csv <> nil do
-    AsnAdd(seq, TrimU(GetNextItem(csv)), ASN1_CTX2);
+  begin
+    one := TrimU(GetNextItem(csv));
+    if checkip and
+       IPToCardinal(pointer(one), ip4) then
+    begin
+      // RFC 5280 #4.2.1.6: iPAddress = 4 bytes in network order for IPv4
+      FastSetString(one, @ip4, 4);
+      ctx := ASN1_CTX7; // IPAddress [7]
+    end
+    else
+      ctx := ASN1_CTX2; // dNSName [2]
+    AsnAdd(seq, one, ctx);
+  end;
   AddExt(result, oid, AsnSeq(seq), critical);
 end;
 
 procedure AddExtCsv(var result: TAsnObject; xe: TXExtension;
-  const csv: RawUtf8; critical: boolean);
+  const csv: RawUtf8; critical, checkip: boolean);
 begin
-  AddExtCsv(result, XE_OID_ASN[xe], pointer(csv), critical);
+  AddExtCsv(result, XE_OID_ASN[xe], pointer(csv), critical, checkip);
 end;
 
 procedure AddExtArray(var result: TAsnObject; xe: TXExtension;
