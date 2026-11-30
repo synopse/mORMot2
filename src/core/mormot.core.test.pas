@@ -906,7 +906,9 @@ begin
       start := 0;
       pa := pointer(a);
       pb := pointer(b);
-      while pa[start] = pb[start] do
+      while (start < length(a)) and
+            (start < length(b)) and
+            (pa[start] = pb[start]) do
         inc(start);
       dec(start, 20);
       if start < 50 then
