@@ -2047,7 +2047,7 @@ begin
   begin
     one := TrimU(GetNextItem(csv));
     if checkip and
-       IPToCardinal(pointer(one), ip4) then
+       IPToCardinalRaw(pointer(one), ip4) then
     begin
       // RFC 5280 #4.2.1.6: iPAddress = 4 bytes in network order for IPv4
       FastSetString(one, @ip4, 4);
@@ -2152,10 +2152,12 @@ begin
       AsnSeq(AsnTyped(HumanHexToBin(ext[xeAuthorityKeyIdentifier]), ASN1_CTX0)));
   // RFC 5280 #4.2.1.6
   if ext[xeSubjectAlternativeName] <> '' then
-    AddExtCsv(result, xeSubjectAlternativeName, ext[xeSubjectAlternativeName]);
+    AddExtCsv(result, xeSubjectAlternativeName, ext[xeSubjectAlternativeName],
+      {critical=}false, {checkip=}true);
   // RFC 5280 #4.2.1.7
   if ext[xeIssuerAlternativeName] <> '' then
-    AddExtCsv(result, xeIssuerAlternativeName, ext[xeIssuerAlternativeName]);
+    AddExtCsv(result, xeIssuerAlternativeName, ext[xeIssuerAlternativeName],
+      {critical=}false, {checkip=}true);
   // non-standard ext - but defined as TCryptCertFields.Comment
   if ext[xeNetscapeComment] <> '' then
     AddExt(result, xeNetscapeComment, AsnIA5(ext[xeNetscapeComment]));
@@ -3119,7 +3121,8 @@ begin
         ));
   if Extension[xceIssuerAlternativeName] <> '' then
     AddExtCsv(ext, XCE_OID_ASN[xceIssuerAlternativeName],
-      pointer(Extension[xceIssuerAlternativeName]));
+      pointer(Extension[xceIssuerAlternativeName]),
+      {critical=}false, {checkip=}true);
   if Extension[xceCrlNumber] <> '' then
     AddCrlExt(ext, xceCrlNumber,
       Asn(GetInt64(pointer(Extension[xceCrlNumber])))); // 63-bit resolution
