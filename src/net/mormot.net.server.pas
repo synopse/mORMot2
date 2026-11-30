@@ -395,7 +395,7 @@ type
     fServer: THttpServerGeneric;
     fConnectionAsyncHandle: TConnectionAsyncHandle;
     fChunkedState: THttpServerChunkedState;
-    fChunkedSocket: TObject; // a THttpServerSocket, set by THttpServer.Process
+    fChunkedSocket: TObject; // THttpServerSocket set by THttpServer.Process
     fErrorMessage: string;
     fTempWriter: TJsonWriter; // reused between SetOutJson() calls
     function GetFullUrl: RawUtf8; virtual;
@@ -421,28 +421,20 @@ type
     /// prepare one reusable HTTP State Machine for sending the response
     function SetupResponse(var Context: THttpRequestContext;
       CompressGz, MaxSizeAtOnce: integer): PRawByteStringBuffer;
-    /// send the response status and headers now, for a body of unknown length
-    // which is then sent in pieces by SendChunk() while Request() is running
-    // - e.g. for Server-Sent Events (text/event-stream) or progress feedback
-    // - RespStatus, OutCustomHeaders and OutContentType are used as for a
-    // regular response; any OutContent already set is sent as first chunk
-    // - HTTP/1.1 uses "Transfer-Encoding: chunked", HTTP/1.0 closes the connection
-    // at the end of the body; there is no compression of such a response
-    // - returns false if this server class does not support it (only THttpServer
-    // does by now): the response should then be filled into OutContent as usual
+    /// send status and headers now, then stream a body during Request()
+    // - uses RespStatus, OutContentType and OutCustomHeaders; any OutContent
+    // is sent as the first chunk; status and headers must not change afterwards
+    // - HTTP/1.1 uses chunked encoding; HTTP/1.0 closes the connection
+    // - only THttpServer supports this feature; no automatic compression
+    // - returns false if unsupported or sending failed; fall back to a normal
+    // response only if ChunkedState = hcrNone
     function BeginChunkedResponse: boolean; virtual;
-    /// send one piece of a body started by BeginChunkedResponse
-    // - returns false if the connection failed: the body is then aborted
+    /// send one piece of the response; false on failure (aborts the stream)
     function SendChunk(Data: pointer; Len: PtrInt): boolean; virtual;
-    /// finish a body started by BeginChunkedResponse
-    // - implicitly called with Aborted=false once Request() returned
-    // - Aborted=true closes the connection without the last chunk, which is how
-    // HTTP tells the client the body was truncated
-    procedure EndChunkedResponse(Aborted: boolean = false); virtual;
-    /// check if the client of a body started by BeginChunkedResponse is still
-    // connected, without sending anything
-    // - a stream which stays quiet for a while (e.g. waiting for an event to be
-    // sent) would otherwise find out only when its next SendChunk() fails
+    /// finish the response; implicitly called when Request() returns
+    // - default Aborted=true closes without sending the HTTP/1.1 terminating chunk
+    procedure EndChunkedResponse(Aborted: boolean = true); virtual;
+    /// best-effort check for client disconnection without sending data
     function ChunkedConnected: boolean; virtual;
     /// just a wrapper around fErrorMessage := FormatString()
     procedure SetErrorMessage(const Fmt: RawUtf8; const Args: array of const);
@@ -478,7 +470,7 @@ type
     /// optional error message which will be used by SetupResponse
     property ErrorMessage: string
       read fErrorMessage write fErrorMessage;
-    /// the state of a response sent by BeginChunkedResponse/SendChunk
+    /// current streaming response state
     property ChunkedState: THttpServerChunkedState
       read fChunkedState;
     /// for THttpApiServer, input parameter containing the caller full URL
@@ -2448,10 +2440,10 @@ begin
   // append (and sanitize CRLF) custom headers from Request() method
   P := pointer(OutCustomHeaders);
   if P <> nil then
-    Context.HeadAddCustom(P, P + PStrLen(P - _STRLEN)^);
+    Context.HeadAddCustom(P, P + PStrLen(P - _STRLEN)^, fChunkedState <> hcrNone);
   P := pointer(Context.ResponseHeaders);
   if P <> nil then // e.g. 'WWW-Authenticate: #####'#13#10
-    Context.HeadAddCustom(P, P + PStrLen(P - _STRLEN)^);
+    Context.HeadAddCustom(P, P + PStrLen(P - _STRLEN)^, fChunkedState <> hcrNone);
   // generic headers
   if not (hhServer in Context.HeadCustom) then
     h^.Append(fServer.fRequestHeaders); // Server: and X-Powered-By:
@@ -2465,7 +2457,8 @@ begin
   else
     Context.ContentType := fOutContentType;
   fOutContent := ''; // dec RefCnt to release body memory ASAP
-  result := Context.CompressContentAndFinalizeHead(MaxSizeAtOnce); // set State
+  result := Context.CompressContentAndFinalizeHead(MaxSizeAtOnce,
+    fChunkedState <> hcrNone); // set State
   // now TAsyncConnectionsSockets.Write(result) should be called
 end;
 
@@ -2477,26 +2470,42 @@ var
 begin
   result := false;
   if (fChunkedState <> hcrNone) or
-     (fChunkedSocket = nil) then
-    exit; // only THttpServer.Process sets fChunkedSocket (by now)
+     (fChunkedSocket = nil) or
+     (fOutContentStream <> nil) or
+     (fOutContentType = STATICFILE_CONTENT_TYPE) or
+     (fErrorMessage <> '') or
+     ((fRespStatus <> 0) and
+      ((fRespStatus < HTTP_SUCCESS) or (fRespStatus > 599) or
+       (fRespStatus = HTTP_NOCONTENT) or
+       (fRespStatus = HTTP_RESETCONTENT) or
+       (fRespStatus = HTTP_PARTIALCONTENT) or
+       (fRespStatus = HTTP_NOTMODIFIED))) then
+    exit; // unsupported server or incompatible response
   sock := THttpServerSocket(fChunkedSocket);
-  first := fOutContent; // SetupResponse() would make it a Content-Length body
+  if sock.Http.CommandMethod = 'CONNECT' then
+    exit;
+  first := fOutContent;
   fOutContent := '';
-  include(sock.Http.ResponseFlags, rfChunkedResponse);
+  sock.Http.ResponseFlags := sock.Http.ResponseFlags -
+    [rfAcceptRange, rfWantRange, rfRange];
   if fRespStatus = 0 then
     fRespStatus := HTTP_SUCCESS;
-  output := SetupResponse(sock.Http, {compressgz=}-1,
-    THttpServer(fServer).fServerSendBufferSize);
-  if not sock.TrySndLow(output.Buffer, output.Len) then
-  begin
-    fChunkedState := hcrAborted;
-    sock.fKeepAliveClient := false;
-    exit;
-  end;
   fChunkedState := hcrStarted;
-  result := true;
-  if first <> '' then
-    SendChunk(pointer(first), length(first));
+  try
+    output := SetupResponse(sock.Http, {compressgz=}-1,
+      THttpServer(fServer).fServerSendBufferSize);
+    if not sock.TrySndLow(output.Buffer, output.Len) then
+    begin
+      EndChunkedResponse;
+      exit;
+    end;
+    result := true;
+    if first <> '' then
+      result := SendChunk(pointer(first), length(first));
+  except
+    EndChunkedResponse;
+    raise;
+  end;
 end;
 
 function THttpServerRequest.SendChunk(Data: pointer; Len: PtrInt): boolean;
@@ -2508,6 +2517,14 @@ begin
   if not result or
      (Len <= 0) then
     exit; // a zero-sized chunk would end the body
+  if (Data = nil) or
+     (Len < 0) or
+     (Len > MaxInt - 32) then
+  begin
+    EndChunkedResponse;
+    result := false;
+    exit;
+  end;
   sock := THttpServerSocket(fChunkedSocket);
   if PCardinal(sock.Http.CommandMethod)^ = HEAD_32 then
     exit; // HEAD: only the headers
@@ -2524,8 +2541,11 @@ begin
     result := sock.TrySndLow(tmp.Buffer, tmp.Len);
   end;
   if not result then
-    EndChunkedResponse({aborted=}true);
+    EndChunkedResponse;
 end;
+
+const
+  LAST_CHUNK: array[0..4] of byte = (ord('0'), 13, 10, 13, 10);
 
 procedure THttpServerRequest.EndChunkedResponse(Aborted: boolean);
 var
@@ -2534,17 +2554,15 @@ begin
   if fChunkedState <> hcrStarted then
     exit;
   sock := THttpServerSocket(fChunkedSocket);
+  if not Aborted and
+     not (rfHttp10 in sock.Http.ResponseFlags) and
+     (PCardinal(sock.Http.CommandMethod)^ <> HEAD_32) then
+    Aborted := not sock.TrySndLow(@LAST_CHUNK, SizeOf(LAST_CHUNK));
   if Aborted then
-  begin
-    fChunkedState := hcrAborted;
-    sock.fKeepAliveClient := false; // close without the last chunk
-    exit;
-  end;
-  fChunkedState := hcrEnded;
-  if rfHttp10 in sock.Http.ResponseFlags then
-    sock.fKeepAliveClient := false // the end of the connection ends the body
-  else if (PCardinal(sock.Http.CommandMethod)^ <> HEAD_32) and
-          not sock.TrySndLow(PAnsiChar('0'#13#10#13#10), 5) then
+    fChunkedState := hcrAborted
+  else
+    fChunkedState := hcrEnded;
+  if Aborted or (rfHttp10 in sock.Http.ResponseFlags) then
     sock.fKeepAliveClient := false;
 end;
 
@@ -2554,7 +2572,7 @@ begin
             not (THttpServerSocket(fChunkedSocket).SockReceivePending(0) in
               [cspSocketError, cspSocketClosed, cspDataAvailableOnClosedSocket]);
   if not result then
-    EndChunkedResponse({aborted=}true);
+    EndChunkedResponse;
 end;
 
 procedure THttpServerRequest.SetErrorMessage(const Fmt: RawUtf8;
@@ -3416,6 +3434,11 @@ begin
     if fRoute <> nil then
     begin
       cod := fRoute.Process(Ctxt);
+      if Ctxt.fChunkedState <> hcrNone then
+      begin
+        result := true;
+        exit;
+      end;
       if cod <> 0 then
       begin
         if (Ctxt.OutContent = '') and
@@ -3434,6 +3457,11 @@ begin
     end;
     // fallback to Request() / OnRequest main processing callback
     cod := DoBeforeRequest(Ctxt);
+    if Ctxt.fChunkedState <> hcrNone then
+    begin
+      result := true;
+      exit;
+    end;
     if cod <> 0 then
     begin
       Ctxt.RespStatus := cod;
@@ -3444,11 +3472,14 @@ begin
     end
     else
     begin
-      Ctxt.RespStatus := Request(Ctxt); // calls OnRequest event handler
+      cod := Request(Ctxt); // calls OnRequest event handler
+      if Ctxt.fChunkedState = hcrNone then
+        Ctxt.RespStatus := cod;
       if Ctxt.InContent <> '' then
         Ctxt.InContent := ''; // release memory ASAP
       cod := DoAfterRequest(Ctxt);
-      if cod > 0 then
+      if (cod > 0) and
+         (Ctxt.fChunkedState = hcrNone) then
         Ctxt.RespStatus := cod;
     end;
     result := true; // success
@@ -3456,7 +3487,8 @@ begin
     on E: Exception do
       begin
         // intercept and return Internal Server Error 500 on any fatal exception
-        Ctxt.RespStatus := HTTP_SERVERERROR;
+        if Ctxt.fChunkedState = hcrNone then
+          Ctxt.RespStatus := HTTP_SERVERERROR;
         Ctxt.SetErrorMessage('%: %', [E, E.Message]);
         IncStat(grException);
         // will keep soClose as result to shutdown the connection
@@ -4213,6 +4245,7 @@ var
   req: THttpServerRequest;
   output: PRawByteStringBuffer;
   dest: TRawByteStringBuffer;
+  ok: boolean;
 begin
   if (ClientSock = nil) or
      (ClientSock.Http.Headers = '') or
@@ -4228,29 +4261,26 @@ begin
     LockedInc32(@fCurrentProcess);
     // compute the response
     req.Prepare(ClientSock.Http, ClientSock.fRemoteIP, fAuthorize);
-    req.fChunkedSocket := ClientSock; // for BeginChunkedResponse/SendChunk
-    DoRequest(req);
-    if req.fChunkedState <> hcrNone then
-    begin
-      // the response was sent in pieces during Request(): finish its body
-      req.EndChunkedResponse;
-      if hfConnectionClose in ClientSock.Http.HeaderFlags then
-        ClientSock.fKeepAliveClient := false;
-      if Assigned(fOnAfterResponse) then
-        DoAfterResponse(req, ClientSock, started);
-      exit; // the finally block below does the cleanup
-    end;
-    output := req.SetupResponse(
-      ClientSock.Http, fCompressGz, fServerSendBufferSize);
+    req.fChunkedSocket := ClientSock;
+    ok := DoRequest(req);
+    output := nil;
+    if req.fChunkedState = hcrNone then
+      output := req.SetupResponse(
+        ClientSock.Http, fCompressGz, fServerSendBufferSize);
     if (hsoBan40xIP in fOptions) and
        fBanned.ShouldBan(req.RespStatus, ClientSock.fRemoteIP) then
       IncStat(grBanned);
     // send back the response
     if Terminated then
+    begin
+      req.EndChunkedResponse;
       exit;
+    end;
     if hfConnectionClose in ClientSock.Http.HeaderFlags then
       ClientSock.fKeepAliveClient := false;
-    if ClientSock.TrySndLow(output.Buffer, output.Len) then // header[+body]
+    if output = nil then
+      req.EndChunkedResponse({aborted:}not ok)
+    else if ClientSock.TrySndLow(output.Buffer, output.Len) then // header[+body]
       while not Terminated do
       begin
         case ClientSock.Http.State of

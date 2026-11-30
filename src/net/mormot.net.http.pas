@@ -342,8 +342,6 @@ type
   /// map the output state for THttpRequestContext.ResponseFlags
   // - separated from THttpRequestHeaderFlags so that they would both be stored
   // and accessed as a single byte - which is faster than word on Intel CPUs
-  // - rfChunkedResponse is set by THttpServerRequest.BeginChunkedResponse: the
-  // body has no known length and is sent in pieces after the headers
   THttpRequestResponseFlags = set of (
     rfAcceptRange,
     rfWantRange,
@@ -352,8 +350,7 @@ type
     rfContentStreamNeedFree,
     rfContentFileNameNeedDelete,
     rfAsynchronous,
-    rfProgressiveStatic,
-    rfChunkedResponse);
+    rfProgressiveStatic);
 
   /// define THttpRequestContext.ContentFromStream() behavior, as supplied by
   // THttpServerRequestAbstract.SetOutStream()
@@ -559,7 +556,7 @@ type
     function HeaderHasValue(const aUpperName: RawUtf8): boolean;
       {$ifdef HASINLINE} inline; {$endif}
     /// append (and sanitize CRLF) of some custom headers e.g. from Request()
-    procedure HeadAddCustom(P, PEnd: PUtf8Char);
+    procedure HeadAddCustom(P, PEnd: PUtf8Char; Chunked: boolean = false);
     /// initialize ContentStream/ContentLength from a given file name
     // - if CompressGz is set, would also try for a cached local FileName+'.gz'
     // - returns HTTP_SUCCESS, HTTP_NOTFOUND or HTTP_RANGENOTSATISFIABLE
@@ -606,10 +603,11 @@ type
     /// compress Content according to CompressAcceptHeader, adding headers
     // - e.g. 'Content-Encoding: synlz' header if compressed using synlz
     // - and if Content is not '', will add 'Content-Type: ' header
-    // - always compute ContentLength and add a 'Content-Length: ' header
+    // - compute ContentLength and add a 'Content-Length: ' header unless Chunked
     // - then append small content (<MaxSizeAtOnce) to result if possible, and
     // refresh the final State to hrsSendBody/hrsResponseDone
-    function CompressContentAndFinalizeHead(MaxSizeAtOnce: integer): PRawByteStringBuffer;
+    function CompressContentAndFinalizeHead(MaxSizeAtOnce: integer;
+      Chunked: boolean = false): PRawByteStringBuffer;
     /// compute output headers and body from current output state
     // - alternate to CompressContentAndFinalizeHead() when Headers and
     // Content/ContentStream/ContentLength/ContentEncoding are manually set
@@ -3598,7 +3596,8 @@ begin
     result := false;
 end;
 
-procedure THttpRequestContext.HeadAddCustom(P, PEnd: PUtf8Char);
+procedure THttpRequestContext.HeadAddCustom(P, PEnd: PUtf8Char;
+  Chunked: boolean);
 var
   len: PtrInt;
   hh: THttpHeader;
@@ -3617,7 +3616,12 @@ begin // caller ensured P <> nil
         // custom CONTENT-ENCODING: disable any late compression
         integer(CompressAcceptHeader) := 0;
     end;
-    if not (hh in [hhConnection, hhTransferEncoding]) then
+    if not (hh in [hhConnection, hhTransferEncoding]) and
+       not (Chunked and
+         ((hh in [hhContentLength, hhAcceptRangeBytes]) or
+          ((hh = hhUnknown) and
+           (IdemPCharSep(P, 'CONTENT-LENGTH:|CONNECTION:|' +
+             'CONTENT-RANGE:|ACCEPT-RANGES:|') >= 0)))) then
     begin
       Head.Append(P, len);
       Head.AppendCRLF; // normalize CR/LF endings
@@ -3930,7 +3934,7 @@ begin // from THttpClientSocket.Request
 end;
 
 function THttpRequestContext.CompressContentAndFinalizeHead(
-  MaxSizeAtOnce: integer): PRawByteStringBuffer;
+  MaxSizeAtOnce: integer; Chunked: boolean): PRawByteStringBuffer;
 var
   date: TShort31;
   P: PUtf8Char;
@@ -3941,10 +3945,9 @@ begin
   if (rfAcceptRange in ResponseFlags) and
       not (hhAcceptRangeBytes in HeadCustom) then
     result^.AppendShort('Accept-Ranges: bytes'#13#10);
-  if rfChunkedResponse in ResponseFlags then
+  if Chunked then
   begin
-    // body of unknown length, sent in pieces by the caller after these headers:
-    // HTTP/1.1 chunks it, HTTP/1.0 delimits it by closing the connection
+    // unknown length: HTTP/1.1 chunks it, HTTP/1.0 closes the connection
     ContentLength := 0;
     if rfHttp10 in ResponseFlags then
       include(HeaderFlags, hfConnectionClose)
@@ -3989,8 +3992,8 @@ begin
     result^.Append(ContentEncoding^.Name);
     result^.AppendCRLF;
   end;
-  if not (hhContentLength in HeadCustom) and
-     not (rfChunkedResponse in ResponseFlags) then
+  if not Chunked and
+     not (hhContentLength in HeadCustom) then
   begin
     result^.AppendShort('Content-Length: ');
     result^.Append(ContentLength);
