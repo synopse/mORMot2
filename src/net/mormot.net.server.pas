@@ -2511,11 +2511,12 @@ end;
 function THttpServerRequest.SendChunk(Data: pointer; Len: PtrInt): boolean;
 var
   sock: THttpServerSocket;
-  tmp: TRawByteStringBuffer;
+  tmp: PRawByteStringBuffer;
+  hex: TShort15;
 begin
   result := fChunkedState = hcrStarted;
   if not result or
-     (Len <= 0) then
+     (Len = 0) then
     exit; // a zero-sized chunk would end the body
   if (Data = nil) or
      (Len < 0) or
@@ -2528,18 +2529,21 @@ begin
   sock := THttpServerSocket(fChunkedSocket);
   if PCardinal(sock.Http.CommandMethod)^ = HEAD_32 then
     exit; // HEAD: only the headers
-  if rfHttp10 in sock.Http.ResponseFlags then
-    result := sock.TrySndLow(Data, Len) // delimited by the connection end
-  else
+  if not (rfHttp10 in sock.Http.ResponseFlags) then // HTTP/1.0 = till the end
   begin
-    // "<hexsize>"#13#10"<data>"#13#10 in a single syscall
-    tmp.Reset;
-    tmp.AppendShort(ShortString(IntToHex(Len, 1)));
-    tmp.AppendCRLF;
-    tmp.Append(Data, Len);
-    tmp.AppendCRLF;
-    result := sock.TrySndLow(tmp.Buffer, tmp.Len);
+    // "<hexsize>"#13#10"<data>"#13#10 in a single TrySndLow()
+    tmp := @sock.Http.Process;
+    tmp^.Reset;
+    hex[0] := #0;
+    AppendShortIntHex(Len, hex);
+    tmp^.AppendShort(hex);
+    tmp^.AppendCRLF;
+    tmp^.Append(Data, Len);
+    tmp^.AppendCRLF;
+    Data := tmp.Buffer;
+    Len := tmp.Len;
   end;
+  result := sock.TrySndLow(Data, Len);
   if not result then
     EndChunkedResponse;
 end;
