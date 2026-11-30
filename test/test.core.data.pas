@@ -6341,6 +6341,33 @@ begin
     {$endif FPC}
   end;
   {$endif HASIMPLICITOPERATOR}
+  // regression test for PR #838: limit matches, not scanned items
+  l := DocList('[{id:1,name:"John"},' +
+    '{id:2,name:"Jane"},' +
+    '{id:3,name:"Bob"},' +
+    '{id:4,name:"Jane"},' +
+    '{id:5,name:"Jane"}]');
+  // first match is not the first item
+  one := l.First('name=', 'Jane');
+  CheckEqual(VariantSaveJson(one), '{"id":2,"name":"Jane"}');
+  // same with an inline expression
+  one := l.First('id=4');
+  CheckEqual(VariantSaveJson(one), '{"id":4,"name":"Jane"}');
+  // first matching item only
+  l3 := l.Filter('name=', 'Jane', 1);
+  CheckEqual(l3.Json, '[{"id":2,"name":"Jane"}]');
+  // two matches, skipping non-matching items
+  l3 := l.Filter('name=', 'Jane', 2);
+  CheckEqual(l3.Json,
+    '[{"id":2,"name":"Jane"},{"id":4,"name":"Jane"}]');
+  // limit greater than the number of matches
+  l3 := l.Filter('name=', 'Jane', 4);
+  CheckEqual(l3.Len, 3);
+  // unlimited filtering
+  CheckEqual(l.Filter('name=', 'Jane', 0).Len, 3);
+  // no matching item
+  Check(VarIsEmpty(l.First('name=', 'Alice')));
+  CheckEqual(l.Filter('name=', 'Alice', 2).Json, '[]');
 end;
 
 {$ifdef TEST_DBRAD}
