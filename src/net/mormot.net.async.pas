@@ -722,7 +722,7 @@ type
     // - will also thread-safely attempt to acquire one of the connection's lock
     // - returns nil if the handle was not found and acquired within WaitTimeoutMS
     function ConnectionFindAndWaitLock(Handle: TConnectionAsyncHandle;
-      LockWriter: boolean; WaitTimeoutMS: cardinal): pointer;
+      LockWriter: boolean = false; WaitTimeoutMS: cardinal = 0): pointer;
     /// low-level access to a connection instance, from its handle
     // - use efficient O(log(n)) binary search, since handles are increasing
     // - caller should have called Lock before this method is done
@@ -1177,11 +1177,12 @@ type
     // - call from a producer outside Request(), using the request's AsyncHandle
     // - HTTP/1.1 uses chunked encoding; HTTP/1.0 uses connection close
     // - the connection is always closed at the end; no automatic compression
-    // - false if not waiting for a response, invalid parameters, busy or failed
-    // - a busy connection or pending interim response may be retried later
+    // - acrBackpressure if busy or interim output is pending: retry later
+    // - acrClosed if not waiting for a response or sending failed
+    // - acrInvalid for an incompatible status, content type or CONNECT request
     function AsyncResponseStart(Handle: TConnectionAsyncHandle;
       Status: cardinal; const ContentType: RawUtf8;
-      const CustomHeaders: RawUtf8 = ''): boolean;
+      const CustomHeaders: RawUtf8 = ''): THttpAsyncChunkResult;
     /// send or queue one chunk without waiting for the client
     // - acrBackpressure means nothing was queued: retry later with the same data
     // - at most one frame may be pending, also safe with IOCP overlapped writes
@@ -1190,9 +1191,10 @@ type
     function AsyncResponseChunk(Handle: TConnectionAsyncHandle;
       Data: pointer; Len: PtrInt): THttpAsyncChunkResult;
     /// finish an open stream, or close immediately without the terminating chunk
-    // - false if not streaming, busy or failed; true if end/abort was accepted
+    // - acrAccepted if end/abort was accepted; acrBackpressure if busy
+    // - acrClosed if not streaming or sending failed
     function AsyncResponseEnd(Handle: TConnectionAsyncHandle;
-      Aborted: boolean = false): boolean;
+      Aborted: boolean = false): THttpAsyncChunkResult;
     /// number of bytes in the user-space output queue of an open stream
     // - returns -1 if not streaming/closed, -2 if the connection lock is busy
     function AsyncResponsePending(Handle: TConnectionAsyncHandle): PtrInt;
@@ -3373,6 +3375,8 @@ begin
     end;
     // impossible to lock this connection: retry ASAP (same algo than WaitLock)
     result := nil;
+    if WaitTimeoutMS = 0 then
+      exit;
     tix := mormot.core.os.GetTickCount64;
     if endtix = 0 then
       endtix := tix + WaitTimeoutMS // never wait forever
@@ -5520,7 +5524,7 @@ begin
      fShutdownInProgress then
     exit;
   // same read lock as AsyncResponse(): serializes HTTP processing and writes
-  Conn := fAsync.ConnectionFindAndWaitLock(Handle, {LockWriter=}false, 0);
+  Conn := fAsync.ConnectionFindAndWaitLock(Handle);
   if Conn = nil then
   begin
     if fAsync.ConnectionFind(Handle) <> nil then
@@ -5542,13 +5546,13 @@ begin
 end;
 
 function THttpAsyncServer.AsyncResponseStart(Handle: TConnectionAsyncHandle;
-  Status: cardinal; const ContentType, CustomHeaders: RawUtf8): boolean;
+  Status: cardinal; const ContentType, CustomHeaders: RawUtf8): THttpAsyncChunkResult;
 var
   c: THttpAsyncServerConnection;
   pc: TPollAsyncConnection absolute c;
   output: PRawByteStringBuffer;
 begin
-  result := false;
+  result := acrInvalid;
   if (Status < HTTP_SUCCESS) or
      (Status > 599) or
      (Status = HTTP_NOCONTENT) or
@@ -5557,11 +5561,14 @@ begin
      (Status = HTTP_NOTMODIFIED) or
      ((ContentType <> '') and (ContentType[1] = '!')) then
     exit;
-  if LockChunkConnection(Handle, hrsWaitAsyncProcessing, c) <> acrAccepted then
-    exit;
+  result := LockChunkConnection(Handle, hrsWaitAsyncProcessing, c);
+  if result = acrAccepted then
   try
-    if (c.fHttp.CommandMethod = 'CONNECT') or
-       (c.fWr.Len <> 0) then
+    result := acrInvalid;
+    if c.fHttp.CommandMethod = 'CONNECT' then
+      exit;
+    result := acrBackpressure;
+    if c.fWr.Len <> 0 then
       exit; // interim output may still be owned by IOCP
     try
       c.fRequest.RespStatus := Status;
@@ -5581,13 +5588,15 @@ begin
       c.fRespStatus := Status;
       // WriteNoClose may call AfterWrite immediately: don't finalize yet
       c.fHttp.State := hrsSendChunked;
-      result := (output^.Len <= ASYNC_CHUNK_MAXPENDING) and
-        fAsync.fSockets.WriteNoClose(pc, output^.Buffer, output^.Len, 0);
+      result := acrAccepted;
+      if (output^.Len > ASYNC_CHUNK_MAXPENDING) or
+         not fAsync.fSockets.WriteNoClose(pc, output^.Buffer, output^.Len, 0) then
+        result := acrClosed;
     except
       fAsync.fSockets.CloseConnection(pc, 'AsyncResponseStart raised');
       raise;
     end;
-    if not result then
+    if result = acrClosed then
       fAsync.fSockets.CloseConnection(pc, 'AsyncResponseStart failed');
   finally
     c.UnLock(false); // CloseConnection may have set c := nil
@@ -5632,26 +5641,24 @@ begin
 end;
 
 function THttpAsyncServer.AsyncResponseEnd(Handle: TConnectionAsyncHandle;
-  Aborted: boolean): boolean;
+  Aborted: boolean): THttpAsyncChunkResult;
 var
   c: THttpAsyncServerConnection;
   pc: TPollAsyncConnection absolute c;
 begin
-  result := false;
-  if LockChunkConnection(Handle, hrsSendChunked, c) = acrAccepted then
+  result := LockChunkConnection(Handle, hrsSendChunked, c);
+  if result = acrAccepted then
   try
     try
       if Aborted then
       begin
         fAsync.fSockets.CloseConnection(pc, 'AsyncResponseEnd aborted');
-        result := true;
         exit;
       end;
       if c.fWr.Len <> 0 then
       begin
         // AfterWrite will send the terminator once the current frame drains
         c.fHttp.State := hrsSendChunkedEnd;
-        result := true;
         exit;
       end;
       // send the last chunk while AfterWrite still sees an open stream
@@ -5659,11 +5666,11 @@ begin
          (PCardinal(c.fHttp.CommandMethod)^ <> HEAD_32) then
         if not fAsync.fSockets.WriteNoClose(c, @LAST_CHUNK, SizeOf(LAST_CHUNK), 0) then
         begin
+          result := acrClosed;
           fAsync.fSockets.CloseConnection(pc, 'AsyncResponseEnd failed');
           exit;
         end;
       c.fHttp.State := hrsResponseDone;
-      result := true;
       if c.fWr.Len = 0 then
       begin
         // direct send already drained: perform the usual completion once
