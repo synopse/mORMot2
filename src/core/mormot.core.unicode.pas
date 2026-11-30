@@ -3820,7 +3820,7 @@ end;
 function Utf8TruncateToUnicodeLength(var text: RawUtf8; maxUtf16: integer): boolean;
 var
   c: byte;
-  source: PUtf8Char;
+  source, start: PUtf8Char;
   {$ifdef CPUX86NOTPIC}
   utf8: TUtf8Table absolute UTF8_TABLE;
   {$else}
@@ -3851,13 +3851,20 @@ trunc:  SetLength(text, source - pointer(text));
         break // UTF8_ZERO or outside of RFC 3629 / Unicode range
       else
       begin
+        start := source - 1;
         dec(maxUtf16, 1 + ord(c = UTF8_NEED_UTF16_SURROGATES));
         if maxUtf16 < 0 then
-          goto trunc; // not enough place for this UTF-8 codepoint
+        begin
+          source := start; // not enough place for this UTF-8 codepoint
+          goto trunc;
+        end;
         // check valid UTF-8 content
         repeat
           if byte(source^) and $c0 <> $80 then
-            goto trunc; // stop at invalid input content
+          begin
+            source := start; // stop before invalid input content
+            goto trunc;
+          end;
           inc(source);
           dec(c);
         until c = 0;
