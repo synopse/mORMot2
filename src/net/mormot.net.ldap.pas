@@ -67,6 +67,8 @@ const
   LDAP_DEFAULT_SCHEME: array[{tls=}boolean] of RawUtf8 = (
     'ldap://',
     'ldaps://');
+  /// mORMot-specific LDAP URI scheme for mandatory StartTLS on port 389
+  LDAP_STARTTLS_SCHEME: RawUtf8 = 'ldap+tls://';
 
 type
   /// the decoded TCldapDomainInfo.RawLogonType value
@@ -595,6 +597,8 @@ const
   ASN1_OID_PASSWDMODIFY = '1.3.6.1.4.1.4203.1.11.1';
   /// OID of LDAPv3 "Who Am I" extended operation (RFC 4532)
   ASN1_OID_WHOAMI       = '1.3.6.1.4.1.4203.1.11.3';
+  /// OID of LDAPv3 StartTLS extended operation (RFC 4511)
+  ASN1_OID_STARTTLS     = '1.3.6.1.4.1.1466.20037';
 
 type
   /// exception class raised by this unit
@@ -1891,6 +1895,7 @@ type
     fTimeout: integer;
     fPingIdleSeconds: integer;
     fTls: boolean;
+    fStartTls: boolean;
     fAllowUnsafePasswordBind: boolean;
     fKerberosDisableChannelBinding: boolean;
     fKerberosSignSeal: TLdapKerberosSignSeal;
@@ -1917,7 +1922,8 @@ type
     procedure ValidateTargetHostOrLoadDefault(TryKerberos: boolean = true;
       EnsureEncrypted: boolean = false);
     /// the 'ldap[s]://TargetHost:TargetPort[/KerberosDN]' human-readable URI
-    // - reflecting the TargetHost, TargetPort, TLS and KerberosDN properties
+    // - 'ldap+tls://' is a mORMot extension requiring StartTLS (port 389)
+    // - reflecting TargetHost, TargetPort, Tls, StartTls and KerberosDN
     // - for safety, won't include the UserName/Password content
     // - a typical value is 'ldaps://dc-sitename.ad.company.it/ad.company.it'
     property TargetUri: RawUtf8
@@ -1941,6 +1947,12 @@ type
     /// if connection to the LDAP server is secured via TLS
     property Tls: boolean
       read fTls write fTls;
+    /// require StartTLS before any authentication (overrides implicit Tls)
+    // - also set by TargetUri = 'ldap+tls://host[:port][/KerberosDN]'
+    // - no fallback to plain LDAP if the upgrade fails
+    // - see TLdapClient.TlsContext for certificate verification options
+    property StartTls: boolean
+      read fStartTls write fStartTls;
     /// by default, plain Bind with a password would require TLS
     // - you can set this property to TRUE to allow sending the password over
     // the wire, which is an unsafe pattern for sure
@@ -2094,6 +2106,7 @@ type
     procedure SetUnknownError(const msg: RawUtf8); overload;
     procedure SetUnknownError(const fmt: RawUtf8; const args: array of const); overload;
     function DoBind(Mode: TLdapClientBound): boolean;
+    procedure DoStartTls;
     function Reconnect(const context: ShortString): boolean;
   public
     /// initialize this LDAP client instance
@@ -5797,6 +5810,7 @@ begin
     test := TLdapClient.Create;
     try
       test.Settings.KerberosDN := fKerberosDN; // allow customization
+      test.Settings.StartTls := fStartTls;
       if not test.Connect(DiscoverMode, DelayMS) then
         exit;
       if TryKerberos then
@@ -5842,13 +5856,19 @@ begin
 end;
 
 function TLdapClientSettings.GetTargetUri: RawUtf8;
+var
+  implicitTls: boolean;
 begin
   FastAssignNew(result);
   if (self = nil) or
      (fTargetHost = '') then
     exit;
-  Join([LDAP_DEFAULT_SCHEME[fTls], fTargetHost], result);
-  if fTargetPort <> LDAP_DEFAULT_PORT[fTls] then
+  implicitTls := fTls and not fStartTls;
+  if fStartTls then
+    Join([LDAP_STARTTLS_SCHEME, fTargetHost], result)
+  else
+    Join([LDAP_DEFAULT_SCHEME[implicitTls], fTargetHost], result);
+  if fTargetPort <> LDAP_DEFAULT_PORT[implicitTls] then
     Append(result, ':', fTargetPort);
   if fKerberosDN <> '' then
     Append(result, '/', fKerberosDN);
@@ -5857,12 +5877,23 @@ end;
 procedure TLdapClientSettings.SetTargetUri(const uri: RawUtf8);
 var
   u: TUri;
+  startTls: boolean;
 begin
   fTargetHost := '';
   fTargetPort := LDAP_PORT;
   fKerberosDN := '';
   fTls := false;
-  if not u.From(uri) then
+  fStartTls := false;
+  startTls := (length(uri) >= length(LDAP_STARTTLS_SCHEME)) and
+              IdemPChar(pointer(uri), 'LDAP+TLS://');
+  if startTls then
+  begin
+    // reuse TUri's ldap:// parsing and its default port
+    if not u.From(LDAP_DEFAULT_SCHEME[false] +
+                  copy(uri, length(LDAP_STARTTLS_SCHEME) + 1, MaxInt)) then
+      exit;
+  end
+  else if not u.From(uri) then
     exit;
   if u.Scheme = '' then
   begin
@@ -5884,6 +5915,7 @@ begin
   fTargetHost := u.Server;
   fTargetPort := u.Port;
   fKerberosDN := u.Address;
+  fStartTls := startTls;
 end;
 
 
@@ -6044,6 +6076,61 @@ begin
   SetUnknownError(FormatUtf8(fmt, args));
 end;
 
+procedure TLdapClient.DoStartTls;
+var
+  response, msg, op, v: TAsnObject;
+  pos, typ: integer;
+begin
+  // only on a fresh TCP connection: no EnsureConnected, auto-reconnect
+  // or request retransmission while negotiating the TLS layer
+  fReferals.Clear;
+  fSock.SndLow(BuildPacket(AsnTyped(AsnTyped(ASN1_OID_STARTTLS,
+    ASN1_CTX0), LDAP_ASN1_EXT_REQUEST)));
+  response := ReceiveResponse;
+  pos := 1;
+  DecodeResponse(pos, response);
+  if (fResponseCode <> LDAP_ASN1_EXT_RESPONSE) or
+     (fResultCode <> LDAP_RES_SUCCESS) then
+    ELdap.RaiseUtf8('%.StartTLS failed: % %',
+      [self, fResultCode, fResultString]);
+  // validate the successful ExtendedResponse (RFC 4511 section 4.14):
+  // check BER boundaries and mandatory LDAPResult fields; responseName
+  // may be absent or equal to the StartTLS OID, responseValue is absent
+  pos := 1;
+  if (AsnNextRaw(pos, response, msg) <> ASN1_SEQ) or
+     (pos <> length(response) + 1) then
+    ELdap.RaiseUtf8('%.StartTLS: invalid LDAP message', [self]);
+  pos := 1;
+  if (AsnNextInteger(pos, msg, typ) <> fSeq) or
+     (typ <> ASN1_INT) or
+     (AsnNextRaw(pos, msg, op) <> LDAP_ASN1_EXT_RESPONSE) then
+    ELdap.RaiseUtf8('%.StartTLS: invalid extended response', [self]);
+  if pos <= length(msg) then
+    if (AsnNextRaw(pos, msg, v) <> LDAP_ASN1_CONTROLS) or
+       (pos <> length(msg) + 1) then
+      ELdap.RaiseUtf8('%.StartTLS: invalid response controls', [self]);
+  pos := 1;
+  if (AsnNextRaw(pos, op, v) <> ASN1_ENUM) or
+     (v <> #0) or
+     (AsnNext(pos, op) <> ASN1_OCTSTR) or // matchedDN
+     (AsnNext(pos, op) <> ASN1_OCTSTR) then // diagnosticMessage
+    ELdap.RaiseUtf8('%.StartTLS: invalid LDAP result', [self]);
+  if pos <= length(op) then
+    if (AsnNextRaw(pos, op, v) <> ASN1_CTX10) or
+       (v <> ASN1_OID_STARTTLS) or
+       (pos <> length(op) + 1) then
+      ELdap.RaiseUtf8('%.StartTLS: invalid response name/value', [self]);
+  if fSockBufferPos <> length(fSockBuffer) then
+    ELdap.RaiseUtf8('%.StartTLS: unexpected buffered data', [self]);
+  fSockBuffer := '';
+  fSockBufferPos := 0;
+  // same socket TLS upgrade as for SMTP STARTTLS
+  fSock.TLS := fTlsContext;
+  ResetNetTlsContext(fSock.TLS);
+  fSock.DoTlsAfter(cstaConnect);
+  fTlsContext := fSock.TLS;
+end;
+
 function TLdapClient.Connect(DiscoverMode: TLdapClientConnect;
   DelayMS: integer): boolean;
 var
@@ -6101,16 +6188,19 @@ begin
   else
     // try the LDAP server as specified in TLdapClient settings
     AddRawUtf8(dc, Join([fSettings.TargetHost, ':', fSettings.TargetPort]));
-  fSeq := 0;
   for i := 0 to high(dc) do
     try
+      fSeq := 0;
+      fSockBuffer := '';
+      fSockBufferPos := 0;
       Split(dc[i], ':', h, p);
       if fSettings.TargetHost = '' then // not from DnsLdapControllers
       begin
         if (lccTlsFirst in DiscoverMode) and
            HasOpenSsl and // SChannel seems to have troubles with LDAP TLS
            (p = LDAP_PORT) and
-           not fSettings.Tls then
+           not fSettings.Tls and
+           not fSettings.StartTls then
         try
           // first try to connect with TLS on its default port (much safer)
           fSock := TCrtSocket.Open(
@@ -6121,14 +6211,17 @@ begin
             FreeAndNil(fSock); // no TLS support on this port
         end;
       end
-      else
+      else if not fSettings.StartTls then
         if (p = LDAP_TLS_PORT) or // likely to be over TLS
            (p = '3269') then
           fSettings.Tls := true;
       if fSock = nil then
         // try connection to the server
         fSock := TCrtSocket.Open(
-          h, p, nlTcp, fSettings.TimeOut, fSettings.Tls, @fTlsContext);
+          h, p, nlTcp, fSettings.TimeOut,
+          fSettings.Tls and not fSettings.StartTls, @fTlsContext);
+      if fSettings.StartTls then
+        DoStartTls;
       result := fSock.SockConnected;
       if result and
          (fSettings.AutoBind <> lcbNone) then
@@ -6142,6 +6235,7 @@ begin
           log.Log(sllTrace, 'Connected to %', [fSettings.TargetUri], self);
         exit; // success
       end;
+      FreeAndNil(fSock); // failed AutoBind/connection: try next dc[]
     except
       on E: Exception do
       begin
@@ -6657,7 +6751,7 @@ begin
      not Connect then
     exit;
   if (fSettings.Password <> '') and
-     not fSettings.Tls and
+     not fSock.TLS.Enabled and
      not fSettings.AllowUnsafePasswordBind then
     ELdap.RaiseUtf8('%.Bind with a password requires a TLS connection', [self]);
   fLog.EnterLocal(log, 'Bind as %', [fSettings.UserName], self);
@@ -7022,7 +7116,7 @@ begin
   if (self = nil) or
      not fSock.SockConnected then
     result := lctNone
-  else if fSettings.Tls or
+  else if fSock.TLS.Enabled or
           (fSecContextEncrypt in fFlags) then
     result := lctEncrypted
   else
@@ -7052,6 +7146,8 @@ begin
   if fSecContextEncrypt in fFlags then
     FreeSecContext(fSecContext);
   fSeq := 0;
+  fSockBuffer := '';
+  fSockBufferPos := 0;
   fBound := false; // fBoundAs should be kept as it is
   fBoundUser := '';
   if reconnect then
@@ -7101,7 +7197,12 @@ begin
   step := 'OpenBind';
   try
     fSock.OpenBind(fSettings.TargetHost, fSettings.TargetPort,
-                   {bind=}false, fSettings.Tls);
+                   {bind=}false, fSettings.Tls and not fSettings.StartTls);
+    if fSettings.StartTls then
+    begin
+      step := 'StartTLS';
+      DoStartTls;
+    end;
     // re-bound with the previous mean of authentication
     step := 'DoBind';
     result := DoBind(fBoundAs);
@@ -7109,6 +7210,8 @@ begin
     on E: Exception do
       SetUnknownError('Reconnect: % raised %', [step, E]);
   end;
+  if not result then
+    FreeAndNil(fSock); // never keep a socket after a failed TLS upgrade/bind
 end;
 
 // https://ldap.com/ldapv3-wire-protocol-reference-extended
