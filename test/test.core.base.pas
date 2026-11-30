@@ -8964,6 +8964,16 @@ begin
   Check(length(U) = 4);
   if Check(length(U) = 4) then
     Check(PCardinal(U)^ = $92b3a8f0);
+  // U = U+28CD2, which needs two UTF-16 surrogates
+  U1 := 'ab' + U + 'c';
+  Check(Utf8TruncateToUnicodeLength(U1, 4));
+  CheckEqual(U1, 'ab' + U, 'surrogates fit');
+  U1 := 'ab' + U + 'c';
+  Check(Utf8TruncateToUnicodeLength(U1, 3));
+  CheckEqual(U1, 'ab', 'no partial surrogates');
+  U1 := 'ab' + copy(U, 1, 2) + 'cd';
+  Check(Utf8TruncateToUnicodeLength(U1, 4));
+  CheckEqual(U1, 'ab', 'no partial invalid sequence');
   SetLength(res, 10);
   PB := pointer(res);
   PB := ToVarString(U, PB);
