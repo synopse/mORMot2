@@ -3871,20 +3871,17 @@ trunc:  SetLength(text, start - pointer(text)); // truncated codepoint
 end;
 
 function Utf8TruncateToLength(var text: RawUtf8; maxBytes: PtrUInt): boolean;
+var
+  len: PtrUInt;
 begin
-  if PtrUInt(Length(text)) < maxBytes then
+  len := Length(text);
+  if len <= maxBytes then
+    result := false // nothing to truncate
+  else
   begin
-    result := false;
-    exit; // nothing to truncate
+    SetLength(text, Utf8TruncatedLength(pointer(text), len, maxBytes));
+    result := true;
   end;
-  while (maxBytes > 0) and
-        (ord(text[maxBytes]) and $c0 = $80) do
-    dec(maxBytes);
-  if (maxBytes > 0) and
-     (text[maxBytes] > #$7f) then
-    dec(maxBytes);
-  SetLength(text, maxBytes);
-  result := true;
 end;
 
 function Utf8TruncatedLength(const text: RawUtf8; maxBytes: PtrUInt): PtrInt;
@@ -3899,17 +3896,10 @@ begin
   result := textlen;
   if textlen <= maxBytes then
     exit;
-  dec(text);
   result := maxBytes;
-  if (result = 0) or
-     (text[result] <= #$7f) then // next byte is a new UTF-8 codepoint
-    exit;
   while (result > 0) and
         (ord(text[result]) and $c0 = $80) do
-    dec(result); // go just after the extra bytes
-  if (result > 0) and
-     (text[result] > #$7f) then
-    dec(result); // go the end of previous UTF-8 codepoint
+    dec(result); // truncate before a partial UTF-8 codepoint
 end;
 
 function Utf8FirstLineToUtf16Length(source: PUtf8Char): PtrInt;

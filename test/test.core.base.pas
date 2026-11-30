@@ -7885,6 +7885,18 @@ procedure TTestCoreBase.Utf8Slow(Context: TObject);
         'IsValidUtf8Ptr(%)', [Hex]);
   end;
 
+  procedure CheckByteTruncate(const s, expected: RawUtf8; maxBytes: PtrUInt);
+  var
+    tmp: RawUtf8;
+  begin
+    CheckEqual(Utf8TruncatedLength(s, maxBytes), length(expected));
+    CheckEqual(Utf8TruncatedLength(pointer(s), length(s), maxBytes),
+      length(expected));
+    tmp := s;
+    Check(Utf8TruncateToLength(tmp, maxBytes) = (length(s) > length(expected)));
+    CheckEqual(tmp, expected);
+  end;
+
 var
   i, j, k, len, len120, lenup100, CP, L, lcid: integer;
   bak, bakj: AnsiChar;
@@ -8980,6 +8992,34 @@ begin
   U1 := 'ab' + copy(U, 1, 2);
   Check(Utf8TruncateToUnicodeLength(U1, 3), 'Incomplete sequence at end of string');
   CheckEqual(U1, 'ab');
+  // byte truncation must preserve any complete UTF-8 codepoint (#848)
+  CheckByteTruncate('', '', 0);
+  CheckByteTruncate('', '', 1);
+  CheckByteTruncate('abc', '', 0);
+  CheckByteTruncate('abc', 'ab', 2);
+  CheckByteTruncate('abc', 'abc', 3);
+  CheckByteTruncate('abc', 'abc', 4);
+  for i := 2 to 4 do
+  begin
+    case i of
+      2:
+        U2 := HexToUtf8('c3a4');
+      3:
+        U2 := HexToUtf8('e282ac');
+      4:
+        U2 := U; // supplementary codepoint above
+    end;
+    CheckByteTruncate('a' + U2 + 'b', 'a' + U2, i + 1);
+    CheckByteTruncate('a' + U2 + U2, 'a' + U2, i + 1);
+    CheckByteTruncate('a' + U2, 'a' + U2, i + 1);
+    CheckByteTruncate('a' + U2, 'a' + U2, i + 2);
+    CheckByteTruncate(U2, '', 0);
+    for j := 1 to i - 1 do
+    begin
+      CheckByteTruncate(U2, '', j);
+      CheckByteTruncate('a' + U2 + 'b', 'a', j + 1);
+    end;
+  end;  // Validate VarString support
   SetLength(res, 10);
   PB := pointer(res);
   PB := ToVarString(U, PB);
