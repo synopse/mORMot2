@@ -5218,6 +5218,7 @@ var
   srv, cli: TNetSocket;
   addr, frame, remote: TNetAddr;
   ifindex, sendindex: integer;
+  ip4: cardinal;
   s: ShortString;
   txt, uri: RawUtf8;
   ip: TNetIP6;
@@ -5267,6 +5268,22 @@ begin
   CheckEqual(SizeOf(TNetIP4), 4);
   CheckEqual(SizeOf(TNetIP6), 16);
   CheckEqual(SizeOf(TNetAddr), SOCKADDR_SIZE);
+  txt := '1.2.3.4';
+  Check(IPToCardinal(txt, ip4));
+  CheckEqual(ip4, $04030201);
+  Check(IPToCardinalRaw('4.3.2.1', ip4));
+  CheckEqual(ip4, $01020304);
+  Check(IPToCardinalRaw('127.0.0.1', ip4));
+  CheckEqual(ip4, $0100007f);
+  txt := '127.0.0.1';
+  Check(not IPToCardinal(txt, ip4));
+  CheckEqual(ip4, 0);
+  Check(IPToCardinalRaw('0127. 000. 000. 01', ip4));
+  CheckEqual(ip4, $0100007f);
+  Check(not IPToCardinalRaw('127.0.0.1.2', ip4));
+  CheckEqual(ip4, 0);
+  Check(not IPToCardinalRaw('127.0.00', ip4));
+  CheckEqual(ip4, 0);
   // validate the receiving interface of UDP frames
   Check(NewSocket(cLocalhost, '0', nlUdp, {bind=}true,
     100, 100, 100, 0, srv, @addr) = nrOk, 'udp bind');

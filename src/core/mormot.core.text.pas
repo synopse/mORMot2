@@ -3337,27 +3337,22 @@ function GetNextItemCardinalStrict(var P: PUtf8Char): PtrUInt;
 var
   c: PtrUInt;
 begin
+  result := 0;
   if P = nil then
-  begin
-    result := 0;
     exit;
-  end;
   c := byte(P^) - 48;
   if c > 9 then
-    result := 0
-  else
-  begin
-    result := c;
+    exit;
+  result := c;
+  inc(P);
+  repeat
+    c := byte(P^) - 48;
+    if c > 9 then
+      break
+    else
+      result := result * 10 + c;
     inc(P);
-    repeat
-      c := byte(P^) - 48;
-      if c > 9 then
-        break
-      else
-        result := result * 10 + c;
-      inc(P);
-    until false;
-  end;
+  until false;
   if P^ = #0 then
     P := nil;
 end;
@@ -8991,22 +8986,31 @@ end;
 
 function IPToCardinalRaw(aIP: PUtf8Char; out aValue: cardinal): boolean;
 var
-  i, c: cardinal;
+  i, c: PtrUInt;
   b: array[0..3] of byte;
 begin
   aValue := 0;
   result := false;
   if aIP = nil then
     exit;
-  for i := 0 to 3 do
+  for i := 0 to 2 do
   begin
-    c := GetNextItemCardinal(aIP, '.');
-    if (c > 255) or
-       ((aIP = nil) and
-        (i < 3)) then
+    aIP := GotoNextNotSpace(aIP);
+    c := GetNextItemCardinalStrict(aIP);
+    if c > 255 then
       exit;
     b[i] := c;
+    if (aIP = nil) or
+       (aIP^ <> '.') then
+      exit;
+    inc(aIP);
   end;
+  aIP := GotoNextNotSpace(aIP);
+  c := GetNextItemCardinalStrict(aIP);
+  if (c > 255) or
+     (aIP <> nil) then
+    exit;
+  b[3] := c;
   aValue := PCardinal(@b)^;
   result := true;
 end;
