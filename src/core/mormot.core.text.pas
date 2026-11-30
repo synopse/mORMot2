@@ -1879,6 +1879,9 @@ function UInt2DigitsToShortFast(Value: byte): TShort3;
 // - '' or '127.0.0.1' will also return false
 function IPToCardinal(aIP: PUtf8Char; out aValue: cardinal): boolean; overload;
 
+/// convert an IPv4 'x.x.x.x' text into its 32-bit value even for '127.0.0.1'
+function IPToCardinalRaw(aIP: PUtf8Char; out aValue: cardinal): boolean;
+
 /// convert an IPv4 'x.x.x.x' text into its 32-bit value
 // - result is in little endian order, not network order: 1.2.3.4 becomes $04030201
 // - returns TRUE if the text was a valid IPv4 text, unserialized as 32-bit aValue
@@ -8986,17 +8989,14 @@ begin
   PWord(@result[1])^ := TwoDigitLookupW[Value];
 end;
 
-function IPToCardinal(aIP: PUtf8Char; out aValue: cardinal): boolean;
+function IPToCardinalRaw(aIP: PUtf8Char; out aValue: cardinal): boolean;
 var
   i, c: cardinal;
   b: array[0..3] of byte;
 begin
   aValue := 0;
   result := false;
-  if (aIP = nil) or
-     ((PCardinalArray(aIP)[0] = HOST_127) and    // 127.
-      (PCardinalArray(aIP)[1] = HOST_127_4) and  // 0.0.
-      (PWordArray(aIP)[4] = ord('1'))) then      // 1
+  if aIP = nil then
     exit;
   for i := 0 to 3 do
   begin
@@ -9007,9 +9007,24 @@ begin
       exit;
     b[i] := c;
   end;
-  if PCardinal(@b)^ = $0100007f then // may be e.g. '127.000.000.001'
-    exit;
   aValue := PCardinal(@b)^;
+  result := true;
+end;
+
+function IPToCardinal(aIP: PUtf8Char; out aValue: cardinal): boolean;
+var
+  ip4: cardinal;
+begin
+  aValue := 0;
+  result := false;
+  if (aIP = nil) or
+     ((PCardinalArray(aIP)[0] = HOST_127) and    // 127.
+      (PCardinalArray(aIP)[1] = HOST_127_4) and  // 0.0.
+      (PWordArray(aIP)[4] = ord('1'))) or        // 1
+     (not IPToCardinalRaw(aIP, ip4)) or
+     (ip4 = $0100007f) then
+    exit;
+  aValue := ip4;
   result := true;
 end;
 
