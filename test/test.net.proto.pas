@@ -2869,6 +2869,32 @@ begin
     l.TargetUri := 'dc.test.local:1234/test.local';
     CheckEqual(l.TargetPort, '1234', 'no scheme with port');
     Check(not l.Tls);
+    l.TargetUri := 'ldap+tls://dc.test.local/test.local';
+    Check(l.StartTls);
+    Check(not l.Tls);
+    CheckEqual(l.TargetPort, LDAP_PORT);
+    CheckEqual(l.KerberosDN, 'test.local');
+    CheckEqual(l.TargetUri, 'ldap+tls://dc.test.local/test.local');
+    l.TargetUri := 'LDAP+TLS://dc.test.local:1389/test.local';
+    Check(l.StartTls);
+    CheckEqual(l.TargetPort, '1389');
+    l.Tls := true; // as after a successful StartTLS handshake
+    CheckEqual(l.TargetUri, 'ldap+tls://dc.test.local:1389/test.local');
+    one := TLdapClient.Create(l); // published settings copy
+    try
+      Check(one.Settings.StartTls);
+      CheckEqual(one.Settings.TargetUri, l.TargetUri);
+    finally
+      one.Free;
+    end;
+    l.TargetUri := 'ldap://dc.test.local';
+    Check(not l.StartTls);
+    Check(not l.Tls);
+    l.TargetUri := 'ldap+tls://dc.test.local';
+    l.TargetUri := 'ldaps://dc.test.local';
+    Check(not l.StartTls);
+    Check(l.Tls);
+    CheckEqual(l.TargetPort, LDAP_TLS_PORT);
   finally
     l.Free;
   end;
@@ -2923,6 +2949,11 @@ begin
         try
           one.Settings.TargetUri := clients[j];
           one.Settings.KerberosDN := dns[i];
+          if Executable.Command.Option('ldapstarttls') then
+          begin
+            one.Settings.TargetPort := LDAP_PORT;
+            one.Settings.StartTls := true;
+          end;
           try
             if Executable.Command.Get('ldapusr', usr) and
                Executable.Command.Get('ldappwd', pwd) then
@@ -2931,10 +2962,12 @@ begin
                 keytab := TKerberosKeyTabGenerator.Generate(usr, pwd);
               one.Settings.UserName := usr;
               one.Settings.Password := pwd;
-              if Executable.Command.Option('ldaps') then
+              if one.Settings.StartTls or
+                 Executable.Command.Option('ldaps') then
               begin
                 // plain over TLS
-                one.Settings.TargetPort := LDAP_TLS_PORT; // force TLS
+                if not one.Settings.StartTls then
+                  one.Settings.TargetPort := LDAP_TLS_PORT; // force TLS
                 if one.Bind then
                   AddConsole('connected to % with TLS + plain Bind',
                     [one.Settings.TargetUri])
@@ -2971,6 +3004,17 @@ begin
                   [clients[j], one.ResultString, txt]);
                 continue;
               end;
+            if one.Settings.StartTls then
+            begin
+              Check(one.Sock.TLS.Enabled, 'StartTLS active');
+              Check(one.Transmission = lctEncrypted, 'StartTLS');
+              one.Sock.Close; // simulate disconnection
+              Check(not one.Connected);
+              Check(one.EnsureConnected('StartTLS'), 'StartTLS reconnect');
+              Check(one.Transmission = lctEncrypted, 'StartTLS reconnected');
+              if one.Connected then
+                Check(one.Sock.TLS.Enabled, 'StartTLS active after reconnect');
+            end;
             Check(one.NetbiosDN <> '', 'NetbiosDN');
             Check(one.ConfigDN <> '', 'ConfigDN');
             Check(one.Search(one.WellKnownObject(lkoUsers), {typesonly=}false,
