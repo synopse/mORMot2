@@ -5996,7 +5996,7 @@ var
     if DefaultOk then
       CheckEqual(status, Code, ctx.CommandUri);
     status := 0;
-    CheckUtf8(ctx.ParseResponse(status, true) = InformationalOk, ctx.CommandUri);
+    CheckUtf8(ctx.ParseResponse(status, {min=}100) = InformationalOk, ctx.CommandUri);
     if InformationalOk then
       CheckEqual(status, Code, ctx.CommandUri);
   end;

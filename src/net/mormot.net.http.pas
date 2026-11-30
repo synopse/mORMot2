@@ -527,10 +527,9 @@ type
     /// parse CommandUri into result fields on client side
     // - e.g. from CommandUri = 'HTTP/1.1 200 OK'
     // - returns true and the HTTP status (e.g. 200) within 200..599, or within
-    // 100..599 if AllowInformational is set, e.g. to forward 1xx responses
+    // 100..599 if MinStatus is set to 100, e.g. to forward 1xx responses
     // - RespStatus is not meaningful when false is returned
-    function ParseResponse(out RespStatus: integer;
-      AllowInformational: boolean = false): boolean;
+    function ParseResponse(out RespStatus: integer; MinStatus: integer = 200): boolean;
     /// parse a HTTP header text line into Header and fill internal properties
     // - with default HeadersUnFiltered=false, only relevant headers are retrieved:
     // use directly the ContentLength/ContentType/ServerInternalState/Upgrade
@@ -3577,9 +3576,7 @@ begin
 end;
 
 function THttpRequestContext.ParseResponse(out RespStatus: integer;
-  AllowInformational: boolean): boolean;
-const
-  MinStatus: array[boolean] of integer = (200, 100);
+  MinStatus: integer): boolean;
 var
   P: PUtf8Char;
 begin
@@ -3591,7 +3588,7 @@ begin
      (P[8] = ' ') then
   begin
     RespStatus := GetCardinal(P + 9);
-    result := (RespStatus >= MinStatus[AllowInformational]) and
+    result := (RespStatus >= MinStatus) and
               (RespStatus <= 599); // the HTTP standard requires 3 digits
   end
   else
