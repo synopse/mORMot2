@@ -10863,8 +10863,6 @@ begin
     // parse each line pairs
     repeat
       p := GotoNextNotSpace(p);
-      if IdemPChar(p, '__SECURE-') then
-        inc(p, 9); // e.g. if rsoCookieSecure is in Server.Options
       new.NameLen := GetNextItemTrimedLineBuffer(p, '=', new.NameStart);
       new.ValueLen := GetNextItemTrimedLineBuffer(p, ';', new.ValueStart);
       if (new.NameLen = 0) or
@@ -10923,8 +10921,6 @@ begin // same logic than THttpCookies.ParseServer above
       Headers := GotoNextLine(p + plen);
       repeat
         p := GotoNextNotSpace(p);
-        if IdemPChar(p, '__SECURE-') then
-          inc(p, 9);
         l := GetNextItemTrimedLineBuffer(p, '=', n);
         result := GetNextItemTrimedLineBuffer(p, ';', Value);
         if (l = length(Name)) and
@@ -10939,10 +10935,10 @@ end;
 
 function CookieFromHeaders(Headers: PUtf8Char; const Name: RawUtf8): RawUtf8;
 var
-  l: integer;
+  l: PtrInt;
   v: PUtf8Char;
 begin
-  l := CookieFromHeaders(Headers, Name, v);
+  l := CookieFromHeaders(Headers, Name, v); // in two steps
   FastSetString(result, v, l);
 end;
 
