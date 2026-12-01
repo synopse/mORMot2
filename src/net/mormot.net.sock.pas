@@ -3716,6 +3716,7 @@ function TNetSocketWrap.Accept(out clientsocket: TNetSocket;
 var
   sock: TSocket;
 begin
+  clientsocket := nil;
   if rawError <> nil then
     rawError^ := 0;
   if @self = nil then
@@ -3735,7 +3736,13 @@ begin
       // note: no sock.SetRecvBufferSize/SetSendBufferSize call on Windows,
       // because the OS is already guessing the best values at runtime
       if async then // doaccept() may have set async=false with accept4()
-        result := clientsocket.MakeAsync
+      begin
+        result := clientsocket.MakeAsync;
+        if result = nrOk then
+          exit;
+        clientsocket.Close;
+        clientsocket := nil;
+      end
       else
         result := nrOK;
     end;
