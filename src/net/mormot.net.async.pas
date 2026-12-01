@@ -3103,6 +3103,7 @@ begin
     LockedInc32(@fConnectionCount);
   end
   else if {$ifndef USE_WINIOCP} (fThreadReadPoll = nil) or {$endif}
+          (acoEnableTls in fOptions) or // ensures TLS connections are registered
           aAddAndSubscribe then
     // ProcessClientStart() won't delay SuscribeConnection + RegisterConnection
     ConnectionAdd(aConnection);
@@ -4174,14 +4175,16 @@ begin
             continue;
           end
           // ensure we don't have too many connections on this server instance
-          {$ifdef USE_WINIOCP}
-          else if fSockets.fIocpRecvSend.Count > fMaxConnections then
-          {$else}
-          else if (fSockets.fRead.Count > fMaxConnections) or
+          else if ((acoEnableTls in fOptions) and
+                   (fConnectionCount >= fMaxConnections)) or
+                  {$ifdef USE_WINIOCP}
+                  (fSockets.fIocpRecvSend.Count > fMaxConnections) then
+                  {$else}
+                  (fSockets.fRead.Count > fMaxConnections) or
                   (fSockets.fRead.Pending > fMaxPending) then
-             // map THttpAsyncServer.HttpQueueLength property value
-             // (compare Pending, not PendingCount which includes consumed events)
-          {$endif USE_WINIOCP}
+                  // map THttpAsyncServer.HttpQueueLength property value (compare
+                  // Pending, not PendingCount which includes consumed events)
+                  {$endif USE_WINIOCP}
           begin
             client.ShutdownAndClose({rdwr=}false); // e.g. for load balancing
             if Terminated then
