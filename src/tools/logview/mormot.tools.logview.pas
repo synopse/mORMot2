@@ -1032,7 +1032,7 @@ var
   f: TForm;
   s, ostext: string;
   counts: array[TSynLogLevel] of integer;
-  i: integer;
+  i: PtrInt;
   p: PUtf8Char;
   feat, line, name, value: RawUtf8;
   intel: TIntelCpuFeatures;
@@ -1090,8 +1090,8 @@ begin
       for i := 0 to Count - 1 do
         inc(counts[EventLevel[i]]);
       for i := 0 to EventsList.Count - 1 do
-        s := s + EventsList.Items[i] + ': ' + IntToStr(counts[TSynLogLevel(
-          PtrInt(EventsList.Items.Objects[i]))]) + #13#10;
+        s := s + EventsList.Items[i] + ': ' +
+          IntToStr(counts[TSynLogLevel(PtrInt(EventsList.Items.Objects[i]))]) + #13#10;
       p := pointer(Headers);
       while (p <> nil) and
             (p^ <> #0) do

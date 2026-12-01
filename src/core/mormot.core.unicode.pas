@@ -2259,7 +2259,7 @@ function StringReplaceChars(const Source: RawUtf8; OldChar, NewChar: AnsiChar): 
 function StringReplaceTabs(const Source, TabText: RawUtf8): RawUtf8;
 
 /// UTF-8 dedicated (and faster) alternative to StringOfChar((Ch,Count))
-function RawUtf8OfChar(Ch: AnsiChar; Count: integer): RawUtf8;
+function RawUtf8OfChar(Ch: AnsiChar; Count: PtrInt): RawUtf8;
 
 /// format a text content with SQL/pascal-like quotes
 // - this function implements what is specified in the official SQLite3
@@ -9307,7 +9307,7 @@ begin
     FastSetString(result, len + n * pred(ttl)), pointer(TabText), ttl);
 end;
 
-function RawUtf8OfChar(Ch: AnsiChar; Count: integer): RawUtf8;
+function RawUtf8OfChar(Ch: AnsiChar; Count: PtrInt): RawUtf8;
 begin
   if Count <= 0 then
     FastAssignNew(result)

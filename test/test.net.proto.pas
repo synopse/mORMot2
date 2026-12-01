@@ -1646,7 +1646,7 @@ function TNetworkProtocols.DoShutdownRequest(
 begin
   LockedInc32(@shutdownrequests);
   if Ctxt.Url = '/large' then
-    Ctxt.OutContent := RawUtf8(StringOfChar('x', 16 shl 20))
+    Ctxt.OutContent := RawUtf8OfChar('x', 16 shl 20) // 16MB
   else if Ctxt.Url = '/slow' then
   begin
     // keep the only processing thread busy until the server is shut down

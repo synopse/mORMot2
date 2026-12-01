@@ -11690,7 +11690,7 @@ var
     s, md, info: RawUtf8;
   begin
     // cross the writer buffer, then reuse it for a much shorter child table
-    s := RawUtf8(StringOfChar('x', 20000));
+    s := RawUtf8OfChar('x', 20000);
     doc := _ObjFast(['text', s + ',"' + s,
       'child', _ArrFast(['tiny'])]);
     Check(VariantToCsv(doc, csv, info) = tbrSuccess);
@@ -11791,7 +11791,7 @@ var
     vd.VInt64 := -1;
     OneScalar(v, '18446744073709551615');
     // plain RawUtf8 cells keep their source reference through the callback
-    s := RawUtf8(StringOfChar('a', 128)) + RawBytes([$c3, $a9, $e4, $b8, $ad]);
+    s := RawUtf8OfChar('a', 128) + RawBytes([$c3, $a9, $e4, $b8, $ad]);
     RawUtf8ToVariant(s, v);
     CheckEqual(vd.VType, varString);
     if OneScalar(v, s) then
@@ -11857,8 +11857,8 @@ var
     name, encoded, info: RawUtf8;
   begin
     // long escaped names and bounded schema diagnostics
-    name := RawUtf8(StringOfChar('n', 5000)) + '.x';
-    encoded := RawUtf8(StringOfChar('n', 5000)) + '\.x';
+    name := RawUtf8OfChar('n', 5000) + '.x';
+    encoded := RawUtf8OfChar('n', 5000) + '\.x';
     doc := _ObjFast([name, 1]);
     Check(VariantToCsv(doc, csv, info) = tbrSuccess);
     if Check(length(csv) = 1) then
@@ -13481,7 +13481,7 @@ var
       if deflated then
       begin
         method := 8;
-        data := RawUtf8(StringOfChar('A', 4096));
+        data := RawUtf8OfChar('A', 4096);
         SetLength(compressed, SizeOf(DEFLATED_BYTES));
         MoveFast(DEFLATED_BYTES, pointer(compressed)^, SizeOf(DEFLATED_BYTES));
       end
