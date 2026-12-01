@@ -1630,7 +1630,10 @@ type
   // this could be a good option if you don't trust your clients
   // - rsoSessionInConnectionOpaque uses LowLevelConnectionOpaque^.ValueInternal
   // to store the current TAuthSession - could be used with a lot of sessions
-  // - rsoCookieSecure will add the "Secure" directive in the cookie content
+  // - rsoCookieSecure will enforce the "__Secure-" cookie name prefix and
+  // "Secure" attribute, unless an explicit "__Secure-" or "__Host-" name is
+  // supplied; incoming cookies are looked up using the corresponding exact
+  // prefixed name, without fallback
   // - rsoNoUnknownUserResponse returns "Invalid password" instead of "Unknown
   // User" message to avoid client fuzzing about valid User names
   // - rsoPerConnectionNonce will generate a server nonce specific to each
@@ -2901,6 +2904,10 @@ begin
     aCall.InBodyType(fInputContentType, {guessjsonifnone=}false);
   fPlainUrl := pointer(aCall.Url);
   fServer := aServer;
+  fInputCookiesParsed := [];
+  if (aServer <> nil) and
+     (rsoCookieSecure in aServer.fOptions) then
+    include(fInputCookiesParsed, icpSecure);
   fThreadServer := PerThreadRunningContextAddress; // threadvar access once
   fThreadServer^.Request := self;
   fMethodIndex := -1;
@@ -2926,9 +2933,14 @@ begin
   if StrPosI('; PATH=', pointer(fOutSetCookie)) = nil then
     fOutSetCookie := FormatUtf8('%; Path=/%%', [fOutSetCookie, Server.fModel.Root,
       HTTPONLY[rsoCookieHttpOnlyFlagDisable in Server.fOptions]]);
-  if (rsoCookieSecure in Server.fOptions) and
-     (StrPosI('; SECURE', pointer(fOutSetCookie)) = nil) then
-    fOutSetCookie := FormatUtf8('__Secure-%; Secure', [fOutSetCookie]);
+  if icpSecure in fInputCookiesParsed then // = rsoCookieSecure
+  begin
+    if not (StartWithExact(fOutSetCookie, '__Secure-') or
+            StartWithExact(fOutSetCookie, '__Host-')) then
+      Prepend(fOutSetCookie, ['__Secure-']);
+    if StrPosI('; SECURE', pointer(fOutSetCookie)) = nil then
+      Append(fOutSetCookie, '; Secure');
+  end;
 end;
 
 procedure TRestServerUriContext.OutHeadFromCookie;

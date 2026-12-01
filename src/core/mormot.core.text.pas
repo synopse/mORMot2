@@ -2394,8 +2394,7 @@ type
     // all the process of this instance, since Cookies[] points to this memory
     procedure ParseServer(Head: PUtf8Char);
     /// retrieve a cookie name/value pair in the internal storage
-    function FindCookie(const CookieName: RawUtf8): PHttpCookie;
-      {$ifdef HASINLINE} inline; {$endif}
+    function FindCookie(const CookieName: RawUtf8; Secured: boolean = false): PHttpCookie;
     /// retrieve a cookie value from its name
     // - should always previously check "if not ###Parsed then Parse()"
     function GetCookie(const CookieName: RawUtf8): RawUtf8;
@@ -2403,9 +2402,9 @@ type
     /// retrieve a cookie value from its name
     // - should always previously check "if not ###Parsed then Parse()"
     // - consider FindCookie() if you don't really require a transient RawUtf8
-    procedure RetrieveCookie(const CookieName: RawUtf8; var DestValue: RawUtf8);
-      {$ifdef HASINLINE} inline; {$endif}
-    {$ifdef HASINLINE} { Delphi 7 should use GetCookie() or RetrieveCookie() }
+    procedure RetrieveCookie(const CookieName: RawUtf8; var DestValue: RawUtf8;
+      Secured: boolean = false);
+    {$ifdef HASINLINE} inline; { Delphi 7 would use GetCookie/RetrieveCookie }
     /// retrieve an incoming HTTP cookie value
     // - cookie name are case-sensitive
     // - should always previously check "if not ###Parsed then Parse()"
@@ -10881,12 +10880,29 @@ begin
     DynArrayFakeLength(fCookies, count);
 end;
 
-function THttpCookies.FindCookie(const CookieName: RawUtf8): PHttpCookie;
+function THttpCookies.FindCookie(const CookieName: RawUtf8; Secured: boolean): PHttpCookie;
+var
+  l: PtrInt;
+  tmp: TSynTempAdder;
 begin
   result := nil;
-  if @self <> nil then
-    result := pointer(FindTextBufferPair(
-                pointer(CookieName), length(CookieName), pointer(fCookies)));
+  l := length(CookieName);
+  if (@self = nil) or
+     (fCookies = nil) or
+     (l = 0) then
+    exit;
+  if (not Secured) or
+     StartWithExact(CookieName, '__Secure-') or
+     StartWithExact(CookieName, '__Host-') then
+    result := pointer(FindTextBufferPair(pointer(CookieName), l, pointer(fCookies)))
+  else
+  begin
+    tmp.Init;
+    tmp.AddShort('__Secure-');
+    tmp.Add(pointer(CookieName), l);
+    result := pointer(FindTextBufferPair(tmp.Buffer, tmp.Size, pointer(fCookies)));
+    tmp.Store.Done;
+  end;
 end;
 
 function THttpCookies.GetCookie(const CookieName: RawUtf8): RawUtf8;
@@ -10895,11 +10911,11 @@ begin
 end;
 
 procedure THttpCookies.RetrieveCookie(const CookieName: RawUtf8;
-  var DestValue: RawUtf8);
+  var DestValue: RawUtf8; Secured: boolean);
 var
   c: PHttpCookie;
 begin
-  c := FindCookie(CookieName);
+  c := FindCookie(CookieName, Secured);
   if c <> nil then
     FastSetString(DestValue, c^.ValueStart, c^.ValueLen)
   else
@@ -10930,6 +10946,7 @@ begin // same logic than THttpCookies.ParseServer above
       until (p = nil) or
             (p^ < ' ');
     end;
+  Value := nil;
   result := 0;
 end;
 

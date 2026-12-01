@@ -1344,10 +1344,10 @@ type
   TRestUriContext = class
   protected
     fCall: PRestUriParams;
-    fMethod: TUriMethod;                                          // 8-bit
-    fClientKind: TRestClientKind;                                 // 8-bit
-    fCommand: TRestServerUriContextCommand;                       // 8-bit
-    fInputCookiesParsed: (icpNotParsed, icpNone, icpAvailable);   // 8-bit
+    fMethod: TUriMethod;                                              // 8-bit
+    fClientKind: TRestClientKind;                                     // 8-bit
+    fCommand: TRestServerUriContextCommand;                           // 8-bit
+    fInputCookiesParsed: set of (icpParsed, icpAvailable, icpSecure); // 8-bit
     fInputContentType: RawUtf8;
     fInHeaderLastName: RawUtf8;
     fInHeaderLastValue: RawUtf8;
@@ -1423,7 +1423,6 @@ type
     /// retrieve a cookie name/value pair in the internal storage
     // - cookie name are case-sensitive
     function InCookieSearch(const CookieName: RawUtf8): PHttpCookie;
-      {$ifdef HASINLINE} inline; {$endif}
     /// low-level raw cookie value as set by OutCookie[] to be sent as response
     // - if not void, TRestServer.Uri() will define a new 'set-cookie: ...'
     // header in Call^.OutHead to be stored on the HTTP client
@@ -3999,36 +3998,47 @@ var
   p: PUtf8Char;
 begin
   result := nil;
-  fInputCookiesParsed := icpNone;
+  include(fInputCookiesParsed, icpParsed);
   p := FindNameValue(pointer(fCall^.InHead), 'COOKIE: ');
   if p = nil then
     exit;
   fInputCookies.ParseServer(p - 8);
   if fInputCookies.Cookies = nil then
     exit;
-  fInputCookiesParsed := icpAvailable;
+  include(fInputCookiesParsed, icpAvailable);
   result := @fInputCookies;
 end;
 
 function TRestUriContext.InputCookies: PHttpCookies;
 begin
   result := nil; // most common case
-  if (self <> nil) and
-     (fInputCookiesParsed <> icpNone) then
-    if fInputCookiesParsed = icpAvailable then
+  if self <> nil then
+    if icpAvailable in fInputCookiesParsed then
       result := @fInputCookies
-    else
+    else if not (icpParsed in fInputCookiesParsed) then
       result := InputCookiesParse;
 end;
 
 function TRestUriContext.GetInCookie(const CookieName: RawUtf8): RawUtf8;
+var
+  c: PHttpCookies;
 begin
-  InputCookies^.RetrieveCookie(CookieName, result);
+  c := InputCookies;
+  if c = nil then
+    FastAssignNew(result)
+  else
+    c^.RetrieveCookie(CookieName, result, icpSecure in fInputCookiesParsed);
 end;
 
 function TRestUriContext.InCookieSearch(const CookieName: RawUtf8): PHttpCookie;
+var
+  c: PHttpCookies;
 begin
-  result := InputCookies^.FindCookie(CookieName);
+  c := InputCookies;
+  if c = nil then
+    FastAssignNew(result)
+  else
+    result := c^.FindCookie(CookieName, icpSecure in fInputCookiesParsed);
 end;
 
 procedure TRestUriContext.SetOutSetCookie(const aOutSetCookie: RawUtf8);

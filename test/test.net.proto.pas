@@ -6746,9 +6746,52 @@ begin
   CheckEqual(CookieFromHeaders(HDR4, 'name 2'), 'value 2');
   CheckEqual(CookieFromHeaders(HDR4, 'name3'), 'value3');
   hc.ParseServer('Cookie: other=1; __Secure-probe=abc'#13#10);
-  CheckEqual(hc.GetCookie('probe'), 'abc');
+  CheckEqual(hc.GetCookie('probe'), '');
+  hc.RetrieveCookie('probe', s, {secured=}false);
+  CheckEqual(s, '');
+  hc.RetrieveCookie('probe', s, {secured=}true);
+  CheckEqual(s, 'abc');
   CheckEqual(CookieFromHeaders(
-    'Cookie: other=1; __Secure-probe=abc'#13#10, 'probe'), 'abc');
+    'Cookie: other=1; probe=abc'#13#10, 'probe'), 'abc');
+  FastAssignNew(s);
+  CheckEqual(s, '');
+  s := CookieFromHeaders('Cookie: other=1; __Secure-probe=abc'#13#10,
+    '__Secure-probe');
+  CheckEqual(s, 'abc');
+  // secure cookie lookup must never fall back to a plain cookie
+  hc.ParseServer('Cookie: probe=plain'#13#10);
+  hc.RetrieveCookie('probe', s, {secured=}true);
+  CheckEqual(s, '');
+  CheckEqual(hc.GetCookie('probe'), 'plain');
+  // preserve cookie names, regardless of pair ordering
+  hc.ParseServer('Cookie: probe=plain; __Secure-probe=abc'#13#10);
+  CheckEqual(hc.GetCookie('probe'), 'plain');
+  CheckEqual(hc.GetCookie('__Secure-probe'), 'abc');
+  hc.RetrieveCookie('probe', s, {secured=}true);
+  CheckEqual(s, 'abc');
+  hc.ParseServer('Cookie: __Secure-probe=abc; probe=plain'#13#10);
+  hc.RetrieveCookie('probe', s, {secured=}true);
+  CheckEqual(s, 'abc');
+  // cookie names are case-sensitive
+  hc.ParseServer('Cookie: __secure-probe=abc'#13#10);
+  hc.RetrieveCookie('probe', s, {secured=}true);
+  CheckEqual(s, '');
+  CheckEqual(hc.GetCookie('__secure-probe'), 'abc');
+  // never alias __Secure-__Host- to __Host-
+  hc.ParseServer('Cookie: __Secure-__Host-probe=abc'#13#10);
+  Check(hc.FindCookie('__Host-probe', true) = nil);
+  CheckEqual(hc.GetCookie('__Secure-__Host-probe'), 'abc');
+  // explicitly prefixed names
+  hc.ParseServer('Cookie: __Host-probe=abc'#13#10);
+  hc.RetrieveCookie('__Host-probe', s, {secured=}true);
+  CheckEqual(s, 'abc');
+  // CookieFromHeaders must use the exact wire name
+  CheckEqual(CookieFromHeaders(
+    'Cookie: __Secure-probe=abc'#13#10, 'probe'), '');
+  CheckEqual(CookieFromHeaders(
+    'Cookie: __Secure-probe=abc'#13#10, '__Secure-probe'), 'abc');
+  CheckEqual(CookieFromHeaders(
+    'Cookie: __Secure-__Host-probe=abc'#13#10, '__Host-probe'), '');
   // validate HttpRequestLength() and HttpRequestHash()
   h := HttpRequestLength(
     'Content-Length: 100'#13#10'content-range: bytes 100-199/3083'#13#10, @l);
