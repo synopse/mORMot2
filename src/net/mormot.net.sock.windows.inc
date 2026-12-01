@@ -2372,6 +2372,7 @@ type
     fAccept: boolean;
     fAcceptFirst: boolean;
     fCredAcquired: boolean; // an outbound SSPI credential is owned by this client
+    fHandshakeDeadline: Int64;
     fClientCertificate: mormot.core.os.security.PCCERT_CONTEXT; // owned duplicate for outbound mTLS
     fServerContext: TSChannelServerContext;
     fServerContextRef: IInterface; // thread-safe shared sever-side credentials
@@ -2381,6 +2382,7 @@ type
     procedure CheckOK(const ctx: ShortString; res: integer);
       {$ifdef HASINLINE} inline; {$endif}
     procedure ResetState(Socket: TNetSocket);
+    procedure CheckHandshakeDeadline;
     procedure WaitRawRetry(const ctx: ShortString; events: TNetEvents;
       var endtix: Int64; timeout: integer);
     function SendOutput: TNetResult;
@@ -2841,17 +2843,29 @@ begin
     ESChannelRaiseError(ctx, res);
 end;
 
+procedure TSChannelNetTls.CheckHandshakeDeadline;
+begin
+  if (fHandshakeDeadline <> 0) and
+     (GetTickCount64 >= fHandshakeDeadline) then
+    raise ESChannel.Create('TLS handshake timeout');
+end;
+
 procedure TSChannelNetTls.WaitRawRetry(const ctx: ShortString;
   events: TNetEvents; var endtix: Int64; timeout: integer);
 var
   tix: Int64;
 begin
   tix := GetTickCount64;
-  if endtix = 0 then
-    endtix := tix + timeout // never loop forever
-  else if tix > endtix then
+  if fHandshakeDeadline <> 0 then
+    endtix := fHandshakeDeadline
+  else if endtix = 0 then
+    endtix := tix + timeout; // never loop forever
+  if tix >= endtix then
     raise ESChannel.CreateFmt('%s timeout', [ctx]);
-  fSocket.WaitFor(100, events);
+  if endtix - tix < 100 then
+    fSocket.WaitFor(integer(endtix - tix), events)
+  else
+    fSocket.WaitFor(100, events);
 end;
 
 function TSChannelNetTls.SendOutput: TNetResult;
@@ -2894,6 +2908,7 @@ begin
   endtix := 0;
   while len > 0 do
   begin
+    CheckHandshakeDeadline;
     sent := mormot.net.sock.Send(fSocket.Socket, buf, len, MSG_NOSIGNAL);
     if sent > 0 then
     begin
@@ -2926,6 +2941,7 @@ var
 begin
   endtix := 0;
   repeat
+    CheckHandshakeDeadline;
     result := mormot.net.sock.recv(fSocket.Socket, buf, len, 0);
     if result > 0 then
       exit;
@@ -3124,6 +3140,17 @@ procedure TSChannelNetTls.AfterAccept(Socket: TNetSocket;
   const BoundContext: TNetTlsContext; LastError, CipherName: PRawUtf8);
 var
   ctx: TObject;
+
+  procedure InitialHandshake;
+  begin
+    fHandshakeDeadline := GetTickCount64 + 5000;
+    try
+      HandshakeLoop;
+    finally
+      fHandshakeDeadline := 0;
+    end;
+  end;
+
 begin
   // prepare execution context
   ResetState(Socket);
@@ -3138,7 +3165,7 @@ begin
   if not BoundContext.ClientCertificateAuthentication then
   begin
     // preserve the lightweight historical path for ordinary TLS/HTTPS
-    HandshakeLoop;
+    InitialHandshake;
     if CipherName <> nil then
       CipherName^ := GetCipherName;
     exit;
@@ -3148,7 +3175,7 @@ begin
   ResetNetTlsContext(fAcceptContext);
   fFlags := fFlags or ASC_REQ_MUTUAL_AUTH;
   try
-    HandshakeLoop;
+    InitialHandshake;
     fAcceptContext.CipherName := GetCipherName;
     fServerContext.ValidateClientCertificate(
       Socket, fAcceptContext, @fCtxt, {callafter=}true);
@@ -3248,6 +3275,7 @@ begin
   // NeedRecv=true for initial handshake - wait for the peer before ISC/ASC
   // NeedRecv=false for SEC_I_RENEGOTIATE/post-handshake processing
   repeat
+    CheckHandshakeDeadline;
     if NeedRecv then
     begin
       EnsureLength(fInput, fInputCount, TLS_IN_MIN, 0);
@@ -3281,6 +3309,7 @@ begin
     end;
   until (res <> SEC_I_CONTINUE_NEEDED) and
         (res <> SEC_E_INCOMPLETE_MESSAGE);
+  CheckHandshakeDeadline;
   // fInputCount is intentionally NOT reset here
   CheckOK('HandshakeStep', res);
   // on SEC_E_OK, SChannel may return SECBUFFER_EXTRA containing application

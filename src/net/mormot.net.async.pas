@@ -832,6 +832,8 @@ type
     fServer: TCrtSocket; // for proper complex binding (including TLS)
     fMaxPending: integer;
     fMaxConnections: integer;
+    fTlsHandshakeCount: integer;
+    fTlsHandshakeLimit: integer;
     fAccepted: Int64;
     fExecuteState: THttpServerExecuteState;
     fExecuteAcceptOnly: boolean; // W in other thread (POSIX THttpAsyncServer)
@@ -3821,6 +3823,14 @@ begin
   fProcessName := Join(['=AW:', ProcessName]); // for DoExecute main thread
   inherited Create(OnStart, OnStop, aConnectionClass, ProcessName, aLog,
     aOptions, aThreadPoolCount);
+  fTlsHandshakeLimit := fThreadPoolCount;
+  {$ifndef USE_WINIOCP}
+  if fThreadReadPoll <> nil then
+    dec(fTlsHandshakeLimit); // polling thread is not a processing thread
+  {$endif USE_WINIOCP}
+  fTlsHandshakeLimit := fTlsHandshakeLimit shr 1;
+  if fTlsHandshakeLimit = 0 then
+    fTlsHandshakeLimit := 1;
   // binding will be done in Execute
 end;
 
@@ -3938,27 +3948,47 @@ end;
 
 procedure TAsyncServer.OnFirstReadDoTls(Sender: TPollAsyncConnection);
 begin
-  // slow TLS processs is done from ProcessRead in a sub-thread
-  if (fServer = nil) or
-     (Sender.fSecure <> nil) then // paranoid
-    EAsyncConnections.RaiseUtf8('Unexpected %.OnFirstReadDoTls', [self]);
-  if not fServer.TLS.Enabled then  // if not already done in WaitStarted()
+  // limit the number of concurrent TLS handshakes
+  if InterlockedIncrement(fTlsHandshakeCount) > fTlsHandshakeLimit then
   begin
-    fGC1.Safe.Lock; // load certificates once from first connected thread
-    try
-      if not fServer.TLS.Enabled then
-        fServer.DoTlsAfter(cstaBind);  // validate certificates now
-    finally
-      fGC1.Safe.UnLock;
-    end;
+    InterlockedDecrement(fTlsHandshakeCount);
+    Sender.fSocket.SetLinger(-1); // don't block in close()
+    EAsyncConnections.RaiseUtf8('%.Too many TLS handshakes', [self]);
   end;
-  // TAsyncServer.Execute made Accept(async=false) if acoEnableTls was set
-  Sender.fSecure := NewNetTls;  // should work since DoTlsAfter() was fine
-  Sender.fSecure.AfterAccept(Sender.fSocket, fServer.TLS, nil, nil);
-  Sender.fSocket.MakeAsync;     // as expected by our asynchronous code
-  if acoVerboseLog in fOptions then
-    DoLog(sllTrace, 'AfterAccept % %',
-      [Sender.fSocket, Sender.fSecure.GetCipherName], Sender);
+  try
+    // slow TLS processs is done from ProcessRead in a sub-thread
+    if (fServer = nil) or
+       (Sender.fSecure <> nil) then // paranoid
+      EAsyncConnections.RaiseUtf8('Unexpected %.OnFirstReadDoTls', [self]);
+    if not fServer.TLS.Enabled then // if not already done in WaitStarted()
+    begin
+      fGC1.Safe.Lock; // load certificates once from first connected thread
+      try
+        if not fServer.TLS.Enabled then
+          fServer.DoTlsAfter(cstaBind);
+      finally
+        fGC1.Safe.UnLock;
+      end;
+    end;
+    // both OpenSSL and SChannel can retry on a non-blocking socket
+    if Sender.fSocket.MakeAsync <> nrOk then
+      EAsyncConnections.RaiseUtf8('%.TLS MakeAsync failed', [self]);
+    Sender.fSecure := NewNetTls;
+    try
+      Sender.fSecure.AfterAccept(Sender.fSocket, fServer.TLS, nil, nil);
+    except
+      // ProcessRead will close the socket: don't attempt TLS close_notify
+      if Sender.fSecure <> nil then
+        Sender.fSecure.SocketClosed;
+      Sender.fSocket.SetLinger(-1);
+      raise;
+    end;
+    if acoVerboseLog in fOptions then
+      DoLog(sllTrace, 'AfterAccept % %',
+        [Sender.fSocket, Sender.fSecure.GetCipherName], Sender);
+  finally
+    InterlockedDecrement(fTlsHandshakeCount);
+  end;
 end;
 
 procedure TAsyncServer.SetExecuteState(State: THttpServerExecuteState);

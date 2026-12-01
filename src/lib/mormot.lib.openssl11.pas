@@ -12161,10 +12161,13 @@ begin
   end;
   tix := GetTickCount64;
   if endtix = 0 then
-    endtix := tix + 5000 // never loop forever
-  else if tix > endtix then
+    endtix := tix + 5000; // never loop forever
+  if tix >= endtix then
     raise EOpenSslNetTls.CreateFmt('%s timeout', [ctx]);
-  fSocket.WaitFor(100, ne);
+  if endtix - tix < 100 then
+    fSocket.WaitFor(integer(endtix - tix), ne)
+  else
+    fSocket.WaitFor(100, ne);
 end;
 
 procedure TOpenSslNetTls.CheckProc(proc: TOpenSSLProc; const ctx: ShortString);
@@ -12175,8 +12178,14 @@ var
   prev: TOpenSslNetTls;
 begin
   peer := @_PeerVerify; // resolve threadvar once
-  endtix := 0;
+  if fClientSide then
+    endtix := 0
+  else
+    endtix := GetTickCount64 + 5000; // entire server handshake
   repeat
+    if (endtix <> 0) and
+       (GetTickCount64 >= endtix) then
+      raise EOpenSslNetTls.CreateFmt('%s timeout', [ctx]);
     ERR_clear_error;   // needed on 1.x/3.x - but harmless for OpenSSL 4+
     prev := peer^;
     peer^ := self;     // TLS callbacks may be called again
