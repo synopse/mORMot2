@@ -3216,8 +3216,10 @@ begin
           // crc+sizes in "data descriptor" -> call RetrieveFileInfo()
           // (Info-ZIP also writes the sizes for encrypted entries)
           if (zcrc32 <> 0) or
-             (zzipSize <> 0) or
-             (zfullSize <> 0) then
+             ((zzipSize <> 0) and
+              not (IsZip64 and (zzipSize = ZIP32_MAXSIZE))) or
+             ((zfullSize <> 0) and
+              not (IsZip64 and (zfullSize = ZIP32_MAXSIZE))) then
             ESynZip.RaiseUtf8('%.Create: FLAG_DATADESCRIPTOR (MacOS) with ' +
               'sizes for % %', [self, e^.zipName, fFileName]);
       if prev <> nil then
@@ -3421,78 +3423,121 @@ begin
   result := true;
 end;
 
-type
-  // some (MacOs) tools store 0 in local header, and append FLAG_DATADESCRIPTOR
-  TDataDescriptor = record
-    signature, crc32, zipSize, fullSize:  cardinal;
-  end;
-
 function TZipRead.RetrieveFileInfo(Index: integer;
   out Info: TFileInfoFull): boolean;
 var
   e: PZipReadEntry;
   remaining: QWord;
+  zip64: boolean;
   local: TLocalFileHeader;
 
-  function SearchFromDataDescriptor: boolean; // seldom called sub-function
+  function ReadLocal(Rel: QWord; Dest: pointer; Len: PtrInt): boolean;
   var
-    desc: ^TDataDescriptor;
-    descmin, tmpLen: PtrUInt;
-    posi: Int64;
-    tmp: array[0..63] of TDataDescriptor; // enough to search a few iterations
+    posi: QWord;
   begin
-    result := true;
-    descmin := 0;
+    result := false;
+    if (Rel > remaining) or
+       (QWord(Len) > remaining - Rel) then
+      exit;
     if e^.local <> nil then
-      descmin := PtrUInt(e^.local^.Data);
-    // search backward from next file to current file
-    desc := pointer(e^.nextlocal);
-    if (desc = nil) or
-       (descmin = 0) then
+      MoveFast(PAnsiChar(e^.local)[PtrUInt(Rel)], Dest^, Len)
+    else
     begin
-      // this file is not within WorkingMem: search from disk
-      if e^.nextlocaloffs = 0 then // paranoid
-        ESynZip.RaiseUtf8('%: datadesc with nextlocaloffs=0', [self]);
-      tmpLen := e^.nextlocaloffs - e^.fileinfo.offset;
-      if tmpLen > SizeOf(tmp) then
-        tmpLen := SizeOf(tmp); // search backward up to 1024 bytes
-      repeat
-        posi := e^.nextlocaloffs + fSourceOffset - tmpLen;
-        if posi >= 0 then
-          break;
-        dec(tmpLen); // paranoid resize for last file of a very small zip
-      until tmpLen = 0;
-      fSource.Seek(posi, soBeginning);
-      if not StreamReadAll(fSource, @tmp, tmpLen) then
-        ESynZip.RaiseUtf8('%: data descriptor read error on % %',
-          [self, e^.zipName, fFileName]);
-      descmin := PtrUInt(@tmp);
-      desc := pointer(descmin + tmpLen);
-      e := nil; // indicates below that descmin does not match zipSize
-    end;
-    dec(desc);
-    while PtrUInt(desc) > descmin do
-      // same pattern than ReadLocalItemDescriptor() in 7-Zip's ZipIn.cpp
-      // but here, search is done backwards (much faster than 7-Zip algorithm)
-      if (desc^.signature + 1 = DATADESCRIPTOR_SIGNATURE_INC) and
-         ((e = nil) or
-          (desc^.zipSize = PtrUInt(desc) - descmin)) then
-      begin
-        if (desc^.fullSize = 0) or
-           (desc^.zipSize  = ZIP32_MAXSIZE) or
-           (desc^.fullSize = ZIP32_MAXSIZE) then
-          // we expect 32-bit sizes only (no zip64 support from MacOS)
-          break;
-        Info.f32.zcrc32    := desc^.crc32;
-        Info.f32.zzipSize  := desc^.zipSize;
-        Info.f32.zfullSize := desc^.fullSize;
-        Info.f64.zzipSize  := desc^.zipSize;
-        Info.f64.zfullSize := desc^.fullSize;
+      posi := Info.f64.offset + Rel;
+      if (fSource = nil) or
+         (fSourceOffset > QWord(High(Int64)) - posi) then
         exit;
+      fSource.Seek(Int64(posi + fSourceOffset), soBeginning);
+      if not StreamReadAll(fSource, Dest, Len) then
+        exit;
+    end;
+    result := true;
+  end;
+
+  function CheckDataDescriptor: boolean; // generated e.g. by MacOS finder
+  var
+    rel, avail: QWord;
+    n, need, extra: PtrInt;
+    ext: TFileInfoExtra;
+    d: array[0..5] of cardinal;
+
+    function Matches(offset: PtrInt): boolean;
+    var
+      compressed, uncompressed: QWord;
+    begin
+      result := false;
+      if (n < need + offset * SizeOf(cardinal)) or
+        (e^.HasCrc and
+         (d[offset] <> Info.f32.zcrc32)) then
+        exit;
+      if zip64 then
+      begin
+        compressed   := PQWord(@d[offset + 1])^;
+        uncompressed := PQWord(@d[offset + 3])^;
       end
       else
-        dec(PByte(desc));
-    result := false; // not found
+      begin
+        compressed   := d[offset + 1];
+        uncompressed := d[offset + 2];
+      end;
+      result := (compressed   = Info.f64.zzipSize) and
+                (uncompressed = Info.f64.zfullSize);
+    end;
+
+  begin
+    result := false;
+    // ZIP64 size fields may be present even for small streamed entries
+    zip64 := (Info.f32.zzipSize  = ZIP32_MAXSIZE) or
+             (Info.f32.zfullSize = ZIP32_MAXSIZE) or
+             (local.fileInfo.zzipSize  = ZIP32_MAXSIZE) or
+             (local.fileInfo.zfullSize = ZIP32_MAXSIZE);
+    rel := SizeOf(TLocalFileHeader) + local.fileInfo.nameLen;
+    extra := local.fileInfo.extraLen;
+    while extra <> 0 do
+    begin
+      if (extra < SizeOf(ext)) or
+         not ReadLocal(rel, @ext, SizeOf(ext)) then
+        exit;
+      inc(rel, SizeOf(ext));
+      dec(extra, SizeOf(ext));
+      if ext.size > extra then
+        exit;
+      if ext.id = ZIP64_EXTRA_ID then
+      begin
+        if ext.size < 2 * SizeOf(QWord) then
+          exit;
+        zip64 := true;
+      end;
+      inc(rel, ext.size);
+      dec(extra, ext.size);
+    end;
+    need := 3 * SizeOf(cardinal);
+    if zip64 then
+      need := 5 * SizeOf(cardinal);
+    // APPNOTE 4.3.9: descriptor immediately follows compressed data
+    rel := QWord(Info.localsize) + Info.f64.zzipSize;
+    avail := remaining - rel;
+    // do not read into the next known local header (if ordered by offset)
+    if (e^.nextlocaloffs > Info.f64.offset) and
+       (e^.nextlocaloffs - Info.f64.offset < remaining) then
+    begin
+      if rel > e^.nextlocaloffs - Info.f64.offset then
+        exit;
+      avail := e^.nextlocaloffs - Info.f64.offset - rel;
+    end;
+    if avail < QWord(need) then
+      exit;
+    n := need + SizeOf(cardinal);
+    if avail < QWord(n) then
+      n := PtrInt(avail);
+    if not ReadLocal(rel, @d, n) then
+      exit;
+    // optional signature can also occur as an ordinary CRC32 value
+    if (d[0] + 1 = DATADESCRIPTOR_SIGNATURE_INC) and
+       Matches(1) then
+      result := true
+    else
+      result := Matches(0);
   end;
 
 begin
@@ -3500,33 +3545,28 @@ begin
   if (self = nil) or
      (cardinal(Index) >= cardinal(Count)) then
     exit;
-  // try to get information from central directory
+  // the central directory is authoritative, including decoded ZIP64 fields
   e := @Entry[Index];
   Info.f32 := e^.dir^.fileInfo;
-  FillCharFast(Info.f64, SizeOf(Info.f64), 0);
-  if e^.local <> nil then
-    local := e^.local^
-  else
-    local.Load(fSource, e^.fileinfo.offset + fSourceOffset);
-  Info.localsize := local.Size;
-  if local.fileInfo.flags and FLAG_DATADESCRIPTOR = 0 then
-    // it seems we can use the central directory information
-    Info.f64 := e^.fileinfo
-  else
-    // MacOS: search manually the "data descriptor" from the binary local data
-    if SearchFromDataDescriptor then
-      e := @Entry[Index] // SearchFromDataDescriptor may have changed e
-    else
-      exit;
-  // validate the metadata sizes against the actual file layout
+  Info.f64 := e^.fileinfo;
   if (fCentralDirectoryOffset < 0) or
-     (Info.localsize < SizeOf(TLocalFileHeader)) or
      (Info.f64.zfullSize > QWord(High(Int64))) or
-     (e^.fileinfo.offset > QWord(fCentralDirectoryOffset)) then
+     (Info.f64.offset > QWord(fCentralDirectoryOffset)) then
     exit;
-  remaining := QWord(fCentralDirectoryOffset) - e^.fileinfo.offset;
-  if QWord(Info.localsize) <= remaining then
-    result := Info.f64.zzipSize <= remaining - QWord(Info.localsize);
+  remaining := QWord(fCentralDirectoryOffset) - Info.f64.offset;
+  if (remaining < SizeOf(local)) or
+     not RetrieveLocalFileHeader(Index, local) then
+    exit;
+  Info.localsize := local.Size;
+  // validate sizes before computing or reading the descriptor position
+  if (Info.localsize < SizeOf(TLocalFileHeader)) or
+     (QWord(Info.localsize) > remaining) or
+     (Info.f64.zzipSize > remaining - QWord(Info.localsize)) then
+    exit;
+  if local.fileInfo.flags and FLAG_DATADESCRIPTOR <> 0 then
+    if not CheckDataDescriptor then
+      exit;
+  result := true;
 end;
 
 function TZipRead.CryptPrepare(e: PZipReadEntry; const info: TFileInfoFull;
@@ -3743,10 +3783,11 @@ begin
       result := CryptAuthenticate(c, e, aInfo);
     exit;
   end;
-  // Required for caller-owned streams, whose writes cannot be rolled back
+  // required for caller-owned streams, whose writes cannot be rolled back
   if AuthenticateFirst and 
      (c <> nil) then
-    if (e^.local = nil) and (c.TrailerLen <> 0) then
+    if (e^.local = nil) and
+       (c.TrailerLen <> 0) then
       if not CryptAuthenticate(c, e, aInfo) then
         exit;
   InfoStart(len, 'UnZip ', e^.zipName);
