@@ -4570,18 +4570,38 @@ end;
 
 procedure TTestUiPdf.WinAnsiUnhintedWidths;
 var
-  pdf: TPdfDocument;
+  pdf: TPdfDocumentAccess;
+  s: RawByteString;
+  verdana: boolean;
 begin
   // GDI hints its widths at lfHeight=-1000: Verdana "i" and "l" were 272, but
   // the hmtx table of the embedded font says 274 (PDF/A 6.2.11.5)
-  pdf := TPdfDocument.Create;
+  pdf := TPdfDocumentAccess.Create(false, 1252, pdfa3B);
   try
+    pdf.GeneratePdf15File := false;
+    pdf.CompressionMethod := cmNone;
+    pdf.StandardFontsReplace := false;
     pdf.AddPage;
-    pdf.Canvas.SetFont('Verdana', 1000, []);
-    CheckSame(pdf.Canvas.TextWidth('i'), 274, 1E-3, 'Verdana i');
-    CheckSame(pdf.Canvas.TextWidth('l'), 274, 1E-3, 'Verdana l');
+    verdana := pdf.GetTrueTypeFontIndex('Verdana') >= 0;
+    if verdana then
+    begin
+      pdf.Canvas.SetFont('Verdana', 1000, []);
+      CheckSame(pdf.Canvas.TextWidth('i'), 274, 1E-3, 'Verdana i');
+      CheckSame(pdf.Canvas.TextWidth('l'), 274, 1E-3, 'Verdana l');
+      pdf.Canvas.SetFont('Verdana', 12, []);
+      pdf.Canvas.TextOut(20, 700, 'il');
+    end
+    else
+      Check(true, 'Verdana not installed');
     pdf.Canvas.SetFont('Arial', 1000, []);
     CheckSame(pdf.Canvas.TextWidth('i'), 222, 1E-3, 'Arial i unchanged');
+    pdf.Canvas.SetFont('Arial', 12, []);
+    pdf.Canvas.TextOut(20, 680, 'i');
+    s := SavedPdf(pdf);
+    if verdana then
+      Check(PosEx('/Widths [274 0 0 274 ]', s) > 0, 'Verdana PDF widths');
+    Check(PosEx('/Widths [222 ]', s) > 0, 'Arial PDF widths');
+    Check(PosEx('/FontFile2 ', s) > 0, 'embedded TrueType font');
   finally
     pdf.Free;
   end;

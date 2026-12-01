@@ -6090,6 +6090,57 @@ end;
 
 { TPdfTtf }
 
+// load the design metrics of the currently selected font, with table bounds
+function GetTtfHorizontalMetrics(DC: HDC; var HeadData, HheaData,
+  HmtxData: TWordDynArray; out EmSquare, Metrics, GlyphCount: cardinal): boolean;
+var
+  maxp: TWordDynArray;
+  len: cardinal;
+begin
+  result := false;
+  if GetTtfData(DC, 'head', HeadData, @len) = nil then
+    exit;
+  if len < SizeOf(TCmapHEAD) then
+    exit;
+  EmSquare := HeadData[9]; // head.unitsPerEm, byte offset 18
+  if (EmSquare < 16) or
+     (EmSquare > 16384) then
+    exit;
+  if GetTtfData(DC, 'hhea', HheaData, @len) = nil then
+    exit;
+  if len < SizeOf(TCmapHHEA) then
+    exit;
+  Metrics := HheaData[17]; // hhea.numberOfHMetrics, byte offset 34
+  if GetTtfData(DC, 'maxp', maxp, @len) = nil then
+    exit;
+  if len < 6 then
+    exit;
+  GlyphCount := maxp[2]; // maxp.numGlyphs, byte offset 4
+  if (Metrics = 0) or
+     (Metrics > GlyphCount) then
+    exit;
+  if GetTtfData(DC, 'hmtx', HmtxData, @len) = nil then
+    exit;
+  result := len >= Metrics * 4 + (GlyphCount - Metrics) * 2;
+end;
+
+// scale to the nearest PDF glyph space unit (not just for power-of-two em)
+function TtfWidth1000(Advance, EmSquare: cardinal): cardinal;
+  {$ifdef HASINLINE}inline;{$endif}
+begin
+  result := (Advance * 1000 + EmSquare shr 1) div EmSquare;
+end;
+
+// the last longHorMetric also supplies the advance for all following glyphs
+function TtfGlyphWidth(const Hmtx: TWordDynArray; Glyph, Metrics,
+  EmSquare: cardinal): cardinal;
+  {$ifdef HASINLINE}inline;{$endif}
+begin
+  if Glyph >= Metrics then
+    Glyph := Metrics - 1;
+  result := TtfWidth1000(Hmtx[Glyph * 2], EmSquare);
+end;
+
 constructor TPdfTtf.Create(aUnicodeTtf: TPdfFontTrueType);
 var
   P: pointer;
@@ -6099,8 +6150,7 @@ var
   off, len: cardinal;
   glyph: integer;
   delta, offs: PtrInt;
-  W, numOfLongHorMetrics: word;
-  unitShr: cardinal;
+  em, metrics, glyphCount, w: cardinal;
 begin
   // retrieve the 'cmap' (character code mapping) table
   // see http://developer.apple.com/fonts/TTRefMan/RM06/Chap6cmap.html
@@ -6153,15 +6203,11 @@ begin
   end;
   // 'head', 'hmtx' (horizontal metrics) and 'hhea' (Horizontal Header) tables
   // see http://developer.apple.com/fonts/TTRefMan/RM06/Chap6hmtx.html
-  head := GetTtfData(aUnicodeTtf.fDoc.fDC, 'head', fhead);
-  if head = nil then
+  if not GetTtfHorizontalMetrics(aUnicodeTtf.fDoc.fDC, fhead, fhhea,
+       fhmtx, em, metrics, glyphCount) then
     exit;
-  P := GetTtfData(aUnicodeTtf.fDoc.fDC, 'hmtx', fhmtx);
-  if P = nil then
-    exit;
-  hhea := GetTtfData(aUnicodeTtf.fDoc.fDC, 'hhea', fhhea);
-  if hhea = nil then
-    exit;
+  head := pointer(fhead);
+  hhea := pointer(fhhea);
   // fill aUnicodeTtf.fUsedWide[] and aUnicodeTtf.fUsedWideChar data
   n := fmt4^.segCountX2 shr 1;
   with aUnicodeTtf.fUsedWideChar do
@@ -6200,33 +6246,16 @@ begin
       inc(ndx);
     end;
   end;
-  // UnitsPerEm range is from 16 to 16384. This value should be a power of 2.
-  // (from http://www.microsoft.com/typography/OTSPEC/head.htm)
-  unitShr := 0; // fastest integer div for width calculating
-  for i := 14 downto 4 do
-    if GetBitPtr(@head^.UnitsPerEm, i) then
-    begin
-      unitShr := i;
-      break;
-    end;
-  if unitShr <> 0 then
-  begin
-    W := (cardinal(fhmtx[0]) * 1000) shr unitShr;
-    if aUnicodeTtf.FixedWidth then
-      for i := 0 to aUnicodeTtf.fUsedWideChar.Count - 1 do
-        aUnicodeTtf.fUsedWide[i].Width := W
-    else
-    begin
-      numOfLongHorMetrics := fhhea[17];
-      for i := 0 to aUnicodeTtf.fUsedWideChar.Count - 1 do
-        with aUnicodeTtf.fUsedWide[i] do
-          if Glyph <> 0 then
-            if Glyph <= numOfLongHorMetrics then
-              Width := (cardinal(fhmtx[Glyph * 2]) * 1000) shr unitShr
-            else
-              Width := W;
-    end;
-  end;
+  // use the same design widths and rounding as the WinAnsi font
+  for i := 0 to aUnicodeTtf.fUsedWideChar.Count - 1 do
+    with aUnicodeTtf.fUsedWide[i] do
+      if (Glyph <> 0) and
+         (Glyph < glyphCount) then
+      begin
+        w := TtfGlyphWidth(fhmtx, Glyph, metrics, em);
+        if w <= high(word) then
+          Width := w;
+      end;
 end;
 
 
@@ -6333,12 +6362,58 @@ begin
       end;
 end;
 
-// GDI widths at lfHeight=-1000 are hinted (e.g. Verdana "i" = 272 instead of
-// 274 from its hmtx table), but PDF/A 6.2.11.5 requires the /Widths to match
-// the embedded font program: measure at the em size (1 font unit = 1 pixel,
-// nothing for hinting to round) and scale each advance to 1/1000 em into abcB
+// declare locally for older Delphi/FPC Windows headers
+function PdfGetGlyphIndicesW(DC: HDC; Text: PWideChar; Count: integer;
+  Glyphs: PWord; Flags: cardinal): cardinal; stdcall;
+  external 'gdi32.dll' name 'GetGlyphIndicesW';
+
+// PDF /WinAnsiEncoding is independent of the GDI ANSI code page: map the
+// same code points as font subsetting and ToUnicode, then read the advances
+// of the actual selected font from hmtx (no hinting or second font selection)
+function GetCharHmtxWidths(DC: HDC; var W: array of TABC): boolean;
+var
+  head, hhea, hmtx: TWordDynArray;
+  em, metrics, glyphCount, width: cardinal;
+  chars: array[0..223] of WideChar;
+  glyphs, widths: array[0..223] of word;
+  i: PtrInt;
+begin
+  result := false;
+  if length(W) <> length(chars) then
+    exit;
+  if not GetTtfHorizontalMetrics(DC, head, hhea, hmtx, em, metrics,
+       glyphCount) then
+    exit;
+  for i := 0 to high(chars) do
+    chars[i] := WideChar(WinAnsiConvert.AnsiToWide[i + 32]);
+  // flags=0 asks GDI to substitute its default glyph for missing characters
+  if PdfGetGlyphIndicesW(DC, @chars[0], length(chars), @glyphs[0], 0) <>
+       cardinal(length(chars)) then
+    exit;
+  for i := 0 to high(glyphs) do
+  begin
+    if glyphs[i] >= glyphCount then
+      exit;
+    width := TtfGlyphWidth(hmtx, glyphs[i], metrics, em);
+    if width > high(word) then
+      exit;
+    widths[i] := width;
+  end;
+  // only modify the caller's array after every metric has been validated
+  for i := 0 to high(widths) do
+  begin
+    W[i].abcA := 0;
+    W[i].abcB := widths[i];
+    W[i].abcC := 0;
+  end;
+  result := true;
+end;
+
+// fallback when the design tables or glyph mapping are not available:
+// measuring at the em size reduces scaling-related hinting errors but is
+// not guaranteed to return the original hmtx advances
 // - returns false if the caller should use the GDI widths at lfHeight=-1000
-function GetCharAbcWidthsUnhinted(DC: HDC; const LogFont: TLogFontW;
+function GetCharAbcWidthsAtEm(DC: HDC; const LogFont: TLogFontW;
   EmSquare: cardinal; var W: array of TABC): boolean;
 var
   lf: TLogFontW;
@@ -6347,9 +6422,11 @@ var
   i: PtrInt;
 begin
   result := false;
-  if (EmSquare = 0) or
+  if (length(W) = 0) or
+     (EmSquare < 16) or
+     (EmSquare > 16384) or
      (EmSquare = 1000) then
-    exit; // no TrueType metrics, or the widths are already font units
+    exit; // invalid em size, or the fallback is already at the em size
   lf := LogFont;
   lf.lfHeight := -integer(EmSquare);
   {$ifdef FPC}
@@ -6359,17 +6436,25 @@ begin
   {$endif FPC}
   if font = 0 then
     exit;
-  old := SelectObject(DC, font);
-  result := GetCharABCWidthsA(DC, 32, 31 + length(W), W[0]);
-  SelectObject(DC, old);
-  DeleteObject(font);
+  try
+    old := SelectObject(DC, font);
+    if old = 0 then
+      exit; // don't rescale the metrics of the previously selected font
+    try
+      result := GetCharABCWidthsA(DC, 32, 31 + length(W), W[0]);
+    finally
+      SelectObject(DC, old);
+    end;
+  finally
+    DeleteObject(font);
+  end;
   if not result then
     exit;
   p := @W[0];
   for i := 0 to high(W) do
   begin
-    p^.abcB := (cardinal(p^.abcA + integer(p^.abcB) + p^.abcC) * 1000 +
-      EmSquare shr 1) div EmSquare;
+    p^.abcB := TtfWidth1000(
+      cardinal(p^.abcA + integer(p^.abcB) + p^.abcC), EmSquare);
     p^.abcA := 0;
     p^.abcC := 0;
     inc(p);
@@ -6439,8 +6524,12 @@ begin
     GetOutlineTextMetrics(fDoc.fDC, SizeOf(fOTM), @fOTM);
     GetMem(fWinAnsiWidth, SizeOf(fWinAnsiWidth^));
     SetLength(W, 224);
-    if not GetCharAbcWidthsUnhinted(fDoc.fDC, ALogFont, fOTM.otmEMSquare, W) then
-      GetCharABCWidthsA(fDoc.fDC, 32, 255, W[0]);
+    // keep the legacy GDI mapping for symbolic fonts and unsupported tables
+    if (ALogFont.lfCharSet = SYMBOL_CHARSET) or
+       (fM.tmCharSet = SYMBOL_CHARSET) or
+       not GetCharHmtxWidths(fDoc.fDC, W) then
+      if not GetCharAbcWidthsAtEm(fDoc.fDC, ALogFont, fOTM.otmEMSquare, W) then
+        GetCharABCWidthsA(fDoc.fDC, 32, 255, W[0]);
     with W[0] do
       fDefaultWidth := cardinal(abcA + integer(abcB) + abcC);
     if fM.tmPitchAndFamily and TMPF_FIXED_PITCH = 0 then
