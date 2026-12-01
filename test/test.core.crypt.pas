@@ -1394,6 +1394,61 @@ procedure TTestCoreCrypto._JWT;
     end;
   end;
 
+  procedure TestAudienceParsing;
+  var
+    j: TJwtAbstract;
+    jwt: TJwtContent;
+
+    procedure CheckAud(const Aud: RawUtf8; Expected: TJwtResult);
+    begin
+      j.Parse(
+        BinToBase64Uri('{"alg":"HS256","typ":"JWT"}') + '.' +
+        BinToBase64Uri('{"aud":' + Aud + ',"probe":"ok"}') + '.',
+        jwt);
+      Check(jwt.result = Expected);
+      if Expected = jwtValid then
+        CheckEqual(jwt.data.U['probe'], 'ok');
+    end;
+
+  begin
+    j := TJwtHS256.Create('secret', 0, [jrcAudience], ['svc']);
+    try
+      // existing valid behavior
+      CheckAud('"svc"', jwtValid);
+      Check(jwt.audience = [0]);
+      CheckAud('["svc"]', jwtValid);
+      Check(jwt.audience = [0]);
+      CheckAud('[ "svc" ]', jwtValid);
+      // existing rejection behavior
+      CheckAud('"other"', jwtUnknownAudience);
+      CheckAud('["other"]', jwtUnknownAudience);
+      CheckAud('["svc","other"]', jwtUnknownAudience);
+      // security regression tests
+      CheckAud('"[x"', jwtUnknownAudience);
+      CheckAud('"[]"', jwtUnknownAudience);
+      CheckAud('[]', jwtUnknownAudience);
+      CheckAud('"[\"svc\"]"', jwtUnknownAudience);
+      // preserve explicit permissive behavior
+      j.Options := [joAllowUnexpectedAudience];
+      CheckAud('"other"', jwtValid);
+      Check(jwt.audience = []);
+      CheckAud('["svc","other"]', jwtValid);
+      Check(jwt.audience = [0]);
+      CheckAud('[]', jwtUnknownAudience);
+      // preserve in-place JSON restoration
+      j.Options := [joAllClaimsInData];
+      CheckAud('["svc"]', jwtValid);
+      Check(jwt.audience = [0]);
+      CheckEqual(jwt.reg[jrcAudience], '["svc"]');
+      // preserve explicit disabling of audience validation
+      j.Options := [joNoAudienceCheck];
+      CheckAud('"other"', jwtValid);
+      Check(jwt.audience = []);
+    finally
+      j.Free;
+    end;
+  end;
+
 const
   JWT_RSA: array[0..5] of TJwtRsaClass = (
     TJwtRs256,
@@ -1539,6 +1594,7 @@ begin
         [jrcIssuer, jrcExpirationTime], [], 60), 'OpenSSL', 100);
     end;
   {$endif USE_OPENSSL}
+  TestAudienceParsing;
 end;
 
 type

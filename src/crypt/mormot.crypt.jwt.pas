@@ -1227,13 +1227,14 @@ begin
             if not (joNoAudienceCheck in fOptions) then
             begin
               Jwt.result := jwtUnknownAudience;
-              if info.Value^ = '[' then
+              if (info.Value^ = '[') and
+                 not info.WasString then
               begin // "aud": ["https://example.com", "https://another.com"]
                 aud.Json := info.Value + 1;
                 repeat
                   aud.GetJsonField;
                   if aud.Json = nil then
-                    break;
+                    exit; // invalid or empty audience array
                   a := -1;
                   if aud.WasString then
                     a := FindNonVoidRawUtf8(pointer(fAudience),
