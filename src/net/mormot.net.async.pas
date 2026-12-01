@@ -3970,9 +3970,7 @@ begin
         fGC1.Safe.UnLock;
       end;
     end;
-    // both OpenSSL and SChannel can retry on a non-blocking socket
-    if Sender.fSocket.MakeAsync <> nrOk then
-      EAsyncConnections.RaiseUtf8('%.TLS MakeAsync failed', [self]);
+    // note: both OpenSSL and SChannel can retry on this non-blocking socket
     Sender.fSecure := NewNetTls;
     try
       Sender.fSecure.AfterAccept(Sender.fSocket, fServer.TLS, nil, nil);
@@ -4119,9 +4117,7 @@ begin
               end;
             end;
             // prepare the accepted client only if initialization succeeded
-            // (TLS connections remain blocking until TLS setup is finished)
-            if (res = nrOk) and
-               not (acoEnableTls in fOptions) then
+            if res = nrOk then
             begin
               res := client.MakeAsync;
               if res <> nrOk then
@@ -4149,8 +4145,8 @@ begin
       begin
         // could we Accept one or several incoming connection(s)?
         {DoLog(sllCustom1, 'Execute: before accepted=%', [fAccepted], self);}
-        res := fServer.Sock.Accept(client, sin, // = accept4() on Linux
-          {async=}not (acoEnableTls in fOptions), @err); // see OnFirstReadDoTls
+        res := fServer.Sock.Accept(client, sin, {async=}true, @err);
+        // = accept4() on Linux
       {$endif USE_WINIOCP}
         {DoLog(sllTrace, 'Execute: Accept(%)=% sock=% #% hi=%', [fServer.Port,
           _NR[res], pointer(client), fAccepted, fConnectionHigh], self);}
