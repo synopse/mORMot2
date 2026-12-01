@@ -4036,7 +4036,7 @@ var
 begin
   c := InputCookies;
   if c = nil then
-    FastAssignNew(result)
+    result := nil
   else
     result := c^.FindCookie(CookieName, icpSecure in fInputCookiesParsed);
 end;
