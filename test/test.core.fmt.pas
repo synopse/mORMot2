@@ -243,7 +243,7 @@ begin
   Check(resolved = jfXml);
   Check(JopFormatFromFileName('nested/document.XML', resolved));
   Check(resolved = jfXml);
-  CheckEqual(JOP_FORMAT_EXTENSIONS[jfXml], '.xml');
+  Check(JOP_FORMAT_EXTENSIONS[jfXml] = '.xml', JOP_FORMAT_EXTENSIONS[jfXml]);
   Check(JopFormatFromName('JsOn5', resolved));
   Check(resolved = jfJson5);
   Check(JopFormatFromName('yml', resolved));
@@ -565,7 +565,7 @@ begin
   output := 'old output';
   Check(TestJopProcess('<r><x></r>', o, output, @stats, @info) = jeInvalidXml);
   CheckEqual(output, '');
-  Check(Pos('line 1', info) > 0, 'native XML error context');
+  Check(PosEx('line 1', info) > 0, 'native XML error context');
   CheckEqual(stats.FilesFailed, 1);
   CheckEqual(stats.FilesSucceeded, 0);
   CheckEqual(stats.InputBytes, length('<r><x></r>'));
@@ -1084,7 +1084,7 @@ begin
     FastSetString(output, stream.Memory, stream.Size);
     CheckEqual(output, 'abcdef{"n":2}xxxxTAIL');
     // exercise writer flushing beyond the stack buffer, preserving every byte
-    source := RawUtf8(StringOfChar('x', 200000));
+    source := RawUtf8OfChar('x', 200000);
     o := JopOptions(jfText, jfText, [jofNoExpand]);
     stream.Clear;
     ok := (TestJopProcessToStream(source, stream, o, nil, @error) = jeSuccess);

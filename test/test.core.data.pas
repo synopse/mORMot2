@@ -13337,6 +13337,7 @@ var
     i: PtrInt;
     p: PAnsiChar;
     tmp: TTemp512;
+    info: TFileInfoFull;
   begin
     p := @tmp;
     for i := 0 to 1 do
@@ -13393,13 +13394,222 @@ var
       try
         CheckEqual(Count, 2, 'datadesc count');
         for i := 0 to Count - 1 do
+        begin
+          Check(RetrieveFileInfo(i, info), 'datadesc info');
+          Check(info.f64.offset = offs[i], 'datadesc offset');
           CheckEqual(UnZip(i), DATA[i], 'datadesc unzip');
+        end;
       finally
         Free;
       end;
     except
       on E: Exception do
         FailedRaised(E);
+    end;
+  end;
+
+  procedure DataDescriptorConsistency;
+  const
+    PAYLOAD: RawUtf8 = 'descriptor content';
+    // Raw DEFLATE of 4096 ASCII A bytes, independently generated with zlib.
+    DEFLATED_BYTES: array[0..21] of byte = (
+      $ed, $c1, $01, $0d, $00, $00, $00, $c2, $a0, $6c, $ef, $5f,
+      $ca, $1e, $0e, $28, $00, $00, $00, $e0, $dd, $00);
+  var
+    tmp: TTemp512;
+    p, cd: PAnsiChar;
+    crc, sz, zsz, wrongsize, cdoffs, cdsize, archiveSize: cardinal;
+    mode, bad, version, extrasize, method: integer;
+    hassig, zip64, empty, deflated: boolean;
+    fn: TFileName;
+    data: RawUtf8;
+    compressed: RawByteString;
+
+    procedure Verify(z: TZipRead; valid: boolean; disk: boolean);
+    var
+      info: TFileInfoFull;
+      dest: TMemoryStream;
+    begin
+      try
+        CheckEqual(z.Count, 1, 'descriptor count');
+        Check((z.Entry[0].local = nil) = disk, 'descriptor backing');
+        Check(z.RetrieveFileInfo(0, info) = valid, 'descriptor metadata');
+        dest := TMemoryStream.Create;
+        try
+          Check(z.UnZip(0, dest) = valid, 'descriptor stream');
+          if valid then
+          begin
+            Check(info.f64.zzipSize = zsz, 'descriptor compressed');
+            Check(info.f64.zfullSize = sz, 'descriptor uncompressed');
+            CheckEqual(z.UnZip(0), data, 'descriptor data');
+            Check(dest.Size = sz, 'descriptor output');
+          end
+          else
+          begin
+            Check(z.UnZip(0) = '', 'descriptor rejected');
+            CheckEqual(dest.Size, 0, 'descriptor no output');
+          end;
+        finally
+          dest.Free;
+        end;
+        Check(z.TestAll = valid, 'descriptor testall');
+      finally
+        z.Free;
+      end;
+    end;
+
+    procedure PutSize(value: cardinal);
+    begin
+      p := W(p, value, 4);
+      if zip64 then
+        p := W(p, 0, 4);
+    end;
+
+  begin
+    fn := WorkDir + 'datadescriptor-consistency.zip';
+    for mode := 0 to 11 do
+    begin
+      hassig := mode and 1 <> 0;
+      zip64 := mode and 2 <> 0;
+      empty := mode and 4 <> 0;
+      if empty then
+        data := ''
+      else
+        data := PAYLOAD;
+      deflated := mode and 8 <> 0;
+      method := 0;
+      if deflated then
+      begin
+        method := 8;
+        data := RawUtf8(StringOfChar('A', 4096));
+        SetLength(compressed, SizeOf(DEFLATED_BYTES));
+        MoveFast(DEFLATED_BYTES, pointer(compressed)^, SizeOf(DEFLATED_BYTES));
+      end
+      else
+        compressed := data;
+      sz := length(data);
+      zsz := length(compressed);
+      if deflated then
+        wrongsize := 16 // original #844 reproduction
+      else
+        wrongsize := sz + 1;
+      crc := crc32(0, pointer(data), sz);
+      version := 20;
+      extrasize := 0;
+      if zip64 then
+      begin
+        version := 45;
+        extrasize := 20;
+      end;
+      // 0=valid, 1=full size, 2=compressed size, 3=CRC,
+      // 4=misplaced descriptor, 5=truncated descriptor
+      for bad := 0 to 5 do
+      begin
+        p := @tmp;
+        p := W(p, $04034b50, 4);
+        p := W(p, version, 2);
+        p := W(p, 8, 2); // data descriptor
+        p := W(p, method, 2); // stored or deflated
+        p := W(p, 0, 4); // date
+        p := W(p, 0, 4); // crc
+        if zip64 then
+        begin
+          p := W(p, $ffffffff, 4);
+          p := W(p, $ffffffff, 4);
+        end
+        else
+        begin
+          p := W(p, 0, 4);
+          p := W(p, 0, 4);
+        end;
+        p := W(p, 5, 2);
+        p := W(p, extrasize, 2);
+        p := WS(p, 'a.txt');
+        if zip64 then
+        begin
+          p := W(p, 1, 2); // ZIP64 extra
+          p := W(p, 16, 2);
+          p := W(p, 0, 4);
+          p := W(p, 0, 4);
+          p := W(p, 0, 4);
+          p := W(p, 0, 4);
+        end;
+        if zsz <> 0 then
+        begin
+          MoveFast(pointer(compressed)^, p^, zsz);
+          inc(p, zsz);
+        end;
+        if bad = 4 then
+          p := W(p, $deadbeef, 4); // descriptor not immediately after data
+        if hassig then
+          p := W(p, $08074b50, 4);
+        p := W(p, crc, 4);
+        PutSize(zsz);
+        if bad <> 5 then
+          PutSize(sz);
+        cd := p;
+        cdoffs := p - PAnsiChar(@tmp);
+        p := W(p, $02014b50, 4);
+        p := W(p, version, 2);
+        p := W(p, version, 2);
+        p := W(p, 8, 2);
+        p := W(p, method, 2);
+        p := W(p, 0, 4);
+        p := W(p, crc, 4);
+        if zip64 then
+        begin
+          p := W(p, $ffffffff, 4);
+          p := W(p, $ffffffff, 4);
+        end
+        else
+        begin
+          p := W(p, zsz, 4);
+          p := W(p, sz, 4);
+        end;
+        p := W(p, 5, 2);
+        p := W(p, extrasize, 2);
+        p := W(p, 0, 4); // comment + disk
+        p := W(p, 0, 2); // internal attributes
+        p := W(p, 0, 4); // external attributes
+        p := W(p, 0, 4); // local offset
+        p := WS(p, 'a.txt');
+        if zip64 then
+        begin
+          p := W(p, 1, 2);
+          p := W(p, 16, 2);
+          PutSize(sz); // uncompressed
+          PutSize(zsz); // compressed
+        end;
+        // independently corrupt only central directory metadata
+        case bad of
+          1: if zip64 then
+               W(cd + 55, wrongsize, 4)
+             else
+               W(cd + 24, wrongsize, 4);
+          2: if zip64 then
+               W(cd + 63, zsz + 1, 4)
+             else
+               W(cd + 20, zsz + 1, 4);
+          3: W(cd + 16, crc xor 1, 4);
+        end;
+        cdsize := p - cd;
+        p := W(p, $06054b50, 4);
+        p := W(p, 0, 4);
+        p := W(p, 1, 2);
+        p := W(p, 1, 2);
+        p := W(p, cdsize, 4);
+        p := W(p, cdoffs, 4);
+        p := W(p, 0, 2);
+        archiveSize := p - PAnsiChar(@tmp);
+        Verify(TZipRead.Create(@tmp, archiveSize), bad = 0, false);
+        Check(FileFromBuffer(@tmp, archiveSize, fn));
+        try
+          Verify(TZipRead.Create(fn, 0, 0, archiveSize - cdoffs),
+            bad = 0, true);
+        finally
+          Check(DeleteFile(fn));
+        end;
+      end;
     end;
   end;
 
@@ -13435,6 +13645,7 @@ begin
   CheckEqual(FileSize(FN), SizeOf(minim), 'TZipWrite void .zip');
   Check(DeleteFile(FN));
   DataDescriptorLastEntry;
+  DataDescriptorConsistency;
   // AddEmptyFolder() should store crc32=0 for a folder entry (no data)
   S := TRawByteStringStream.Create;
   try
