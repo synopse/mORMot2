@@ -85,6 +85,7 @@ type
     procedure Pdf20File;
     procedure VersionAfterHeader;
     procedure PdfA1XrefTable;
+    procedure WinAnsiUnhintedWidths;
   end;
 
 implementation
@@ -4565,6 +4566,25 @@ begin
   Check(PosEx('/XRef', s) > 0, 'PDF/A-2b: an xref stream');
   s := SavedAtLevel(pdfaNone, false);
   Check(PosEx('/XRef', s) > 0, 'GeneratePdf15File: an xref stream');
+end;
+
+procedure TTestUiPdf.WinAnsiUnhintedWidths;
+var
+  pdf: TPdfDocument;
+begin
+  // GDI hints its widths at lfHeight=-1000: Verdana "i" and "l" were 272, but
+  // the hmtx table of the embedded font says 274 (PDF/A 6.2.11.5)
+  pdf := TPdfDocument.Create;
+  try
+    pdf.AddPage;
+    pdf.Canvas.SetFont('Verdana', 1000, []);
+    CheckSame(pdf.Canvas.TextWidth('i'), 274, 1E-3, 'Verdana i');
+    CheckSame(pdf.Canvas.TextWidth('l'), 274, 1E-3, 'Verdana l');
+    pdf.Canvas.SetFont('Arial', 1000, []);
+    CheckSame(pdf.Canvas.TextWidth('i'), 222, 1E-3, 'Arial i unchanged');
+  finally
+    pdf.Free;
+  end;
 end;
 
 {$else}
