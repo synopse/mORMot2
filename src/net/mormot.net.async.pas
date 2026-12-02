@@ -150,9 +150,6 @@ type
     /// clear activity and memory-clean flags only if activity was set
     // - both returned booleans are from the same atomic snapshot
     function ConsumeActivity(out aMemClean: boolean): boolean;
-    /// initialize flags before publishing a new or recycled connection
-    procedure ResetFlags(aRecycled: boolean);
-      {$ifdef HASINLINE} inline; {$endif}
     /// called when the instance is connected to a poll, after Create or Recycle
     // - i.e. at the end of TAsyncConnections.ConnectionNew(), when Handle is set
     // - overriding this method is cheaper than its plain Create constructor
@@ -1300,7 +1297,7 @@ end;
 function TPollAsyncConnection.ConsumeActivity(out aMemClean: boolean): boolean;
 const
   ACTIVE = cardinal(1) shl ord(fWasActive);
-  CLEAN = cardinal(1) shl ord(fMemClean);
+  CLEAN  = cardinal(1) shl ord(fMemClean);
 var
   old: cardinal;
 begin
@@ -1309,13 +1306,6 @@ begin
     old := LockedSet32(fFlags, 0, ACTIVE or CLEAN, ACTIVE);
   result := (old and ACTIVE) <> 0;
   aMemClean := (old and CLEAN) <> 0;
-end;
-
-procedure TPollAsyncConnection.ResetFlags(aRecycled: boolean);
-begin
-  // only during Create/Recycle, before any other thread can access this state
-  fFlags := (cardinal(1) shl ord(fWasActive)) or
-            (cardinal(ord(aRecycled)) shl ord(fFromGC));
 end;
 
 constructor TPollAsyncConnection.Create;
@@ -2404,14 +2394,15 @@ constructor TAsyncConnection.Create(aOwner: TAsyncConnections;
 begin
   fOwner := aOwner;
   // inherited Create; use AfterCreate instead
-  ResetFlags(false); // by definition
+  fFlags := (cardinal(1) shl ord(fWasActive));
   fRemoteIP4 := aRemoteIP.IP4;
   aRemoteIP.IP(fRemoteIP, RemoteIPLocalHostAsVoidInServers);
 end;
 
 procedure TAsyncConnection.Recycle(const aRemoteIP: TNetAddr);
 begin
-  ResetFlags(true);
+  fFlags := (cardinal(1) shl ord(fWasActive)) or
+            (cardinal(1) shl ord(fFromGC));
   fRd.Reset;
   fWr.Reset;
   fRWSafe[0].Init;
