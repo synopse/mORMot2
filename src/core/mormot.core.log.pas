@@ -1311,10 +1311,14 @@ type
     function LogEnterFmt(nfo: PSynLogThreadInfo; var fmt: TPreRenderFmt;
       microsecs: PInt64): boolean;
     procedure AddLogThreadName;
+    // note: overriden implementations supplying a custom stream or writer
+    // should ensure that subsequent write operations won't raise any exception
     procedure CreateLogWriter; virtual;
     procedure OnFlushToStream(Text: PUtf8Char; Len: PtrInt);
     procedure AutoFlush(tix32: cardinal);
     procedure LogInternalFmt(Level: TSynLogLevel; var fmt: TPreRenderFmt);
+    procedure LogInternalInstance(Level: TSynLogLevel; Instance: TObject;
+      Info: PSynLogThreadInfo);
     procedure LogInternalText(Level: TSynLogLevel; Text: PUtf8Char;
       TextLen: PtrInt; Instance: TObject; TextTruncateAtLength: PtrInt);
     procedure LogInternalRtti(Level: TSynLogLevel; const aName: RawUtf8;
@@ -5472,7 +5476,7 @@ begin
   if fDirectRendering or
      VarRecNeedsWriteObject(Fmt.Values, Fmt.ValuesCount) then
     exit;
-  Fmt.TempLen := SizeOf(Fmt.Temp); // available bytes in temporay buffer
+  Fmt.TempLen := SizeOf(Fmt.Temp); // available bytes in 4KB temporay buffer
   p := @Fmt.Temp;
   if Fmt.Instance <> nil then // better sooner than in LogHeader()
   begin
@@ -6111,14 +6115,23 @@ begin
   EndWrite(nfo);
 end;
 
+procedure AddPreRenderFmtSlow(W: TJsonWriter; var Fmt: TPreRenderFmt);
+begin
+  try // intercept in sub-function any object/callback writing exception
+    W.AddFmt(Fmt.Format, Fmt.Values, Fmt.ValuesCount, twOnSameLine,
+      [woDontStoreDefault, woDontStoreVoid, woFullExpand]);
+  except
+    W.AddShort(' [Log formatting error]');
+  end;
+end;
+
 procedure AddPreRenderFmt(W: TJsonWriter; var Fmt: TPreRenderFmt);
   {$ifdef HASINLINE} inline; {$endif}
 begin
   if Fmt.TempLen >= 0 then // already rendered, truncated and twOnSameLine
-    W.AddNoJsonEscape(@Fmt.Temp, Fmt.TempLen)
+    W.AddNoJsonEscapeBig(@Fmt.Temp, Fmt.TempLen)
   else
-    W.AddFmt(Fmt.Format, Fmt.Values, Fmt.ValuesCount, twOnSameLine,
-      [woDontStoreDefault, woDontStoreVoid, woFullExpand]);
+    AddPreRenderFmtSlow(W, Fmt);
 end;
 
 function TSynLog.LogEnterFmt(nfo: PSynLogThreadInfo; var fmt: TPreRenderFmt;
@@ -7024,6 +7037,17 @@ begin
     SetLastError(lasterror);
 end;
 
+procedure TSynLog.LogInternalInstance(Level: TSynLogLevel; Instance: TObject;
+  Info: PSynLogThreadInfo);
+begin
+  if LockAndPrepareWrite(Info, Level, Instance) then
+    try // protect the lock from JSON serialization exceptions
+      fWriter.WriteObject(Instance, [woFullExpand]);
+    finally
+      LogTrailerAndUnlock(Info, Level);
+    end;
+end;
+
 procedure TSynLog.LogInternalText(Level: TSynLogLevel; Text: PUtf8Char;
   TextLen: PtrInt; Instance: TObject; TextTruncateAtLength: PtrInt);
 var
@@ -7034,6 +7058,7 @@ begin
   lasterror := 0;
   if Level = sllLastError then
     lasterror := GetLastError;
+  nfo := @PerThreadInfo;
   esc := false;
   trunclen := TextLen;
   if Text <> nil then // truncate/validate UTF-8 text outside of the lock
@@ -7045,8 +7070,12 @@ begin
       esc := HasControlChars(Text, trunclen) // need AddOnSameLine()
     else
       trunclen := -1; // will fallback to AddEscapeBuffer()
+  end
+  else if Instance <> nil then
+  begin
+    LogInternalInstance(Level, Instance, nfo); // try..finally for unsafe WriteObject
+    exit;
   end;
-  nfo := @PerThreadInfo;
   if LockAndPrepareWrite(nfo, Level, Instance) then
   begin
     if Text <> nil then
@@ -7055,7 +7084,7 @@ begin
         if esc then
           fWriter.AddOnSameLine(Text, trunclen)
         else
-          fWriter.AddNoJsonEscape(Text, trunclen); // fastest common method
+          fWriter.AddNoJsonEscapeBig(Text, trunclen); // fastest common method
         if trunclen <> TextLen then
         begin
           fWriter.AddShort('... (truncated) length=');
@@ -7063,9 +7092,7 @@ begin
         end;
       end
       else // -1 = failed IsValidUtf8Buffer() -> escape
-        fWriter.AddEscapeBuffer(Text, TextLen, TextTruncateAtLength)
-    else if Instance <> nil then
-      fWriter.WriteObject(Instance, [woFullExpand]);
+        fWriter.AddEscapeBuffer(Text, TextLen, TextTruncateAtLength);
     if lasterror <> 0 then
       AddErrorMessage(lasterror);
     LogTrailerAndUnlock(nfo, Level);
@@ -7080,12 +7107,14 @@ var
   nfo: PSynLogThreadInfo;
 begin
   nfo := @PerThreadInfo;
-  if not LockAndPrepareWrite(nfo, Level, Instance) then
-    exit;
-  fWriter.AddOnSameLine(pointer(aName));
-  fWriter.AddDirect('=');
-  fWriter.AddTypedJson(@aValue, aTypeInfo, [woDontStoreVoid]);
-  LogTrailerAndUnlock(nfo, Level);
+  if LockAndPrepareWrite(nfo, Level, Instance) then
+    try // AddTypedJson() may raise an exception e.g. in a custom callback
+      fWriter.AddOnSameLine(pointer(aName));
+      fWriter.AddDirect('=');
+      fWriter.AddTypedJson(@aValue, aTypeInfo, [woDontStoreVoid]);
+    finally
+      LogTrailerAndUnlock(nfo, Level);
+    end;
 end;
 
 procedure TSynLog.ComputeFileName;
