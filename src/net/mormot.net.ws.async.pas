@@ -310,7 +310,7 @@ function TWebSocketAsyncConnection.DecodeHeaders: integer;
     if result <> HTTP_SUCCESS then
       exit;
     fHttp.State := hrsUpgraded;
-    include(fInternalFlags, ifSeparateWLock); // WebSockets separate receive/send
+    SetFlag(fSeparateWLock); // WebSockets separate receive/send
     // send back WS upgrade 101 response
     if fOwner.WriteString(self, resp, {timeout=}1000) then
     begin
@@ -355,7 +355,7 @@ end;
 
 procedure TWebSocketAsyncConnection.OnClose;
 begin
-  inherited OnClose; // set fClosed flag and check ifProcessing
+  inherited OnClose; // set fClosed flag and check fProcessing
   if fProcess = nil then
     exit;
   fProcess.Shutdown({waitforpong=}true); // send focConnectionClose
