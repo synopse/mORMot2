@@ -1315,7 +1315,7 @@ type
     procedure OnFlushToStream(Text: PUtf8Char; Len: PtrInt);
     procedure AutoFlush(tix32: cardinal);
     procedure LogInternalFmt(Level: TSynLogLevel; var fmt: TPreRenderFmt);
-    procedure LogInternalInstance(Level: TSynLogLevel; Instance: TObject;
+    procedure LogInternalInstanceAndUnlock(Level: TSynLogLevel; Instance: TObject;
       Info: PSynLogThreadInfo; LastError: integer);
     procedure LogInternalText(Level: TSynLogLevel; Text: PUtf8Char;
       TextLen: PtrInt; Instance: TObject; TextTruncateAtLength: PtrInt);
@@ -7035,17 +7035,16 @@ begin
     SetLastError(lasterror);
 end;
 
-procedure TSynLog.LogInternalInstance(Level: TSynLogLevel; Instance: TObject;
-  Info: PSynLogThreadInfo; LastError: integer);
+procedure TSynLog.LogInternalInstanceAndUnlock(Level: TSynLogLevel;
+  Instance: TObject; Info: PSynLogThreadInfo; LastError: integer);
 begin
-  if LockAndPrepareWrite(Info, Level, Instance) then
-    try // protect the lock from JSON serialization exceptions
-      fWriter.WriteObject(Instance, [woFullExpand]);
-      if LastError <> 0 then
-        AddErrorMessage(LastError);
-    finally
-      LogTrailerAndUnlock(Info, Level);
-    end;
+  try // protect fWriteSafe lock from JSON serialization exceptions
+    fWriter.WriteObject(Instance, [woFullExpand]);
+    if LastError <> 0 then
+      AddErrorMessage(LastError);
+  finally
+    LogTrailerAndUnlock(Info, Level);
+  end;
 end;
 
 procedure TSynLog.LogInternalText(Level: TSynLogLevel; Text: PUtf8Char;
@@ -7070,30 +7069,32 @@ begin
       esc := HasControlChars(Text, trunclen) // need AddOnSameLine()
     else
       trunclen := -1; // will fallback to AddEscapeBuffer()
-  end
-  else if Instance <> nil then // unsafe WriteObject() in its own sub-procedure
-    LogInternalInstance(Level, Instance, nfo, lasterror)
-  else if LockAndPrepareWrite(nfo, Level, Instance) then
-  begin
-    if Text <> nil then
-      if trunclen >= 0 then // valid UTF-8
-      begin
-        if esc then
-          fWriter.AddOnSameLine(Text, trunclen)
-        else
-          fWriter.AddNoJsonEscapeBig(Text, trunclen); // fastest common method
-        if trunclen <> TextLen then
-        begin
-          fWriter.AddShort('... (truncated) length=');
-          fWriter.AddU(TextLen);
-        end;
-      end
-      else // -1 = failed IsValidUtf8Buffer() -> escape
-        fWriter.AddEscapeBuffer(Text, TextLen, TextTruncateAtLength);
-    if lasterror <> 0 then
-      AddErrorMessage(lasterror);
-    LogTrailerAndUnlock(nfo, Level);
   end;
+  if LockAndPrepareWrite(nfo, Level, Instance) then
+    if (Text = nil) and // unsafe WriteObject() in its own sub-procedure
+       (Instance <> nil) then
+      LogInternalInstanceAndUnlock(Level, Instance, nfo, lasterror)
+    else
+    begin
+      if Text <> nil then
+        if trunclen >= 0 then // valid UTF-8
+        begin
+          if esc then
+            fWriter.AddOnSameLine(Text, trunclen)
+          else
+            fWriter.AddNoJsonEscapeBig(Text, trunclen); // fastest common method
+          if trunclen <> TextLen then
+          begin
+            fWriter.AddShort('... (truncated) length=');
+            fWriter.AddU(TextLen);
+          end;
+        end
+        else // -1 = failed IsValidUtf8Buffer() -> escape
+          fWriter.AddEscapeBuffer(Text, TextLen, TextTruncateAtLength);
+      if lasterror <> 0 then
+        AddErrorMessage(lasterror);
+      LogTrailerAndUnlock(nfo, Level);
+    end;
   if lasterror <> 0 then
     SetLastError(lasterror);
 end;
