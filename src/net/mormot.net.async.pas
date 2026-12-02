@@ -81,6 +81,8 @@ type
   // - fReadPending states that there is a pending event for this connection
   // - fMemClean is set after TPollAsyncConnection.ReleaseMemoryOnIdle success
   // - note: better keep it to 8 items to fit in a byte (faster access)
+  // - TPollAsyncConnection stores them in several fields, one per group of
+  // writers, to avoid lost updates: see TPollAsyncConnection.fFlags
   TPollAsyncConnectionFlags = set of (
     fWasActive,
     fClosed,
@@ -104,7 +106,21 @@ type
     // - equals 0 after TPollAsyncSockets.Stop
     fHandle: TConnectionAsyncHandle;
     /// low-level 8-bit flags used by the state machine about this connection
+    // - only fClosed, fFirstRead, fSubRead and fSubWrite are stored here, and
+    // they are modified with the connection lock held
+    // - the other flags are modified by other threads with other locks, so each
+    // group has its own field below: a read-modify-write of a byte shared with
+    // them could lose a concurrent update - e.g. a lost fSubWrite exclusion made
+    // the next Write() fail and close the connection just after the headers
     fFlags: TPollAsyncConnectionFlags;
+    /// fRegistered flag, set and reset by TAsyncConnections when the connection
+    // is added to or removed from its list
+    fFlagsList: TPollAsyncConnectionFlags;
+    /// fReadPending flag, modified by TPollReadSockets within fPendingSafe
+    fFlagsPending: TPollAsyncConnectionFlags;
+    /// fWasActive and fMemClean flags, set during the process and reset by
+    // TAsyncConnections.IdleEverySecond without the connection lock
+    fFlagsIdle: TPollAsyncConnectionFlags;
     /// internal 8-bit flags e.g. for fRW[] or IOCP or AddGC()
     fInternalFlags: set of (
       ifWriteWait, ifFromGC, ifInGC, ifSeparateWLock, ifProcessing);
@@ -1335,7 +1351,7 @@ begin
   if (fSocket <> nil) and
      fRWSafe[ord(writer and (ifSeparateWLock in fInternalFlags))].TryLock then
   begin
-    include(fFlags, fWasActive);
+    include(fFlagsIdle, fWasActive);
     result := true;
   end
   else
@@ -1380,7 +1396,7 @@ function TPollAsyncConnection.ReleaseMemoryOnIdle: PtrInt;
     inc(result, ReleaseWriteMemoryOnIdle);
     if fSecure <> nil then
       inc(result, fSecure.ReleaseBuffers);
-    include(fFlags, fMemClean); // no need to call this method anymore
+    include(fFlagsIdle, fMemClean); // no need to call this method anymore
   end;
 
 begin
@@ -1486,15 +1502,15 @@ begin
     result := false
   else
   begin
-    result := fReadPending in TPollAsyncConnection(tag).fFlags;
-    include(TPollAsyncConnection(tag).fFlags, fReadPending); // always set
+    result := fReadPending in TPollAsyncConnection(tag).fFlagsPending;
+    include(TPollAsyncConnection(tag).fFlagsPending, fReadPending); // always set
   end;
 end;
 
 procedure TPollReadSockets.SetPending(tag: TPollSocketTag);
 begin
   if tag <> 0 then // tag = 0 at shutdown
-    include(TPollAsyncConnection(tag).fFlags, fReadPending);
+    include(TPollAsyncConnection(tag).fFlagsPending, fReadPending);
 end;
 
 function TPollReadSockets.UnsetPending(tag: TPollSocketTag): boolean;
@@ -1508,7 +1524,7 @@ begin
        // (occurs if PollForPendingEvents was called in between)
        (not TPollAsyncConnection(tag).fRWSafe[0].IsLocked) then
     begin
-      exclude(TPollAsyncConnection(tag).fFlags, fReadPending);
+      exclude(TPollAsyncConnection(tag).fFlagsPending, fReadPending);
       result := true;
     end;
 end;
@@ -1835,7 +1851,7 @@ function TPollAsyncSockets.SubscribeConnection(const caller: ShortString;
 var
   tag: TPollSocketTag absolute connection;
 begin
-  if not (fRegistered in connection.fFlags) then // not already registered
+  if not (fRegistered in connection.fFlagsList) then // not already registered
     RegisterConnection(connection);
   result := false;
   if not (sub in [pseRead, pseWrite]) then
@@ -2321,14 +2337,20 @@ constructor TAsyncConnection.Create(aOwner: TAsyncConnections;
 begin
   fOwner := aOwner;
   // inherited Create; use AfterCreate instead
-  fFlags := [fWasActive]; // by definition
+  fFlags := [];
+  fFlagsList := [];
+  fFlagsPending := [];
+  fFlagsIdle := [fWasActive]; // by definition
   fRemoteIP4 := aRemoteIP.IP4;
   aRemoteIP.IP(fRemoteIP, RemoteIPLocalHostAsVoidInServers);
 end;
 
 procedure TAsyncConnection.Recycle(const aRemoteIP: TNetAddr);
 begin
-  fFlags := [fWasActive];
+  fFlags := [];
+  fFlagsList := [];
+  fFlagsPending := [];
+  fFlagsIdle := [fWasActive];
   fInternalFlags := [ifFromGC];
   fRd.Reset;
   fWr.Reset;
@@ -3099,7 +3121,7 @@ begin
   end;
   if acoNoConnectionTrack in fOptions then
   begin
-    include(aConnection.fFlags, fRegistered); // owned by TAsyncConnections
+    include(aConnection.fFlagsList, fRegistered); // owned by TAsyncConnections
     LockedInc32(@fConnectionCount);
   end
   else if {$ifndef USE_WINIOCP} (fThreadReadPoll = nil) or {$endif}
@@ -3134,7 +3156,7 @@ begin
     if acoVerboseLog in fOptions then
       DoLog(sllTrace, 'ConnectionDelete % ndx=% count=% %',
         [aConnection, aIndex, n, MicroSecFrom(start)], self);
-    exclude(aConnection.fFlags, fRegistered); // only after actual registry removal
+    exclude(aConnection.fFlagsList, fRegistered); // only after actual registry removal
     AddGC(aConnection, 'LockedConnectionDelete'); // delayed released
     result := true;
   except
@@ -3147,7 +3169,7 @@ var
   c: ^TPollAsyncConnection;
   i, n: PtrInt;
 begin
-  include(conn.fFlags, fRegistered); // owned by TAsyncConnections from now on
+  include(conn.fFlagsList, fRegistered); // owned by TAsyncConnections from now on
   fConnectionLock.WriteLock;
   try
     n := fConnectionCount;
@@ -3186,7 +3208,7 @@ begin
   if (aConnection = nil) or // Terminated not here to avoid leaks
      (aConnection.Handle <= 0) then
     exit;
-  if not (fRegistered in aConnection.fFlags) then // not yet owned
+  if not (fRegistered in aConnection.fFlagsList) then // not yet owned
   begin
     // this connection was not part of fConnection[] list nor subscribed
     // e.g. HTTP/1.0 short request
@@ -3426,7 +3448,7 @@ begin
     exit;
   if c.fSocket = aCallerSocket then
     c.fSocket := nil; // the accept caller will close its rejected socket
-  if fRegistered in c.fFlags then // owned connection
+  if fRegistered in c.fFlagsList then // owned connection
     fSockets.CloseConnection(TPollAsyncConnection(c), 'ConnectionAbortAndNil')
   else
     c.Free; // ConnectionNew never registered this instance
@@ -3438,7 +3460,7 @@ begin
   begin
     if ifInGC in connection.fInternalFlags then
       exit;
-    exclude(connection.fFlags, fRegistered); // not owned any more
+    exclude(connection.fFlagsList, fRegistered); // not owned any more
     LockedDec32(@fConnectionCount);          // before publication to GC
     AddGC(connection, 'EndConnection');      // also accepts close at shutdown
   end
@@ -3564,10 +3586,10 @@ begin
     for i := 0 to fConnectionCount - 1 do
     begin
       c := fConnection[i];
-      if fWasActive in c.fFlags then
+      if fWasActive in c.fFlagsIdle then
       begin
         // update activity flags once per second on each connection
-        c.fFlags := c.fFlags - [fWasActive, fMemClean];
+        c.fFlagsIdle := [];
         c.fLastOperation := sec;
       end
       else // inactive connection
@@ -3575,7 +3597,7 @@ begin
         // check if some working memory could be released
         if (gc <> 0) and
            (c.fLastOperation < gc) and
-           not (fMemClean in c.fFlags) then
+           not (fMemClean in c.fFlagsIdle) then
           inc(gced, c.ReleaseMemoryOnIdle);
         // check if OnLastOperationIdle events should be triggerred
         if (allowed <> 0) and
