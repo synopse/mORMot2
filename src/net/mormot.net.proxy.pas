@@ -1067,6 +1067,7 @@ type
     fDiskCache: THttpProxyDisk;
     fUrl: THttpProxyUrlSettingsObjArray;
     fUrlSettingsClass: THttpProxyUrlSettingsClass;
+    // return a new non-nil URL settings instance, owned once added
     function CreateUrlSettings: THttpProxyUrlSettings; virtual;
   public
     /// initialize the default settings
@@ -1221,7 +1222,7 @@ type
     function OnFastCgiIndex(Ctxt: THttpServerRequest; const Uri: TUriMatchName;
       One: THttpProxyUrl; var Path: TSynTempAdder): cardinal;
     procedure OnBackgroundDeleteDeprecated(Sender: TObject);
-    function StartHttpServer(var aOptions: THttpServerOptions): THttpAsyncServer; virtual;
+    procedure SetServer(var aOptions: THttpServerOptions); virtual;
   public
     /// initialize this forward proxy instance
     // - the supplied aSettings should be owned by the caller (e.g from a main
@@ -2615,7 +2616,7 @@ begin
   inherited Destroy;
 end;
 
-function THttpProxyServer.StartHttpServer(var aOptions: THttpServerOptions): THttpAsyncServer;
+procedure  THttpProxyServer.SetServer(var aOptions: THttpServerOptions);
 begin
   fServer := fHttpServerClass.Create(fSettings.Server.Port, nil, nil, '',
     fSettings.Server.ThreadCount, 30000, aOptions, fLog);
@@ -2661,7 +2662,7 @@ begin
      SetupTls(tls) then
     include(hso, hsoEnableTls);
   // launch the HTTP(S) server
-  StartHttpServer(hso);
+  SetServer(hso); // virtual method to initialize and set fServer instance
   fav := StringFromFile(fSettings.Server.FaviconFile);
   if fav = '' then
   begin

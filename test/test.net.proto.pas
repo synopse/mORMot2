@@ -8999,6 +8999,60 @@ begin
   result := HTTP_SUCCESS;
 end;
 
+type
+  TTestProxyUrlSettings = class(THttpProxyUrlSettings)
+  protected
+    fCustomValue: integer;
+  published
+    property CustomValue: integer
+      read fCustomValue write fCustomValue;
+  end;
+
+  TTestProxySettings = class(THttpProxyServerSettings)
+  protected
+    function CreateUrlSettings: THttpProxyUrlSettings; override;
+  public
+    Created: integer;
+    constructor Create; override;
+  end;
+
+  TTestProxyHttpServer = class(THttpAsyncServer);
+
+  TTestProxyServer = class(THttpProxyServer)
+  protected
+    procedure SetServer(var aOptions: THttpServerOptions); override;
+  public
+    FactoryResult: THttpAsyncServer;
+    FactoryAssignedServer: boolean;
+    constructor Create(aSettings: THttpProxyServerSettings); override;
+  end;
+
+constructor TTestProxySettings.Create;
+begin
+  fUrlSettingsClass := TTestProxyUrlSettings;
+  inherited Create;
+end;
+
+function TTestProxySettings.CreateUrlSettings: THttpProxyUrlSettings;
+begin
+  inc(Created);
+  result := inherited CreateUrlSettings;
+end;
+
+constructor TTestProxyServer.Create(aSettings: THttpProxyServerSettings);
+begin
+  fHttpServerClass := TTestProxyHttpServer;
+  inherited Create(aSettings);
+end;
+
+procedure TTestProxyServer.SetServer(var aOptions: THttpServerOptions);
+begin
+  exclude(aOptions, hsoIncludeDateHeader);
+  inherited SetServer(aOptions);
+  FactoryResult := fServer;
+  FactoryAssignedServer := fServer <> nil;
+end;
+
 procedure TNetworkProtocols.DoHttpProxyServer(Sender: TObject);
 const
   HELLO: RawUtf8 = 'hello proxy';
@@ -9006,12 +9060,12 @@ const
   ORIGIN = 'http://127.0.0.1:8882/files/';
 var
   srv: THttpServer; // the origin server
-  settings: THttpProxyServerSettings;
+  settings: TTestProxySettings;
   url: THttpProxyUrlSettings;
-  proxy: THttpProxyServer;
+  proxy: TTestProxyServer;
   clt: THttpClientSocket;
   raw: TCrtSocket;
-  root, cache, cachefresh, cacheslow: TFileName;
+  root, cache, cachefresh, cacheslow, fn: TFileName;
   local, first: RawByteString;
   validator, line: RawUtf8;
   len: integer;
@@ -9060,13 +9114,14 @@ begin
   proxy := nil;
   clt := nil;
   srv := THttpServer.Create('8882', nil, nil, 'proxyorigin', 2);
-  settings := THttpProxyServerSettings.Create;
+  settings := TTestProxySettings.Create;
   try
     srv.OnRequest := DoProxyOriginRequest;
     srv.WaitStarted(10);
     // define one URI of each kind of source
     settings.Server.Port := '8883';
     settings.Server.ThreadCount := 2;
+    settings.Server.ServerName := 'proxyfactory';
     settings.DiskCache.Path := cache;
     url := settings.AddFolder(root, 'static');
     url.Options := [hpoPublishMd5, hpoPublishSha256];
@@ -9086,10 +9141,39 @@ begin
     url.DiskCache.Path := cachefresh;
     url := settings.AddEvent(DoProxyEventRequest, 'event');
     url.Methods := [urmGet, urmPost];
-    proxy := THttpProxyServer.Create(settings);
+    // #837: all URL helpers should call the virtual factory
+    url := settings.AddFastCgi('fcgi://127.0.0.1:1/var/www', 'unused');
+    url.Disabled := true; // no FastCGI application needed here
+    fn := TempDir + 'proxyfactory.json';
+    try
+      if not CheckFailed(FileFromString(JsonEncode(['Url', 'json',
+        'Source', StringToUtf8(root), 'CustomValue', 42]), fn)) then
+        CheckEqual(settings.AddFromFiles(TempDir, 'proxyfactory.json'), 1);
+    finally
+      DeleteFile(fn);
+    end;
+    CheckEqual(length(settings.Url), 9);
+    CheckEqual(settings.Created, length(settings.Url));
+    for i := 0 to high(settings.Url) do
+      Check(settings.Url[i].ClassType = TTestProxyUrlSettings);
+    url := settings.Url[high(settings.Url)];
+    CheckEqual(url.Url, 'json');
+    if not CheckFailed(url is TTestProxyUrlSettings) then
+      CheckEqual(TTestProxyUrlSettings(url).CustomValue, 42);
+    CheckEqual(url.HttpKeepAlive, 30); // inherited default
+    proxy := TTestProxyServer.Create(settings);
+    Check(not proxy.FactoryAssignedServer, 'before Start');
     proxy.Start;
+    Check(proxy.Server.ClassType = TTestProxyHttpServer, 'ClassType');
+    Check(proxy.FactoryResult = proxy.Server, 'FactoryServer');
+    Check(proxy.FactoryAssignedServer, 'after Start');
+    Check(hsoNoXPoweredHeader in proxy.Server.Options);
+    Check(not (hsoIncludeDateHeader in proxy.Server.Options));
+    CheckEqual(proxy.Server.ServerName, 'proxyfactory');
     //settings.Server.Options := settings.Server.Options + [psoLogVerbose];
     clt := THttpClientSocket.Open('127.0.0.1', '8883');
+    Expect('GET', '/json/hello.txt', HTTP_SUCCESS);
+    CheckEqual(clt.Content, HELLO, 'JSON route');
     // local folder: a small file is returned, then from the memory cache
     Expect('GET', '/static/hello.txt', HTTP_SUCCESS);
     CheckEqual(clt.Content, HELLO, 'static');
@@ -9297,6 +9381,8 @@ begin
     end;
     // restart with the same settings, without leaks or dangling workers
     proxy.Start;
+    Check(proxy.Server.ClassType = TTestProxyHttpServer);
+    Check(proxy.FactoryResult = proxy.Server);
     clt := THttpClientSocket.Open('127.0.0.1', '8883');
     Expect('GET', '/static/hello.txt', HTTP_SUCCESS);
     CheckEqual(clt.Content, HELLO, 'restarted static');
