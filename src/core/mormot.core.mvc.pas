@@ -91,11 +91,15 @@ type
   TMvcViewFlags = set of (
     viewHasGenerationTimeTag);
 
-  // cache status for one static resource
+  /// cache information for one static resource as set by ComputeStaticCache()
   TMvcRunCacheStatic = record
+    /// the local resource name, non-empty for direct file serving
     FileName: TFileName;
+    /// in-memory content if FileName is empty
     Body: RawByteString;
+    /// GetMimeContentTypeHeader() as retrieved from FileName
     Header: RawUtf8;
+    /// a genuine 8 chars hexadecimal crc32c hash of both Body and URI
     Etag: RawUtf8;
   end;
   PMvcRunCacheStatic = ^TMvcRunCacheStatic;
@@ -1843,7 +1847,7 @@ procedure TMvcRunWithViews.ComputeStaticCache(var aCache: TMvcRunCacheStatic;
   const aUri, aContentType: RawUtf8);
 var
   etag: cardinal;
-begin // caller should set aCache.FileName+Body and optional FileName for MIME
+begin // caller should set aCache.Body and optional aCache.FileName for MIME
   if aContentType <> '' then
     Join([HEADER_CONTENT_TYPE, aContentType], aCache.Header)
   else
