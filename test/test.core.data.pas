@@ -3518,6 +3518,15 @@ var
     check(CompareBuf(v, info.Value, info.ValueLen) = 0);
   end;
 
+  procedure TestGetJsonCodePoint(const s: RawUtf8; cp: cardinal);
+  var
+    v: RawUtf8;
+    buf: array[0..7] of AnsiChar;
+  begin
+    FastSetString(v, @buf, Ucs4ToUtf8(cp, @buf));
+    TestGetJsonField(s, v, true, false, ',', 'x');
+  end;
+
   procedure TestJsonArrayAsCsv(const json, expected: RawUtf8);
   var
     tmp: RawUtf8;
@@ -3600,6 +3609,71 @@ begin
   TestGetJsonField('"\"3"},false', '"3', true, false, '}', ',');
   TestGetJsonField('"\u00013"},false', #1'3', true, false, '}', ',');
   TestGetJsonField('"\u0020"},false', ' ', true, false, '}', ',');
+  // preserve existing \u0000 substitution
+  TestGetJsonField('"\u0000",x', '?', true, false, ',', 'x');
+  // UTF-8 encoding boundaries
+  TestGetJsonCodePoint('"\u0001",x', $0001);
+  TestGetJsonCodePoint('"\u0041",x', $0041);
+  TestGetJsonCodePoint('"\u007f",x', $007f);
+  TestGetJsonCodePoint('"\u0080",x', $0080);
+  TestGetJsonCodePoint('"\u00e9",x', $00e9);
+  TestGetJsonCodePoint('"\u00E9",x', $00e9);
+  TestGetJsonCodePoint('"\u07ff",x', $07ff);
+  TestGetJsonCodePoint('"\u0800",x', $0800);
+  TestGetJsonCodePoint('"\u20ac",x', $20ac);
+  TestGetJsonCodePoint('"\ud7ff",x', $d7ff);
+  TestGetJsonCodePoint('"\ue000",x', $e000);
+  TestGetJsonCodePoint('"\uffff",x', $ffff);
+  // UTF-16 surrogate pairs
+  TestGetJsonCodePoint('"\ud800\udc00",x', $10000);
+  TestGetJsonCodePoint('"\ud83d\ude00",x', $1f600);
+  TestGetJsonCodePoint('"\uDBFF\uDFFF",x', $10ffff);
+  // preserve existing reversed surrogate pair support
+  TestGetJsonCodePoint('"\ude00\ud83d",x', $1f600);
+  // resume normal parsing after an escape
+  TestGetJsonField('"a\u0042c\u0044e",x', 'aBcDe', true, false, ',', 'x');
+  // invalid or truncated UTF-16 escape sequences
+  TestGetJsonField('"\u', '', true, true, #0, #0);
+  TestGetJsonField('"\u0', '', true, true, #0, #0);
+  TestGetJsonField('"\u00', '', true, true, #0, #0);
+  TestGetJsonField('"\u000', '', true, true, #0, #0);
+  TestGetJsonField('"\ug000"', '', true, true, #0, #0);
+  TestGetJsonField('"\u0g00"', '', true, true, #0, #0);
+  TestGetJsonField('"\u00g0"', '', true, true, #0, #0);
+  TestGetJsonField('"\u000g"', '', true, true, #0, #0);
+  TestGetJsonField('"\u123"', '', true, true, #0, #0);
+  // truncated or invalid surrogate pair
+  TestGetJsonField('"\ud800', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\u', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\ud', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\udc', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\udc0', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\ugc00"', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\udg00"', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\udcg0"', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\udc0g"', '', true, true, #0, #0);
+  // decoded JSON structural characters
+  TestGetJsonField('"\u0022",x', '"', true, false, ',', 'x');
+  TestGetJsonField('"\u005c",x', '\', true, false, ',', 'x');
+  TestGetJsonField('"\u002c",x', ',', true, false, ',', 'x');
+  TestGetJsonField('"\u007d",x', '}', true, false, ',', 'x');
+  TestGetJsonField('"\u005d",x', ']', true, false, ',', 'x');
+  TestGetJsonField('"\u003a",x', ':', true, false, ',', 'x');
+  // no recursive unescaping
+  TestGetJsonField('"\u005cu0041",x', '\u0041', true, false, ',', 'x');
+  TestGetJsonField('"\\u0041",x', '\u0041', true, false, ',', 'x');
+  // exactly four hexadecimal digits consumed
+  TestGetJsonField('"\u0041abcdef",x', 'Aabcdef', true, false, ',', 'x');
+  TestGetJsonField('"\u00411234",x', 'A1234', true, false, ',', 'x');
+  // mixed regular and Unicode escapes
+  TestGetJsonField('"a\n\u0042\t\u0043\\d",x', 'a'#10'B'#9'C\d', true, false, ',', 'x');
+  TestGetJsonField('"\u0022\u005c\u000a",x', '"\'#10, true, false, ',', 'x');
+  // mixed-case hexadecimal digits within a single escape
+  TestGetJsonField('"\uAbCd\uaBcD",x', #$ea#$af#$8d#$ea#$af#$8d, true, false, ',', 'x');
+  // Unicode zero surrounded by regular characters
+  TestGetJsonField('"a\u0000b\u0000c",x', 'a?b?c', true, false, ',', 'x');
+  // Validate high-level JSON functions
   Check(GotoEndOfJsonString(PUtf8Char(PAnsiChar('"toto"'))) = '"');
   Check(GotoEndOfJsonString(PUtf8Char(PAnsiChar('"toto",'))) = '",');
   Check(GotoEndOfJsonString(PUtf8Char(PAnsiChar('"to'#0'to",')))^ = #0);
