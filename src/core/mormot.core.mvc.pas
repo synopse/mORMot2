@@ -659,7 +659,9 @@ type
     function SetCache(const aMethodName: RawUtf8;
       aPolicy: TMvcRendererCachePolicy;
       aTimeOutSeconds: cardinal = 0): TMvcRunWithViews; virtual;
-    /// define some custom content for a static file
+    /// register some custom in-memory content for a static resource
+    // - aFileName is only used for MIME type detection if aContentType is
+    // not specified: no corresponding file is needed on disk
     // - only used if cacheStatic has been defined
     // - this method is thread safe
     procedure AddStaticCache(const aFileName: TFileName; const aUri: RawUtf8;
@@ -977,7 +979,7 @@ end;
 
 procedure TMvcViewsAbstract.FillStaticFileContent(var aFile: TMvcRunCacheStatic);
 begin
-  aFile.Body := StringFromFile(aFile.FileName);
+  // overridden by descendants providing custom in-memory content
 end;
 
 procedure TMvcViewsAbstract.NotifyContentChanged;
@@ -1841,7 +1843,7 @@ procedure TMvcRunWithViews.ComputeStaticCache(var aCache: TMvcRunCacheStatic;
   const aUri, aContentType: RawUtf8);
 var
   etag: cardinal;
-begin // caller should have set aCache.FileName+Body
+begin // caller should set aCache.FileName+Body and optional FileName for MIME
   if aContentType <> '' then
     Join([HEADER_CONTENT_TYPE, aContentType], aCache.Header)
   else
@@ -1855,13 +1857,13 @@ procedure TMvcRunWithViews.AddStaticCache(const aFileName: TFileName;
 var
   cache: TMvcRunCacheStatic;
 begin
-  if (aFileName = '') or
-     (aBody = '') or
+  if (aBody = '') or
      not (cacheStatic in fPublishOptions) then
     exit;
   cache.FileName := aFileName;
   cache.Body := aBody;
   ComputeStaticCache(cache, aUri, aContentType);
+  cache.FileName := ''; // serve the cached body, not a local file
   fStaticCache.Add(aUri, cache);
 end;
 
