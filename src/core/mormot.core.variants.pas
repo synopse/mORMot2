@@ -7458,6 +7458,7 @@ type
     Options: TDocVariantOptions; // invariant root options (16-bit)
     Flags: set of (fHasOptions, fAllowDouble, fWithinString); // 8-bit
     InternNames, InternValues: TRawUtf8Interning;
+    RootCapacity: PtrInt; // one-shot capacity hint for the root container
     procedure Init(aOptions: PDocVariantOptions);
       {$ifdef HASINLINE} inline; {$endif}
     procedure ParseDocument(Doc: PDocVariantData; Capacity: PtrInt);
@@ -7479,15 +7480,12 @@ type
     function TryCustom(var Value: variant; var Info: TGetJsonField;
       Json: PUtf8Char; Embedded: boolean): boolean;
     // per-container options inherit dvoJsonParseDoNotGuessCount from the parent
-    procedure Parse(Doc: PDocVariantData; Capacity: PtrInt;
-      aOptions: TDocVariantOptions);
-    function Open(Doc: PDocVariantData; Capacity: PtrInt): PtrInt;
+    procedure Parse(Doc: PDocVariantData; aOptions: TDocVariantOptions);
+    function Open(Doc: PDocVariantData): PtrInt;
     procedure Close;
       {$ifdef HASINLINE} inline; {$endif}
-    function NewContainer(Doc: PDocVariantData; Capacity: PtrInt;
-      IsObject: boolean): PtrInt;
-    function Grow(Doc: PDocVariantData; var Capacity: PtrInt;
-      Count: PtrInt): PVariant;
+    function NewContainer(Doc: PDocVariantData; IsObject: boolean): PtrInt;
+    function Grow(Doc: PDocVariantData; Count: PtrInt): PVariant;
     procedure ParseWithinString(Doc: PDocVariantData; Json: PUtf8Char;
       aOptions: TDocVariantOptions);
   end;
@@ -7559,7 +7557,7 @@ begin
   n := PDALen(PAnsiChar(t) - _DALEN)^ + _DAOFF;
   repeat
     P := Json;
-    // currently implemented by mormot.db.nosql.bson TBsonVariant
+    // implemented e.g. by mormot.db.nosql.bson TBsonVariant
     if t^.TryJsonToVariant(P, Value, @ending) then
     begin
       if not Embedded then
@@ -7681,13 +7679,15 @@ begin
   FieldValue(V, Info, AllowDouble);
 end;
 
-function TDocVariantParser.NewContainer(Doc: PDocVariantData; Capacity: PtrInt;
+function TDocVariantParser.NewContainer(Doc: PDocVariantData;
   IsObject: boolean): PtrInt;
 var
   P: PUtf8Char;
 begin
-  result := Capacity;
-  if result <= 0 then
+  result := RootCapacity;
+  if result > 0 then
+    RootCapacity := 0 // consumed once, before any nested container
+  else
     if Doc^.Has(dvoJsonParseDoNotGuessCount) then
       if IsObject then
         result := 4
@@ -7717,17 +7717,18 @@ begin
     DynArrayNew(@Doc^.VName, result, SizeOf(Doc^.VName[0]));
 end;
 
-function TDocVariantParser.Grow(Doc: PDocVariantData; var Capacity: PtrInt;
-  Count: PtrInt): PVariant;
+function TDocVariantParser.Grow(Doc: PDocVariantData; Count: PtrInt): PVariant;
+var
+  cap: PtrInt;
 begin
-  Capacity := NextGrow(Capacity);
+  cap := NextGrow(Count); // caller filled the previous capacity
   if Doc^.Has(dvoIsObject) then
-    DynArrayGrow(@Doc^.VName, Capacity, SizeOf(Doc^.VName[0]));
-  result := pointer(DynArrayGrow(@Doc^.VValue, Capacity, SizeOf(Doc^.VValue[0])));
+    DynArrayGrow(@Doc^.VName, cap, SizeOf(Doc^.VName[0]));
+  result := pointer(DynArrayGrow(@Doc^.VValue, cap, SizeOf(Doc^.VValue[0])));
   inc(result, Count);
 end;
 
-function TDocVariantParser.Open(Doc: PDocVariantData; Capacity: PtrInt): PtrInt;
+function TDocVariantParser.Open(Doc: PDocVariantData): PtrInt;
 var
   P: PUtf8Char;
   ending: AnsiChar;
@@ -7776,7 +7777,7 @@ begin
     exit;
   end;
   Get.Json := P;
-  result := NewContainer(Doc, Capacity, ending = '}');
+  result := NewContainer(Doc, ending = '}');
   if result = 0 then
     Get.Json := nil;
 end;
@@ -7802,7 +7803,7 @@ begin
   saved := Get.Json;
   ending := Get.EndOfObject;
   Get.Json := Json;
-  Parse(Doc, 0, aOptions);
+  Parse(Doc, aOptions);
   if Get.Json <> nil then
   begin
     Get.Json := saved;
@@ -7810,12 +7811,11 @@ begin
   end;
 end;
 
-procedure TDocVariantParser.Parse(Doc: PDocVariantData; Capacity: PtrInt;
-  aOptions: TDocVariantOptions);
+procedure TDocVariantParser.Parse(Doc: PDocVariantData; aOptions: TDocVariantOptions);
 var
-  P, Name: PUtf8Char;
-  NameLen: integer; // not PtrInt
-  n: PtrInt;
+  P, nam: PUtf8Char;
+  namlen: integer; // not PtrInt
+  n, cap: PtrInt;
   val: PVariant;
 begin
   Doc^.Init(aOptions);
@@ -7826,15 +7826,18 @@ begin
     exit;
   end;
   inc(Depth);
-  Capacity := Open(Doc, Capacity);
-  if Capacity > 0 then
+  cap := Open(Doc);
+  if cap > 0 then
   begin
     val := pointer(Doc^.VValue);
     n := 0;
     if Doc^.Has(dvoIsArray) then
       repeat // keep a dedicated fast path for arrays
-        if n = Capacity then
-          val := Grow(Doc, Capacity, n);
+        if n = cap then
+        begin
+          val := Grow(Doc, n);
+          cap := length(Doc^.VValue);
+        end;
         P := ParseValue(val^, Get, fAllowDouble in Flags);
         if P <> nil then
           if fWithinString in Flags then
@@ -7842,7 +7845,7 @@ begin
           else
           begin
             Get.Json := P;
-            Parse(pointer(val), 0, Doc^.VOptions);
+            Parse(pointer(val), Doc^.VOptions);
           end;
         if Get.Json = nil then
           break;
@@ -7853,14 +7856,17 @@ begin
       until Get.EndOfObject = ']'
     else
       repeat // object property names and values
-        Name := GetJsonPropName(Get.Json, @NameLen);
-        if Name = nil then
+        nam := GetJsonPropName(Get.Json, @namlen);
+        if nam = nil then
         begin
           Get.Json := nil;
           break;
         end;
-        if n = Capacity then
-          val := Grow(Doc, Capacity, n);
+        if n = cap then
+        begin
+          val := Grow(Doc, n);
+          cap := length(Doc^.VValue);
+        end;
         P := ParseValue(val^, Get, fAllowDouble in Flags);
         if P <> nil then
           if fWithinString in Flags then
@@ -7868,19 +7874,19 @@ begin
           else
           begin
             Get.Json := P;
-            Parse(pointer(val), 0, Doc^.VOptions);
+            Parse(pointer(val), Doc^.VOptions);
           end;
         if Get.Json = nil then
           if Get.EndOfObject = '}' then // existing object-end convention
             Get.Json := @NULCHAR
           else
             break;
-        if NameLen <> 0 then // TDocVariant doesn't support void "" names
+        if namlen <> 0 then // TDocVariant doesn't support void "" names
         begin
           if InternNames <> nil then
-            InternNames.Unique(Doc^.VName[n], Name, NameLen)
+            InternNames.Unique(Doc^.VName[n], nam, namlen)
           else
-            FastSetString(Doc^.VName[n], Name, NameLen);
+            FastSetString(Doc^.VName[n], nam, namlen);
           if InternValues <> nil then
             InternValues.UniqueVariant(val^);
           inc(val);
@@ -7904,6 +7910,7 @@ end;
 procedure TDocVariantParser.ParseDocument(Doc: PDocVariantData; Capacity: PtrInt);
 begin
   Depth := 0;
+  RootCapacity := Capacity;
   InternNames := nil;
   InternValues := nil;
   if Get.Json <> nil then
@@ -7913,7 +7920,7 @@ begin
     if dvoInternValues in Options then
       InternValues := DocVariantType.InternValues;
   end;
-  Parse(Doc, Capacity, Options);
+  Parse(Doc, Options);
 end;
 
 procedure TDocVariantParser.ParseVariant(var Value: variant; var Info: TGetJsonField;
