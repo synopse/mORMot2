@@ -7256,134 +7256,6 @@ begin
   InitArrayFrom(GetSetNameArray(aTypeInfo, aSetValue, trimmed), aOptions);
 end;
 
-function TDocVariantData.InitArrayFromResults(Json: PUtf8Char; JsonLen: PtrInt;
-  aOptions: TDocVariantOptions): boolean;
-var
-  J: PUtf8Char;
-  fieldcount, rowcount, capa, r, f: PtrInt;
-  info: TGetJsonField;
-  dv: PDocVariantData;
-  val: PVariant;
-  proto: TDocVariantData; // object prototype with reused VName[]
-begin
-  result := false;
-  Init(aOptions, dvArray);
-  info.Json := GotoNextNotSpace(Json);
-  if IsNotExpandedBuffer(info.Json, Json + JsonLen, fieldcount, rowcount) then
-  begin
-    // A. Not Expanded (more optimized) format as array of values
-    // {"fieldCount":2,"values":["f1","f2","1v1",1v2,"2v1",2v2...],"rowCount":20}
-    // 1. check rowcount and fieldcount
-    if (rowcount < 0) or // IsNotExpandedBuffer() detected invalid input
-       (fieldcount = 0) then
-      exit;
-    // 2. initialize the object prototype with the trailing field names
-    proto.Init(aOptions, dvObject);
-    proto.Capacity := fieldcount;
-    for f := 1 to fieldcount do
-    begin
-      info.GetJsonField;
-      if not info.WasString then
-        exit; // should start with field names
-      proto.AddValueNameLen(info.Value, info.ValueLen, null); // set field name
-    end;
-    // 3. fill all nested objects from incoming values
-    dv := DynArrayNew(@VValue, rowcount, SizeOf(VValue[0]));
-    for r := 1 to rowcount do
-    begin
-      val := dv^.InitFrom(proto, {values=}false); // names byref + void values
-      for f := 1 to fieldcount do
-      begin
-        JsonToAnyVariant(val^, info, @aOptions);
-        inc(val);
-      end;
-      if info.Json = nil then
-        exit;
-      inc(dv); // next object
-    end;
-  end
-  else
-  begin
-    // B. Expanded format as array of objects (each with field names)
-    // [{"f1":"1v1","f2":1v2},{"f2":"2v1","f2":2v2}...]
-    // 1. get first object (will reuse its field names)
-    info.Json := GotoFieldCountExpanded(info.Json);
-    if (info.Json = nil) or
-       (info.Json^ = ']') then
-      exit; // [] -> valid, but void data
-    info.Json := proto.InitJsonInPlace(info.Json, aOptions, @info.EndOfObject);
-    if info.Json = nil then
-      exit;
-    if info.EndOfObject = ']' then
-    begin
-      AddItem(variant(proto)); // single item array
-      result := true;
-      exit;
-    end;
-    rowcount := 0;
-    capa := 16;
-    dv := DynArrayNew(@VValue, capa, SizeOf(VValue[0]));
-    dv^ := proto;
-    // 2. get values (assume fields are always the same as in the first object)
-    repeat
-      J := info.Json;
-      while (J^ <> '{') and
-            (J^ <> ']') do // go to next object beginning
-        if J^ = #0 then
-          exit
-        else
-          inc(J);
-      inc(rowcount);
-      if J^ = ']' then
-        break;
-      info.Json := J + 1; // jmp '}'
-      if rowcount = capa then
-      begin
-        capa := NextGrow(capa);
-        dv := pointer(DynArrayGrow(@VValue, capa, SizeOf(VValue[0])));
-        inc(dv, rowcount);
-      end
-      else
-        inc(dv);
-      val := dv^.InitFrom(proto, {values=}false);
-      for f := 1 to proto.Count do
-      begin
-        info.Json := GotoEndJsonItemString(info.Json); // ignore field names
-        if info.Json = nil then
-          exit;
-        inc(info.Json); // ignore jcEndOfJsonFieldOr0
-        JsonToAnyVariant(val^, info, @aOptions);
-        if info.Json = nil then
-          exit;
-        inc(val);
-      end;
-      if info.EndOfObject<> '}' then
-       exit;
-    until false;
-  end;
-  VCount := rowcount;
-  result := true;
-end;
-
-function TDocVariantData.InitArrayFromResults(const Json: RawUtf8;
-  aOptions: TDocVariantOptions): boolean;
-var
-  tmp: TSynTempBuffer;
-begin
-  tmp.Init(Json);
-  try
-    result := InitArrayFromResults(tmp.buf, tmp.len, aOptions);
-  finally
-    tmp.Done;
-  end;
-end;
-
-function TDocVariantData.InitArrayFromResults(const Json: RawUtf8;
-  aModel: TDocVariantModel): boolean;
-begin
-  result := InitArrayFromResults(Json, JSON_[aModel]);
-end;
-
 procedure TDocVariantData.InitObjectFromVariants(const aNames: TRawUtf8DynArray;
   const aValues: TVariantDynArray; aOptions: TDocVariantOptions);
 begin
@@ -7532,8 +7404,7 @@ end;
 procedure TDocVariantParser.NumberAsText(var V: TSynVarData; var Info: TGetJsonField);
 var
   P: PUtf8Char;
-begin
-  // it may be a double value, but we didn't allow them -> store as text
+begin // it may be a double value, but we didn't allow them -> store as text
   P := Info.Value;
   repeat
     inc(P);
@@ -7557,8 +7428,7 @@ begin
   n := PDALen(PAnsiChar(t) - _DALEN)^ + _DAOFF;
   repeat
     P := Json;
-    // implemented e.g. by mormot.db.nosql.bson TBsonVariant
-    if t^.TryJsonToVariant(P, Value, @ending) then
+    if t^.TryJsonToVariant(P, Value, @ending) then // e.g. TBsonVariant
     begin
       if not Embedded then
       begin
@@ -7663,12 +7533,11 @@ begin
     exit;
   if J^ in ['{', '['] then
   begin
-    // defer ordinary containers: the scalar decoder frame is released first
     if embedded then
       include(Flags, fWithinString)
     else
       exclude(Flags, fWithinString);
-    result := J;
+    result := J; // defer ordinary containers
     exit;
   end;
   if not embedded then
@@ -7696,15 +7565,13 @@ begin
     else
     begin
       P := Get.Json;
-      // guess the capacity - prefetch up to 64KB of input
-      if IsObject then
+      if IsObject then // guess the capacity - prefetch up to 64KB of input
       begin
         result := JsonObjectPropCount(P, P + JSON_PREFETCH);
         if result < 0 then
         begin
           result := -result;
-          // inherited by its descendants only
-          Doc^.Include(dvoJsonParseDoNotGuessCount);
+          Doc^.Include(dvoJsonParseDoNotGuessCount); // for descendants only
         end;
       end
       else
@@ -7733,8 +7600,7 @@ var
   P: PUtf8Char;
   ending: AnsiChar;
 begin
-  // result=0: empty document or error (Get.Json=nil)
-  result := 0;
+  result := 0; // empty document or error (Get.Json=nil)
   P := Get.Json;
   if P = nil then
     exit;
@@ -7798,8 +7664,7 @@ procedure TDocVariantParser.ParseWithinString(Doc: PDocVariantData; Json: PUtf8C
 var
   saved: PUtf8Char;
   ending: AnsiChar;
-begin
-  // Only a quoted document needs to suspend the outer cursor and delimiter.
+begin // only a quoted document needs to suspend the outer cursor and delimiter
   saved := Get.Json;
   ending := Get.EndOfObject;
   Get.Json := Json;
@@ -7893,9 +7758,8 @@ begin
           inc(n);
         end;
       until Get.EndOfObject = '}';
-    // no SetLength(..,VCount) if NextGrow() on huge input
     if Get.Json <> nil then
-      Doc^.VCount := n;
+      Doc^.VCount := n; // no SetLength(..,VCount) if NextGrow() on huge input
   end;
   if Get.Json <> nil then
     Close
@@ -7934,9 +7798,7 @@ begin
   P := ParseValue(Value, Info, AllowDouble);
   if P = nil then
     exit;
-  // Only document roots use the owned decoding context. Keep the caller's
-  // original value metadata and the cursor of any enclosing JSON string.
-  embedded := fWithinString in Flags;
+  embedded := fWithinString in Flags; // keep caller's original value
   Get.Json := P;
   ParseDocument(pointer(@Value), 0);
   if Get.Json = nil then
@@ -7964,6 +7826,136 @@ begin
   if (result <> nil) and
      (aEndOfObject <> nil) then
     aEndOfObject^ := parser.Get.EndOfObject;
+end;
+
+function TDocVariantData.InitArrayFromResults(Json: PUtf8Char; JsonLen: PtrInt;
+  aOptions: TDocVariantOptions): boolean;
+var
+  J: PUtf8Char;
+  fieldcount, rowcount, capa, r, f: PtrInt;
+  info: TGetJsonField;
+  parser: TDocVariantParser;
+  dv: PDocVariantData;
+  val: PVariant;
+  proto: TDocVariantData; // object prototype with reused VName[]
+begin
+  result := false;
+  Init(aOptions, dvArray);
+  {%H-}parser.Init(@aOptions); // shared for all result cells
+  info.Json := GotoNextNotSpace(Json);
+  if IsNotExpandedBuffer(info.Json, Json + JsonLen, fieldcount, rowcount) then
+  begin
+    // A. Not Expanded (more optimized) format as array of values
+    // {"fieldCount":2,"values":["f1","f2","1v1",1v2,"2v1",2v2...],"rowCount":20}
+    // 1. check rowcount and fieldcount
+    if (rowcount < 0) or // IsNotExpandedBuffer() detected invalid input
+       (fieldcount = 0) then
+      exit;
+    // 2. initialize the object prototype with the trailing field names
+    proto.Init(aOptions, dvObject);
+    proto.Capacity := fieldcount;
+    for f := 1 to fieldcount do
+    begin
+      info.GetJsonField;
+      if not info.WasString then
+        exit; // should start with field names
+      proto.AddValueNameLen(info.Value, info.ValueLen, null); // set field name
+    end;
+    // 3. fill all nested objects from incoming values
+    dv := DynArrayNew(@VValue, rowcount, SizeOf(VValue[0]));
+    for r := 1 to rowcount do
+    begin
+      val := dv^.InitFrom(proto, {values=}false); // names byref + void values
+      for f := 1 to fieldcount do
+      begin
+        parser.ParseVariant(val^, info, false);
+        inc(val);
+      end;
+      if info.Json = nil then
+        exit;
+      inc(dv); // next object
+    end;
+  end
+  else
+  begin
+    // B. Expanded format as array of objects (each with field names)
+    // [{"f1":"1v1","f2":1v2},{"f2":"2v1","f2":2v2}...]
+    // 1. get first object (will reuse its field names)
+    info.Json := GotoFieldCountExpanded(info.Json);
+    if (info.Json = nil) or
+       (info.Json^ = ']') then
+      exit; // [] -> valid, but void data
+    info.Json := proto.InitJsonInPlace(info.Json, aOptions, @info.EndOfObject);
+    if info.Json = nil then
+      exit;
+    if info.EndOfObject = ']' then
+    begin
+      AddItem(variant(proto)); // single item array
+      result := true;
+      exit;
+    end;
+    rowcount := 0;
+    capa := 16;
+    dv := DynArrayNew(@VValue, capa, SizeOf(VValue[0]));
+    dv^ := proto;
+    // 2. get values (assume fields are always the same as in the first object)
+    repeat
+      J := info.Json;
+      while (J^ <> '{') and
+            (J^ <> ']') do // go to next object beginning
+        if J^ = #0 then
+          exit
+        else
+          inc(J);
+      inc(rowcount);
+      if J^ = ']' then
+        break;
+      info.Json := J + 1; // jmp '}'
+      if rowcount = capa then
+      begin
+        capa := NextGrow(capa);
+        dv := pointer(DynArrayGrow(@VValue, capa, SizeOf(VValue[0])));
+        inc(dv, rowcount);
+      end
+      else
+        inc(dv);
+      val := dv^.InitFrom(proto, {values=}false);
+      for f := 1 to proto.Count do
+      begin
+        info.Json := GotoEndJsonItemString(info.Json); // ignore field names
+        if info.Json = nil then
+          exit;
+        inc(info.Json); // ignore jcEndOfJsonFieldOr0
+        parser.ParseVariant(val^, info, false);
+        if info.Json = nil then
+          exit;
+        inc(val);
+      end;
+      if info.EndOfObject<> '}' then
+       exit;
+    until false;
+  end;
+  VCount := rowcount;
+  result := true;
+end;
+
+function TDocVariantData.InitArrayFromResults(const Json: RawUtf8;
+  aOptions: TDocVariantOptions): boolean;
+var
+  tmp: TSynTempBuffer;
+begin
+  tmp.Init(Json);
+  try
+    result := InitArrayFromResults(tmp.buf, tmp.len, aOptions);
+  finally
+    tmp.Done;
+  end;
+end;
+
+function TDocVariantData.InitArrayFromResults(const Json: RawUtf8;
+  aModel: TDocVariantModel): boolean;
+begin
+  result := InitArrayFromResults(Json, JSON_[aModel]);
 end;
 
 function TDocVariantData.InitJson(const Json: RawUtf8;
