@@ -132,6 +132,7 @@ type
   TTestCoreProcess = class(TSynTestCase)
   protected
     procedure Setup; override;
+    procedure TDocVariantDepth;
     procedure MustacheTranslate(var English: string);
     procedure MustacheHelper(const Value: variant; out Result: variant);
     procedure XmlWalk(var p: TXmlParser; kind: TXmlToken;
@@ -3670,7 +3671,8 @@ begin
   TestGetJsonField('"a\n\u0042\t\u0043\\d",x', 'a'#10'B'#9'C\d', true, false, ',', 'x');
   TestGetJsonField('"\u0022\u005c\u000a",x', '"\'#10, true, false, ',', 'x');
   // mixed-case hexadecimal digits within a single escape
-  TestGetJsonField('"\uAbCd\uaBcD",x', #$ea#$af#$8d#$ea#$af#$8d, true, false, ',', 'x');
+  TestGetJsonField('"\uAbCd\uaBcD",x',
+    mormot.core.text.HexToBin('eaaf8deaaf8d'), true, false, ',', 'x');
   // Unicode zero surrounded by regular characters
   TestGetJsonField('"a\u0000b\u0000c",x', 'a?b?c', true, false, ',', 'x');
   // Validate high-level JSON functions
@@ -7189,6 +7191,168 @@ begin
   CheckEqual(u, '{"$numberDecimal":"123.5600"}');
 end;
 
+procedure TTestCoreProcess.TDocVariantDepth;
+const
+  MAX_DEPTH = 501;
+  NO_GUESS = JSON_FAST + [dvoJsonParseDoNotGuessCount];
+  EMBEDDED = NO_GUESS + [dvoJsonObjectParseWithinString];
+var
+  a, o, m, e, prefix, deep: RawUtf8;
+  depth, i, mode: integer;
+  opt: TDocVariantOptions;
+  v: variant;
+
+  procedure CheckTree(Value: PVariant; Levels, RootIndex: integer;
+    EmptyLeaf: boolean);
+  var
+    d: PDocVariantData;
+    i: integer;
+  begin
+    // inspect the parsed tree without invoking the recursive JSON serializer
+    for i := 1 to Levels do
+    begin
+      d := pointer(Value);
+      if CheckFailed(d^.VarType = DocVariantVType, 'nested document') then
+        exit;
+      if EmptyLeaf and (i = Levels) then
+      begin
+        CheckEqual(d^.Count, 0, 'empty leaf');
+        exit;
+      end;
+      if CheckFailed(d^.Count > RootIndex, 'nested value') then
+        exit;
+      if i <> 1 then
+        CheckEqual(d^.Count, 1);
+      Value := pointer(d^.Values);
+      inc(Value, RootIndex);
+      RootIndex := 0;
+    end;
+    Check(Value^ = 1, 'scalar leaf');
+  end;
+
+  procedure CheckDepth(const Json: RawUtf8; Levels: integer;
+    Options: TDocVariantOptions; RootCapacity: integer = 0;
+    RootIndex: integer = 0; EmptyLeaf: boolean = false);
+  var
+    doc: TDocVariantData;
+    tmp: TSynTempBuffer;
+    info: TGetJsonField;
+    value: variant;
+    ok, parsed: boolean;
+    context: string;
+  begin
+    context := Format('depth=%d cap=%d index=%d no-guess=%d embedded=%d',
+      [Levels, RootCapacity, RootIndex, ord(dvoJsonParseDoNotGuessCount in Options),
+       ord(dvoJsonObjectParseWithinString in Options)]);
+    ok := Levels <= MAX_DEPTH;
+    if RootCapacity = 0 then
+      parsed := doc.InitJson(Json, Options)
+    else
+    begin
+      tmp.Init(Json);
+      try
+        parsed := doc.InitJsonInPlace(tmp.buf, Options, nil, RootCapacity) <> nil;
+      finally
+        tmp.Done;
+      end;
+    end;
+    try
+      Check(parsed = ok, 'InitJson / InitJsonInPlace: ' + context);
+      if parsed and ok then
+      begin
+        CheckTree(pointer(@doc), Levels, RootIndex, EmptyLeaf);
+        if RootIndex <> 0 then // large first property aborted the root guess
+          Check(dvoJsonParseDoNotGuessCount in doc.Options, 'prefetch aborted');
+      end
+      else if not parsed then
+      begin
+        CheckEqual(doc.Count, 0, 'failed parse count');
+        CheckEqual(doc.Capacity, 0, 'failed parse capacity');
+        Check(doc.Names = nil, 'failed parse names');
+      end;
+    finally
+      doc.Clear;
+    end;
+    // other public entry point: verify the caller's cursor and delimiter, too
+    tmp.Init(Json + ',42');
+    try
+      info.Json := tmp.buf;
+      info.EndOfObject := '}'; // stale object delimiter must not hide an error
+      JsonToAnyVariant(value, info, @Options);
+      Check((info.Json <> nil) = ok, 'JsonToAnyVariant: ' + context);
+      if info.Json <> nil then
+      begin
+        Check(info.EndOfObject = ',', 'outer delimiter');
+        Check(info.Json^ = '4', 'outer cursor');
+        if ok then
+          CheckTree(@value, Levels, RootIndex, EmptyLeaf);
+      end
+      else
+      begin
+        Check(info.EndOfObject = ' ', 'failed parse delimiter');
+        Check(TVarData(value).VType = varEmpty, 'failed parse variant');
+      end;
+    finally
+      VarClear(value);
+      tmp.Done;
+    end;
+  end;
+
+begin
+  Join(['{"a":"', RawUtf8OfChar('x', 70000), '","b":'], prefix);
+  for depth := MAX_DEPTH - 1 to MAX_DEPTH + 1 do
+  begin
+    Join([RawUtf8OfChar('[', depth), '1',  RawUtf8OfChar(']', depth)], a);
+    Join([RawUtf8OfChar('[', depth), RawUtf8OfChar(']', depth)], e);
+    o := '1';
+    m := '1';
+    for i := 1 to depth do
+    begin
+      o := Join(['{"a":', o, '}']);
+      if odd(i) then
+        m := Join(['[', m, ']'])
+      else
+        m := Join(['{"a":', m, '}']);
+    end;
+    for mode := 0 to 1 do
+    begin
+      opt := JSON_FAST;
+      if mode <> 0 then
+        include(opt, dvoJsonParseDoNotGuessCount);
+      CheckDepth(a, depth, opt);
+      CheckDepth(o, depth, opt);
+      CheckDepth(m, depth, opt);
+      CheckDepth(e, depth, opt, 0, 0, true);
+    end;
+    // an explicit root capacity skips the first capacity guess
+    CheckDepth(a, depth, JSON_FAST, 1);
+    CheckDepth(o, depth, JSON_FAST, 1);
+    // issue #841: the 64KB prefetch abort must not disable the depth limit
+    deep := RawUtf8OfChar('[', depth - 1) + '1' + RawUtf8OfChar(']', depth - 1);
+    CheckDepth(prefix + deep + '}', depth, JSON_FAST, 0, 1);
+    // a JSON document decoded from a string shares the outer depth budget
+    CheckDepth('{"a":"' + deep + '"}', depth, EMBEDDED);
+    CheckDepth('["' + deep + '"]', depth, EMBEDDED);
+    // top-level quoted JSON starts its own budget
+    opt := EMBEDDED;
+    Check(VariantLoadJson(v, '"' + a + '"', @opt) = (depth <= MAX_DEPTH),
+      'quoted root depth');
+    if depth <= MAX_DEPTH then
+      CheckTree(@v, depth, 0, false)
+    else
+      Check(TVarData(v).VType = varEmpty);
+    VarClear(v);
+  end;
+  // the exact reported reproducer (including the outer object = 601 levels)
+  CheckDepth(prefix + RawUtf8OfChar('[', 600) + RawUtf8OfChar(']', 600) + '}',
+    601, JSON_FAST, 0, 1, true);
+  // depth counts open containers, not the total number of containers visited
+  deep := RawUtf8OfChar('[', 500) + '1' + RawUtf8OfChar(']', 500);
+  CheckDepth('[' + deep + ',' + deep + ']', MAX_DEPTH, NO_GUESS);
+  // restore the enclosing cursor after parsing a deeply nested quoted document
+  CheckDepth('{"a":"' + deep + '","b":2}', MAX_DEPTH, EMBEDDED);
+end;
+
 procedure TTestCoreProcess._TDocVariant;
 
   procedure CheckDoc(var Doc: TDocVariantData; ExpectedYear: integer = 1972);
@@ -8390,6 +8554,8 @@ begin
   CheckOle('[1,[2,3],4]', varOleStr);
   CheckOle('{"a":[1,2,3]}', varOleStr);
   CheckOle('{"a":{"b":1}}', varOleStr);
+  // validate some other TDocVariant features
+  TDocVariantDepth;
 end;
 
 // wrapper used to test GetPublishedMethods()
@@ -10672,7 +10838,7 @@ end;
 procedure TTestCoreProcess.XmlToVariant;
 var
   doc: variant;
-  deep: RawUtf8;
+  deep, xml: RawUtf8;
   i: integer;
 begin
   // plain string value for text-only elements
@@ -10796,8 +10962,10 @@ begin
   // independently bound the recursive JSON-to-XML conversion to 501 containers
   deep := '1';
   for i := 1 to 501 do
-    deep := '{"a":' + deep + '}';
-  CheckEqual(length(JsonToXml(deep, '')), 501 * 7 + 1, '501 objects');
+    deep := Join(['{"a":', deep, '}']);
+  xml := JsonToXml(deep, '');
+  CheckHash(xml, $189D2B97, 'xml deep');
+  CheckEqual(length(xml), 501 * 7 + 1, '501 objects');
   CheckEqual(JsonToXml('{"a":' + deep + '}', 'header', '<root>'), '',
     '502 objects'); // no partial XML, not even a header
   deep := RawUtf8OfChar('[', 501) + '1' + RawUtf8OfChar(']', 501);
