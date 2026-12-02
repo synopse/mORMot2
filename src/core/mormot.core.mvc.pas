@@ -115,11 +115,13 @@ type
     function Render(methodIndex: integer; const Context: variant;
       var Answer: TServiceCustomAnswer): TMvcViewFlags; virtual; abstract;
     function RenderFlags(methodIndex: PtrInt): TMvcViewFlags; virtual; abstract;
-    /// compute the static file name - from fViewStaticFolder by default
-    // - called if cacheStatic has been defined or not
+    /// resolve the file name of a static resource
+    // - called regardless of the cacheStatic option on a cache miss
+    // - set aFile.FileName to '' for custom in-memory content
     procedure FillStaticFileName(var aFile: TMvcRunCacheStatic); virtual;
-    /// compute the static file contents - from fViewStaticFolder by default
-    // - called only if cacheStatic has been defined
+    /// retrieve or generate custom in-memory static content
+    // - called only if cacheStatic is enabled and aFile.FileName is empty
+    // - set aFile.Body and leave aFile.FileName empty to cache the content
     procedure FillStaticFileContent(var aFile: TMvcRunCacheStatic); virtual;
   public
     /// initialize the class
@@ -592,12 +594,11 @@ type
   /// the kinds of optional content which may be published
   // - publishMvcInfo will define a /root/[aSubURI/]mvc-info HTML page,
   // which is pretty convenient when working with views
-  // - publishStatic will define a /root/[aSubURI/].static sub-folder,
-  // ready to serve any file available in the Views\.static local folder,
-  // via an in-memory cache (if cacheStatic is also defined)
-  // - cacheStatic enables an in-memory cache of publishStatic files; if not set,
-  // TRestServerUriContext.ReturnFile is called to avoid buffering, which may
-  // be a better solution on http.sys or if NGINX's X-Accel-Redirect header is set
+  // - publishStatic will expose the /root/[aSubURI/].static URI to serve
+  // resources from the Views\.static local folder
+  // - cacheStatic enables in-memory caching of custom static resources;
+  // regular files are served directly via TRestServerUriContext.ReturnFile
+  // regardless of this option, to avoid unnecessary memory consumption
   // - registerOrmTableAsExpressions will register Mustache Expression Helpers
   // for every TOrm table of the Server data model (only for TMvcRunOnRestServer)
   // - by default, TRestServer authentication would be by-passed for all
@@ -1911,11 +1912,13 @@ begin
   if not NormalizeUriToFileName(name, cached.FileName) then
     exit; // avoid injection
   fViews.FillStaticFileName(cached);
-  if not (cacheStatic in fPublishOptions) then
-    exit; // caller will serve back cached.FileName
+  if (cached.FileName <> '') or
+     not (cacheStatic in fPublishOptions) then
+    exit; // serve files directly, avoiding unbounded in-memory caching
   fViews.FillStaticFileContent(cached);
-  if cached.Body = '' then
-    exit; // nothing to cache
+  if (cached.FileName <> '') or
+     (cached.Body = '') then
+    exit; // only cache non-empty in-memory content
   ComputeStaticCache(cached, name, '');
   fStaticCache.Add(name, cached);
 end;

@@ -215,8 +215,7 @@ begin
   if (publishStatic in fPublishOptions) and
      PropNameEquals(mainMethod, STATIC_URI) then
   begin
-    // this method uses a local in-memory cache, but would do the same as:
-    // Ctxt.ReturnFileFromFolder(fViews.ViewStaticFolder);
+    // serve regular files directly or return cached custom content
     ProcessStatic(subMethod, cache);
     if cache.FileName <> '' then
       Ctxt.ReturnFile(cache.FileName, {304=}true, '', '', '', fStaticCacheControlMaxAge)
