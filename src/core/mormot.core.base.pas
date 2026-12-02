@@ -3124,15 +3124,14 @@ function LockedExc32(var Target: cardinal; NewValue, Comperand: cardinal): boole
   {$ifndef ASMINTELARM} inline; {$endif}
 
 /// check if all Mask bits are set in an aligned 32-bit value
-// - acquire-ordered snapshot; no read-modify-write on Intel or FPC
+// - acquire-ordered snapshot: aligned load on Intel, CAS otherwise
 function LockedHas32(var Target: cardinal; Mask: cardinal): boolean;
   {$ifdef HASINLINE} inline; {$endif}
 
 /// atomically set/clear bits of an aligned 32-bit value, returning its old value
 // - update only if all RequiredBits were set in the old value (0 = always)
 // - ClearBits take precedence over SetBits if they overlap
-// - changing the value uses LockedExc32(); a no-op is just an acquire read
-// - do not rely on a no-op to publish other data with a release barrier
+// - uses LockedExc32() even if the resulting value is unchanged
 function LockedSet32(var Target: cardinal; SetBits, ClearBits: cardinal;
   RequiredBits: cardinal = 0): cardinal;
 
