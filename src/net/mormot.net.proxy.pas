@@ -1203,6 +1203,7 @@ type
     fServer: THttpAsyncServer;
     fGC: TObjectDynArray;
     fPartials: THttpPartials;
+    fHttpServerClass: THttpAsyncServerClass;
     fBackgroundCount: integer; // detached workers still referencing this proxy
     procedure BackgroundFinished(Sender: TObject);
     function SetupTls(var tls: TNetTlsContext): boolean; virtual;
@@ -1215,6 +1216,7 @@ type
     function OnFastCgiIndex(Ctxt: THttpServerRequest; const Uri: TUriMatchName;
       One: THttpProxyUrl; var Path: TSynTempAdder): cardinal;
     procedure OnBackgroundDeleteDeprecated(Sender: TObject);
+    function StartHttpServer(var aOptions: THttpServerOptions): THttpAsyncServer; virtual;
   public
     /// initialize this forward proxy instance
     // - the supplied aSettings should be owned by the caller (e.g from a main
@@ -2585,6 +2587,8 @@ begin
   end
   else
     fSettings := aSettings;
+  if fHttpServerClass = nil then
+    fHttpServerClass := THttpAsyncServer;
 end;
 
 destructor THttpProxyServer.Destroy;
@@ -2597,6 +2601,16 @@ begin
   fSettings := nil;
   ObjArrayClear(fGC);
   inherited Destroy;
+end;
+
+function THttpProxyServer.StartHttpServer(var aOptions: THttpServerOptions): THttpAsyncServer;
+begin
+  fServer := fHttpServerClass.Create(fSettings.Server.Port, nil, nil, '',
+    fSettings.Server.ThreadCount, 30000, aOptions, fLog);
+  if fSettings.Server.ServerName <> '' then
+    fServer.ServerName := fSettings.Server.ServerName; // override 'mORMot (OS)'
+  if fServer.Logger <> nil then
+    fServer.Logger.Settings := fSettings.Server.Log;   // override default
 end;
 
 procedure THttpProxyServer.Start(const aPrivateKeyPassword: SpiUtf8);
@@ -2635,12 +2649,7 @@ begin
      SetupTls(tls) then
     include(hso, hsoEnableTls);
   // launch the HTTP(S) server
-  fServer := THttpAsyncServer.Create(fSettings.Server.Port, nil, nil, '',
-    fSettings.Server.ThreadCount, 30000, hso, fLog);
-  if fSettings.Server.ServerName <> '' then
-    fServer.ServerName := fSettings.Server.ServerName; // override 'mORMot (OS)'
-  if fServer.Logger <> nil then
-    fServer.Logger.Settings := fSettings.Server.Log;   // override default
+  StartHttpServer(hso);
   fav := StringFromFile(fSettings.Server.FaviconFile);
   if fav = '' then
   begin

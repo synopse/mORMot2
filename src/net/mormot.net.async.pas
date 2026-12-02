@@ -1250,6 +1250,9 @@ type
       read fAsync;
   end;
 
+  /// meta-class of THttpAsyncServer type
+  THttpAsyncServerClass = class of THttpAsyncServer;
+
 
 const
   /// maximum pending frame size of an asynchronous chunked HTTP response (bytes)
