@@ -969,6 +969,9 @@ type
   /// store a dynamic array of THttpProxyUrlSettings instances
   THttpProxyUrlSettingsObjArray = array of THttpProxyUrlSettings;
 
+  /// meta-class of THttpProxyUrlSettings type
+  THttpProxyUrlSettingsClass = class of THttpProxyUrlSettings;
+
   /// the available high-level options for THttpProxyServerMainSettings
   // - psoLogVerbose could be used to debug a server in production
   // - psoExcludeDateHeader won't include the default "Date: ..." HTTP header
@@ -1063,6 +1066,8 @@ type
     fMemCache: THttpProxyMem;
     fDiskCache: THttpProxyDisk;
     fUrl: THttpProxyUrlSettingsObjArray;
+    fUrlSettingsClass: THttpProxyUrlSettingsClass;
+    function CreateUrlSettings: THttpProxyUrlSettings; virtual;
   public
     /// initialize the default settings
     constructor Create; override;
@@ -2482,6 +2487,8 @@ begin
   fDiskCache.TimeoutSec := 4 * SecsPerHour; // TTL on disk = 4 hours
   fMemCache.MaxSizeKB := 4;
   fMemCache.TimeoutSec := 15 * SecsPerMin;  // TTL in memory = 15 minutes
+  if fUrlSettingsClass = nil then
+    fUrlSettingsClass := THttpProxyUrlSettings;
 end;
 
 function THttpProxyServerSettings.AddUrl(
@@ -2497,6 +2504,11 @@ begin
       PtrArrayAdd(fUrl, result);
 end;
 
+function THttpProxyServerSettings.CreateUrlSettings: THttpProxyUrlSettings;
+begin
+  result := fUrlSettingsClass.Create;
+end;
+
 function THttpProxyServerSettings.AddFolder(const folder: TFileName;
   const uri: RawUtf8; RaiseExceptionOnNonExistingFolder: ESynExceptionClass): THttpProxyUrlSettings;
 begin
@@ -2504,7 +2516,7 @@ begin
     if not DirectoryExists(folder) then
       RaiseExceptionOnNonExistingFolder.RaiseUtf8(
         '%.AddFolder: % does not exist', [self, folder]);
-  result := THttpProxyUrlSettings.Create;
+  result := CreateUrlSettings; // virtual method
   result.Url := uri;
   if RaiseExceptionOnNonExistingFolder = nil then
     RaiseExceptionOnNonExistingFolder := EHttpProxyServer;
@@ -2518,7 +2530,7 @@ function THttpProxyServerSettings.AddProxy(
 begin
   if not IsHttp(remoteuri) then
     EHttpProxyServer.RaiseUtf8('%.AddRemote(%)', [self, remoteuri]);
-  result := THttpProxyUrlSettings.Create;
+  result := CreateUrlSettings;
   result.Url := localuri;
   result.Source := remoteuri;
   result := AddUrl(result);
@@ -2529,7 +2541,7 @@ function THttpProxyServerSettings.AddFastCgi(
 begin
   if not IdemPChar(pointer(fcgiuri), 'FCGI://') then
     EHttpProxyServer.RaiseUtf8('%.AddFastCgi(%)', [self, fcgiuri]);
-  result := THttpProxyUrlSettings.Create;
+  result := CreateUrlSettings;
   result.Url := localuri;
   result.Source := fcgiuri;
   result.Methods := [urmGet, urmHead, urmPost, urmPut, urmDelete,
@@ -2542,7 +2554,7 @@ function THttpProxyServerSettings.AddEvent(
 begin
   if not Assigned(request) then
     EHttpProxyServer.RaiseUtf8('%.AddEvent(nil)', [self]);
-  result := THttpProxyUrlSettings.Create;
+  result := CreateUrlSettings;
   result.Url := uri;
   result.OnRequest := request;
   result := AddUrl(result);
@@ -2563,7 +2575,7 @@ begin
     if SearchRecValidFile(F) then
     begin
       MakePath([settingsfolder, F.Name], fn);
-      one := THttpProxyUrlSettings.Create;
+      one := CreateUrlSettings;
       if not JsonFileToObject(fn, one, nil, JSONPARSER_TOLERANTOPTIONS) then
         one.Free
       else if AddUrl(one) <> nil then
