@@ -4651,7 +4651,7 @@ begin
         fDest := nil; // don't write anything anymore
     end
     else
-    repeat
+    repeat // TStream(fDest).WriteBuffer logic but without EWriteError
       written := TStream(fDest).Write(data^, len);
       if written <= 0 then
         if twfNoWriteToStreamException in fFlags then

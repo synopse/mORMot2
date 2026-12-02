@@ -1311,14 +1311,12 @@ type
     function LogEnterFmt(nfo: PSynLogThreadInfo; var fmt: TPreRenderFmt;
       microsecs: PInt64): boolean;
     procedure AddLogThreadName;
-    // note: overriden implementations supplying a custom stream or writer
-    // should ensure that subsequent write operations won't raise any exception
-    procedure CreateLogWriter; virtual;
+    procedure CreateLogWriter; virtual; // overriden fWriter should raise no exception
     procedure OnFlushToStream(Text: PUtf8Char; Len: PtrInt);
     procedure AutoFlush(tix32: cardinal);
     procedure LogInternalFmt(Level: TSynLogLevel; var fmt: TPreRenderFmt);
     procedure LogInternalInstance(Level: TSynLogLevel; Instance: TObject;
-      Info: PSynLogThreadInfo);
+      Info: PSynLogThreadInfo; LastError: integer);
     procedure LogInternalText(Level: TSynLogLevel; Text: PUtf8Char;
       TextLen: PtrInt; Instance: TObject; TextTruncateAtLength: PtrInt);
     procedure LogInternalRtti(Level: TSynLogLevel; const aName: RawUtf8;
@@ -1328,7 +1326,7 @@ type
     procedure FillInfo(nfo: PSynLogThreadInfo; MicroSec: PInt64); virtual;
     procedure LogFileInit(nfo: PSynLogThreadInfo);
     procedure LogFileHeader; virtual;
-    procedure AddMemoryStats; virtual;
+    procedure AddMemoryStats; virtual; // should never raise exception
     procedure AddErrorMessage(Error: cardinal);
     procedure AddStackTrace(Stack: PPtrUInt);
     procedure AddSysInfo;
@@ -7038,11 +7036,13 @@ begin
 end;
 
 procedure TSynLog.LogInternalInstance(Level: TSynLogLevel; Instance: TObject;
-  Info: PSynLogThreadInfo);
+  Info: PSynLogThreadInfo; LastError: integer);
 begin
   if LockAndPrepareWrite(Info, Level, Instance) then
     try // protect the lock from JSON serialization exceptions
       fWriter.WriteObject(Instance, [woFullExpand]);
+      if LastError <> 0 then
+        AddErrorMessage(LastError);
     finally
       LogTrailerAndUnlock(Info, Level);
     end;
@@ -7071,12 +7071,9 @@ begin
     else
       trunclen := -1; // will fallback to AddEscapeBuffer()
   end
-  else if Instance <> nil then
-  begin
-    LogInternalInstance(Level, Instance, nfo); // try..finally for unsafe WriteObject
-    exit;
-  end;
-  if LockAndPrepareWrite(nfo, Level, Instance) then
+  else if Instance <> nil then // unsafe WriteObject() in its own sub-procedure
+    LogInternalInstance(Level, Instance, nfo, lasterror)
+  else if LockAndPrepareWrite(nfo, Level, Instance) then
   begin
     if Text <> nil then
       if trunclen >= 0 then // valid UTF-8
@@ -7251,7 +7248,7 @@ begin
   if fWriter = nil then
   begin
     if fWriterClass = nil then // may be overriden by an inherited class
-      fWriterClass := TJsonWriter; // mormot.core.json.pas is linked
+      fWriterClass := TJsonWriter; // mormot.core.json is in this unit "uses"
     fWriter := fWriterClass.Create(fWriterStream, fFamily.BufferSize);
     fWriter.CustomOptions :=
       [twoEnumSetsAsTextInRecord, // debug-friendly text output
