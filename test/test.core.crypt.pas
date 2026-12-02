@@ -1273,7 +1273,8 @@ procedure TTestCoreCrypto._JWT;
 
   procedure test(one: TJwtAbstract; nofree: boolean = false);
   var
-    t, sub, iss, hp: RawUtf8;
+    t, sub, iss, hp, sig: RawUtf8;
+    raw, der: RawByteString;
     jwt: TJwtContent;
     i: integer;
     exp: TUnixTime;
@@ -1325,6 +1326,17 @@ procedure TTestCoreCrypto._JWT;
     one.Verify(t, jwt);
     CheckUtf8(jwt.result = jwtValid, 'verify1=% %', [ToText(jwt.result)^, one]);
     checkEqual(jwt.reg[jrcIssuer], 'joe');
+    if (one is TJwtCrypt) and
+       not (TJwtCrypt(one).AsymAlgo in CAA_RAWSIGNATURE) then
+    begin
+      // a valid ECDSA signature in DER format is not a valid JWS signature
+      sig := copy(t, length(hp) + 2, maxInt);
+      Check(Base64UriToBin(pointer(sig), length(sig), raw));
+      der := SetSignatureSecurityRaw(TJwtCrypt(one).AsymAlgo, raw);
+      Check(der <> '');
+      one.Verify(hp + '.' + BinToBase64uri(pointer(der), length(der)), jwt);
+      Check(jwt.result = jwtInvalidSignature);
+    end;
     one.Options := one.Options - [joHeaderParse];
     one.CacheTimeoutSeconds := 60;
     checkEqual(one.CacheTimeoutSeconds, 60);

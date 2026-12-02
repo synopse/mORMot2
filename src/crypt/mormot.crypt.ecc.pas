@@ -2231,34 +2231,49 @@ begin
 end;
 
 function DerToEcc(der: PByteArray; derlen: PtrInt; out sign: TEccSignature): boolean;
+var
+  derend: PAnsiChar;
 begin
   if (derlen < 50) or
      (der[0] <> ASN1_SEQ) or
      (der[1] > derlen - 2) then
     result := false
   else
-    result := DerParse(DerParse(@der[2], @sign[0], ECC_BYTES),
-      @sign[ECC_BYTES], ECC_BYTES) = PAnsiChar(@der[der[1] + 2]);
+  begin
+    derend := @der[der[1] + 2];
+    result := DerParse(DerParse(@der[2], @sign[0], ECC_BYTES, derend),
+      @sign[ECC_BYTES], ECC_BYTES, derend) = derend;
+  end;
 end;
 
 function DerToEcc(der: PByteArray; derlen: PtrInt; out priv: TEccPrivateKey): boolean;
+var
+  derend: PAnsiChar;
 begin
   if (derlen < 30) or
      (der[0] <> ASN1_SEQ) or
      (der[1] > derlen - 2) then
     result := false
   else
-    result := DerParse(@der[2], @priv[0], SizeOf(priv)) = PAnsiChar(@der[der[1] + 2]);
+  begin
+    derend := @der[der[1] + 2];
+    result := DerParse(@der[2], @priv[0], SizeOf(priv), derend) = derend;
+  end;
 end;
 
 function DerToEcc(der: PByteArray; derlen: PtrInt; out pub: TEccPublicKey): boolean;
+var
+  derend: PAnsiChar;
 begin
   if (derlen < 30) or
      (der[0] <> ASN1_SEQ) or
      (der[1] > derlen - 2) then
     result := false
   else
-    result := DerParse(@der[2], @pub[0], SizeOf(pub)) = PAnsiChar(@der[der[1] + 2]);
+  begin
+    derend := @der[der[1] + 2];
+    result := DerParse(@der[2], @pub[0], SizeOf(pub), derend) = derend;
+  end;
 end;
 
 function PemDerRawToEcc(const pem: RawUtf8; out priv: TEccPrivateKey): boolean; overload;

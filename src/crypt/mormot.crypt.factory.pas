@@ -1945,6 +1945,7 @@ function GetSignatureSecurityRaw(algo: TCryptAsymAlgo;
 // - incoming comes e.g. from base-64 decoded JSON Web Token/Signature (JWT/JWS)
 // - output is compatible e.g. with ICryptCert.Verify or ICryptPublicKey.Verify
 // - ECC are encoded from their raw x/y coordinates concatenation into ASN1_SEQ
+// - returns an empty string if the raw ECC signature length is invalid
 function SetSignatureSecurityRaw(algo: TCryptAsymAlgo;
   const rawsignature: RawUtf8): RawByteString;
 
@@ -4774,7 +4775,8 @@ function GetSignatureSecurityRaw(algo: TCryptAsymAlgo;
 var
   derlen: cardinal;
   der: PByteArray;
-  eccbytes, len: PtrUInt;
+  eccbytes, len, hdr: PtrUInt;
+  derend: PAnsiChar;
   buf: array[0..131] of AnsiChar;
 begin
   if algo in CAA_RAWSIGNATURE then
@@ -4791,22 +4793,21 @@ begin
      (der[1] > derlen - 2) then
     exit;
   eccbytes := CAA_SIZE[algo];
-  if der[1] and $80 <> 0 then
+  hdr := 2;
+  len := der[1];
+  if len and $80 <> 0 then
   begin
-    if (der[1] and $7f) <> 1 then // 2-byte length (e.g. ES512)
+    if len <> $81 then // 2-byte length (e.g. ES512)
       exit;
-    len := der[2]; // length in 2nd byte
-    if DerParse(DerParse(@der[3], @buf[0], eccbytes),
-        @buf[eccbytes], eccbytes) <> PAnsiChar(@der[len + 3]) then
-      exit;
-  end
-  else
-  begin
-    len := der[1]; // 1-byte length
-    if DerParse(DerParse(@der[2], @buf[0], eccbytes),
-        @buf[eccbytes], eccbytes) <> PAnsiChar(@der[len + 2]) then
-      exit;
+    len := der[2];
+    hdr := 3;
   end;
+  if len > derlen - hdr then
+    exit;
+  derend := @der[len + hdr];
+  if DerParse(DerParse(@der[hdr], @buf[0], eccbytes, derend),
+      @buf[eccbytes], eccbytes, derend) <> derend then
+    exit;
   result := BinToBase64uri(@buf[0], eccbytes * 2);
 end;
 
@@ -4824,7 +4825,9 @@ begin
     result := Asn(ASN1_SEQ, [
       AsnEncInt(@PByteArray(result)[0], eccbytes),
       AsnEncInt(@PByteArray(result)[eccbytes], eccbytes)
-      ]);
+      ])
+  else
+    result := ''; // JWS requires raw ECC signatures of exactly eccbytes * 2
 end;
 
 function OidToCka(const oid, oid2: RawUtf8): TCryptKeyAlgo;

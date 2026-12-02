@@ -1855,7 +1855,8 @@ begin
   if not Assigned(fPublicKey) then
     EJwtException.RaiseUtf8('%.CheckSignature requires a public key', [self]);
   der := SetSignatureSecurityRaw(fAsymAlgo, signature);
-  if fPublicKey.Verify(fAsymAlgo, headpayload^.Text, pointer(der),
+  if (der <> '') and
+     fPublicKey.Verify(fAsymAlgo, headpayload^.Text, pointer(der),
                        headpayload^.Len, length(der)) then // = decrypt
     result := jwtValid
   else

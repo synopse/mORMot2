@@ -53,6 +53,8 @@ type
   published
     /// avoid regression among platforms and compilers
     procedure ReferenceVectors;
+    /// DER decoding and raw ECDSA signature conversion
+    procedure _DER;
     /// ECC private/public keys generation, signature, verifiaction and secret
     procedure ECC;
     /// ECDSA certificates chains and digital signatures
@@ -808,6 +810,72 @@ begin
 end;
 
 {$endif USE_OPENSSL}
+
+procedure TTestCoreEcc._DER;
+const
+  BYTES: array[caaES256 .. caaES256K] of byte = (64, 96, 132, 64);
+var
+  sign, decoded: TEccSignature;
+  priv: TEccPrivateKey;
+  pub: TEccPublicKey;
+  der: RawByteString;
+  raw: RawUtf8;
+  p: PAnsiChar;
+  i: PtrInt;
+  a: TCryptAsymAlgo;
+begin
+  FillCharFast(sign, SizeOf(sign), $80); // both INTEGERs need a leading zero
+  der := EccToDer(sign);
+  CheckEqual(length(der), 72);
+  Check(DerToEcc(pointer(der), length(der), decoded));
+  Check(CompareMem(@sign, @decoded, SizeOf(sign)));
+  p := @der[3]; // first INTEGER
+  Check(DerParse(p, @decoded[0], ECC_BYTES) = p + 35);
+  Check(DerParse(p, @decoded[0], ECC_BYTES, p + 35) = p + 35);
+  for i := 0 to 34 do // truncated INTEGER header or payload
+  begin
+    Check(DerParse(p, @decoded[0], ECC_BYTES, p + i) = nil);
+    Check(IsZero(@decoded[0], ECC_BYTES));
+  end;
+  Check(DerParse(p, @decoded[0], ECC_BYTES - 1, p + 35) = nil); // #652
+  for i := 50 to 71 do
+  begin
+    // keep the actual allocation: bytes beyond the logical end must not be copied
+    der[2] := AnsiChar(i - 2);
+    Check(not DerToEcc(pointer(der), i, decoded));
+    Check(IsZero(@decoded[ECC_BYTES], ECC_BYTES));
+  end;
+  Check(GetSignatureSecurityRaw(caaES256, der) = '');
+  FillCharFast(priv, SizeOf(priv), $80);
+  der := EccToDer(priv);
+  Check(DerToEcc(pointer(der), length(der), priv));
+  der[2] := #28;
+  Check(not DerToEcc(pointer(der), 30, priv));
+  Check(IsZero(priv));
+  FillCharFast(pub, SizeOf(pub), $80);
+  pub[0] := 2;
+  der := EccToDer(pub);
+  Check(DerToEcc(pointer(der), length(der), pub));
+  der[2] := #28;
+  Check(not DerToEcc(pointer(der), 30, pub));
+  Check(IsZero(pub));
+  for a := caaES256 to caaES256K do
+  begin
+    SetLength(raw, BYTES[a]);
+    FillCharFast(pointer(raw)^, length(raw), $80);
+    der := SetSignatureSecurityRaw(a, raw);
+    CheckEqual(GetSignatureSecurityRaw(a, der),
+      BinToBase64uri(pointer(raw), length(raw)));
+    Check(SetSignatureSecurityRaw(a, copy(raw, 1, length(raw) - 1)) = '');
+    Check(SetSignatureSecurityRaw(a, raw + #0) = '');
+    Check(SetSignatureSecurityRaw(a, der) = '');
+    SetLength(der, length(der) - 1); // truncated SEQ, including ES512 long length
+    Check(GetSignatureSecurityRaw(a, der) = '');
+  end;
+  Check(SetSignatureSecurityRaw(caaRS256, 'raw') = 'raw');
+  Check(SetSignatureSecurityRaw(caaEdDSA, 'raw') = 'raw');
+end;
+
 
 end.
 
