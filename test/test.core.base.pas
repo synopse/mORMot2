@@ -12405,6 +12405,19 @@ begin
   Check(not IsContentTypeTextU('image/X-ICO'));
 end;
 
+const
+  BADHEADER: array[0 .. 9] of RawUtf8 = (
+    '',
+    'Content-Disposition: form-data; name="a',
+    'Content-Disposition: form-data; name="a"; filename="b',
+    'Content-Disposition: file; name="a',
+    'Content-Disposition: file; name="a"; filename="b',
+    'Content-Disposition: file; filename="b',
+    'Content-Type: text/plain',
+    'Content-Transfer-Encoding: base64',
+    'Content-Disposition: form-data; name="a"',
+    'X-Unknown: value');
+
 procedure TTestCoreBase.MultiPartDecoder;
 var
   i, j, n: integer;
@@ -12568,6 +12581,14 @@ const
     'data'#13#10'--xyz'#13,                  // eof within the final crlf
     'data'#13#10'--xyz-');                   // eof within the final --
 begin
+  // issue #842: truncated headers should return false, not raise an exception
+  for i := 0 to high(BADHEADER) do
+  begin
+    mp2 := nil;
+    CheckUtf8(not MultiPartFormDataDecode('multipart/form-data; boundary=x',
+      '--x'#13#10 + BADHEADER[i], mp2), BADHEADER[i]);
+    CheckEqual(length(mp2), 0);
+  end;
   // mime multipart encoding, and round-trip with the incremental decoder
   for rfc2388 := false to true do
   begin

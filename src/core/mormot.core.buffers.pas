@@ -7728,6 +7728,8 @@ begin
           begin
             inc(P, 6);
             IdemPCharAndGetNextItem(P, 'NAME="', part.Name, '"');
+            if P = nil then
+              exit;
             if P^ = ';' then
               P := IgnoreAndGotoNextNotSpace(P);
             IdemPCharAndGetNextItem(P, 'FILENAME="', part.FileName, '"');
@@ -7743,6 +7745,8 @@ begin
         end
         else
           IdemPCharAndGetNextItem(P, 'CONTENT-TRANSFER-ENCODING: ', part.Encoding);
+        if P = nil then
+          exit;
         P := GotoNextLineSmall(P);
         if P^ = #0 then
           exit;
