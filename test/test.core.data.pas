@@ -10672,6 +10672,8 @@ end;
 procedure TTestCoreProcess.XmlToVariant;
 var
   doc: variant;
+  deep: RawUtf8;
+  i: integer;
 begin
   // plain string value for text-only elements
   CheckEqual(XmlToJson('<a>hello</a>'), '{"a":"hello"}');
@@ -10791,6 +10793,21 @@ begin
   CheckEqual(JsonToXml('{"a":[]}', '', '', JXO_ENABLED), '');
   CheckEqual(VariantToXml(_Json('{}'), ''), '');
   CheckEqual(JsonToXml('{"a":{"b":{}}}', '', '', JXO_ENABLED), '<a><b></b></a>');
+  // independently bound the recursive JSON-to-XML conversion to 501 containers
+  deep := '1';
+  for i := 1 to 501 do
+    deep := '{"a":' + deep + '}';
+  CheckEqual(length(JsonToXml(deep, '')), 501 * 7 + 1, '501 objects');
+  CheckEqual(JsonToXml('{"a":' + deep + '}', 'header', '<root>'), '',
+    '502 objects'); // no partial XML, not even a header
+  deep := RawUtf8OfChar('[', 501) + '1' + RawUtf8OfChar(']', 501);
+  CheckEqual(length(JsonToXml(deep, '')), 501 * 7 + 1, '501 arrays');
+  CheckEqual(JsonToXml('[' + deep + ']', 'header'), '', '502 arrays');
+  CheckEqual(JsonToXml('{"a":' + deep + '}', 'header'), '', 'mixed depth');
+  CheckEqual(JsonToXml('{"a":{"#text":' + deep + '}}', 'header', '', JXO_ENABLED),
+    '', 'nested text');
+  CheckEqual(JsonToXml('{"a":{"@skip":[' + deep + ']}}', 'header', '', JXO_ENABLED),
+    '', 'invalid skipped attribute');
   // jxoSelfClosed writes '<name/>' for elements with no text nor sub-element
   CheckEqual(JsonToXml('{"a":""}', '', '', JXO_SHORT), '<a/>');
   CheckEqual(JsonToXml('{"a":null}', '', '', JXO_SHORT), '<a/>');

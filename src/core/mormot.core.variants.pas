@@ -7318,7 +7318,7 @@ const
   DOCVARIANT_MAXDEPTH = 501;
 
 type
-  /// shared context for bounded recursive TDocVariant JSON parsing
+  // internal shared context for bounded recursive TDocVariant JSON parsing
   {$ifdef USERECORDWITHMETHODS}
   TDocVariantParser = record
   {$else}
@@ -7452,7 +7452,7 @@ var
   J: PUtf8Char;
   embedded: boolean;
 begin
-  result := nil;
+  result := nil; // indicates not document value
   if V.VType <> 0 then
     VarClearProc(V.Data);
   if Info.Json = nil then
@@ -7834,9 +7834,9 @@ var
   J: PUtf8Char;
   fieldcount, rowcount, capa, r, f: PtrInt;
   info: TGetJsonField;
-  parser: TDocVariantParser;
   dv: PDocVariantData;
   val: PVariant;
+  parser: TDocVariantParser;
   proto: TDocVariantData; // object prototype with reused VName[]
 begin
   result := false;
