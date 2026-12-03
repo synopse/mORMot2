@@ -176,18 +176,26 @@ const
     {$endif CPU32}
   {$else}
     {$ifdef OSANDROID}
-      {$define NOOPENSSL3} // unsupported yet
-      {$ifdef CPU32}
-      LIB_CRYPTO1 = 'libcrypto-android32.a';
-      LIB_SSL1    = 'libssl-android32.a';
-      _PU = '';
-      {$define OPENSSLSTATIC}
+      {$ifdef OPENSSLANDROIDSTATIC}
+        // legacy static OpenSSL 1.1 archives
+        {$define OPENSSLSTATIC}
+        {$ifdef CPU32}
+        LIB_CRYPTO1 = 'libcrypto-android32.a';
+        LIB_SSL1    = 'libssl-android32.a';
+        {$else}
+        LIB_CRYPTO1 = 'libcrypto-android64.a';
+        LIB_SSL1    = 'libssl-android64.a';
+        {$endif CPU32}
       {$else}
-      LIB_CRYPTO1 = 'libcrypto-android64.a';
-      LIB_SSL1    = 'libssl-android64.a';
+        // unversioned shared libraries packaged in the APK lib/<abi> folder
+        LIB_CRYPTO1 = 'libcrypto.so';
+        LIB_SSL1    = 'libssl.so';
+        LIB_CRYPTO3 = LIB_CRYPTO1;
+        LIB_SSL3    = LIB_SSL1;
+        LIB_CRYPTO4 = LIB_CRYPTO1;
+        LIB_SSL4    = LIB_SSL1;
+      {$endif OPENSSLANDROIDSTATIC}
       _PU = '';
-      {$define OPENSSLSTATIC}
-      {$endif CPU32}
     {$else}
       {$ifdef OSDARWIN}
         {$ifdef CPUINTEL}
@@ -6318,19 +6326,19 @@ begin
       if libcryptoname = '' then
       begin
         {$ifndef NOOPENSSL1}
-        libexe1 := Executable.ProgramFilePath + LIB_CRYPTO1;
+        libexe1 := LibraryLocalName(LIB_CRYPTO1);
         if not FileExists(libexe1) then
           libexe1 := '';
         libsys1 := libenv + LIB_CRYPTO1;
         {$endif NOOPENSSL1}
         {$ifndef NOOPENSSL3}
-        libexe3 := Executable.ProgramFilePath + LIB_CRYPTO3;
+        libexe3 := LibraryLocalName(LIB_CRYPTO3);
         if not FileExists(libexe3) then
           libexe3 := '';
         libsys3 := libenv + LIB_CRYPTO3;
         {$endif NOOPENSSL3}
         {$ifndef NOOPENSSL4}
-        libexe4 := Executable.ProgramFilePath + LIB_CRYPTO4;
+        libexe4 := LibraryLocalName(LIB_CRYPTO4);
         if not FileExists(libexe4) then
           libexe4 := '';
         libsys4 := libenv + LIB_CRYPTO4;
@@ -6342,7 +6350,7 @@ begin
         libcryptoname,
         // try with the global variable
         OpenSslDefaultCrypto,
-        // try from executable folder
+        // try from application-local native library folder
         libexe4,
         libexe3,
         libexe1,

@@ -10,8 +10,8 @@ if /I not "%CONFIG%"=="Debug" if /I not "%CONFIG%"=="Release" (
 )
 
 set "NATIVE_DIR=%PROJECT_DIR%..\..\static\arm64-v8a"
-if not exist "%NATIVE_DIR%\libcrypto-android64.a" goto :missing_native
-if not exist "%NATIVE_DIR%\libssl-android64.a" goto :missing_native
+if not exist "%NATIVE_DIR%\libcrypto.so" goto :missing_native
+if not exist "%NATIVE_DIR%\libssl.so" goto :missing_native
 if not exist "%NATIVE_DIR%\libsqlite.so" goto :missing_native
 
 if not defined BDS call :setup_delphi
@@ -23,7 +23,7 @@ if errorlevel 1 goto :build_failed
 msbuild.exe "mormot2tests.dproj" /nologo /verbosity:minimal /target:Deploy /property:Config=%CONFIG%;Platform=Android64
 if errorlevel 1 goto :build_failed
 if not exist "%APK%" goto :build_failed
-powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead($env:APK); try { if (-not $z.GetEntry('classes.dex') -or -not $z.GetEntry('lib/arm64-v8a/libmormot2tests.so')) { exit 1 } } finally { $z.Dispose() }"
+powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead($env:APK); try { foreach ($entry in @('classes.dex','lib/arm64-v8a/libmormot2tests.so','lib/arm64-v8a/libsqlite.so','lib/arm64-v8a/libcrypto.so','lib/arm64-v8a/libssl.so')) { if (-not $z.GetEntry($entry)) { Write-Error ('APK missing: ' + $entry); exit 1 } } } finally { $z.Dispose() }"
 if errorlevel 1 goto :invalid_apk
 popd
 echo APK: %APK%
@@ -31,7 +31,7 @@ exit /b 0
 
 :missing_native
 echo Missing Android64 native libraries in "%NATIVE_DIR%".
-echo Required: libcrypto-android64.a, libssl-android64.a, libsqlite.so
+echo Required: libcrypto.so, libssl.so, libsqlite.so
 exit /b 2
 
 :build_failed
@@ -41,7 +41,7 @@ exit /b 1
 
 :invalid_apk
 popd
-echo APK is missing Android code or the Android64 native library.
+echo APK is missing Android code or a required Android64 native library.
 exit /b 1
 
 :setup_delphi

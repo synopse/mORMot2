@@ -183,8 +183,7 @@ begin
         raise Exception.Create('FMX main-thread synchronization failed');
       RegisterOpenSsl;
       RegisterX509;
-      if not OpenSslIsAvailable then
-        raise Exception.Create('Android OpenSSL 1.1 static libraries unavailable');
+      EOpenSsl.CheckAvailable(TTestRunnerThread, 'Execute');
       Tests := TAndroidIntegrationTests.Create('mORMot2 Android Regression Tests');
       if FRestriction = 'thread-checks' then
         Tests.Restrict := ['CoreBase._TSynQueue', 'CoreThreads.ExclusiveLocks']
