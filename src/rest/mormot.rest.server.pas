@@ -1976,6 +1976,7 @@ type
     /// event to customize the information returned by root/timestamp/info
     // - called by TRestServer.InternalInfo method
     // - you can add some application-level information for monitoring
+    // - recent exception history is not included by default for security
     OnInternalInfo: TOnInternalInfo;
     /// event trigerred when Uri() is called, and at least 128 ms is elapsed
     // - could be used to execute some additional process after a period of time
@@ -3608,7 +3609,7 @@ begin
     // replace application/json by text/xml
     delete(fCall^.OutHead, length(HEADER_CONTENT_TYPE) + 1, length(JSON_CONTENT_TYPE));
     insert(XML_CONTENT_TYPE, fCall^.OutHead, length(HEADER_CONTENT_TYPE) + 1);
-    JsonBufferToXML(pointer(fCall^.OutBody), XMLUTF8_HEADER,
+    JsonBufferToXml(pointer(fCall^.OutBody), XMLUTF8_HEADER,
       ForceServiceResultAsXMLObjectNameSpace, fTemp);
     fCall^.OutBody := fTemp;
   end;
@@ -6954,8 +6955,7 @@ begin
     'load',      RetrieveLoadAvg,
     {$endif OSWINDOWS}
     'memused',   GetMemoryInfoText,
-    'diskfree',  GetDiskPartitionsVariant,
-    'exception', GetLastExceptions(10)]);
+    'diskfree',  GetDiskPartitionsVariant]);
   Stats.Lock; // TLightLock
   try
     Info.AddNameValuesToObject([
@@ -6969,7 +6969,7 @@ begin
     Stats.Unlock;
   end;
   if Assigned(OnInternalInfo) then
-    OnInternalInfo(Ctxt, Info);
+    OnInternalInfo(Ctxt, Info); // e.g. to include GetLastExceptions(10)
 end;
 
 procedure TRestServer.InternalStat(Ctxt: TRestServerUriContext; W: TJsonWriter);
@@ -8212,7 +8212,7 @@ begin
     begin
       if name = '' then
         name := 'Stats'; // output as <Stats> .. </Stats>
-      JsonBufferToXML(pointer(json), XMLUTF8_HEADER, Join(['<', name, '>']), xml);
+      JsonBufferToXml(pointer(json), XMLUTF8_HEADER, Join(['<', name, '>']), xml);
       Ctxt.Returns(xml, 200, XML_CONTENT_TYPE_HEADER);
       exit;
     end;
