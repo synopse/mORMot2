@@ -515,6 +515,9 @@ type
   // - hsoTextError will return a small and non-verbose UTF-8 text in case of
   // HTTP errors, instead of the default human-friendly HTML page
   // - hsoIocpWriteDirect try to reduce IOCP async sending contention on Windows
+  // - hsoDebugError will include exception messages in HTTP error responses
+  // for debugging purposes - may disclose sensitive information to clients
+  // and is only supported by socket servers
   THttpServerOption = (
     hsoHeadersUnfiltered,
     hsoHeadersInterning,
@@ -537,7 +540,8 @@ type
     hsoContentTypeNoGuess,
     hsoRejectBotUserAgent,
     hsoTextError,
-    hsoIocpWriteDirect);
+    hsoIocpWriteDirect,
+    hsoDebugError);
 
   /// how a THttpServerGeneric class is expected to process incoming requests
   THttpServerOptions = set of THttpServerOption;
@@ -600,6 +604,7 @@ type
       {$ifdef HASINLINE}inline;{$endif}
     procedure AppendHttpDate(var Dest: TRawByteStringBuffer); virtual;
     function StatusCodeToText(Code: cardinal): PRawUtf8; virtual; // e.g. i18n
+    procedure ExceptionErrorText(E: Exception; var Msg: string);
     function GetFavIcon(Ctxt: THttpServerRequestAbstract): cardinal;
   public
     /// initialize the server instance
@@ -2876,6 +2881,14 @@ begin
   result := mormot.core.text.StatusCodeToText(Code); // default English text
 end;
 
+procedure THttpServerGeneric.ExceptionErrorText(E: Exception; var Msg: string);
+begin
+  if hsoDebugError in fOptions then
+    FormatString('%: %', [E, E.Message], Msg) //
+  else
+    FormatString('% raised', [E], Msg);       // safe anti-forensic default
+end;
+
 procedure THttpServerGeneric.SetTlsServerNameCallback(
   const OnAccept: TOnNetTlsAcceptServerName);
 begin
@@ -3493,7 +3506,7 @@ begin
         // intercept and return Internal Server Error 500 on any fatal exception
         if Ctxt.fChunkedState = hcrNone then
           Ctxt.RespStatus := HTTP_SERVERERROR;
-        Ctxt.SetErrorMessage('%: %', [E, E.Message]);
+        ExceptionErrorText(E, Ctxt.fErrorMessage);
         IncStat(grException);
         // will keep soClose as result to shutdown the connection
       end;
@@ -3869,25 +3882,39 @@ function THttpServerSocketGeneric.ComputeRejectBody(
   const ExtraHeader: RawUtf8; E: Exception): boolean;
 var
   reason: PRawUtf8;
-  exc, auth, html: RawUtf8;
+  exc: string;
+  auth, content, typ: RawUtf8;
 begin
   if E <> nil then
     if PClass(E)^ = ESizeOverflow then
       status := HTTP_PAYLOADTOOLARGE
     else
-      Make([' Internal error was an ', E, '.'], exc);
+      ExceptionErrorText(E, exc);
   reason := StatusCodeToText(status); // customizable method
-  FormatUtf8('<!DOCTYPE html><html><head><title>%</title></head>' +
-             '<body style="font-family:verdana"><h1>%</h1>' +
-             '<p>Server rejected this request as % %.%</p></body></html>',
-    [reason^, reason^, status, reason^, exc], html);
+  if hsoTextError in fOptions then
+  begin
+    if exc = '' then
+      Make([status, ' ', reason^], content)
+    else
+      Make([status, ' ', reason^, ': ', exc], content);
+    typ := TEXT_CONTENT_TYPE_HEADER;
+  end
+  else
+  begin
+    HtmlEscapeString(exc, typ, hfAnyWhere); // safety
+    FormatUtf8('<!DOCTYPE html><html><head><title>%</title></head>' +
+               '<body style="font-family:verdana"><h1>%</h1>' +
+               '<p>Server rejected this request as % %. %</p></body></html>',
+      [reason^, reason^, status, reason^, typ], content);
+    typ := HTML_CONTENT_TYPE_HEADER;
+  end;
   result := (status = HTTP_UNAUTHORIZED) and
             (fAuthorize <> hraNone);
   if result then // don't close the connection but set grWwwAuthenticate
     auth := ComputeWwwAuthenticate(Opaque); // includes #13#10 trailer
-  FormatUtf8('HTTP/1.% % %'#13#10'%%' + HTML_CONTENT_TYPE_HEADER +
-    #13#10'Content-Length: %'#13#10#13#10'%', [ord(result), status, reason^,
-    auth, ExtraHeader, length(html), html], RawUtf8(Body));
+  FormatUtf8('HTTP/1.% % %'#13#10'%%%'#13#10'Content-Length: %'#13#10#13#10'%',
+    [ord(result), status, reason^, auth, ExtraHeader, typ,
+     length(content), content], RawUtf8(Body));
 end;
 
 
@@ -4745,7 +4772,7 @@ begin
         err := HTTP_BADREQUEST;
       // on fatal error, release the stream + delete any partial spool file
       Http.ProcessDone;
-      // send back some human-readbale HTML error message
+      // send back some human-readable error message
       fServer.ComputeRejectBody(Http.Content, 0, err, '', E);
       SockSendFlush(Http.Content);
       raise; // the caller will close the connection
