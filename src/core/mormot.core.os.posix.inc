@@ -2730,6 +2730,10 @@ begin
 end;
 {$endif HASGETRANDOM}
 
+{$endif OSLINUX}
+
+{$ifdef OSLINUXANDROID}
+
 {$ifdef HASEVENTFD} // validated on Linux i386, x86_64 and aarch64
 const
   EFD_SEMAPHORE = $00000001;
@@ -2805,7 +2809,7 @@ begin
 end;
 {$endif HASEVENTFD}
 
-{$endif OSLINUX}
+{$endif OSLINUXANDROID}
 
 
 // we bypass crt.pp since this unit cancels the SIGINT signal

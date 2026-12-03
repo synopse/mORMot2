@@ -10020,7 +10020,7 @@ function TSynLibrary.TryLoadResolve(const aLibrary: array of TFileName;
   const Prefix: RawUtf8; ProcName: PPAnsiChar; Entry: PPointer;
   RaiseExceptionOnFailure: ExceptionClass; SilentError: PString): boolean;
 begin
-  result := TryLoadLibrary(aLibrary, RaiseExceptionOnFailure) and
+  result := TryLoadLibrary(aLibrary, RaiseExceptionOnFailure, SilentError) and
       ResolveAll(ProcName, Entry, Prefix, RaiseExceptionOnFailure, SilentError);
 end;
 
