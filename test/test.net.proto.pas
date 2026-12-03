@@ -109,6 +109,7 @@ type
     // for HttpAsyncClient
     asyncstates: TOnHttpClientStates;
     asyncstatus: integer;
+    asyncfinished, asyncfailed: integer;
     asyncbody: RawByteString;
     // for OutStream
     outdata: RawByteString;
@@ -8733,10 +8734,18 @@ begin
   if State in [hcsFinished, hcsFailed] then
     asyncstatus := Connection.ResponseStatus;
   if State = hcsFinished then
+  begin
+    inc(asyncfinished);
     asyncbody := TAsyncClientTestConnection(Connection).fHttp.Content;
+  end
+  else if State = hcsFailed then
+    inc(asyncfailed);
   include(asyncstates, State); // last, since the test thread waits for it
   safe.UnLock;
-  result := soContinue;
+  if State = hcsFinished then
+    result := soClose // a successful consumer may close its connection
+  else
+    result := soContinue;
 end;
 
 procedure TNetworkProtocols.DoHttpAsyncClient(Sender: TObject);
@@ -8747,19 +8756,72 @@ var
   i: integer;
   st: TOnHttpClientStates;
 
-  procedure SetSt;
+  procedure ResetSt;
+  begin
+    safe.Lock;
+    asyncstates := [];
+    asyncstatus := 0;
+    asyncfinished := 0;
+    asyncfailed := 0;
+    asyncbody := '';
+    safe.UnLock;
+    st := [];
+  end;
+
+  function SetSt: boolean;
   var
     endtix: Int64;
   begin
+    // OnClose() runs before the connection is removed from the registry.
+    // Wait for that boundary to detect even a late duplicate notification.
     endtix := GetTickCount64 + 5000;
-    repeat
-      safe.Lock;
-      st := asyncstates;
-      safe.UnLock;
-      if [hcsFinished, hcsFailed] * st <> [] then
-        break;
+    while (async.Async.ConnectionCount <> 0) and
+          (GetTickCount64 < endtix) do
       SleepHiRes(1);
-    until GetTickCount64 > endtix;
+    result := Check(async.Async.ConnectionCount = 0, 'client closed');
+    safe.Lock;
+    st := asyncstates;
+    safe.UnLock;
+  end;
+
+  function CheckOriginClose(const Reply: RawByteString): boolean;
+  var
+    raw: TCrtSocket;
+    peer: TNetSocket;
+    addr: TNetAddr;
+    req: RawByteString;
+  begin
+    result := false;
+    ResetSt;
+    raw := TCrtSocket.Bind('127.0.0.1:0');
+    try
+      CheckUtf8(uri.From('http://127.0.0.1:' + raw.Port + '/x'), 'uri');
+      if not Check(async.Clients.StartRequest(self, uri, 'GET', '', '', nil,
+          DoHttpAsyncClientState) = nrOk, 'start raw origin') or
+         not Check(neRead in raw.Sock.WaitFor(5000, [neRead]), 'origin ready') or
+         not Check(raw.Sock.Accept(peer, addr, {async=}false) = nrOk,
+           'origin accept') then
+        exit;
+      try
+        if not Check(peer.RecvWait(5000, req) = nrOk, 'origin request') then
+          exit;
+        if Reply <> '' then
+          Check(peer.SendAll(pointer(Reply), length(Reply)) = nrOk, 'origin reply');
+      finally
+        peer.ShutdownAndClose({rdwr=}true);
+      end;
+      if not SetSt then
+        exit;
+      if Reply <> '' then
+        Check(hcsHeadersReceived in st, 'origin headers received');
+      Check(hcsFailed in st, 'origin closed before completion');
+      Check(not (hcsFinished in st), 'not completed');
+      CheckEqual(asyncfailed, 1, 'one failure');
+      CheckEqual(asyncfinished, 0, 'no success');
+      result := true;
+    finally
+      raw.Free;
+    end;
   end;
 
 begin
@@ -8772,34 +8834,40 @@ begin
     async.WaitStarted;
     for i := 1 to 3 do
     begin
-      st := [];
-      asyncstates := [];
-      asyncstatus := 0;
+      ResetSt;
       CheckUtf8(uri.From('http://127.0.0.1:8876/x'), 'uri');
       if i = 3 then
         Sender := nil // force short writes and fragmented response
       else
         Sender := self;
-      asyncbody := '';
       Check(async.Clients.StartRequest(Sender, uri, 'GET', '', '', nil,
         DoHttpAsyncClientState) = nrOk, 'start');
-      SetSt;
+      if not SetSt then
+        exit;
       Check(hcsBeforeSendHeaders in st, 'request sent');
       Check(hcsHeadersReceived in st, 'headers received');
       Check(hcsFinished in st, 'finished');
       Check(not (hcsFailed in st), 'not failed');
       CheckEqual(asyncstatus, HTTP_SUCCESS, 'status');
       CheckEqual(asyncbody, 'async client', 'response body');
+      CheckEqual(asyncfinished, 1, 'one success');
+      CheckEqual(asyncfailed, 0, 'no failure on successful close');
     end;
     // nobody listens on this port: the request should be notified as failed
-    st := [];
-    asyncstates := [];
+    ResetSt;
     CheckUtf8(uri.From('http://127.0.0.1:8875/x'), 'uri');
     async.Clients.StartRequest(self, uri, 'GET', '', '', nil, DoHttpAsyncClientState);
-    SetSt; // both synchronous and asynchronous refusal notify the caller
+    if not SetSt then // both synchronous and asynchronous refusal
+      exit;
     Check(hcsFailed in st, 'refused is failed');
     Check(not (hcsBeforeSendHeaders in st), 'refused before request headers');
     Check(not (hcsFinished in st), 'refused is not finished');
+    CheckEqual(asyncfailed, 1, 'one refusal');
+    CheckEqual(asyncfinished, 0, 'no success');
+    if not CheckOriginClose('') then
+      exit;
+    CheckOriginClose('HTTP/1.1 200 OK'#13#10 +
+      'Content-Length: 12'#13#10#13#10'abc'); // truncated body
   finally
     async.Free;
     origin.Free;

@@ -1019,6 +1019,7 @@ type
     fOnStateChanged: TOnHttpClientAsync;
     fResponseStatus: integer;
     fOnStateChange: TOnHttpClientStates;
+    fTerminal: boolean; // hcsFinished or hcsFailed, even if not subscribed
     fTls: TNetTlsContext;
     fSecureHost: RawUtf8;
     fSender: TObject;
@@ -4427,9 +4428,7 @@ end;
 procedure THttpAsyncClientConnection.OnClose;
 begin
   inherited OnClose;
-  if (fHttp.State = hrsSendHeaders) and
-     (fWr.Len <> 0) then
-    NotifyStateChange(hcsFailed); // error while ProcessWrite owned the suffix
+  NotifyStateChange(hcsFailed); // ignored after any terminal state
 end;
 
 procedure THttpAsyncClientConnection.BeforeDestroy;
@@ -4444,6 +4443,11 @@ var
   previous: THttpRequestState;
 begin
   // cut-down version of THttpAsyncServerConnection.OnRead
+  if fTerminal then
+  begin
+    result := soClose; // no further HTTP response expected on this socket
+    exit;
+  end;
   if (acoVerboseLog in fOwner.Options) and
      not (acoNoLogRead in fOwner.Options) then
    fOwner.fLogClass.Add.LogEscape(sllTrace,
@@ -4492,6 +4496,8 @@ begin
     if fHttp.State = hrsWaitProcessing then
     begin
       result := NotifyStateChange(hcsFinished);
+      if result <> soContinue then
+        result := soClose;
       exit; // the consumer may close a successfully completed request
     end
     else if fHttp.State < hrsErrorPayloadTooLarge then
@@ -4501,6 +4507,7 @@ begin
   fOwner.DoLog(sllWarning, 'OnRead=%: state=%',
     [ToText(result)^, HTTP_STATE[fHttp.State]], self);
   NotifyStateChange(hcsFailed);
+  result := soClose;
 end;
 
 function THttpAsyncClientConnection.AfterWrite: TPollAsyncSocketOnReadWrite;
@@ -4596,6 +4603,10 @@ function THttpAsyncClientConnection.NotifyStateChange(
   state: TOnHttpClientState): TPollAsyncSocketOnReadWrite;
 begin
   result := soContinue;
+  if fTerminal then
+    exit;
+  if state in [hcsFinished, hcsFailed] then
+    fTerminal := true; // before calling user code, even if not subscribed
   if Assigned(fOnStateChanged) and
      (state in fOnStateChange) then
     try
@@ -4668,6 +4679,9 @@ begin
   // create a new HttpAsyncClientConnection instance (and its socket)
   c := THttpAsyncClientConnection.Create(fOwner, addr){%H-};
   try
+    c.fSender := aSender;
+    c.fOnStateChange := aOnStateChange;
+    c.fOnStateChanged := aOnStateChanged;
     result := nrNoSocket;
     sock := addr.NewSocket(nlTcp);
     if sock = nil then
@@ -4702,13 +4716,6 @@ begin
       c.fHttp.Host := aUrl.Server
     else
       Join([aUrl.Server, ':', aUrl.Port], c.fHttp.Host);
-    if Assigned(aOnStateChanged) and
-       (aOnStateChange <> []) then
-    begin
-      c.fSender := aSender;
-      c.fOnStateChange := aOnStateChange;
-      c.fOnStateChanged := aOnStateChanged;
-    end;
     // optionally prepare for TLS
     result := nrNotImplemented;
     if tls then
