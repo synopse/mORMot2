@@ -7298,7 +7298,7 @@ var
   ev: TWinIocpEvent;
   bytes: cardinal;
   deadline: Int64;
-  received: RawByteString;
+  received, pending: RawByteString;
 
   function Connect: boolean;
   begin
@@ -7314,6 +7314,38 @@ var
       exit;
     acc := nil; // now owned by iocp
     result := true;
+  end;
+
+  function CheckCopiedSend: boolean;
+  const
+    DATA: RawByteString = 'owned'#0#13#10'IOCP send';
+  var
+    done: PWinIocpSubscription;
+    dataCopy: RawByteString;
+  begin
+    result := false;
+    FastSetRawByteString(dataCopy, pointer(DATA), length(DATA));
+    if not Check(iocp.PrepareNext('copy', sub, wieSend, pointer(dataCopy),
+        length(dataCopy), nil, {copySend=}true), 'post copied send') then
+      exit;
+    FillCharFast(pointer(dataCopy)^, length(dataCopy), $ff);
+    dataCopy := ''; // simulate fWr reuse while the completion is outstanding
+    done := iocp.GetNext(5000, ev, bytes);
+    if not Check(done <> nil, 'send completion') then
+      exit;
+    try
+      if not Check(done = sub, 'send subscription') or
+         not Check(ev = wieSend, 'send event') or
+         not CheckEqual(bytes, length(DATA), 'completed bytes') then
+        exit;
+    finally
+      iocp.FinishNext(done);
+    end;
+    SetLength(received, length(DATA));
+    if not Check(cli.RecvAll(5000, pointer(received), length(DATA)) = nrOk,
+        'receive copied send') then
+      exit;
+    result := CheckEqual(received, DATA, 'immutable send bytes');
   end;
 
 begin
@@ -7346,14 +7378,33 @@ begin
     FreeAndNil(forwarded); // must release the last reference in original port
     if not CheckEqual(iocp.Count, 0, 'forwarded completion released') then
       exit;
+    // reuse the same send slot after its completion
+    if not Connect or
+       not CheckCopiedSend or
+       not CheckCopiedSend then
+      exit;
     // a real pending zero-byte receive is canceled by closing the owned
     // socket at queue destruction, without dispatching an application callback
-    if not Connect or
-       not Check(iocp.PrepareNext('drain', sub, wieRecv), 'pending receive') then
+    if not Check(iocp.PrepareNext('drain', sub, wieRecv), 'pending receive') then
       exit;
     CheckEqual(iocp.Posted, 1, 'one outstanding I/O');
     FreeAndNil(iocp);
     Check(cli.RecvWait(5000, received) = nrClosed, 'owned socket closed');
+    cli.ShutdownAndClose({rdwr=}true);
+    cli := nil;
+    // also destroy the queue with an unconsumed send completion: its private
+    // copy must survive the original buffer, including on cancellation
+    iocp := TWinIocp.Create(1, [wioUnsubscribeShutdownSocket]);
+    if not Connect then
+      exit;
+    SetLength(pending, 32 shl 10);
+    FillCharFast(pointer(pending)^, length(pending), $a5);
+    if not Check(iocp.PrepareNext('cancel', sub, wieSend, pointer(pending),
+        length(pending), nil, {copySend=}true), 'post send before destroy') then
+      exit;
+    pending := '';
+    CheckEqual(iocp.Posted, 1, 'outstanding send completion');
+    FreeAndNil(iocp);
   finally
     forwarded.Free; // original owner is still alive
     iocp.Free;

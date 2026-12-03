@@ -1552,9 +1552,10 @@ begin
     // nothing more to send
     result := true
   else if fSecure = nil then
-    // try to send some plain data asynchronously
-    // otherwise GetNext() would return with no delay
-    result := queue.PrepareNext('next', fIocpSub, wieSend, fWr.Buffer, fWr.len)
+    // the OS may still own this payload when fWr grows or the connection is
+    // recycled: copy only a bounded prefix for the delayed IOCP send
+    result := queue.PrepareNext('next', fIocpSub, wieSend, fWr.Buffer,
+      MinPtrInt(fWr.Len, 32 shl 10), nil, {copySend=}true)
   else
     // on TLS, don't send any plain buffer but let INetTls handle the socket
     result := queue.PrepareNext('tls', fIocpSub, wieSend);

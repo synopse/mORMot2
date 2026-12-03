@@ -1732,6 +1732,7 @@ type
     fAcceptSocket: TNetSocket;
     fAcceptExBuf: TBytes;
     procedure AcceptSocketCloseAndUnlock;
+    procedure FreeSubscription(one: PLockedListOne);
   public
     /// initialize this IOCP queue for a number of processing thread
     constructor Create(processing: integer = 1; options: TWinIocpOptions = []);
@@ -1754,13 +1755,17 @@ type
     // avoid potential WSAENOBUFS errors (the "zero read byte trick")
     // - for wieSend, you would rather specify a buffer to be sent asynchronously
     // and avoid GetNext() to return immediately even if send() would fail
+    // - by default the supplied buffer must remain valid and unchanged until
+    // the actual I/O completes; copySend=true makes a private wieSend copy
+    // released on completion (including cancellation), or on posting failure
     // - for wieAccept, you can specify a pre-allocated TNetSocket (default nil
     // will allocate one in the method)
     // - for wieConnect, you need to specify a TNetSocket (not already bound) in
     // netsock and a TNetAddr in buf/buflen
     function PrepareNext(const ctxt: ShortString;
       one: PWinIocpSubscription; event: TWinIocpEvent;
-      buf: pointer = nil; buflen: integer = 0; netsock: TNetSocket = nil): boolean;
+      buf: pointer = nil; buflen: integer = 0; netsock: TNetSocket = nil;
+      copySend: boolean = false): boolean;
     /// add manually an event to the IOCP queue
     // - it won't make any actual access to a socket, just append an event to
     // the queue, as regular wieRecv .. wieConnect event or any wieCustom*

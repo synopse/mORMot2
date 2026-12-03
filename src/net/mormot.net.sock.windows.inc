@@ -1589,7 +1589,8 @@ type
     over: array[wieRecv .. wieConnect] of TOverlappedEvent;
     tag: TPollSocketTag;
     socket: TSocket;
-    owner: TWinIocp; // owns fOne, including events forwarded to another IOCP
+    owner: TWinIocp;  // owns fOne, including events forwarded to another IOCP
+    sendbuf: pointer; // manually allocated immutable WSASend storage
     pending: integer; // active I/O, posting calls and dispatched callbacks
     recvclosing: boolean;
     retired: boolean; // Unsubscribe() accepted; don't dispatch new callbacks
@@ -1645,6 +1646,15 @@ end;
 
 { TWinIocp }
 
+procedure IocpFreeSub(one: PIocpSubscription);
+begin
+  if (one = nil) or
+     not Assigned(one^.sendbuf) then
+    exit;
+ FreeMem(one^.sendbuf); // actual I/O, not a forwarded event
+ one^.sendbuf := nil;
+end;
+
 // discard an IOCP completion without invoking the application callback
 // - used when GetNext() races Terminate
 // - for Enqueue(), ov is directly the subscription. For Winsock completions,
@@ -1669,6 +1679,8 @@ begin
     dec(PByte(one), PtrUInt(@PIocpSubscription(nil)^.over[event].event));
     if pointer(one^.head.sequence) <> completionkey then
       exit; // stale completion: do not release a recycled slot
+    if event = wieSend then
+      IocpFreeSub(one); // actual I/O, not a forwarded event
   end;
   one^.owner.FinishNext(pointer(one)); // may be forwarded to another IOCP
   result := true;
@@ -1683,9 +1695,15 @@ begin
     RaiseLastError('TWinIocp: CreateIoCompletionPort', EWinIocp);
   fMaxWait := processing;
   fOptions := options;
-  fOne.Init(SizeOf(TIocpSubscription));
+  fOne.Init(SizeOf(TIocpSubscription), FreeSubscription);
   if Assigned(fOnLog) then
     fOnLog(sllDebug, 'Create maxwait=%', [fMaxWait], self);
+end;
+
+procedure TWinIocp.FreeSubscription(one: PLockedListOne);
+begin
+  // TLockedList reuses untyped zero-filled memory, so finalize managed fields
+  IocpFreeSub(pointer(one));
 end;
 
 procedure TWinIocp.Terminate;
@@ -1838,7 +1856,8 @@ const
   ACCEPTEX_SIZE = SOCKADDR_SIZE + 16;
 
 function TWinIocp.PrepareNext(const ctxt: ShortString; one: PWinIocpSubscription;
-  event: TWinIocpEvent; buf: pointer; buflen: integer; netsock: TNetSocket): boolean;
+  event: TWinIocpEvent; buf: pointer; buflen: integer; netsock: TNetSocket;
+  copySend: boolean): boolean;
 var
   local: TNetAddr;
   bytes, flags, err: cardinal;
@@ -1872,6 +1891,9 @@ begin
       raise EWinIocp.CreateFmt('TWinIocp.PrepareNext: unexpected %s on %x',
         [IOCP_EVENT[event], integer(o^.socket)]); // fatal logic error
     oe := @o^.over[event]; // each event has its own TOverlappedEvent buffer
+    if (event = wieSend) and
+       (o^.sendbuf <> nil) then
+      raise EWinIocp.Create('TWinIocp.PrepareNext: send still pending');
     if (wioLockEvent in fOptions) and
        not oe^.prepared.TryLock then
       raise EWinIocp.CreateFmt('TWinIocp.PrepareNext: concurrent %s on %x',
@@ -1885,6 +1907,21 @@ begin
       buf := nil; // ensure consistent TWsaBuf
       buflen := 0;
     end;
+    if copySend and
+       (event = wieSend) and
+       (buflen > 0) then
+      try
+        if buf = nil then
+          raise EWinIocp.Create('TWinIocp.PrepareNext: no send buffer');
+        // allocate a copy before WSASend can complete on another thread
+        GetMem(o^.sendbuf, buflen);
+        MoveFast(buf^, o^.sendbuf^, buflen);
+        buf := o^.sendbuf; // use sendbuf from now on
+      except
+        if wioLockEvent in fOptions then
+          oe^.prepared.UnLock;
+        raise;
+      end;
     oe^.buf.pBuffer := buf;
     oe^.buf.cLength := buflen;
     LockedInc32(@o^.pending); // before the call - may complete at once
@@ -1948,6 +1985,8 @@ begin
     else
     begin
       LockedDec32(@o^.pending); // no completion will come
+      if event = wieSend then
+        IocpFreeSub(o);
       if wioLockEvent in fOptions then // release lock on failure
         oe^.prepared.UnLock;
     end;
@@ -2123,6 +2162,8 @@ begin
         fOnLog(sllWarning, 'GetNext: %% returned % % bytes=%',
           [IOCP_EVENT[event], sock, err, WinErrorConstant(err)^, bytes], self);
       end;
+      if event = wieSend then
+        IocpFreeSub(one); // Winsock has finished with the payload
       if wioLockEvent in fOptions then
       begin
         oe := @one^.over[event];
