@@ -565,6 +565,12 @@ const
   EVP_PKEY_CTRL_GET_RSA_OAEP_MD = EVP_PKEY_ALG_CTRL + 11;
   EVP_PKEY_CTRL_GET_RSA_OAEP_LABEL = EVP_PKEY_ALG_CTRL + 12;
   EVP_PKEY_CTRL_RSA_KEYGEN_PRIMES = EVP_PKEY_ALG_CTRL + 13;
+  EVP_PKEY_CTRL_PASS = EVP_PKEY_ALG_CTRL + 8;
+  EVP_PKEY_CTRL_SCRYPT_SALT = EVP_PKEY_ALG_CTRL + 9;
+  EVP_PKEY_CTRL_SCRYPT_N = EVP_PKEY_ALG_CTRL + 10;
+  EVP_PKEY_CTRL_SCRYPT_R = EVP_PKEY_ALG_CTRL + 11;
+  EVP_PKEY_CTRL_SCRYPT_P = EVP_PKEY_ALG_CTRL + 12;
+  EVP_PKEY_CTRL_SCRYPT_MAXMEM_BYTES = EVP_PKEY_ALG_CTRL + 13;
 
   EVP_F_EVP_PKEY_DERIVE = 153;
   EVP_F_EVP_PKEY_DERIVE_INIT = 154;
@@ -7702,7 +7708,7 @@ function EVP_PKEY_CTX_ctrl(ctx: PEVP_PKEY_CTX; keytype: integer; optype: integer
   cmd: integer; p1: integer; p2: pointer): integer; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_PKEY_CTX_ctrl';
 
-function EVP_PKEY_CTX_ctrl_uint64(ctx: PEVP_PKEY_CTX; keytype, optype,
+function ScryptCtrlUInt64(ctx: PEVP_PKEY_CTX; keytype, optype,
   cmd: integer; value: QWord): integer;
 begin
   result := EVP_PKEY_CTX_ctrl(ctx, keytype, optype, cmd, 0, @value);
@@ -7711,33 +7717,33 @@ end;
 function EVP_PKEY_CTX_set1_pbe_pass(ctx: PEVP_PKEY_CTX;
   pass: PAnsiChar; passlen: integer): integer;
 begin
-  result := EVP_PKEY_CTX_ctrl(ctx, -1, EVP_PKEY_OP_DERIVE, EVP_PKEY_ALG_CTRL + 8,
-    passlen, pass);
+  result := EVP_PKEY_CTX_ctrl(ctx, -1, EVP_PKEY_OP_DERIVE,
+    EVP_PKEY_CTRL_PASS, passlen, pass);
 end;
 
 function EVP_PKEY_CTX_set1_scrypt_salt(ctx: PEVP_PKEY_CTX;
   salt: PByte; saltlen: integer): integer;
 begin
-  result := EVP_PKEY_CTX_ctrl(ctx, -1, EVP_PKEY_OP_DERIVE, EVP_PKEY_ALG_CTRL + 9,
-    saltlen, salt);
+  result := EVP_PKEY_CTX_ctrl(ctx, -1, EVP_PKEY_OP_DERIVE,
+    EVP_PKEY_CTRL_SCRYPT_SALT, saltlen, salt);
 end;
 
 function EVP_PKEY_CTX_set_scrypt_N(ctx: PEVP_PKEY_CTX; n: QWord): integer;
 begin
-  result := EVP_PKEY_CTX_ctrl_uint64(ctx, -1, EVP_PKEY_OP_DERIVE,
-    EVP_PKEY_ALG_CTRL + 10, n);
+  result := ScryptCtrlUInt64(ctx, -1, EVP_PKEY_OP_DERIVE,
+    EVP_PKEY_CTRL_SCRYPT_N, n);
 end;
 
 function EVP_PKEY_CTX_set_scrypt_r(ctx: PEVP_PKEY_CTX; r: QWord): integer;
 begin
-  result := EVP_PKEY_CTX_ctrl_uint64(ctx, -1, EVP_PKEY_OP_DERIVE,
-    EVP_PKEY_ALG_CTRL + 11, r);
+  result := ScryptCtrlUInt64(ctx, -1, EVP_PKEY_OP_DERIVE,
+    EVP_PKEY_CTRL_SCRYPT_R, r);
 end;
 
 function EVP_PKEY_CTX_set_scrypt_p(ctx: PEVP_PKEY_CTX; p: QWord): integer;
 begin
-  result := EVP_PKEY_CTX_ctrl_uint64(ctx, -1, EVP_PKEY_OP_DERIVE,
-    EVP_PKEY_ALG_CTRL + 12, p);
+  result := ScryptCtrlUInt64(ctx, -1, EVP_PKEY_OP_DERIVE,
+    EVP_PKEY_CTRL_SCRYPT_P, p);
 end;
 
 function EVP_PKEY_CTX_new(pkey: PEVP_PKEY; e: PENGINE): PEVP_PKEY_CTX; cdecl;
