@@ -2418,6 +2418,10 @@ type
   end;
   PHttpCookies = ^THttpCookies;
 
+/// returns TRUE if the supplied name is a valid HTTP cookie name
+// - follows the token syntax as defined in RFC 6265 section 4.1.1
+function CookieNameValid(const Name: RawUtf8): boolean;
+
 /// quickly parse a 'Cookie: Name=Value' from within HTTP headers
 // - returns the length of the found Value, or 0 if Name did not match
 // - could be directly applied e.g. to TBinaryCookieGenerator.Validate()
@@ -10920,6 +10924,20 @@ begin
     FastSetString(DestValue, c^.ValueStart, c^.ValueLen)
   else
     FastAssignNew(DestValue);
+end;
+
+function CookieNameValid(const Name: RawUtf8): boolean;
+var
+  i: PtrInt;
+begin
+  result := false;
+  if Name = '' then
+    exit;
+  for i := 1 to length(Name) do // fast enough
+    if not (Name[i] in ['a'..'z', 'A'..'Z', '0'..'9', '!', '#', '$', '%',
+      '&', #39, '*', '+', '-', '.', '^', '_', '`', '|', '~']) then
+      exit;
+  result := true;
 end;
 
 function CookieFromHeaders(Headers: PUtf8Char; const Name: RawUtf8;

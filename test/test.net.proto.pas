@@ -6713,6 +6713,21 @@ begin
   Check(NoProxyMatch('localhost', 'example.com, localhost'));
   Check(NoProxyMatch('192.168.1.10', '192.168.1.10'));
   Check(not NoProxyMatch('192.168.1.10', '168.1.10'));
+  // validate outgoing cookie names (RFC 6265)
+  Check(CookieNameValid('mORMot'));
+  Check(CookieNameValid('my-app'));
+  Check(CookieNameValid('__Host-sid'));
+  Check(CookieNameValid('__Secure-sid'));
+  Check(CookieNameValid('!#$%&''*+-.^_`|~0123456789ABCabc'));
+  Check(not CookieNameValid(''));
+  Check(not CookieNameValid('my app'));
+  Check(not CookieNameValid('my/app'));
+  Check(not CookieNameValid('name=value'));
+  Check(not CookieNameValid('name; Secure'));
+  Check(not CookieNameValid('name'#13#10'other'));
+  Check(not CookieNameValid('name'#0'other'));
+  Check(not CookieNameValid('name'#$c3#$a9));
+  Check(not PropNameValid('my-app'));
   // validate THttpCookies and CookieFromHeaders()
   hc.ParseServer('');
   CheckEqual(length(hc.Cookies), 0);
