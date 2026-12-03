@@ -1736,6 +1736,9 @@ type
     /// initialize this IOCP queue for a number of processing thread
     constructor Create(processing: integer = 1; options: TWinIocpOptions = []);
     /// finalize this IOCP queue
+    // - stop and join all producers/consumers first; destroy queues receiving
+    // forwarded Enqueue() events before their original subscription owner
+    // - caller must close or cancel any outstanding I/O on non-owned sockets
     destructor Destroy; override;
     /// associate this IOCP queue to a given socket
     // - no event is actually tracked, until PrepareNext() is called

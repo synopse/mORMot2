@@ -245,6 +245,8 @@ type
     {$ifdef OSWINDOWS}
     /// validate that TWinIocp won't call closesocket() twice on Unsubscribe
     procedure DoWinIocpUnsubscribe(Sender: TObject);
+    /// verify that shutdown releases pending and forwarded IOCP completions
+    procedure DoWinIocpDrain(Sender: TObject);
     procedure WinIocpWorker(Sender: TObject);
     procedure WinIocpLog(Level: TSynLogLevel; const Format: RawUtf8;
       const Args: array of const; Instance: TObject = nil);
@@ -708,6 +710,7 @@ begin
   Run(DoHttpAcceptPending, self, 'HttpAcceptPending', true, false);
   {$else}
   Run(DoWinIocpUnsubscribe, self, 'WinIocpUnsubscribe', true, false);
+  Run(DoWinIocpDrain, self, 'WinIocpDrain', true, false);
   {$endif OSPOSIX}
 end;
 
@@ -7281,6 +7284,81 @@ begin
       iocp.Free;
     end;
   finally
+    srv.Free;
+  end;
+end;
+
+procedure TNetworkProtocols.DoWinIocpDrain(Sender: TObject);
+var
+  srv: TCrtSocket;
+  iocp, forwarded: TWinIocp;
+  cli, acc: TNetSocket;
+  sub: PWinIocpSubscription;
+  addr: TNetAddr;
+  ev: TWinIocpEvent;
+  bytes: cardinal;
+  deadline: Int64;
+  received: RawByteString;
+
+  function Connect: boolean;
+  begin
+    result := false;
+    if not Check(NewTcpClientSocket(cLocalHost, srv.Port, 5000, cli) = nrOk,
+        'client connect') or
+       not Check(neRead in srv.Sock.WaitFor(5000, [neRead]), 'accept ready') or
+       not Check(srv.Sock.Accept(acc, addr, {async=}false) = nrOk,
+         'accept') then
+      exit;
+    sub := iocp.Subscribe(acc, 1);
+    if not Check(sub <> nil, 'subscribe') then
+      exit;
+    acc := nil; // now owned by iocp
+    result := true;
+  end;
+
+begin
+  cli := nil;
+  acc := nil;
+  iocp := nil;
+  forwarded := nil;
+  srv := TCrtSocket.Bind('127.0.0.1:0');
+  try
+    iocp := TWinIocp.Create(1, [wioUnsubscribeShutdownSocket]);
+    forwarded := TWinIocp.Create(1);
+    if not Connect then
+      exit;
+    // as when an IOCP worker forwards wieSend to the server's writer queue
+    if not Check(forwarded.Enqueue(sub, wieSend), 'forward completion') or
+       not Check(iocp.Unsubscribe(sub), 'retire subscription') then
+      exit;
+    cli.ShutdownAndClose({rdwr=}true);
+    cli := nil;
+    deadline := GetTickCount64 + 5000;
+    while (iocp.Posted <> 0) and
+          (GetTickCount64 < deadline) do
+    begin
+      sub := iocp.GetNext(50, ev, bytes);
+      if sub <> nil then
+        iocp.FinishNext(sub);
+    end;
+    CheckEqual(iocp.Posted, 0, 'original completions drained');
+    CheckEqual(iocp.Count, 1, 'forwarded completion still owns subscription');
+    FreeAndNil(forwarded); // must release the last reference in original port
+    if not CheckEqual(iocp.Count, 0, 'forwarded completion released') then
+      exit;
+    // a real pending zero-byte receive is canceled by closing the owned
+    // socket at queue destruction, without dispatching an application callback
+    if not Connect or
+       not Check(iocp.PrepareNext('drain', sub, wieRecv), 'pending receive') then
+      exit;
+    CheckEqual(iocp.Posted, 1, 'one outstanding I/O');
+    FreeAndNil(iocp);
+    Check(cli.RecvWait(5000, received) = nrClosed, 'owned socket closed');
+  finally
+    forwarded.Free; // original owner is still alive
+    iocp.Free;
+    cli.ShutdownAndClose({rdwr=}true);
+    acc.ShutdownAndClose({rdwr=}true);
     srv.Free;
   end;
 end;

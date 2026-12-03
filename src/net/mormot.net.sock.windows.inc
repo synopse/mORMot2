@@ -1701,11 +1701,11 @@ end;
 
 destructor TWinIocp.Destroy;
 var
-  tix, endtix, tmp, err: cardinal;
-  tmplen: integer;
+  tix, endtix, bytes: cardinal;
   res: TNetResult;
-  txt: PAnsiChar;
   sub: PIocpSubscription;
+  ov, completionkey: pointer;
+  deadline: Int64;
 begin
   if Assigned(fOnLog) then
     fOnLog(sllDebug, 'Destroy count=% posted=%', [fOne.Count, fPosted], self);
@@ -1726,47 +1726,19 @@ begin
       else if tix > endtix then
         break; // never wait forever
     until fWaiting = 0;
-  // delete the queue
-  if fIocp <> 0 then
-    CloseHandle(fIocp);
-  // close and/or log remainining sockets
-  if Assigned(fOnLog) or
-     (wioUnsubscribeShutdownSocket in fOptions) then
+  // close owned sockets BEFORE closing the completion port: Winsock can
+  // still access the OVERLAPPED storage until the canceled I/O completes
+  if wioUnsubscribeShutdownSocket in fOptions then
   begin
     sub := fOne.Head;
     while sub <> nil do
     begin
-      if Assigned(fOnLog) then
+      if not sub^.closed then
       begin
-        tmplen := 0;
-        err := NO_ERROR;
-        if sub^.recvclosing then  // expected behavior - not a leak
-          txt := 'eventual close' // shutdown() was made: no recv()
-        else
-        begin
-          if wioUnsubscribeShutdownSocket in fOptions then
-            txt := 'close'
-          else
-            txt := 'leak';
-          // check the socket state
-          tmplen := mormot.net.sock.recv(sub^.socket, @tmp, tmplen, 0);
-          // return usually recv=-1 + WSAEWOULDBLOCK so not recoverable
-          if tmplen < 0 then
-            err := RawSocketErrNo;
-        end;
-        if (err = NO_ERROR) or
-           (err = WSAEWOULDBLOCK) then
-          fOnLog(sllTrace, 'Destroy: % sock=%', [txt, pointer(sub^.socket)], self)
-        else
-          fOnLog(sllWarning, 'Destroy: % sock=% unexpected recv=% %', [txt,
-            pointer(sub^.socket), tmplen, WinErrorShort(err)], self);
-      end;
-      if (wioUnsubscribeShutdownSocket in fOptions) and
-         not sub^.closed then
-      begin
+        sub^.closed := true; // FinishNext must not close a reused handle
         res := TNetSocket(sub^.socket).Close;
         if Assigned(fOnLog) and
-           (res <> nrOk) then // brutal abort
+           (res <> nrOk) then
           fOnLog(sllWarning, 'Destroy: Close(%) failed as %',
             [pointer(sub^.socket), _NR[res]], self);
       end;
@@ -1774,9 +1746,53 @@ begin
     end;
   end;
   if fAcceptSocket <> nil then
+  begin
     fAcceptSocket^.Close;
-  // release all memory slots
-  fOne.Done;
+    fAcceptSocket := nil;
+  end;
+  // GetNext() stops dispatching on Terminate(), but the queued completions
+  // still own references (including Enqueue() from the recv/send port)
+  deadline := GetTickCount64 + 5000;
+  while (fIocp <> 0) and
+        (fPosted > 0) and
+        (GetTickCount64 < deadline) do
+  begin
+    ov := nil;
+    completionkey := nil;
+    IocpGetQueuedStatus(fIocp, bytes, completionkey, ov, 50);
+    // failed/canceled I/O also returns its OVERLAPPED and completion key
+    // Terminate() wake-ups have neither and own no reference
+    if (ov = nil) or
+       (completionkey = nil) then
+      continue;
+    LockedDec32(@fPosted);
+    if not IocpFinishDiscarded(ov, completionkey) and
+       Assigned(fOnLog) then
+      fOnLog(sllWarning, 'Destroy: invalid completion % %',
+        [ov, completionkey], self);
+  end;
+  if fIocp <> 0 then
+    CloseHandle(fIocp);
+  // active subscriptions need not have been Unsubscribe()'d, but no
+  // posting, kernel I/O, or forwarded callback may still own their storage
+  sub := fOne.Head;
+  while (sub <> nil) and
+        (sub^.pending = 0) do
+    sub := sub.head.next;
+  if (fPosted = 0) and
+     (sub = nil) then
+    fOne.Done
+  else
+  begin
+    // exceptional shutdown timeout: do not free an OVERLAPPED still owned
+    // by Winsock. Retain the active slots and AcceptEx buffer rather than
+    // risking a use-after-free; recycled slots have no outstanding I/O.
+    if Assigned(fOnLog) then
+      fOnLog(sllError, 'Destroy: incomplete I/O drain posted=% count=%',
+        [fPosted, fOne.Count], self);
+    fOne.EmptyBin;
+    pointer(fAcceptExBuf) := nil;
+  end;
   inherited Destroy;
 end;
 
