@@ -109,7 +109,7 @@ type
     // for HttpAsyncClient
     asyncstates: TOnHttpClientStates;
     asyncstatus: integer;
-    asyncfinished, asyncfailed: integer;
+    asyncfinished, asyncfailed, asyncfirstread: integer;
     asyncbody: RawByteString;
     // for OutStream
     outdata: RawByteString;
@@ -220,6 +220,7 @@ type
     /// validate that THttpAsyncServer streams a big body by ReadMaxBytes blocks
     procedure DoHttpReadMaxBytes(Sender: TObject);
     procedure DoHttpAsyncClient(Sender: TObject);
+    procedure DoHttpAsyncClientFirstRead(Sender: TPollAsyncConnection);
     function DoHttpAsyncClientOrigin(Ctxt: THttpServerRequestAbstract): cardinal;
     function DoHttpAsyncClientState(Sender: TObject; State: TOnHttpClientState;
       Connection: THttpAsyncClientConnection): TPollAsyncSocketOnReadWrite;
@@ -8675,6 +8676,16 @@ end;
 
 type
   TAsyncClientTestConnection = class(THttpAsyncClientConnection);
+  TAsyncDialTestOwner = class(THttpAsyncConnections);
+  TAsyncDialTestSockets = class(TAsyncConnectionsSockets);
+
+  // exercise the very same dial on a non-HTTP connection
+  TAsyncDialTestConnection = class(TAsyncConnection)
+  protected
+    function AfterWrite: TPollAsyncSocketOnReadWrite; override;
+    function OnRead: TPollAsyncSocketOnReadWrite; override;
+    procedure OnAfterWriteSubscribe; override;
+  end;
 
   // deterministic short sends and fragmented input over the real loopback socket
   TAsyncClientTestTransport = class(TFakeNetTls)
@@ -8684,6 +8695,36 @@ type
     function Send(Buffer: pointer; var Length: integer): TNetResult; override;
     function Receive(Buffer: pointer; var Length: integer): TNetResult; override;
   end;
+
+function TAsyncDialTestConnection.AfterWrite: TPollAsyncSocketOnReadWrite;
+begin
+  if not HasFlag(fWriteWait) then
+    result := inherited AfterWrite
+  else
+  begin
+    result := soClose;
+    with TAsyncDialTestSockets(fOwner.Sockets) do
+      if FinishConnect(self) and
+         SubscribeConnection('test', self, pseRead) then
+        result := soDone;
+  end;
+end;
+
+function TAsyncDialTestConnection.OnRead: TPollAsyncSocketOnReadWrite;
+begin
+  result := soClose;
+  if fOwner.Sockets.WriteNoClose(self, fRd.Buffer, fRd.Len, {timeout=}0) then
+  begin
+    fRd.Reset; // echo the bytes without any HTTP state
+    result := soContinue;
+  end;
+end;
+
+procedure TAsyncDialTestConnection.OnAfterWriteSubscribe;
+begin
+  // as TFastCgiAsyncConnection on the shared HTTP pool
+  THttpAsyncConnections(fOwner).WakeupServerMainThread;
+end;
 
 function TAsyncClientTestTransport.Send(Buffer: pointer; var Length: integer): TNetResult;
 begin
@@ -8707,6 +8748,11 @@ begin
   if Length > 5 then
     Length := 5;
   result := fSocket.Recv(Buffer, Length);
+end;
+
+procedure TNetworkProtocols.DoHttpAsyncClientFirstRead(Sender: TPollAsyncConnection);
+begin
+  LockedInc32(@asyncfirstread); // model the listener's first-read TLS hook
 end;
 
 function TNetworkProtocols.DoHttpAsyncClientOrigin(
@@ -8752,6 +8798,7 @@ procedure TNetworkProtocols.DoHttpAsyncClient(Sender: TObject);
 var
   origin: THttpServer;
   async: THttpAsyncServer;
+  client: THttpClientSocket;
   uri: TUri;
   i: integer;
   st: TOnHttpClientStates;
@@ -8824,6 +8871,64 @@ var
     end;
   end;
 
+  function CheckRawDial: boolean;
+  const
+    BANNER: RawByteString = 'dial'#0#13#10'data';
+  var
+    raw: TCrtSocket;
+    c: TAsyncConnection;
+    addr: TNetAddr;
+    sock, peer: TNetSocket;
+    received: RawByteString;
+  begin
+    result := false;
+    raw := TCrtSocket.Bind('127.0.0.1:0');
+    try
+      if not Check(addr.SetFrom('127.0.0.1', raw.Port, nlTcp) = nrOk,
+          'raw address') then
+        exit;
+      c := TAsyncDialTestConnection.Create(async.Async, addr);
+      sock := nil;
+      try
+        sock := addr.NewSocket(nlTcp);
+        if not Check(sock <> nil, 'raw socket') or
+           not Check(sock.MakeAsync = nrOk, 'raw nonblocking') or
+           not Check(TAsyncDialTestOwner(async.Async).ConnectionNew(sock, c),
+             'raw register') then
+          exit;
+        sock := nil; // transferred to c
+        if not Check(TAsyncDialTestSockets(async.Async.Sockets).StartConnect(
+             c, addr) = nrOk, 'raw dial') then
+          exit;
+        c := nil; // now owned by the shared pool
+      finally
+        if c <> nil then
+          TAsyncDialTestOwner(async.Async).ConnectionAbortAndNil(c, sock);
+        sock.ShutdownAndClose({rdwr=}false);
+      end;
+      if not Check(neRead in raw.Sock.WaitFor(5000, [neRead]), 'raw ready') or
+         not Check(raw.Sock.Accept(peer, addr, {async=}false) = nrOk,
+           'raw accept') then
+        exit;
+      try
+        // origin speaks first, before any application request
+        if not Check(peer.SendAll(pointer(BANNER), length(BANNER)) = nrOk,
+             'raw send') then
+          exit;
+        SetLength(received, length(BANNER));
+        if not Check(peer.RecvAll(5000, pointer(received), length(received)) = nrOk,
+             'raw echo') then
+          exit;
+        CheckEqual(received, BANNER, 'raw binary bytes');
+      finally
+        peer.ShutdownAndClose({rdwr=}true);
+      end;
+      result := SetSt;
+    finally
+      raw.Free;
+    end;
+  end;
+
 begin
   // THttpAsyncServer.Clients.StartRequest() to a THttpServer on the same host
   origin := THttpServer.Create('8876', nil, nil, 'origin', 2);
@@ -8831,7 +8936,10 @@ begin
   try
     origin.OnRequest := DoHttpAsyncClientOrigin;
     origin.WaitStarted;
+    async.OnRequest := DoHttpAsyncClientOrigin;
     async.WaitStarted;
+    asyncfirstread := 0;
+    async.Async.Sockets.OnFirstRead := DoHttpAsyncClientFirstRead;
     for i := 1 to 3 do
     begin
       ResetSt;
@@ -8866,8 +8974,20 @@ begin
     CheckEqual(asyncfinished, 0, 'no success');
     if not CheckOriginClose('') then
       exit;
-    CheckOriginClose('HTTP/1.1 200 OK'#13#10 +
-      'Content-Length: 12'#13#10#13#10'abc'); // truncated body
+    if not CheckOriginClose('HTTP/1.1 200 OK'#13#10 +
+         'Content-Length: 12'#13#10#13#10'abc') then // truncated body
+      exit;
+    if not CheckRawDial then
+      exit;
+    CheckEqual(asyncfirstread, 0, 'outbound bypasses listener first read');
+    client := THttpClientSocket.Open('127.0.0.1', '8877');
+    try
+      CheckEqual(client.Get('/x'), HTTP_SUCCESS, 'native HTTP still works');
+      CheckEqual(client.Content, 'async client', 'native response');
+      CheckEqual(asyncfirstread, 1, 'incoming first read still called');
+    finally
+      client.Free;
+    end;
   finally
     async.Free;
     origin.Free;

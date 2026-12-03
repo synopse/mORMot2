@@ -74,7 +74,7 @@ type
   // - fWasActive is set by TryLock and consumed by IdleEverySecond to purge
   // unused rd/wr buffers without calling GetTickCount64 for every activity
   // - fClosed is set by OnClose virtual method
-  // - fFirstRead is set once TPollAsyncSockets.OnFirstRead is called
+  // - fFirstRead is set once OnFirstRead is called, or after an outbound connect
   // - fSubRead/fSubWrite flags are set when Subscribe() has been called
   // - fRegistered indicates that the connection is owned by TAsyncConnections,
   // but does not indicate socket subscription or pending processing
@@ -325,6 +325,14 @@ type
     {$endif USE_WINIOCP}
     function SubscribeConnection(const caller: ShortString;
       connection: TPollAsyncConnection; sub: TPollSocketEvent): boolean;
+    // start a non-blocking connect on a new, registered and non-blocking socket
+    // - initialize all protocol state before calling: AfterWrite may be called
+    // as soon as the connection is published to the poller
+    // - on failure, the caller should abort the connection
+    function StartConnect(connection: TPollAsyncConnection;
+      var addr: TNetAddr): TNetResult;
+    // called once from AfterWrite after StartConnect signaled completion
+    function FinishConnect(connection: TPollAsyncConnection): boolean;
     procedure CloseConnection(var connection: TPollAsyncConnection;
       const caller: ShortString); // set connection:=nil and close+GC
     function RawWrite(connection: TPollAsyncConnection;
@@ -1951,6 +1959,63 @@ begin
     fDebugLog.Add.Log(sllDebug, 'Subscribe(%,%)=% % handle=%',
       [pointer(connection.fSocket), POLL_SOCKET_EVENT[sub], BOOL_STR[result],
        caller, connection.Handle], self);
+end;
+
+function TPollAsyncSockets.StartConnect(connection: TPollAsyncConnection;
+  var addr: TNetAddr): TNetResult;
+{$ifdef USE_WINIOCP}
+var
+  tag: TPollSocketTag absolute connection;
+{$endif USE_WINIOCP}
+begin
+  result := nrNoSocket;
+  if (self = nil) or
+     fTerminated or
+     connection.IsClosed or
+     not connection.TryLock({writer=}true) then
+    exit;
+  try
+    if connection.IsClosed then
+      exit;
+    if not connection.HasFlag(fRegistered) or
+       (connection.fWr.Len <> 0) or
+       connection.SetFlag(fWriteWait) then
+    begin
+      result := nrInvalidParameter;
+      exit;
+    end;
+    // keep the endpoint locked until its write subscription is published
+    {$ifdef USE_WINIOCP}
+    if connection.fIocpSub = nil then
+      connection.fIocpSub := fIocpRecvSend.Subscribe(connection.fSocket, tag);
+    if fIocpRecvSend.PrepareNext('client', connection.fIocpSub,
+         wieConnect, @addr, addr.Size, connection.fSocket) then
+      result := nrOk;
+    {$else}
+    result := addr.SocketConnect(connection.fSocket, -1);
+    if result <> nrOk then
+      exit;
+    result := nrNoSocket;
+    if SubscribeConnection('client', connection, pseWrite) then
+      result := nrOk;
+    {$endif USE_WINIOCP}
+  finally
+    connection.UnLock({writer=}true);
+  end;
+end;
+
+function TPollAsyncSockets.FinishConnect(connection: TPollAsyncConnection): boolean;
+begin
+  result := false;
+  if not connection.ClearFlag(fWriteWait) then
+    exit; // duplicate/unexpected completion
+  {$ifdef USE_WINIOCP}
+  result := fIocpRecvSend.GetNextConnect(connection.fIocpSub);
+  {$else}
+  result := connection.fSocket.GetRawSocketError = nrOk;
+  {$endif USE_WINIOCP}
+  if result then
+    connection.SetFlag(fFirstRead); // outbound: no listener TLS accept/setup
 end;
 
 {$ifndef USE_WINIOCP}
@@ -4520,13 +4585,7 @@ begin
     case fHttp.State of
       hrsConnect:
         begin
-          if not ClearFlag(fWriteWait) then
-            break; // duplicate/unexpected connect completion -> soClose
-          {$ifdef USE_WINIOCP}
-          if not fOwner.fSockets.fIocpRecvSend.GetNextConnect(fIocpSub) then
-          {$else}
-          if fSocket.GetRawSocketError <> nrOk then
-          {$endif USE_WINIOCP}
+          if not fOwner.fSockets.FinishConnect(self) then
             break; // report a refused connection before sending any HTTP header
           // setup any TLS communication once connected (if needed)
           if Assigned(fSecure) then
@@ -4639,7 +4698,6 @@ var
   h: THandle;
   c: THttpAsyncClientConnection;
   tls: boolean;
-  tag: TPollSocketTag absolute c;
 
   procedure HandleCleanup; // sub-function for FPC Win64-aarch64 compilation
   begin
@@ -4686,7 +4744,9 @@ begin
     sock := addr.NewSocket(nlTcp);
     if sock = nil then
       exit;
-    sock.MakeAsync;
+    result := sock.MakeAsync;
+    if result <> nrOk then
+      exit;
     result := nrRefused;
     if not fOwner.ConnectionNew(sock, c) then
       exit;
@@ -4727,22 +4787,8 @@ begin
         exit;
       c.fSecureHost := aUrl.Server; // no port involved in SNI
     end;
-    // start async events subscription and connection
-    c.SetFlag(fWriteWait); // until AfterWrite is connected
-    {$ifdef USE_WINIOCP}
-    if c.fIocpSub = nil then
-      c.fIocpSub := fOwner.fSockets.fIocpRecvSend.Subscribe(c.fSocket, tag);
-    if fOwner.fSockets.fIocpRecvSend.PrepareNext('client', c.fIocpSub,
-         wieConnect, @addr, addr.Size, c.fSocket) then
-      result := nrOk;
-    {$else}
-    result := addr.SocketConnect(c.fSocket, -1); // ms=-1 for non-blocking
-    if result <> nrOk then
-      exit;
-    result := nrNoSocket;
-    if fOwner.fSockets.SubscribeConnection('client', c, pseWrite) then
-      result := nrOk;
-    {$endif USE_WINIOCP}
+    // publish only after the request and its callbacks are initialized
+    result := fOwner.fSockets.StartConnect(c, addr);
   finally
     if result <> nrOk then
       HandleCleanup
