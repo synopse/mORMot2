@@ -3836,7 +3836,7 @@ var
     CheckEqual(exitcode, expectedexitcode, cmd);
     CheckEqual(output, expected, cmd);
     // should return as soon as the child exited, not after waitfordelayms
-    CheckUtf8(GetTickCount64 - start < 5000, cmd);
+    CheckUtf8(GetTickCount64 - start < 5000, 'timeout %', [cmd]);
   end;
 
 begin

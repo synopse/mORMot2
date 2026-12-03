@@ -476,6 +476,8 @@ begin
   CleanUp;
   fHttps := true;
   _TRestHttpServer;
+  if CheckFailed(Server <> nil, 'no Server') then
+    exit;
   DataBase.ServiceMethodRegister('testauth', TestAuth);
   InitNetTlsContext(tls);
   tls.IgnoreCertificateErrors := true;

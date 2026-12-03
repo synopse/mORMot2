@@ -205,6 +205,9 @@ type
     /// validate that hsoHeadersUnfiltered applies to kept-alive requests
     procedure DoHttpKeepAliveOptions(Sender: TObject);
     function DoKeepAliveOptionsRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+    /// validate hsoTextError and hsoDebugError on both socket server families
+    procedure DoHttpErrors(Sender: TObject);
+    function DoHttpErrorRequest(Ctxt: THttpServerRequestAbstract): cardinal;
     /// validate that THttpAsyncServer rejects an endless header or chunk line
     procedure DoHttpLongLine(Sender: TObject);
     /// validate that THttpAsyncServer streams a big body by ReadMaxBytes blocks
@@ -681,6 +684,7 @@ begin
   Run(DoHttpAsyncShutdown, self, 'HttpAsyncShutdown', true, false);
   Run(DoHttpAsyncResponses, self, 'HttpAsyncResponses', true, false);
   Run(DoHttpKeepAliveOptions, self, 'HttpKeepAliveOptions', true, false);
+  Run(DoHttpErrors, self, 'HttpErrors', true, false);
   Run(DoHttpLongLine, self, 'HttpLongLine', true, false);
   Run(DoHttpReadMaxBytes, self, 'HttpReadMaxBytes', true, false);
   {$ifdef OSPOSIX}
@@ -7891,8 +7895,10 @@ begin
           // the stream is in place when the 500 error response is generated
           CheckEqual(clt.Get('/raise'), HTTP_SERVERERROR, 'raise status');
           CheckNotEqual(length(clt.Content), length(outdata), 'raise no body');
-          Check(PosEx('SetOutStream regression test', clt.Content) > 0,
-            'raise message');
+          Check(PosEx('EHttpServer', clt.Content) > 0,
+            'raise class');
+          Check(PosEx('SetOutStream regression test', clt.Content) = 0,
+            'raise no message');
           WaitFreed(7, 'raise freed'); // and the stream is still released
           // a stream supplied already positioned: only the remainder is sent
           CheckEqual(clt.Get('/offset'), HTTP_SUCCESS, 'offset status');
@@ -8173,6 +8179,100 @@ begin
         end;
       finally
         clt.Free;
+      end;
+    finally
+      srv.Free;
+    end;
+  end;
+end;
+
+type
+  EHttpErrorTest = class(Exception);
+
+function CompressHttpError(var Data: RawByteString; Compress: boolean;
+  MaxSize: PtrUInt): RawUtf8;
+begin
+  result := 'test-error';
+  if not Compress then
+    raise EHttpErrorTest.Create('private <detail>');
+end;
+
+function TNetworkProtocols.DoHttpErrorRequest(
+  Ctxt: THttpServerRequestAbstract): cardinal;
+begin
+  if Ctxt.Url = '/public' then
+  begin
+    THttpServerRequest(Ctxt).ErrorMessage := 'public error';
+    result := HTTP_BADREQUEST;
+  end
+  else
+    raise EHttpErrorTest.Create('private <detail>');
+end;
+
+procedure TNetworkProtocols.DoHttpErrors(Sender: TObject);
+var
+  srv: THttpServerSocketGeneric;
+  clt: THttpClientSocket;
+  fam, opt, kind, status: integer;
+  opts: THttpServerOptions;
+begin
+  for fam := 0 to 1 do
+  begin
+    if fam = 0 then
+      srv := THttpServer.Create('8910', nil, nil, 'httperrors', 2)
+    else
+      srv := THttpAsyncServer.Create('8911', nil, nil, 'httperrors', 2);
+    try
+      srv.OnRequest := DoHttpErrorRequest;
+      srv.RegisterCompress(CompressHttpError);
+      srv.WaitStarted(10);
+      for opt := 0 to 3 do
+      begin
+        opts := [];
+        if opt and 1 <> 0 then
+          include(opts, hsoTextError);
+        if opt and 2 <> 0 then
+          include(opts, hsoDebugError);
+        srv.Options := opts;
+        for kind := 0 to 2 do
+        begin
+          clt := THttpClientSocket.Open('127.0.0.1', srv.SockPort);
+          try
+            case kind of
+              0: status := clt.Get('/exception');
+              1: status := clt.Post('/exception', 'body', TEXT_CONTENT_TYPE, 0,
+                     'Content-Encoding: test-error');
+              else
+                status := clt.Get('/public');
+            end;
+            if kind = 0 then
+              CheckEqual(status, HTTP_SERVERERROR)
+            else
+              CheckEqual(status, HTTP_BADREQUEST);
+            if hsoTextError in opts then
+              CheckEqual(clt.ContentType, TEXT_CONTENT_TYPE)
+            else
+              CheckEqual(clt.ContentType, HTML_CONTENT_TYPE);
+            if kind = 2 then
+              Check(PosEx('public error', clt.Content) > 0)
+            else
+            begin
+              Check(PosEx('EHttpErrorTest', clt.Content) > 0);
+              Check((PosEx('private', clt.Content) > 0) =
+                (hsoDebugError in opts));
+              if hsoDebugError in opts then
+                if hsoTextError in opts then
+                  Check(PosEx('<detail>', clt.Content) > 0)
+                else
+                begin
+                  Check(PosEx('&lt;detail&gt;', clt.Content) > 0);
+                  Check(PosEx('<detail>', clt.Content) = 0);
+                end;
+            end;
+          finally
+            clt.Free;
+          end;
+        end;
       end;
     finally
       srv.Free;
