@@ -1280,6 +1280,7 @@ const
 var
   server: TWebSocketAsyncServerRest;
   bcast: TWebSocketBroadcastTask;
+  csp: TCrtSocketPending;
   client: TCrtSocket;
   i: PtrInt;
   endtix: cardinal;
@@ -1366,7 +1367,8 @@ begin
         inc(sent, bcast.Sent);
         // Now that all HTTP headers have been consumed, pending input really
         // is the WebSocket frame emitted by the task above.
-        if not Check(client.SockReceivePending(1000) = cspDataAvailable,
+        csp := client.SockReceivePending(1000);
+        if not Check(csp in [cspDataAvailable, cspDataAvailableOnClosedSocket],
             'broadcast received') then
           break;
         if i = 1 then
@@ -1503,6 +1505,7 @@ var
   raw: TCrtSocket;
   i, tested: integer;
   wedged: boolean;
+  csp: TCrtSocketPending;
 
   function ReadOk(const uri, expected: RawUtf8): boolean;
   var
@@ -1518,8 +1521,9 @@ var
         client.SockSend(['GET ', uri, ' HTTP/1.1'#13#10,
           'Host: 127.0.0.1'#13#10, 'Connection: close'#13#10]);
         client.SockSendFlush;
-        if not Check(client.SockReceivePending(3000) = cspDataAvailable,
-            'async response pending') then
+        csp := client.SockReceivePending(3000);
+        if not CheckUtf8(csp in [cspDataAvailable, cspDataAvailableOnClosedSocket],
+            '% async response pending=%', [uri, ToText(csp)^]) then
           exit;
         client.SockRecvLn(status);
         if not CheckUtf8(PosEx(' 200 ', status) > 0,
