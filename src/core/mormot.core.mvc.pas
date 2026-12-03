@@ -609,8 +609,7 @@ type
   // MVC routes, unless bypassAuthentication option is undefined
   // - allowJsonFormat will recognize ####/json URIs and return the Mustache
   // data context as plain JSON without any HTML rendering
-  // - defaultErrorContext will include basic {{originalErrorContext}}
-  // information - could be disabled for verbose object debugging purposes
+  // - defaultErrorContext will include basic {{originalErrorContext}} content
   TMvcPublishOption = (
     publishMvcInfo,
     publishStatic,
@@ -776,7 +775,7 @@ type
     fFactory: TInterfaceFactory;
     fFactoryEntry: pointer;
     fFactoryErrorIndex: integer;
-    fRenderOptions: set of (roDefaultErrorContext);
+    fRenderOptions: set of (roDefaultErrorContext, roDebugException);
     fSession: TMvcSessionAbstract;
     fMethodUri: TRawUtf8DynArray;
     fLogClass: TSynLogClass;
@@ -1659,9 +1658,13 @@ begin
     CommandError('notfound', true, HTTP_NOTFOUND);
   except
     on E: Exception do
-      CommandError('exception',
-        ObjectToVariantDebug(E, '%.ExecuteCommand', [self]),
-        HTTP_SERVERERROR);
+    begin
+      if roDebugException in fApplication.fRenderOptions then // = rsoDebugError
+        info := ObjectToVariantDebug(E, '%.ExecuteCommand', [self]) // unsafe
+      else
+        info := _ObjFast([PClass(self)^, PClass(E)^]); // minimal but safe
+      CommandError('exception', info, HTTP_SERVERERROR);
+    end;
   end;
 end;
 

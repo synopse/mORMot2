@@ -166,6 +166,9 @@ begin
   // no remote ORM access via REST, and route method_name as method/name too
   fRestServer.Options := fRestServer.Options +
     [rsoNoTableURI, rsoNoInternalState, rsoMethodUnderscoreAsSlashUri];
+  // propagate REST server options
+  if rsoDebugError in fRestServer.Options then
+    include(aApplication.fRenderOptions, roDebugException);
   // register the URI routes for this TRestServer
   bypass := bypassAuthentication in fPublishOptions;
   if aSubURI <> '' then
