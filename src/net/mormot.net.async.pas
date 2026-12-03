@@ -467,6 +467,70 @@ type
   // - as used e.g. by TAsyncConnection.fLastOperation
   TAsyncConnectionSec = type cardinal;
 
+  /// the two independent byte flows of one transport relay
+  TAsyncRelayDirection = (
+    ardForward,
+    ardReverse);
+
+  /// state of a single bounded payload slot, including its directional EOF
+  TAsyncRelaySlotState = (
+    arsEmpty,
+    arsReading,
+    arsReady,
+    arsWriting,
+    arsEof,
+    arsFinishing,
+    arsFinished);
+
+  /// internal state of one direction of TAsyncConnectionRelay
+  TAsyncRelaySlot = record
+    Data: TRawByteStringBuffer;
+    Offset: integer;
+    State: TAsyncRelaySlotState;
+  end;
+
+  /// bounded payload ownership for two connected asynchronous endpoints
+  // - no socket or connection pointer is owned here: the caller must keep both
+  // the relay and the relevant endpoint alive throughout each borrowed span
+  // - all transitions are protected by a short pair lock; no I/O, callback or
+  // endpoint locking is done under this lock
+  // - one immutable segment per direction: never receive into a pending send
+  // - the actual owner scheduling and connection attachment are separate
+  TAsyncConnectionRelay = class
+  protected
+    fSafe: TLightLock;
+    fSlot: array[TAsyncRelayDirection] of TAsyncRelaySlot;
+    fAborted: boolean;
+    // reserve the empty slot before arming/performing a real receive
+    // - result=0 means no credit; a nonzero result owns a writable span
+    // - match every successful claim with ReadEnd, even after Abort
+    function ReadBegin(aDirection: TAsyncRelayDirection;
+      out aData: pointer): integer;
+    // aCount is the actual Recv() count, including -1 on socket error
+    // - only nrClosed with aCount=0 means orderly EOF (not RST)
+    procedure ReadEnd(aDirection: TAsyncRelayDirection;
+      aResult: TNetResult; aCount: integer);
+    // claim the unsent suffix; keep it unchanged until WriteEnd
+    function WriteBegin(aDirection: TAsyncRelayDirection;
+      out aData: pointer): integer;
+    // aSent is the non-negative count actually accepted, not the requested
+    // length; nrRetry may also report progress made by RawWrite()
+    procedure WriteEnd(aDirection: TAsyncRelayDirection;
+      aResult: TNetResult; aSent: integer);
+    // claim a send-side shutdown after all payload was accepted
+    function FinBegin(aDirection: TAsyncRelayDirection): boolean;
+    procedure FinEnd(aDirection: TAsyncRelayDirection; aResult: TNetResult);
+    // no new operation may be claimed, but outstanding borrows stay valid
+    procedure Abort;
+    function Aborted: boolean;
+    // true when both FINs were sent, or Abort and all borrows acknowledged
+    // - the owner must still retire its endpoint and queued-work references
+    function CanRelease: boolean;
+  public
+    /// allocate exactly two fixed-capacity slots, only for an active relay
+    constructor Create;
+  end;
+
   /// abstract class to store one TAsyncConnections connection
   // - may implement e.g. WebSockets frames, or IoT binary protocol
   // - each connection will be identified by a TConnectionAsyncHandle integer
@@ -951,6 +1015,9 @@ type
 
 
 const
+  /// maximum payload borrowed by one direction of a raw TCP relay
+  ASYNC_RELAY_SLOT_SIZE = 32 shl 10;
+
   /// the TAsyncConnectionsOptions for THttpAsyncServer running on production
   // - with low verbosity of the logs - similar to a plain THttpServer
   ASYNC_OPTION_PROD = [
@@ -2458,6 +2525,200 @@ end;
 
 
 { ******************** Client or Server Asynchronous Process }
+
+{ TAsyncConnectionRelay }
+
+constructor TAsyncConnectionRelay.Create;
+var
+  d: TAsyncRelayDirection;
+begin
+  inherited Create;
+  // TRawByteStringBuffer.Reserve allocates exact capacity and resets Len.
+  // Both slots are regular managed class fields, not TLockedList raw memory.
+  for d := low(TAsyncRelayDirection) to high(TAsyncRelayDirection) do
+    fSlot[d].Data.Reserve(ASYNC_RELAY_SLOT_SIZE);
+end;
+
+function TAsyncConnectionRelay.ReadBegin(aDirection: TAsyncRelayDirection;
+  out aData: pointer): integer;
+begin
+  result := 0;
+  aData := nil;
+  fSafe.Lock;
+  try
+    with fSlot[aDirection] do
+      if not fAborted and
+         (State = arsEmpty) then
+      begin
+        State := arsReading;
+        aData := Data.Buffer;
+        result := ASYNC_RELAY_SLOT_SIZE;
+      end;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
+procedure TAsyncConnectionRelay.ReadEnd(aDirection: TAsyncRelayDirection;
+  aResult: TNetResult; aCount: integer);
+begin
+  fSafe.Lock;
+  try
+    with fSlot[aDirection] do
+    begin
+      if State <> arsReading then
+      begin
+        fAborted := true; // invalid completion; don't release another borrow
+        exit;
+      end;
+      State := arsEmpty; // acknowledge the borrow, including on cancellation
+      if fAborted then
+        exit;
+      case aResult of
+        nrOk:
+          if (aCount > 0) and
+             (aCount <= ASYNC_RELAY_SLOT_SIZE) then
+          begin
+            Data.Len := aCount;
+            Offset := 0;
+            State := arsReady; // publish the immutable payload
+          end
+          else
+            fAborted := true;
+        nrRetry:
+          if aCount > 0 then
+            fAborted := true; // socket Recv() returned no bytes
+        nrClosed:
+          if aCount = 0 then
+            State := arsEof // never infer FIN from nrClosed alone
+          else
+            fAborted := true;
+      else
+        fAborted := true;
+      end;
+    end;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
+function TAsyncConnectionRelay.WriteBegin(aDirection: TAsyncRelayDirection;
+  out aData: pointer): integer;
+begin
+  result := 0;
+  aData := nil;
+  fSafe.Lock;
+  try
+    with fSlot[aDirection] do
+      if not fAborted and
+         (State = arsReady) then
+      begin
+        State := arsWriting;
+        aData := @PByteArray(Data.Buffer)[Offset];
+        result := Data.Len - Offset;
+      end;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
+procedure TAsyncConnectionRelay.WriteEnd(aDirection: TAsyncRelayDirection;
+  aResult: TNetResult; aSent: integer);
+begin
+  fSafe.Lock;
+  try
+    with fSlot[aDirection] do
+    begin
+      if State <> arsWriting then
+      begin
+        fAborted := true;
+        exit;
+      end;
+      State := arsReady; // release the writer's borrow, retain any unsent bytes
+      if not fAborted then
+        if (aResult in [nrOk, nrRetry]) and
+           (aSent >= 0) and
+           (aSent <= Data.Len - Offset) and
+           ((aSent <> 0) or (aResult = nrRetry)) then
+          inc(Offset, aSent)
+        else
+          fAborted := true;
+      if fAborted or
+         (Offset = Data.Len) then
+      begin
+        Offset := 0;
+        Data.Reset; // keep the allocated capacity and never move the suffix
+        State := arsEmpty;
+      end;
+    end;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
+function TAsyncConnectionRelay.FinBegin(aDirection: TAsyncRelayDirection): boolean;
+begin
+  fSafe.Lock;
+  try
+    with fSlot[aDirection] do
+    begin
+      result := not fAborted and
+                (State = arsEof);
+      if result then
+        State := arsFinishing;
+    end;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
+procedure TAsyncConnectionRelay.FinEnd(aDirection: TAsyncRelayDirection;
+  aResult: TNetResult);
+begin
+  fSafe.Lock;
+  try
+    with fSlot[aDirection] do
+      if State <> arsFinishing then
+        fAborted := true
+      else
+      begin
+        State := arsFinished;
+        if aResult <> nrOk then
+          fAborted := true;
+      end;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
+procedure TAsyncConnectionRelay.Abort;
+begin
+  fSafe.Lock;
+  fAborted := true;
+  fSafe.UnLock;
+end;
+
+function TAsyncConnectionRelay.Aborted: boolean;
+begin
+  fSafe.Lock;
+  result := fAborted;
+  fSafe.UnLock;
+end;
+
+function TAsyncConnectionRelay.CanRelease: boolean;
+const
+  BORROWED = [arsReading, arsWriting, arsFinishing];
+begin
+  fSafe.Lock;
+  if fAborted then
+    result := not (fSlot[ardForward].State in BORROWED) and
+              not (fSlot[ardReverse].State in BORROWED)
+  else
+    result := (fSlot[ardForward].State = arsFinished) and
+              (fSlot[ardReverse].State = arsFinished);
+  fSafe.UnLock;
+end;
+
 
 { TAsyncConnection }
 

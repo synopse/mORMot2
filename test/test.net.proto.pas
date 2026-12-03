@@ -223,6 +223,8 @@ type
     procedure DoTcpHalfClose(Sender: TObject);
     /// verify one read notification per reserved transfer slot
     procedure DoPollReadOnce(Sender: TObject);
+    /// validate bounded bidirectional payload ownership and directional EOF
+    procedure DoTcpRelaySlots(Sender: TObject);
     procedure DoHttpAsyncClient(Sender: TObject);
     procedure DoHttpAsyncClientFirstRead(Sender: TPollAsyncConnection);
     function DoHttpAsyncClientOrigin(Ctxt: THttpServerRequestAbstract): cardinal;
@@ -708,6 +710,7 @@ begin
   Run(DoHttpAsyncClient, self, 'HttpAsyncClient', true, false);
   Run(DoTcpHalfClose, self, 'TcpHalfClose', true, false);
   Run(DoPollReadOnce, self, 'PollReadOnce', true, false);
+  Run(DoTcpRelaySlots, self, 'TcpRelaySlots', true, false);
   {$ifdef OSPOSIX}
   Run(DoUnixDomainSocket, self, 'UnixDomainSocket', true, false);
   Run(DoHttpAcceptPending, self, 'HttpAcceptPending', true, false);
@@ -9103,6 +9106,243 @@ begin
       CheckPoll(TPollSocketClass(few.ClassType));
   finally
     few.Free;
+  end;
+end;
+
+
+type
+  TAsyncRelaySlotTest = class(TAsyncConnectionRelay);
+
+procedure TNetworkProtocols.DoTcpRelaySlots(Sender: TObject);
+const
+  REVERSE_DATA: RawByteString = 'reverse'#0#13#10'payload';
+var
+  relay: TAsyncRelaySlotTest;
+  listener: TCrtSocket;
+  client, front, origin, back: TNetSocket;
+  addr: TNetAddr;
+  sent, received, reversed, eof: RawByteString;
+  i, total, revtotal, n: integer;
+  p, q: pointer;
+  res: TNetResult;
+
+  function NewPair(var outer, inner: TNetSocket): boolean;
+  begin
+    result := Check(NewTcpClientSocket('127.0.0.1', listener.Port, 5000,
+                outer) = nrOk, 'relay connect') and
+              Check(neRead in listener.Sock.WaitFor(5000, [neRead]),
+                'relay accept ready') and
+              Check(listener.Sock.Accept(inner, addr, {async=}false) = nrOk,
+                'relay accept') and
+              Check(inner.MakeAsync = nrOk, 'relay nonblocking');
+  end;
+
+  function ReceiveSlot(d: TAsyncRelayDirection; sock: TNetSocket;
+    out r: TNetResult): boolean;
+  var
+    buf: pointer;
+    len: integer;
+  begin
+    result := false;
+    r := nrFatalError;
+    len := relay.ReadBegin(d, buf);
+    if not CheckEqual(len, ASYNC_RELAY_SLOT_SIZE, 'receive credit') then
+      exit;
+    if not Check(sock.WaitFor(5000, [neRead, neError]) *
+        [neRead, neClosed] <> [], 'relay readable') then
+    begin
+      relay.ReadEnd(d, nrTimeout, 0);
+      exit;
+    end;
+    r := sock.Recv(buf, len);
+    relay.ReadEnd(d, r, len);
+    result := Check(r in [nrOk, nrClosed], 'relay receive') and
+              Check(not relay.Aborted, 'valid receive completion');
+  end;
+
+  function DrainSlot(d: TAsyncRelayDirection; dest, sink: TNetSocket;
+    var output: RawByteString; var written: integer): boolean;
+  var
+    buf, next: pointer;
+    len, avail: integer;
+    r: TNetResult;
+  begin
+    result := false;
+    avail := relay.WriteBegin(d, buf);
+    if avail <> 0 then
+    begin
+      // deterministically exercise a would-block before any real send
+      relay.WriteEnd(d, nrRetry, 0);
+      if not CheckEqual(relay.WriteBegin(d, next), avail, 'retry length') or
+         not Check(next = buf, 'retry pointer') then
+        exit;
+    end;
+    while avail <> 0 do
+    begin
+      // deliberately send less than one slot: acknowledge only real bytes
+      len := MinPtrInt(avail, 997);
+      if not Check(neWrite in dest.WaitFor(5000, [neWrite]), 'relay writable') then
+      begin
+        relay.WriteEnd(d, nrTimeout, 0);
+        exit;
+      end;
+      r := dest.Send(buf, len);
+      if r = nrRetry then
+        len := 0; // the socket API reports -1, not accepted bytes
+      relay.WriteEnd(d, r, len);
+      if not Check((r = nrOk) and (len > 0) and (len <= avail), 'relay send') or
+         not Check(len <= length(output) - written, 'output bounds') then
+        exit;
+      if not Check(sink.RecvAll(5000, @PByteArray(output)[written], len) = nrOk,
+          'relayed bytes') then
+        exit;
+      inc(written, len);
+      if len < avail then
+      begin
+        // a partial send must not make the slot available to the receiver
+        if not CheckEqual(relay.ReadBegin(d, next), 0, 'partial write credit') then
+          exit;
+        Check(next = nil, 'no writable span');
+        next := buf;
+        inc(PByte(next), len);
+        avail := avail - len;
+        if not CheckEqual(relay.WriteBegin(d, buf), avail, 'remaining suffix') or
+           not Check(buf = next, 'no compaction') then
+          exit;
+      end
+      else
+        avail := relay.WriteBegin(d, buf);
+    end;
+    result := Check(not relay.Aborted, 'valid write completion');
+  end;
+
+  function FinishDirection(d: TAsyncRelayDirection; dest, sink: TNetSocket): boolean;
+  var
+    r: TNetResult;
+  begin
+    result := false;
+    if not Check(relay.FinBegin(d), 'FIN after drained payload') then
+      exit;
+    Check(not relay.FinBegin(d), 'one FIN claim');
+    r := dest.ShutdownSend;
+    relay.FinEnd(d, r);
+    result := Check(r = nrOk, 'forward FIN') and
+              Check(sink.RecvWait(5000, eof) = nrClosed, 'relayed EOF') and
+              Check(not relay.FinBegin(d), 'no repeated FIN');
+  end;
+
+begin
+  // A logical abort cannot release a receive or an immutable send borrow.
+  relay := TAsyncRelaySlotTest.Create;
+  try
+    CheckEqual(relay.fSlot[ardForward].Data.Capacity, ASYNC_RELAY_SLOT_SIZE);
+    CheckEqual(relay.fSlot[ardReverse].Data.Capacity, ASYNC_RELAY_SLOT_SIZE);
+    if not CheckEqual(relay.ReadBegin(ardForward, p), ASYNC_RELAY_SLOT_SIZE) then
+      exit;
+    PByte(p)^ := $a5;
+    relay.ReadEnd(ardForward, nrOk, 1);
+    if not CheckEqual(relay.WriteBegin(ardForward, p), 1) or
+       not CheckEqual(relay.ReadBegin(ardReverse, q), ASYNC_RELAY_SLOT_SIZE) then
+      exit;
+    relay.Abort;
+    Check(relay.Aborted, 'aborted');
+    Check(not relay.CanRelease, 'two outstanding borrows');
+    CheckEqual(PByte(p)^, $a5, 'borrow still valid');
+    relay.ReadEnd(ardReverse, nrOk, 1);
+    Check(not relay.CanRelease, 'send still borrowed');
+    relay.WriteEnd(ardForward, nrOk, 1);
+    Check(relay.CanRelease, 'all borrows acknowledged');
+    CheckEqual(relay.ReadBegin(ardForward, p), 0, 'no receive after abort');
+    CheckEqual(relay.WriteBegin(ardReverse, p), 0, 'no send after abort');
+  finally
+    relay.Free;
+  end;
+  relay := TAsyncRelaySlotTest.Create;
+  try
+    CheckEqual(relay.ReadBegin(ardForward, p), ASYNC_RELAY_SLOT_SIZE);
+    relay.ReadEnd(ardForward, nrClosed, -1); // reset/error is not orderly EOF
+    Check(relay.Aborted, 'non-FIN close aborts the pair');
+    Check(not relay.FinBegin(ardForward), 'no FIN on socket error');
+    Check(relay.CanRelease, 'error acknowledged');
+  finally
+    relay.Free;
+  end;
+  // Two real TCP connections, with the forward slot deliberately held while
+  // reverse traffic is sent and half-closed. No HTTP parser is involved.
+  client := nil;
+  front := nil;
+  origin := nil;
+  back := nil;
+  relay := nil;
+  listener := TCrtSocket.Bind('127.0.0.1:0');
+  try
+    relay := TAsyncRelaySlotTest.Create;
+    if not NewPair(client, front) or
+       not NewPair(origin, back) then
+      exit;
+    SetLength(sent, ASYNC_RELAY_SLOT_SIZE + 17);
+    for i := 1 to length(sent) do
+      sent[i] := AnsiChar(i and $ff);
+    SetLength(received, length(sent));
+    SetLength(reversed, length(REVERSE_DATA));
+    total := 0;
+    revtotal := 0;
+    // Real nonblocking Recv with no input returns nrRetry and restores credit.
+    n := relay.ReadBegin(ardForward, p);
+    if not CheckEqual(n, ASYNC_RELAY_SLOT_SIZE) then
+      exit;
+    res := front.Recv(p, n);
+    relay.ReadEnd(ardForward, res, n);
+    if not Check(res = nrRetry, 'empty nonblocking receive') or
+       not Check(not relay.Aborted, 'retry not fatal') then
+      exit;
+    client.SendBufferSize := 128 shl 10;
+    front.RecvBufferSize := 128 shl 10;
+    if not Check(client.SendAll(pointer(sent), length(sent)) = nrOk, 'forward data') or
+       not Check(client.ShutdownSend = nrOk, 'forward EOF') or
+       not ReceiveSlot(ardForward, front, res) or
+       not Check(res = nrOk, 'data before EOF') then
+      exit;
+    CheckEqual(relay.ReadBegin(ardForward, p), 0, 'stalled forward credit');
+    Check(not relay.FinBegin(ardForward), 'FIN cannot overtake data');
+    if not Check(origin.SendAll(pointer(REVERSE_DATA), length(REVERSE_DATA)) = nrOk,
+         'reverse data') or
+       not Check(origin.ShutdownSend = nrOk, 'reverse EOF') then
+      exit;
+    repeat
+      if not ReceiveSlot(ardReverse, back, res) or
+         not DrainSlot(ardReverse, front, client, reversed, revtotal) then
+        exit;
+    until res = nrClosed;
+    CheckEqual(revtotal, length(REVERSE_DATA), 'reverse count');
+    CheckEqual(reversed, REVERSE_DATA, 'reverse bytes while forward stalled');
+    if not FinishDirection(ardReverse, front, client) then
+      exit;
+    Check(not relay.CanRelease, 'reverse FIN preserves forward data');
+    CheckEqual(relay.ReadBegin(ardForward, p), 0, 'forward remains stalled');
+    if not DrainSlot(ardForward, back, origin, received, total) then
+      exit;
+    repeat
+      if not ReceiveSlot(ardForward, front, res) or
+         not DrainSlot(ardForward, back, origin, received, total) then
+        exit;
+    until res = nrClosed;
+    CheckEqual(total, length(sent), 'forward count');
+    CheckEqual(received, sent, 'forward binary bytes');
+    CheckEqual(relay.ReadBegin(ardForward, p), 0, 'no read after EOF');
+    if not FinishDirection(ardForward, back, origin) then
+      exit;
+    Check(relay.CanRelease, 'both directions finished');
+    Check(not relay.Aborted, 'clean half-close');
+    CheckEqual(relay.fSlot[ardForward].Data.Capacity, ASYNC_RELAY_SLOT_SIZE);
+    CheckEqual(relay.fSlot[ardReverse].Data.Capacity, ASYNC_RELAY_SLOT_SIZE);
+  finally
+    relay.Free;
+    client.ShutdownAndClose({rdwr=}true);
+    front.ShutdownAndClose({rdwr=}true);
+    origin.ShutdownAndClose({rdwr=}true);
+    back.ShutdownAndClose({rdwr=}true);
+    listener.Free;
   end;
 end;
 
