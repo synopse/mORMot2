@@ -735,7 +735,8 @@ var
 
   /// reject any Content: RawByteString bigger than 1 GB
   // - for such huge payloads, please consider a TStream
-  // - used by THttpSocket.GetBody and THttpRequestContext.ProcessRead
+  // - used by THttpSocket.GetBody and THttpRequestContext.ProcessRead or
+  // THttpApiServerRequest.ProcessRequest
   // - could be lowered down on untrusted systems to avoid DoS attacks
   MaxHttpInMemSize: Int64 = 1 shl 30;
 

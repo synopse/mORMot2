@@ -2883,7 +2883,7 @@ end;
 procedure THttpServerGeneric.ExceptionErrorText(E: Exception; var Msg: string);
 begin
   if hsoDebugError in fOptions then
-    FormatString('%: %', [E, E.Message], Msg) //
+    FormatString('%: %', [E, E.Message], Msg) // detailed but unsafe info
   else
     FormatString('% raised', [E], Msg);       // safe anti-forensic default
 end;
