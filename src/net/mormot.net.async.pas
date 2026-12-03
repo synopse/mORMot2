@@ -5163,7 +5163,8 @@ begin
   if status <> HTTP_SUCCESS then
   begin
     // on fatal error (e.g. OnBeforeBody) direct reject and close the connection
-    result := DoReject(status);
+    fHttp.SetBearerTokenAsHeaderOnReject(status);
+    result := DoReject(status, {extraHeader=}fHttp.BearerToken);
     exit;
   end;
   // now THttpAsyncServerConnection.OnRead can get the body

@@ -1134,7 +1134,6 @@ type
     fBlackListUriNextTix, fBlackListUriCrc: cardinal;
     fBlackListUri: RawUtf8;
     fProgressiveRequests: THttpPartials;
-    fUnauthorizedChallenge, fUnauthorizedChallengeHeader: RawUtf8;
     {$ifdef OSPOSIX} // keytab files is a POSIX/GSSAPI specific feature
     fSspiKeyTab: TServerSspiKeyTab;
     procedure SetKeyTab(const aKeyTab: TFileName);
@@ -1157,7 +1156,6 @@ type
     function GetBanned: THttpAcceptBan; virtual; abstract;
     function GetRegisterCompressGzStatic: boolean;
     procedure SetRegisterCompressGzStatic(Value: boolean);
-    procedure SetUnauthorizedChallenge(const aValue: RawUtf8);
     function ComputeWwwAuthenticate(Opaque: Int64): RawUtf8;
     function ComputeRejectBody(var Body: RawByteString; Opaque: Int64;
       Status: integer; const ExtraHeader: RawUtf8 = ''; E: Exception = nil): boolean;
@@ -1239,7 +1237,6 @@ type
     procedure SetTlsServerNameCallback(const OnAccept: TOnNetTlsAcceptServerName); override;
     /// remove any previous authorization, i.e. any previous SetAuthorizeBasic /
     // SetAuthorizeDigest / SetAuthorizeKerberos call
-    // - does not reset the application-managed UnauthorizedChallenge
     procedure SetAuthorizeNone;
     /// allow optional BASIC authentication for some URIs via a callback
     // - if OnBeforeBody returns 401, the OnBasicAuth callback will be executed
@@ -1268,15 +1265,6 @@ type
     /// set after a call to SetAuthDigest/SetAuthBasic/SetAuthorizeNegotiate
     property Authorize: THttpServerRequestAuthentication
       read fAuthorize;
-    /// optional WWW-Authenticate field value for early HTTP_UNAUTHORIZED rejects
-    // - e.g. 'Bearer realm="api"': supply a valid challenge without the header
-    // name or CR/LF - the full header is precomputed when assigned
-    // - only used when Authorize = hraNone, without an internal auth handshake
-    // - default '' preserves the legacy response without a challenge
-    // - independent of SetAuthorizeNone/Basic/Digest/Negotiate
-    // - configure before serving requests or while no requests are in flight
-    property UnauthorizedChallenge: RawUtf8
-      read fUnauthorizedChallenge write SetUnauthorizedChallenge;
     /// set after a call to SetAuthDigest/SetAuthBasic
     // - return nil if no such call was made, or not with a TDigestAuthServerMem
     // - return a TDigestAuthServerMem so that SetCredential/GetUsers are available
@@ -3717,20 +3705,6 @@ begin
   SetBlackListUri(olduri);
 end;
 
-procedure THttpServerSocketGeneric.SetUnauthorizedChallenge(const aValue: RawUtf8);
-var
-  i: PtrInt;
-begin
-  FastAssignNew(fUnauthorizedChallengeHeader);
-  fUnauthorizedChallenge := aValue;
-  if aValue = '' then
-    exit;
-  for i := 1 to length(aValue) do
-    if not (aValue[i] in [#9, ' ' .. #126]) then
-      EHttpServer.RaiseUtf8('%.UnauthorizedChallenge: invalid header value', [self]);
-  Join(['WWW-Authenticate: ', aValue, #13#10], fUnauthorizedChallengeHeader);
-end;
-
 procedure THttpServerSocketGeneric.SetAuthorizeNone;
 begin
   fAuthorize := hraNone;
@@ -3933,17 +3907,18 @@ begin
       [reason^, reason^, status, reason^, typ], content);
     typ := HTML_CONTENT_TYPE_HEADER;
   end;
-  result := false;
+  result := false; // true = grWwwAuthenticate
   if status = HTTP_UNAUTHORIZED then
-    if fAuthorize <> hraNone then
+    if (ExtraHeader <> '') and
+       IdemPChar(pointer(ExtraHeader), WWW_AUTHENTICATE) then
+      // OnBeforeBody explicitly overrides server authentication
+      result := true
+    else if fAuthorize <> hraNone then
     begin
-      // internal handshake: don't close the connection (grWwwAuthenticate)
+      // fallback to the default server authentication
+      auth := ComputeWwwAuthenticate(Opaque);
       result := true;
-      auth := ComputeWwwAuthenticate(Opaque); // includes #13#10 trailer
-    end
-    else
-      // application-managed challenge: reject and close as before
-      auth := fUnauthorizedChallengeHeader;
+    end;
   FormatUtf8('HTTP/1.% % %'#13#10'%%%'#13#10'Content-Length: %'#13#10#13#10'%',
     [ord(result), status, reason^, auth, ExtraHeader, typ,
      length(content), content], RawUtf8(Body));
@@ -4692,7 +4667,9 @@ begin
         {$endif SYNCRTDEBUGLOW}
         if status <> HTTP_SUCCESS then
         begin
-          if fServer.ComputeRejectBody(Http.Content, fRemoteConnectionID, status) then
+          Http.SetBearerTokenAsHeaderOnReject(status);
+          if fServer.ComputeRejectBody(
+               Http.Content, fRemoteConnectionID, status, Http.BearerToken) then
             result := grWwwAuthenticate
           else
             result := grRejected;

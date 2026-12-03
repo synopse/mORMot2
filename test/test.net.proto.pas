@@ -8143,11 +8143,33 @@ function TNetworkProtocols.DoUnauthorizedBeforeBody(var aUrl, aMethod,
 begin
   result := HTTP_SUCCESS;
   if aUrl = '/forbidden' then
-    result := HTTP_FORBIDDEN
+  begin
+    aBearerToken := 'WWW-Authenticate: Bearer'#13#10;
+    result := HTTP_FORBIDDEN;
+  end
+  else if aUrl = '/legacy' then
+  begin
+    // rely on the server's configured authentication
+    if not (hsrAuthorized in aFlags) then
+      result := HTTP_UNAUTHORIZED;
+  end
+  else if aUrl = '/malformed' then
+  begin
+    aBearerToken := 'WWW-Authenticate: Bearer'#13#10'X-Injected: yes'#13#10;
+    result := HTTP_UNAUTHORIZED;
+  end
   else if (aUrl = '/auth') and
           (aBearerToken <> 'valid') and
           not (hsrAuthorized in aFlags) then
+  begin
+    // override the server's configured authentication challenge
+    if aBearerToken = '' then
+      aBearerToken := 'WWW-Authenticate: Bearer realm="api"'#13#10
+    else
+      aBearerToken := 'WWW-Authenticate: Bearer realm="api", ' +
+                      'error="invalid_token"'#13#10;
     result := HTTP_UNAUTHORIZED;
+  end;
 end;
 
 procedure TNetworkProtocols.DoHttpUnauthorized(Sender: TObject);
@@ -8155,53 +8177,71 @@ const
   SERVERS: array[0..1] of THttpServerSocketGenericClass =
     (THttpServer, THttpAsyncServer);
   CHALLENGE = 'Bearer realm="api"';
+  INVALID = CHALLENGE + ', error="invalid_token"';
+  BASIC = 'Basic realm="builtin"';
   GET_AUTH = 'GET /auth HTTP/1.1'#13#10'Host: localhost'#13#10;
+  GET_LEGACY = 'GET /legacy HTTP/1.1'#13#10'Host: localhost'#13#10;
+  GET_MALFORMED = 'GET /malformed HTTP/1.1'#13#10'Host: localhost'#13#10;
+  GET_FORBIDDEN = 'GET /forbidden HTTP/1.1'#13#10'Host: localhost'#13#10;
   POST_AUTH = 'POST /auth HTTP/1.1'#13#10'Host: localhost'#13#10 +
               'Content-Length: 16'#13#10'Expect: 100-continue'#13#10;
+  VALID_AUTH = 'Authorization: Bearer valid'#13#10#13#10;
+  INVALID_AUTH = 'Authorization: Bearer invalid'#13#10#13#10;
+  BASIC_AUTH = 'Authorization: Basic dXNlcjpwd2Q='#13#10#13#10;
 var
   srv: THttpServerSocketGeneric;
+  raw: TCrtSocket;
   fam: integer;
+
+  procedure Exchange(sock: TCrtSocket; const req, challenge: RawUtf8;
+    status: integer; handshake: boolean);
+  var
+    line, value: RawUtf8;
+    count, clen: integer;
+  begin
+    sock.SndLow(req);
+    sock.SockRecvLn(line);
+    CheckEqual(Utf8ToInteger(copy(line, 10, 3), 0), status, line);
+    if status <> HTTP_SUCCESS then
+      if handshake then
+        CheckEqual(copy(line, 1, 8), 'HTTP/1.1')
+      else
+        CheckEqual(copy(line, 1, 8), 'HTTP/1.0');
+    count := 0;
+    clen := -1;
+    repeat
+      sock.SockRecvLn(line);
+      if IdemPChar(pointer(line), 'WWW-AUTHENTICATE:') then
+      begin
+        inc(count);
+        value := TrimU(copy(line, 18, MaxInt));
+        if challenge = 'Digest ' then
+          CheckUtf8(IdemPChar(pointer(value), 'DIGEST '), value)
+        else
+          CheckEqual(value, challenge);
+      end
+      else if IdemPChar(pointer(line), 'CONTENT-LENGTH:') then
+        clen := Utf8ToInteger(TrimU(copy(line, 16, 20)), -1)
+      else if line <> '' then
+        Check(not IdemPChar(pointer(line), 'X-INJECTED:'));
+    until line = '';
+    CheckEqual(count, ord(challenge <> ''), req);
+    if Check(clen >= 0, 'Content-Length') and
+       (clen > 0) then
+      CheckEqual(length(sock.SockInRead(clen)), clen);
+  end;
 
   procedure Request(const req, challenge: RawUtf8; status: integer;
     handshake: boolean);
   var
-    raw: TCrtSocket;
-    line, value: RawUtf8;
-    count, clen: integer;
+    sock: TCrtSocket;
   begin
-    raw := TCrtSocket.Open('127.0.0.1', srv.SockPort, nlTcp, 5000);
+    sock := TCrtSocket.Open('127.0.0.1', srv.SockPort, nlTcp, 5000);
     try
-      raw.CreateSockIn;
-      raw.SndLow(req); // for POST, intentionally send only the headers
-      raw.SockRecvLn(line);
-      // a rejected Expect request must receive the final 401, not 100 Continue
-      CheckEqual(Utf8ToInteger(copy(line, 10, 3), 0), status, line);
-      if status <> HTTP_SUCCESS then
-        if handshake then
-          CheckEqual(copy(line, 1, 8), 'HTTP/1.1')
-        else
-          CheckEqual(copy(line, 1, 8), 'HTTP/1.0');
-      count := 0;
-      clen := -1;
-      repeat
-        raw.SockRecvLn(line);
-        if IdemPChar(pointer(line), 'WWW-AUTHENTICATE:') then
-        begin
-          inc(count);
-          value := TrimU(copy(line, 18, MaxInt));
-          if challenge = 'Digest ' then
-            Check(IdemPChar(pointer(value), 'DIGEST '), value)
-          else
-            CheckEqual(value, challenge);
-        end
-        else if IdemPChar(pointer(line), 'CONTENT-LENGTH:') then
-          clen := Utf8ToInteger(TrimU(copy(line, 16, 20)), -1);
-      until line = '';
-      CheckEqual(count, ord(challenge <> ''), 'challenge header count');
-      if Check(clen >= 0, 'Content-Length') and (clen > 0) then
-        CheckEqual(length(raw.SockInRead(clen)), clen, 'response body length');
+      sock.CreateSockIn;
+      Exchange(sock, req, challenge, status, handshake);
     finally
-      raw.Free;
+      sock.Free;
     end;
   end;
 
@@ -8213,40 +8253,67 @@ begin
       srv.OnBeforeBody := DoUnauthorizedBeforeBody;
       srv.OnRequest := DoExpectRequest;
       srv.WaitStarted(10);
-      // preserve the wire response when the new property is not configured
-      CheckEqual(srv.UnauthorizedChallenge, '');
-      Request(POST_AUTH + #13#10, '', HTTP_UNAUTHORIZED, false);
-      srv.UnauthorizedChallenge := CHALLENGE;
-      CheckEqual(srv.UnauthorizedChallenge, CHALLENGE);
-      // reject response splitting at configuration time
+      // legacy behavior without configured authentication
+      Request(GET_LEGACY + #13#10, '', HTTP_UNAUTHORIZED, false);
+      Request(GET_LEGACY + INVALID_AUTH, '', HTTP_UNAUTHORIZED, false);
+      // never reflect an incoming token as a response header
+      Request(GET_LEGACY +
+        'Authorization: Bearer WWW-Authenticate: Bearer fake'#13#10#13#10,
+        '', HTTP_UNAUTHORIZED, false);
+      // reject malformed custom headers
+      Request(GET_MALFORMED + #13#10, '', HTTP_UNAUTHORIZED, false);
+      // custom authentication before 100 Continue or body download
+      Request(POST_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true);
+      Request(POST_AUTH + INVALID_AUTH, INVALID, HTTP_UNAUTHORIZED, true);
+      // request-local Bearer challenges
+      Request(GET_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true);
+      Request(GET_AUTH + INVALID_AUTH, INVALID, HTTP_UNAUTHORIZED, true);
+      Request(GET_AUTH + VALID_AUTH, '', HTTP_SUCCESS, false);
+      // ignore custom challenges on non-401 responses
+      Request(GET_FORBIDDEN + #13#10, '', HTTP_FORBIDDEN, false);
+      // authentication retry on an established keep-alive connection
+      raw := TCrtSocket.Open('127.0.0.1', srv.SockPort, nlTcp, 5000);
       try
-        srv.UnauthorizedChallenge := 'Bearer'#13#10'X-Injected: yes';
-        Check(false, 'invalid challenge should raise EHttpServer');
-      except
-        on E: EHttpServer do
-          CheckEqual(srv.UnauthorizedChallenge, CHALLENGE);
+        raw.CreateSockIn;
+        Exchange(raw, GET_AUTH + VALID_AUTH,
+          '', HTTP_SUCCESS, false);
+        Exchange(raw, GET_AUTH + INVALID_AUTH,
+          INVALID, HTTP_UNAUTHORIZED, true);
+        Exchange(raw, GET_AUTH + VALID_AUTH,
+          '', HTTP_SUCCESS, false);
+      finally
+        raw.Free;
       end;
-      Request(POST_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, false);
-      Request(POST_AUTH + 'Authorization: Bearer invalid'#13#10#13#10,
-        CHALLENGE, HTTP_UNAUTHORIZED, false);
-      Request(GET_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, false);
-      Request(GET_AUTH + 'Authorization: Bearer valid'#13#10#13#10,
-        '', HTTP_SUCCESS, false);
-      Request('GET /forbidden HTTP/1.1'#13#10'Host: localhost'#13#10#13#10,
-        '', HTTP_FORBIDDEN, false);
-      // native challenges and authentication still take precedence
-      srv.SetAuthorizeBasic(TDigestAuthServerMem.Create('builtin', daSHA3_256));
+      // configured Basic authentication as default
+      srv.SetAuthorizeBasic(
+        TDigestAuthServerMem.Create('builtin', daSHA3_256));
       srv.AuthorizeServerMem.SetCredential('user', 'pwd');
-      Request(GET_AUTH + #13#10, 'Basic realm="builtin"', HTTP_UNAUTHORIZED, true);
-      Request(GET_AUTH + 'Authorization: Basic dXNlcjpwd2Q='#13#10#13#10,
-        '', HTTP_SUCCESS, false);
-      srv.SetAuthorizeDigest(TDigestAuthServerMem.Create('digest', daSHA256_Sess));
-      Request(GET_AUTH + #13#10, 'Digest ', HTTP_UNAUTHORIZED, true);
+      Request(GET_LEGACY + #13#10, BASIC, HTTP_UNAUTHORIZED, true);
+      Request(GET_LEGACY + BASIC_AUTH, '', HTTP_SUCCESS, false);
+      // explicit custom challenge overrides configured Basic authentication
+      Request(GET_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true);
+      Request(POST_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true);
+      // malformed custom challenge falls back to Basic
+      Request(GET_MALFORMED + #13#10, BASIC, HTTP_UNAUTHORIZED, true);
+      Request(GET_FORBIDDEN + #13#10, '', HTTP_FORBIDDEN, false);
+      // custom challenge did not modify the global authentication
+      Request(GET_LEGACY + #13#10, BASIC, HTTP_UNAUTHORIZED, true);
+      // configured Digest authentication as default
+      srv.SetAuthorizeDigest(
+        TDigestAuthServerMem.Create('digest', daSHA256_Sess));
+      Request(GET_LEGACY + #13#10, 'Digest ', HTTP_UNAUTHORIZED, true);
+      // explicit custom challenge overrides configured Digest authentication
+      Request(GET_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true);
+      Request(POST_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true);
+      // malformed custom challenge falls back to Digest
+      Request(GET_MALFORMED + #13#10, 'Digest ', HTTP_UNAUTHORIZED, true);
+      // custom challenge did not modify the global authentication
+      Request(GET_LEGACY + #13#10, 'Digest ', HTTP_UNAUTHORIZED, true);
+      // remove configured authentication
       srv.SetAuthorizeNone;
-      Request(GET_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, false);
-      srv.UnauthorizedChallenge := '';
-      CheckEqual(srv.UnauthorizedChallenge, '');
-      Request(GET_AUTH + #13#10, '', HTTP_UNAUTHORIZED, false);
+      Request(GET_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true);
+      Request(GET_LEGACY + #13#10, '', HTTP_UNAUTHORIZED, false);
+      Request(GET_MALFORMED + #13#10, '', HTTP_UNAUTHORIZED, false);
     finally
       srv.Free;
     end;

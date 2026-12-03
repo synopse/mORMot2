@@ -172,6 +172,9 @@ function GetHeader(const Headers, Name: RawUtf8; out Value: RawUtf8): boolean; o
 /// retrieve a HTTP header 64-bit integer value from its case-insensitive name
 function GetHeader(const Headers, Name: RawUtf8; out Value: Int64): boolean; overload;
 
+/// append #13#10 to Header if not already present at the end
+procedure AppendHeaderCRLF(var Header: RawUtf8);
+
 /// get the content full length, from "Content-Length:" or "Content-Range:"
 function HttpRequestLength(aHeaders: PUtf8Char; aHeadersLen: PPtrInt = nil): PUtf8Char;
 
@@ -277,6 +280,9 @@ const
   // - e.g. 'mORMot 2.4' : won't supply full version number with build revision
   // (as SYNOPSE_FRAMEWORK_VERSION), to reduce potential attacker knowledge
   XPOWEREDVALUE = SYNOPSE_FRAMEWORK_NAME + ' 2.' + SYNOPSE_FRAMEWORK_BRANCH;
+
+  // convenient uppercase headers prefix for fast IdemPChar() lookup
+  WWW_AUTHENTICATE = 'WWW-AUTHENTICATE: ';
 
 
 { ******************** Reusable HTTP State Machine }
@@ -544,6 +550,10 @@ type
     // - also set CompressContentEncoding/CompressAcceptHeader from Compress[]
     // and Content-Encoding header value
     procedure ParseHeaderFinalize;
+    /// internal helper called before rejection
+    // - for aStatus = 401, identify www-authenticate: header in custom BearerToken
+    // - set BearerToken = '' otherwise
+    procedure SetBearerTokenAsHeaderOnReject(aStatus: integer);
     /// parse supplied command uri and headers
     function ParseAll(aInStream: TStream; const aInContent: RawByteString;
       const aCommand, aHeaders: RawUtf8): boolean;
@@ -843,9 +853,9 @@ type
   // - should return HTTP_SUCCESS=200 to continue the process, or an HTTP error
   // code (e.g. HTTP_FORBIDDEN or HTTP_PAYLOADTOOLARGE) to reject the request
   // - returning HTTP_UNAUTHORIZED triggers the internal authentication process
-  // if configured (e.g. THttpApiServer or THttpAsyncServer); for application-
-  // managed authentication on socket servers, see UnauthorizedChallenge in
-  // THttpServerSocketGeneric
+  // if configured at THttpServerGeneric level - on socket servers, you may set
+  // an overriden WWW-Authenticate response ending with #13#10 in aBearerToken,
+  // e.g. 'WWW-Authenticate: Bearer realm="api"'#13#10 for a given endpoint
   TOnHttpServerBeforeBody = function(var aUrl, aMethod, aInHeaders,
     aInContentType, aRemoteIP, aBearerToken: RawUtf8; aContentLength: Int64;
     aFlags: THttpServerRequestFlags): cardinal of object;
@@ -2596,6 +2606,20 @@ begin
   result := err = 0;
 end;
 
+procedure AppendHeaderCRLF(var Header: RawUtf8);
+var
+  L: PtrInt;
+begin
+  L := length(Header);
+  if (L = 0) or
+     ((L >= 2) and
+      (Header[L] = #10) and
+      (Header[L - 1] = #13)) then
+    exit;
+  SetLength(Header, L + 2);
+  PWord(PAnsiChar(pointer(Header)) + L)^ := EOLW;
+end;
+
 function HttpRequestLength(aHeaders: PUtf8Char; aHeadersLen: PPtrInt): PUtf8Char;
 var
   len, s: PtrInt;
@@ -3463,6 +3487,35 @@ begin
   if (CompressList <> nil) and
      (AcceptEncoding <> '') then
     CompressList^.DecodeAcceptEncoding(pointer(AcceptEncoding), CompressAcceptHeader);
+end;
+
+procedure THttpRequestContext.SetBearerTokenAsHeaderOnReject(aStatus: integer);
+var
+  L, i: PtrInt;
+begin
+  if BearerToken = '' then
+    exit;
+  if aStatus = HTTP_UNAUTHORIZED then
+  begin
+    // security note: trailing CRLF must be supplied explicitly by the callback,
+    // not automatically appended here, to distinguish a true OnBeforeBody()
+    // outgoing challenge from the CRLF-trimmed incoming token from the client
+    L := length(BearerToken);
+    i := 19; // = length(WWW_AUTHENTICATE) + 1
+    if (L > i + 1) and
+       (BearerToken[L] = #10) and
+       (BearerToken[L - 1] = #13) and // ending with CRLF = from callback
+       IdemPChar(pointer(BearerToken), WWW_AUTHENTICATE) then
+    begin
+      // ensure a single properly framed response header
+      while (i < L - 1) and
+            (BearerToken[i] in [#9, ' ' .. #126]) do
+        inc(i);
+      if i = L - 1 then
+        exit;
+    end;
+  end;
+  FastAssignNew(BearerToken);
 end;
 
 function THttpRequestContext.ParseAll(aInStream: TStream;
