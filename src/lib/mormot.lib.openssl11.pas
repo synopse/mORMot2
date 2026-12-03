@@ -2785,14 +2785,14 @@ function LoadCsr(const Der: RawByteString): PX509_REQ;
 function LoadCertificates(const Pem: RawUtf8; Max: integer = 0): PX509DynArray;
 
 /// retrieve the OS certificates store as PX509DynArray
-// - wrap LoadCertificates() over mormot.core.os.GetSystemStoreAsPem()
+// - wrap LoadCertificates() over mormot.core.os.security GetSystemStoreAsPem()
 // - an internal cache of PX509 instances is maintained
 function LoadCertificatesFromSystemStore(
   CertStores: TSystemCertificateStores = [scsCA, scsRoot];
   FlushCache: boolean = false; OnlySystemStore: boolean = false): PX509DynArray;
 
 /// retrieve all certificates of a given system store as PX509DynArray
-// - wrap LoadCertificates() over mormot.core.os.GetOneSystemStoreAsPem()
+// - wrap LoadCertificates() over mormot.core.os.security GetOneSystemStoreAsPem()
 // - an internal cache of PX509 instances is maintained
 function LoadCertificatesFromOneSystemStore(CertStore: TSystemCertificateStore;
   FlushCache: boolean = false): PX509DynArray;
@@ -2857,7 +2857,7 @@ function OpenSslSCrypt(const Password: RawUtf8; const Salt: RawByteString;
   N, R, P, DestLen: PtrUInt): RawByteString;
 
 type
-  /// a convenient PX509 array wrapper to leverage mormot.core.os.pas PEM cache
+  /// a convenient PX509 array wrapper to leverage mormot.core.os.security PEM cache
   {$ifdef USERECORDWITHMETHODS}
   TX509Cache = record
   {$else}
