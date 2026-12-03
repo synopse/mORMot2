@@ -287,6 +287,9 @@ type
 
 implementation
 
+uses
+  mormot.core.mvc;
+
 var
   TftpConnectionStarted: integer;
   TftpConnectionDestroyed: integer;
@@ -6059,6 +6062,8 @@ var
   met: TUriMethod;
   s: RawUtf8;
   hc: THttpCookies;
+  mvcsession: TMvcSessionSingle;
+  cookiectx: TRestUriContext;
   U: TUri;
   h, v: PUtf8Char;
   l: PtrInt;
@@ -6728,6 +6733,40 @@ begin
   Check(not CookieNameValid('name'#0'other'));
   Check(not CookieNameValid('name'#$c3#$a9));
   Check(not PropNameValid('my-app'));
+  mvcsession := TMvcSessionSingle.Create(nil);
+  try
+    mvcsession.CookieName := '__Host-sid';
+    CheckEqual(mvcsession.CookieName, '__Host-sid');
+    try
+      mvcsession.CookieName := 'name'#0'other';
+      Check(false, 'invalid MVC cookie name accepted');
+    except
+      on EMvcException do
+        Check(true);
+    end;
+    CheckEqual(mvcsession.CookieName, '__Host-sid');
+  finally
+    mvcsession.Free;
+  end;
+  cookiectx := TRestUriContext.Create;
+  try
+    cookiectx.OutCookie['my-app'] := 'abc';
+    CheckEqual(cookiectx.OutSetCookie, 'my-app=abc');
+    cookiectx.OutCookie['__Host-sid'] := 'abc';
+    CheckEqual(cookiectx.OutSetCookie, '__Host-sid=abc');
+    cookiectx.OutCookie['legacy/root'] := 'abc';
+    CheckEqual(cookiectx.OutSetCookie, 'legacy_root=abc');
+    try
+      cookiectx.OutCookie['name; Secure'] := 'abc';
+      Check(false, 'invalid REST cookie name accepted');
+    except
+      on ERestException do
+        Check(true);
+    end;
+    CheckEqual(cookiectx.OutSetCookie, 'legacy_root=abc');
+  finally
+    cookiectx.Free;
+  end;
   // validate THttpCookies and CookieFromHeaders()
   hc.ParseServer('');
   CheckEqual(length(hc.Cookies), 0);

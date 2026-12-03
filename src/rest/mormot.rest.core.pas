@@ -4062,7 +4062,7 @@ var
   n: RawUtf8;
 begin
   n := StringReplaceChars(aName, '/', '_'); // TOrmModel.Root did allow '/'
-  if not PropNameValid(pointer(n)) then
+  if not CookieNameValid(n) then
      ERestException.RaiseUtf8('%.SetOutCookie(%): invalid name', [self, aName]);
   SetOutSetCookie(Join([n, '=', aValue]));
 end;
