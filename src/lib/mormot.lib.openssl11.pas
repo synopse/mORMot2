@@ -2165,7 +2165,7 @@ function SSL_CTX_use_certificate_chain_file(ctx: PSSL_CTX; _file: PUtf8Char): in
 function SSL_CTX_set_alpn_protos(ctx: PSSL_CTX;
    protos: PByte; protos_len: cardinal): integer; cdecl;
 function SSL_CTX_ctrl(ctx: PSSL_CTX; cmd: integer; larg: clong; parg: pointer): clong; cdecl;
-// op/result are cardinal for OpenSSL 1.1, but QWord since OpenSSL 3.0 :(
+// op/result are culong for OpenSSL 1.1, but QWord since OpenSSL 3.0
 function SSL_CTX_set_options(ctx: PSSL_CTX; op: QWord): QWord; cdecl;
 function SSL_CTX_set_session_id_context(ctx: PSSL_CTX; sid_ctx: pointer; sid_ctx_len: cardinal): integer; cdecl;
 function SSL_CTX_clear_options(ctx: PSSL_CTX; op: QWord): QWord; cdecl;
@@ -3275,25 +3275,23 @@ end;
 
 type
   // OpenSSL 3.0 changed the SSL_CTX_set_options() parameter types to 64-bit
-  TSSL_CTX_set_options1 = function(ctx: PSSL_CTX; op: clong): clong; cdecl;
+  TSSL_CTX_set_options1 = function(ctx: PSSL_CTX; op: culong): culong; cdecl;
   TSSL_CTX_set_options3 = function(ctx: PSSL_CTX; op: qword): qword; cdecl;
-  TSSL_CTX_clear_options1 = function(ctx: PSSL_CTX; op: clong): clong; cdecl;
+  TSSL_CTX_clear_options1 = function(ctx: PSSL_CTX; op: culong): culong; cdecl;
   TSSL_CTX_clear_options3 = function(ctx: PSSL_CTX; op: qword): qword; cdecl;
 
 function SSL_CTX_set_options(ctx: PSSL_CTX; op: QWord): QWord;
 begin
-  // we publish a 32-bit 1.1 version anyway - enough for SSL_OP_LEGACY_SERVER_CONNECT
   if OpenSslVersion < OPENSSL3_VERNUM then
-    result := TSSL_CTX_set_options1(libssl.SSL_CTX_set_options)(ctx, op)
+    result := TSSL_CTX_set_options1(libssl.SSL_CTX_set_options)(ctx, culong(op))
   else
     result := TSSL_CTX_set_options3(libssl.SSL_CTX_set_options)(ctx, op);
 end;
 
 function SSL_CTX_clear_options(ctx: PSSL_CTX; op: QWord): QWord;
 begin
-  // we publish a 32-bit 1.1 version anyway
   if OpenSslVersion < OPENSSL3_VERNUM then
-    result := TSSL_CTX_clear_options1(libssl.SSL_CTX_clear_options)(ctx, op)
+    result := TSSL_CTX_clear_options1(libssl.SSL_CTX_clear_options)(ctx, culong(op))
   else
     result := TSSL_CTX_clear_options3(libssl.SSL_CTX_clear_options)(ctx, op);
 end;
@@ -6489,15 +6487,25 @@ function SSL_CTX_set_alpn_protos(ctx: PSSL_CTX;
 function SSL_CTX_ctrl(ctx: PSSL_CTX; cmd: integer; larg: clong; parg: pointer): clong; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_ctrl';
 
-// op/result are culong for OpenSSL 1.1 (64-bit on LP64), QWord since 3.x
-function SSL_CTX_set_options(ctx: PSSL_CTX; op: QWord): QWord; cdecl;
+// keep the C unsigned long ABI for static OpenSSL 1.1 on all targets
+function SSL_CTX_set_options11(ctx: PSSL_CTX; op: culong): culong; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_set_options';
+
+function SSL_CTX_set_options(ctx: PSSL_CTX; op: QWord): QWord; cdecl;
+begin
+  result := SSL_CTX_set_options11(ctx, culong(op));
+end;
 
 function SSL_CTX_set_session_id_context(ctx: PSSL_CTX; sid_ctx: pointer; sid_ctx_len: cardinal): integer; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_set_session_id_context';
 
-function SSL_CTX_clear_options(ctx: PSSL_CTX; op: QWord): QWord; cdecl;
+function SSL_CTX_clear_options11(ctx: PSSL_CTX; op: culong): culong; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_clear_options';
+
+function SSL_CTX_clear_options(ctx: PSSL_CTX; op: QWord): QWord; cdecl;
+begin
+  result := SSL_CTX_clear_options11(ctx, culong(op));
+end;
 
 function SSL_CTX_callback_ctrl(p1: PSSL_CTX; p2: integer; p3: SSL_CTX_callback_ctrl_): clong; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_callback_ctrl';
