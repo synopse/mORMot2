@@ -2684,6 +2684,11 @@ type
 // - consider inheriting TSynLibrary if you want to map a set of API functions
 function LibraryOpen(const LibraryName: TFileName): TLibHandle;
 
+/// return an application-local candidate for a shared library bare name
+// - on Android, use the native module folder, not the writable data folder
+// - if not found, also try the bare name via the system library loader
+function LibraryLocalName(const LibraryName: TFileName): TFileName;
+
 /// raw cross-platform library unloading function
 // - alternative to FreeLibrary() Windows API and FPC RTL
 procedure LibraryClose(Lib: TLibHandle);
@@ -10029,6 +10034,15 @@ begin
     exit; // nothing to free
   LibraryClose(fHandle);
   fHandle := 0;
+end;
+
+function LibraryLocalName(const LibraryName: TFileName): TFileName;
+begin
+  {$ifdef OSANDROID}
+  result := ExtractFilePath(Executable.InstanceFileName) + LibraryName;
+  {$else}
+  result := Executable.ProgramFilePath + LibraryName;
+  {$endif OSANDROID}
 end;
 
 function TSynLibrary.TryLoadLibrary(const aLibrary: array of TFileName;

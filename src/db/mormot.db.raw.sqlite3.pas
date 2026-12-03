@@ -5603,11 +5603,6 @@ var
 
 implementation
 
-{$ifdef ISDELPHI}
-{$ifdef ANDROID}
-uses AndroidAPI.IOUtils;
-{$endif ANDROID}
-{$endif ISDELPHI}
 
 { ************ Raw SQLite3 API Constants and Functions }
 
@@ -6255,15 +6250,7 @@ begin
   fLoader := TSynLibrary.Create;
   l1 := LibraryName;
   if LibraryName = SQLITE_LIBRARY_DEFAULT_NAME then
-  begin
-    {$if defined(ANDROID) and defined(ISDELPHI)}
-    // Android native libraries are not stored in the writable files folder.
-    l1 := IncludeTrailingPathDelimiter(GetLibraryPath) + LibraryName;
-    {$else}
-    // first search for the standard library in the executable folder
-    l1 := Executable.ProgramFilePath + LibraryName;
-    {$ifend}
-  end;
+    l1 := LibraryLocalName(LibraryName);
   try
     // try to load the SQLite3 library, raising ESqlite3Exception if missing
     fLoader.TryLoadLibrary([{%H-}l1, LibraryName], ESqlite3Exception);
