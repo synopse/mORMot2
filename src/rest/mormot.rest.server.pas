@@ -1609,8 +1609,9 @@ type
   // (i.e. in-process, HTTPS, or encrypted WebSockets) - with the only exception
   // of the Timestamp method-based service (for monitoring purposes) - note that
   // this option doesn't make sense behind a proxy, just with a true HTTPS server
-  // - by default, cookies will contain only 'Path=/Model.Root', but
-  // '; Path=/' may be also added setting rsoCookieIncludeRootPath
+  // - by default, cookies will contain only 'Path=/Model.Root', except for
+  // explicit '__Host-' cookies which use 'Path=/'; '; Path=/' may also be
+  // added setting rsoCookieIncludeRootPath
   // - you can disable the 'HttpOnly' flag via rsoCookieHttpOnlyFlagDisable
   // - TRestServerUriContext.AuthenticationBearerToken will return the
   // ?authenticationbearer=... URI parameter value alternatively to the HTTP
@@ -2938,8 +2939,12 @@ begin
 // https://developer.mozilla.org/en-US/docs/Web/Security/Practical_implementation_guides/Cookies
   inherited SetOutSetCookie(aOutSetCookie);
   if StrPosI('; PATH=', pointer(fOutSetCookie)) = nil then
-    fOutSetCookie := FormatUtf8('%; Path=/%%', [fOutSetCookie, Server.fModel.Root,
-      HTTPONLY[rsoCookieHttpOnlyFlagDisable in Server.fOptions]]);
+    if StartWithExact(fOutSetCookie, '__Host-') then
+      Append(fOutSetCookie, ['; Path=/',
+        HTTPONLY[rsoCookieHttpOnlyFlagDisable in Server.fOptions]])
+    else
+      fOutSetCookie := FormatUtf8('%; Path=/%%', [fOutSetCookie, Server.fModel.Root,
+        HTTPONLY[rsoCookieHttpOnlyFlagDisable in Server.fOptions]]);
   if icpSecure in fInputCookiesParsed then // = rsoCookieSecure
   begin
     if not (StartWithExact(fOutSetCookie, '__Secure-') or

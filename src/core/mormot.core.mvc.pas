@@ -404,7 +404,8 @@ type
       read fContext write fContext;
     /// you can customize the cookie name
     // - default is 'mORMot', and cookie is restricted to Path=/RestRoot on
-    // TMvcApplicationRest from mormot.rest.mvc
+    // TMvcApplicationRest from mormot.rest.mvc, unless its name starts with
+    // '__Host-' (Path=/; requires Secure, e.g. rsoCookieSecure, and HTTPS)
     property CookieName: RawUtf8
       read GetCookieName write SetCookieName;
   end;

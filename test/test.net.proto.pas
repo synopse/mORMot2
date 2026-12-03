@@ -6134,6 +6134,63 @@ var
     {$endif HASINLINE}
   end;
 
+  procedure CheckServerCookies;
+  var
+    server: TRestServerFullMemory;
+
+    procedure CheckCookie(const Name, Value, Expected: RawUtf8;
+      Options: TRestServerOptions);
+    var
+      ctxt: TRestServerUriContext;
+      call: TRestUriParams;
+    begin
+      server.Options := Options;
+      call.Init('api', 'GET', '', '');
+      ctxt := TRestServerUriContext.Create;
+      try
+        ctxt.Prepare(server, call, mGET);
+        ctxt.OutCookie[Name] := Value;
+        CheckEqual(ctxt.OutSetCookie, Expected);
+        ctxt.OutHeadFromCookie;
+        if rsoCookieIncludeRootPath in Options then
+          CheckEqual(call.OutHead, 'Set-Cookie: ' + Expected + '; Path=/')
+        else
+          CheckEqual(call.OutHead, 'Set-Cookie: ' + Expected);
+      finally
+        ctxt.Free;
+      end;
+    end;
+
+  begin
+    server := TRestServerFullMemory.CreateWithOwnModel([], false, 'api');
+    try
+      CheckCookie('__Host-sid', 'abc',
+        '__Host-sid=abc; Path=/; HttpOnly; Secure', [rsoCookieSecure]);
+      CheckCookie('sid', 'abc',
+        '__Secure-sid=abc; Path=/api; HttpOnly; Secure', [rsoCookieSecure]);
+      CheckCookie('__Secure-sid', 'abc',
+        '__Secure-sid=abc; Path=/api; HttpOnly; Secure', [rsoCookieSecure]);
+      CheckCookie('sid', 'abc', 'sid=abc; Path=/api; HttpOnly', []);
+      CheckCookie('__Host-sid', 'abc', '__Host-sid=abc; Path=/; HttpOnly', []);
+      CheckCookie('__Host-sid', 'abc; Path=/; HttpOnly; Secure',
+        '__Host-sid=abc; Path=/; HttpOnly; Secure', [rsoCookieSecure]);
+      CheckCookie('sid', 'abc; Path=/custom', 'sid=abc; Path=/custom', []);
+      CheckCookie('__Host-sid', 'abc', '__Host-sid=abc; Path=/; Secure',
+        [rsoCookieSecure, rsoCookieHttpOnlyFlagDisable]);
+      CheckCookie('__Host-sid', COOKIE_EXPIRED,
+        '__Host-sid=' + COOKIE_EXPIRED + '; Path=/; HttpOnly; Secure',
+        [rsoCookieSecure]);
+      CheckCookie('sid', 'abc', '__Secure-sid=abc; Path=/api; HttpOnly; Secure',
+        [rsoCookieSecure, rsoCookieIncludeRootPath]);
+      CheckCookie('__Host-sid', 'abc', '__Host-sid=abc; Path=/; HttpOnly; Secure',
+        [rsoCookieSecure, rsoCookieIncludeRootPath]);
+      CheckCookie('__Host-sid', 'abc; Path=/api', '__Host-sid=abc; Path=/api; Secure',
+        [rsoCookieSecure, rsoCookieIncludeRootPath]);
+    finally
+      server.Free;
+    end;
+  end;
+
 begin
   // validate method names and HTTP status codes or schemes
   Check(ToMethod('') = mNone);
@@ -6767,6 +6824,7 @@ begin
   finally
     cookiectx.Free;
   end;
+  CheckServerCookies;
   // validate THttpCookies and CookieFromHeaders()
   hc.ParseServer('');
   CheckEqual(length(hc.Cookies), 0);
