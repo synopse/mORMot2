@@ -7469,13 +7469,14 @@ begin
   end;
   if InTransaction then
   try
-    if RollbackOnDisconnect then
+    if RollbackOnDisconnect and
+       IsConnected then       // cannot rollback a broken connection
     begin
       fTransactionCount := 1; // flush transaction nesting level
       Rollback;
     end;
   finally
-    fTransactionCount := 0; // flush transaction nesting level
+    fTransactionCount := 0;   // flush transaction nesting level
   end;
 end;
 
