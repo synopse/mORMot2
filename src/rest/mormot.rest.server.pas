@@ -274,6 +274,7 @@ type
     procedure OrmGetConvertOutBodyAsPlainJson(const FieldsCsv: RawUtf8;
       Options: TOrmWriterOptions);
     function StatusCodeToText(Code: cardinal): PRawUtf8; override;
+    procedure ExceptionErrorJson(E: Exception; var Json: RawUtf8); override;
     /// register the interface-based SOA URIs to Server.Router multiplexer
     // - abstract implementation which is to be overridden
     class procedure UriComputeRoutes(Router: TRestRouter; Server: TRestServer); virtual;
@@ -1643,6 +1644,8 @@ type
   // - rsoAuthenticationBearerHeader let /auth return a "bearer":"xxx" value to
   // be sent with each request as 'Authentication: Bearer xxx' in addition to
   // the regular URI-signing feature - using safe and efficient TAesSignature
+  // - rsoDebugError will include detailed exception JSON in error responses
+  // for debugging purposes - may disclose sensitive information to clients
   TRestServerOption = (
     rsoNoAjaxJson,
     rsoGetAsJsonNotAsString,
@@ -1666,7 +1669,8 @@ type
     rsoCookieSecure,
     rsoNoUnknownUserResponse,
     rsoPerConnectionNonce,
-    rsoAuthenticationBearerHeader);
+    rsoAuthenticationBearerHeader,
+    rsoDebugError);
 
   /// allow to customize the TRestServer process via its Options property
   TRestServerOptions = set of TRestServerOption;
@@ -2705,6 +2709,7 @@ type
   // - rsoEnableLogging enable an associated THttpServerGeneric.Logger instance
   // - rsoTelemetryCsv and rsoTelemetryJson will enable CSV or JSON consolidated
   // per-minute metrics logging via an associated THttpServerGeneric.Analyzer
+  // - rsoHttpDebugError will enable hsoDebugError at HTTP server level
   TRestHttpServerOption = (
     rsoOnlyJsonRequests,
     rsoOnlyValidUtf8,
@@ -2720,7 +2725,8 @@ type
     rsoBan40xIP,
     rsoEnableLogging,
     rsoTelemetryCsv,
-    rsoTelemetryJson);
+    rsoTelemetryJson,
+    rsoHttpDebugError);
 
   /// how to customize TRestHttpServer process
   TRestHttpServerOptions = set of TRestHttpServerOption;
@@ -4599,6 +4605,15 @@ begin
     result := inherited StatusCodeToText(Code) // standard English
   else
     result := fServer.StatusCodeToText(Code); // may be overriden
+end;
+
+procedure TRestServerUriContext.ExceptionErrorJson(E: Exception; var Json: RawUtf8);
+begin
+  if (fServer <> nil) and
+     (rsoDebugError in fServer.Options) then
+    inherited ExceptionErrorJson(E, Json) // verbose unsafe message as opt-in
+  else
+    Json := '{}';                         // default safe returned message
 end;
 
 class procedure TRestServerUriContext.UriComputeRoutes(

@@ -872,6 +872,8 @@ begin
     include(hso, hsoTelemetryCsv);
   if rsoTelemetryJson in fOptions then
     include(hso, hsoTelemetryJson);
+  if rsoHttpDebugError in fOptions then
+    include(hso, hsoDebugError);
   if aSecurity in SEC_TLS then
     include(hso, hsoEnableTls);
   //include(hso, hsoHeadersInterning);

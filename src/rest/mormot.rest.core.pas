@@ -1366,6 +1366,7 @@ type
     procedure SetOutSetCookie(const aOutSetCookie: RawUtf8); virtual;
     procedure SetOutCookie(const aName, aValue: RawUtf8);
     function StatusCodeToText(Code: cardinal): PRawUtf8; virtual;
+    procedure ExceptionErrorJson(E: Exception; var Json: RawUtf8); virtual;
   public
     /// access to all input/output parameters at TRestServer.Uri() level
     // - process should better call Results() or Success() methods to set the
@@ -4308,6 +4309,11 @@ begin
   Error(msg, Status, CacheControlMaxAgeSec);
 end;
 
+procedure TRestUriContext.ExceptionErrorJson(E: Exception; var Json: RawUtf8);
+begin
+  ObjectToJson(E, Json, TEXTWRITEROPTIONS_DEBUG); // legacy verbose message
+end;
+
 procedure TRestUriContext.Error(E: Exception; const Format: RawUtf8;
   const Args: array of const; Status: integer);
 var
@@ -4318,7 +4324,7 @@ begin
     Error(msg, Status)
   else
   begin
-    exc := ObjectToJsonDebug(E);
+    ExceptionErrorJson(E, exc);
     if msg = '' then
       Error('{"%":%}', [E, exc], Status)
     else
