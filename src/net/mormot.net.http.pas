@@ -843,7 +843,9 @@ type
   // - should return HTTP_SUCCESS=200 to continue the process, or an HTTP error
   // code (e.g. HTTP_FORBIDDEN or HTTP_PAYLOADTOOLARGE) to reject the request
   // - returning HTTP_UNAUTHORIZED triggers the internal authentication process
-  // available on some servers (e.g. THttpApiServer or THttpAsyncServer)
+  // if configured (e.g. THttpApiServer or THttpAsyncServer); for application-
+  // managed authentication on socket servers, see UnauthorizedChallenge in
+  // THttpServerSocketGeneric
   TOnHttpServerBeforeBody = function(var aUrl, aMethod, aInHeaders,
     aInContentType, aRemoteIP, aBearerToken: RawUtf8; aContentLength: Int64;
     aFlags: THttpServerRequestFlags): cardinal of object;

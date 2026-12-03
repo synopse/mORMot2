@@ -184,6 +184,11 @@ type
     procedure DoHttpChunkTrailers(Sender: TObject);
     /// validate THttpAsyncServer "Expect: 100-continue" interim response
     procedure DoHttpExpect100(Sender: TObject);
+    /// validate early WWW-Authenticate challenges on both socket servers
+    procedure DoHttpUnauthorized(Sender: TObject);
+    function DoUnauthorizedBeforeBody(var aUrl, aMethod, aInHeaders,
+      aInContentType, aRemoteIP, aBearerToken: RawUtf8; aContentLength: Int64;
+      aFlags: THttpServerRequestFlags): cardinal;
     function DoExpectRequest(Ctxt: THttpServerRequestAbstract): cardinal;
     function DoExpectDownload(const aUrl, aMethod, aInHeaders, aInContentType,
       aRemoteIP: RawUtf8; aContentLength: Int64): TStream;
@@ -677,6 +682,7 @@ begin
   Run(DoHttpBodyDownload, self, 'HttpBodyDownload', true, false);
   Run(DoHttpChunkTrailers, self, 'HttpChunkTrailers', true, false);
   Run(DoHttpExpect100, self, 'HttpExpect100', true, false);
+  Run(DoHttpUnauthorized, self, 'HttpUnauthorized', true, false);
   Run(DoHttpFileRange, self, 'HttpFileRange', true, false);
   Run(DoHttpOutStream, self, 'HttpOutStream', true, false);
   Run(DoTFTPServer, self, 'TFTPServer', true, false);
@@ -8125,6 +8131,122 @@ begin
       finally
         raw.Free;
       end;
+    finally
+      srv.Free;
+    end;
+  end;
+end;
+
+function TNetworkProtocols.DoUnauthorizedBeforeBody(var aUrl, aMethod,
+  aInHeaders, aInContentType, aRemoteIP, aBearerToken: RawUtf8;
+  aContentLength: Int64; aFlags: THttpServerRequestFlags): cardinal;
+begin
+  result := HTTP_SUCCESS;
+  if aUrl = '/forbidden' then
+    result := HTTP_FORBIDDEN
+  else if (aUrl = '/auth') and
+          (aBearerToken <> 'valid') and
+          not (hsrAuthorized in aFlags) then
+    result := HTTP_UNAUTHORIZED;
+end;
+
+procedure TNetworkProtocols.DoHttpUnauthorized(Sender: TObject);
+const
+  SERVERS: array[0..1] of THttpServerSocketGenericClass =
+    (THttpServer, THttpAsyncServer);
+  CHALLENGE = 'Bearer realm="api"';
+  GET_AUTH = 'GET /auth HTTP/1.1'#13#10'Host: localhost'#13#10;
+  POST_AUTH = 'POST /auth HTTP/1.1'#13#10'Host: localhost'#13#10 +
+              'Content-Length: 16'#13#10'Expect: 100-continue'#13#10;
+var
+  srv: THttpServerSocketGeneric;
+  fam: integer;
+
+  procedure Request(const req, challenge: RawUtf8; status: integer;
+    handshake: boolean);
+  var
+    raw: TCrtSocket;
+    line, value: RawUtf8;
+    count, clen: integer;
+  begin
+    raw := TCrtSocket.Open('127.0.0.1', srv.SockPort, nlTcp, 5000);
+    try
+      raw.CreateSockIn;
+      raw.SndLow(req); // for POST, intentionally send only the headers
+      raw.SockRecvLn(line);
+      // a rejected Expect request must receive the final 401, not 100 Continue
+      CheckEqual(Utf8ToInteger(copy(line, 10, 3), 0), status, line);
+      if status <> HTTP_SUCCESS then
+        if handshake then
+          CheckEqual(copy(line, 1, 8), 'HTTP/1.1')
+        else
+          CheckEqual(copy(line, 1, 8), 'HTTP/1.0');
+      count := 0;
+      clen := -1;
+      repeat
+        raw.SockRecvLn(line);
+        if IdemPChar(pointer(line), 'WWW-AUTHENTICATE:') then
+        begin
+          inc(count);
+          value := TrimU(copy(line, 18, MaxInt));
+          if challenge = 'Digest ' then
+            Check(IdemPChar(pointer(value), 'DIGEST '), value)
+          else
+            CheckEqual(value, challenge);
+        end
+        else if IdemPChar(pointer(line), 'CONTENT-LENGTH:') then
+          clen := Utf8ToInteger(TrimU(copy(line, 16, 20)), -1);
+      until line = '';
+      CheckEqual(count, ord(challenge <> ''), 'challenge header count');
+      if Check(clen >= 0, 'Content-Length') and (clen > 0) then
+        CheckEqual(length(raw.SockInRead(clen)), clen, 'response body length');
+    finally
+      raw.Free;
+    end;
+  end;
+
+begin
+  for fam := 0 to high(SERVERS) do
+  begin
+    srv := SERVERS[fam].Create('19282', nil, nil, 'earlyauth', 2, 30000, []);
+    try
+      srv.OnBeforeBody := DoUnauthorizedBeforeBody;
+      srv.OnRequest := DoExpectRequest;
+      srv.WaitStarted(10);
+      // preserve the wire response when the new property is not configured
+      CheckEqual(srv.UnauthorizedChallenge, '');
+      Request(POST_AUTH + #13#10, '', HTTP_UNAUTHORIZED, false);
+      srv.UnauthorizedChallenge := CHALLENGE;
+      CheckEqual(srv.UnauthorizedChallenge, CHALLENGE);
+      // reject response splitting at configuration time
+      try
+        srv.UnauthorizedChallenge := 'Bearer'#13#10'X-Injected: yes';
+        Check(false, 'invalid challenge should raise EHttpServer');
+      except
+        on E: EHttpServer do
+          CheckEqual(srv.UnauthorizedChallenge, CHALLENGE);
+      end;
+      Request(POST_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, false);
+      Request(POST_AUTH + 'Authorization: Bearer invalid'#13#10#13#10,
+        CHALLENGE, HTTP_UNAUTHORIZED, false);
+      Request(GET_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, false);
+      Request(GET_AUTH + 'Authorization: Bearer valid'#13#10#13#10,
+        '', HTTP_SUCCESS, false);
+      Request('GET /forbidden HTTP/1.1'#13#10'Host: localhost'#13#10#13#10,
+        '', HTTP_FORBIDDEN, false);
+      // native challenges and authentication still take precedence
+      srv.SetAuthorizeBasic(TDigestAuthServerMem.Create('builtin', daSHA3_256));
+      srv.AuthorizeServerMem.SetCredential('user', 'pwd');
+      Request(GET_AUTH + #13#10, 'Basic realm="builtin"', HTTP_UNAUTHORIZED, true);
+      Request(GET_AUTH + 'Authorization: Basic dXNlcjpwd2Q='#13#10#13#10,
+        '', HTTP_SUCCESS, false);
+      srv.SetAuthorizeDigest(TDigestAuthServerMem.Create('digest', daSHA256_Sess));
+      Request(GET_AUTH + #13#10, 'Digest ', HTTP_UNAUTHORIZED, true);
+      srv.SetAuthorizeNone;
+      Request(GET_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, false);
+      srv.UnauthorizedChallenge := '';
+      CheckEqual(srv.UnauthorizedChallenge, '');
+      Request(GET_AUTH + #13#10, '', HTTP_UNAUTHORIZED, false);
     finally
       srv.Free;
     end;
