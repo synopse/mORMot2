@@ -3782,6 +3782,7 @@ type
     RSA_public_decrypt: function(flen: integer; from: PByte; _to: PByte; rsa: PRSA; padding: integer): integer; cdecl;
     RSA_private_decrypt: function(flen: integer; from: PByte; _to: PByte; rsa: PRSA; padding: integer): integer; cdecl;
     RSA_pkey_ctx_ctrl: function(ctx: PEVP_PKEY_CTX; optype: integer; cmd: integer; p1: integer; p2: pointer): integer; cdecl;
+    EVP_PKEY_CTX_set_rsa_pss_saltlen: function(ctx: PEVP_PKEY_CTX; len: integer): integer; cdecl;
     RSA_new: function: PRSA; cdecl;
     RSA_free: procedure(r: PRSA); cdecl;
     i2d_PrivateKey_bio: function(bp: PBIO; pkey: PEVP_PKEY): integer; cdecl;
@@ -3898,7 +3899,7 @@ type
   end;
 
 const
-  LIBCRYPTO_ENTRIES: array[0..358] of PAnsiChar = (
+  LIBCRYPTO_ENTRIES: array[0..359] of PAnsiChar = (
     'CRYPTO_malloc',
     'CRYPTO_set_mem_functions',
     'CRYPTO_free',
@@ -4146,6 +4147,7 @@ const
     'RSA_public_decrypt',
     'RSA_private_decrypt',
     '?RSA_pkey_ctx_ctrl',
+    '?EVP_PKEY_CTX_set_rsa_pss_saltlen', // function since OpenSSL 3.x
     'RSA_new',
     'RSA_free',
     'i2d_PrivateKey_bio',
@@ -11023,10 +11025,13 @@ end;
 
 function EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx: PEVP_PKEY_CTX; len: integer): integer;
 begin
-  // OpenSSL 1.1 macro, but with optype = -1: EVP_PKEY_OP_* bits changed in
-  // OpenSSL 3.x, and EVP_DigestSignInit() uses EVP_PKEY_OP_SIGNCTX there
-  result := {$ifndef OPENSSLSTATIC}libcrypto.{$endif}RSA_pkey_ctx_ctrl(ctx,
-    -1, EVP_PKEY_CTRL_RSA_PSS_SALTLEN, len, nil);
+  {$ifndef OPENSSLSTATIC}
+  if Assigned(libcrypto.EVP_PKEY_CTX_set_rsa_pss_saltlen) then
+    result := libcrypto.EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx, len)
+  else
+  {$endif OPENSSLSTATIC}
+    // OpenSSL 1.1 macro - use the guarded wrapper and no version-specific mask
+    result := RSA_pkey_ctx_ctrl(ctx, -1, EVP_PKEY_CTRL_RSA_PSS_SALTLEN, len, nil);
 end;
 
 function EVP_PKEY_assign_RSA(pkey: PEVP_PKEY; rsa: PRSA): integer;
