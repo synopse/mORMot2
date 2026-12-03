@@ -3827,8 +3827,12 @@ var
     options: TRunOptions = RUN_CMD; const env: TRunArg = '';
     const wrkdir: TFileName = '');
   begin
+    if OSVersion32.os = osAlpine then
+      NotifyProgress(['Run ', cmd]);
     start := GetTickCount64;
     output := RunRedirect(cmd, @exitcode, nil, 10000, true, env, wrkdir, options);
+    if OSVersion32.os = osAlpine then
+      NotifyProgress([exitcode]);
     CheckEqual(exitcode, expectedexitcode, cmd);
     CheckEqual(output, expected, cmd);
     // should return as soon as the child exited, not after waitfordelayms
