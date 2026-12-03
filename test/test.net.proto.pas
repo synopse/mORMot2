@@ -221,6 +221,8 @@ type
     procedure DoHttpReadMaxBytes(Sender: TObject);
     /// verify that TCP FIN does not close the opposite direction
     procedure DoTcpHalfClose(Sender: TObject);
+    /// verify one read notification per reserved transfer slot
+    procedure DoPollReadOnce(Sender: TObject);
     procedure DoHttpAsyncClient(Sender: TObject);
     procedure DoHttpAsyncClientFirstRead(Sender: TPollAsyncConnection);
     function DoHttpAsyncClientOrigin(Ctxt: THttpServerRequestAbstract): cardinal;
@@ -705,6 +707,7 @@ begin
   Run(DoHttpReadMaxBytes, self, 'HttpReadMaxBytes', true, false);
   Run(DoHttpAsyncClient, self, 'HttpAsyncClient', true, false);
   Run(DoTcpHalfClose, self, 'TcpHalfClose', true, false);
+  Run(DoPollReadOnce, self, 'PollReadOnce', true, false);
   {$ifdef OSPOSIX}
   Run(DoUnixDomainSocket, self, 'UnixDomainSocket', true, false);
   Run(DoHttpAcceptPending, self, 'HttpAcceptPending', true, false);
@@ -8973,6 +8976,133 @@ begin
     client.ShutdownAndClose({rdwr=}true);
     peer.ShutdownAndClose({rdwr=}true);
     listener.Free;
+  end;
+end;
+
+type
+  TPollReadOnceTest = class(TPollSockets);
+
+procedure TNetworkProtocols.DoPollReadOnce(Sender: TObject);
+var
+  few: TPollSocketAbstract;
+
+  procedure CheckPoll(pollClass: TPollSocketClass);
+  const
+    DATA: RawByteString = 'once'#0#13#10'data';
+    TAG = 123;
+  var
+    listener: TCrtSocket;
+    poll: TPollReadOnceTest;
+    cli, peer: TNetSocket;
+    addr: TNetAddr;
+    notif: TPollSocketResult;
+    i, len: integer;
+    ch: AnsiChar;
+
+    function Ready: boolean;
+    begin
+      result := Check(poll.GetOne(5000, 'once', notif), 'read ready') and
+                CheckEqual(ResToTag(notif), TAG, 'read tag') and
+                Check(ResToEvents(notif) * [pseRead, pseClosed] <> [],
+                  'read or EOF event');
+    end;
+
+  begin
+    cli := nil;
+    peer := nil;
+    poll := nil;
+    listener := TCrtSocket.Bind('127.0.0.1:0');
+    try
+      poll := TPollReadOnceTest.Create(pollClass);
+      if not Check(NewTcpClientSocket(cLocalHost, listener.Port, 5000,
+          cli) = nrOk, 'connect') or
+         not Check(neRead in listener.Sock.WaitFor(5000, [neRead]), 'accept ready') or
+         not Check(listener.Sock.Accept(peer, addr, {async=}false) = nrOk,
+           'accept') or
+         not Check(poll.Subscribe(cli, [pseRead], TAG + 1), 'other registration') or
+         not Check(poll.Subscribe(peer, [pseRead], TAG), 'ordinary subscribe') or
+         not Check(cli.SendAll(pointer(DATA), length(DATA)) = nrOk, 'send data') then
+        exit;
+      // existing level-triggered registrations still report unread data
+      if not Ready or
+         not Ready or
+         not Check(poll.ArmRead(peer, TAG, {existing=}true), 'convert to once') or
+         not Ready then
+        exit;
+      for i := 1 to length(DATA) do
+      begin
+        len := 1; // only one byte of storage credit
+        if not Check(peer.Recv(@ch, len) = nrOk, 'receive byte') or
+           not CheckEqual(len, 1, 'one byte') then
+          exit;
+        CheckEqual(ord(ch), ord(DATA[i]), 'ordered data');
+        // unread bytes remain in the kernel until the next real read grant
+        Check(not poll.GetOne(0, 'once', notif), 'no notification without credit');
+        if i = 1 then
+        begin
+          // remove the preceding ordinary slot: poll/select compact their
+          // arrays, but must keep the dormant registration and its identity
+          poll.Unsubscribe(cli, TAG + 1);
+          Check(not poll.GetOne(0, 'once', notif), 'dormant after compaction');
+          CheckEqual(poll.Count, 1, 'one registration after compaction');
+          Check(cli.ShutdownSend = nrOk, 'FIN while credit exhausted');
+          Check(not poll.GetOne(0, 'once', notif), 'FIN does not grant credit');
+        end;
+        if not Check(poll.ArmRead(peer, TAG, {existing=}true), 'next read grant') or
+           not Ready then
+          exit;
+      end;
+      len := 1;
+      Check(peer.Recv(@ch, len) = nrClosed, 'EOF after all data');
+      Check(not poll.GetOne(0, 'once', notif), 'no repeated EOF');
+      CheckEqual(poll.Count, 1, 'dormant registration still owned');
+      // cancel a queued rearm as well as the existing subscription
+      Check(poll.ArmRead(peer, TAG, {existing=}true), 'rearm before remove');
+      poll.Unsubscribe(peer, TAG);
+      Check(not poll.GetOne(0, 'once', notif), 'removed registration');
+      CheckEqual(poll.Count, 0, 'removed count');
+      // fresh one-shot registration, then remove it while dormant
+      if not Check(poll.ArmRead(peer, TAG, {existing=}false), 'fresh once') or
+         not Ready then
+        exit;
+      poll.Unsubscribe(peer, TAG);
+      Check(not poll.GetOne(0, 'once', notif), 'dormant removal');
+      CheckEqual(poll.Count, 0, 'no registration left');
+      // ordinary reuse must not inherit the one-shot property
+      if not Check(poll.Subscribe(peer, [pseRead], TAG), 'ordinary reuse') or
+         not Ready or
+         not Ready then
+        exit;
+      poll.Unsubscribe(peer, TAG);
+      Check(not poll.GetOne(0, 'once', notif), 'removed ordinary reuse');
+      // cancel a new registration before the poll owner applies it
+      Check(poll.ArmRead(peer, TAG, {existing=}false), 'arm before remove');
+      poll.Unsubscribe(peer, TAG);
+      Check(not poll.GetOne(0, 'once', notif), 'canceled new registration');
+      CheckEqual(poll.Count, 0, 'no canceled registration left');
+      // the opposite direction remains usable after read EOF and removal
+      ch := 'x';
+      Check(peer.SendAll(@ch, 1) = nrOk, 'reverse direction');
+      ch := #0;
+      Check(cli.RecvAll(5000, @ch, 1) = nrOk, 'receive reverse');
+      CheckEqual(ord(ch), ord('x'), 'reverse byte');
+    finally
+      poll.Free;
+      cli.ShutdownAndClose({rdwr=}true);
+      peer.ShutdownAndClose({rdwr=}true);
+      listener.Free;
+    end;
+  end;
+
+begin
+  CheckPoll(PollSocketClass);
+  // exercise poll() too on Linux, without requiring a second compiler build
+  few := PollFewSockets;
+  try
+    if few.ClassType <> PollSocketClass then
+      CheckPoll(TPollSocketClass(few.ClassType));
+  finally
+    few.Free;
   end;
 end;
 

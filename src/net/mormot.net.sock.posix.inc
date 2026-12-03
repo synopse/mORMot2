@@ -1816,10 +1816,12 @@ type
   // - note: Windows WSAPoll() API is actually slower than plain Select()
   TPollSocketPoll = class(TPollSocketAbstract)
   protected
-    fFD: array of TPollFD; // fd=-1 for ignored fields
+    fFD: array of TPollFD; // -1 unused, not fd for consumed one-shot reads
     fTags: array of TPollSocketTag;
     fFDCount: integer;
     procedure FDVacuum;
+    function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+      existing: boolean): boolean; override;
   public
     constructor Create(aOwner: TPollSockets); override;
     function Subscribe(socket: TNetSocket; events: TPollSocketEvents;
@@ -1858,8 +1860,9 @@ begin
     begin
       // no void entry
       for i := 1 to fFDCount do
-        if p^.fd = s then
-          // already subscribed
+        if (p^.fd = s) or
+           (p^.fd = not s) then
+          // already subscribed, even if its one-shot was consumed
           exit
         else
           inc(p);
@@ -1868,10 +1871,11 @@ begin
       for i := 0 to fFDCount - 1 do
       begin
         fd := p^.fd;
-        if fd = s then
+        if (fd = s) or
+           (fd = not s) then
           // already subscribed
           exit
-        else if fd < 0 then
+        else if fd = -1 then
           // found a void entry
           new := i;
         inc(p);
@@ -1886,11 +1890,15 @@ begin
         n := fMaxSockets;
       SetLength(fFD, n);
       SetLength(fTags, n);
+      if fReadOnce <> nil then
+        SetLength(fReadOnce, n);
     end;
     new := fFDCount;
     inc(fFDCount);
   end;
   fTags[new] := tag;
+  if fReadOnce <> nil then
+    fReadOnce[new] := 0;
   with fFD[new] do
   begin
     fd := TSocket(socket);
@@ -1901,18 +1909,52 @@ begin
   result := true;
 end;
 
+function TPollSocketPoll.ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+  existing: boolean): boolean;
+var
+  i: PtrInt;
+  s: integer;
+begin
+  result := false;
+  if (self = nil) or
+     (socket = nil) or
+     fTerminated then
+    exit;
+  if fReadOnce = nil then
+    SetLength(fReadOnce, MaxPtrInt(length(fFD), 1));
+  if not existing and
+     not Subscribe(socket, [pseRead], tag) then
+    exit;
+  s := PtrUInt(socket);
+  for i := 0 to fFDCount - 1 do
+    if (fFD[i].fd = s) or
+       (fFD[i].fd = not s) then
+    begin
+      if (fTags[i] <> tag) or
+         (fFD[i].events <> PseToPollEvent([pseRead])) then
+        exit;
+      fReadOnce[i] := 1;
+      fFD[i].fd := s;
+      fFD[i].revents := 0;
+      result := true;
+      exit;
+    end;
+end;
+
 procedure TPollSocketPoll.FDVacuum;
 var
   n, i: PtrInt;
 begin
   n := 0;
   for i := 0 to fFDCount - 1 do
-    if fFD[i].fd > 0 then
+    if fFD[i].fd <> -1 then
     begin
       if i <> n then
       begin
         fFD[n] := fFD[i];
         fTags[n] := fTags[i];
+        if fReadOnce <> nil then
+          fReadOnce[n] := fReadOnce[i];
       end;
       inc(n);
     end;
@@ -1928,7 +1970,8 @@ begin
   s := PtrUInt(socket);
   p := pointer(fFD);
   for i := 1 to fFDCount do
-    if p^.fd = s then
+    if (p^.fd = s) or
+       (p^.fd = not s) then
     begin
       p^.fd := -1;     // mark entry as void and reusable
       p^.revents := 0; // quickly ignored in WaitForModified()
@@ -1965,10 +2008,13 @@ begin
   end;
 end;
 
-procedure PollConvert(p: PPollFD; d: PPollSocketResult; n: integer; t: PPollSocketTag);
+procedure PollConvert(p: PPollFD; d: PPollSocketResult; n: integer;
+  t: PPollSocketTag; once: PByteArray);
 var
   r: integer;
+  first: PPollFD;
 begin
+  first := p;
   repeat
     r := p^.revents;
     if (r <> 0) and
@@ -1977,6 +2023,9 @@ begin
       SetRes(d^, t^, PollEventToPse(r));
       inc(d);
       p^.revents := 0; // reset result flags for reuse
+      if (once <> nil) and
+         (once^[(PtrUInt(p) - PtrUInt(first)) div SizeOf(TPollFD)] <> 0) then
+        p^.fd := not p^.fd; // poll() ignores negative fd, including HUP/ERR
     end;
     inc(p);
     inc(t);
@@ -2007,7 +2056,8 @@ begin
     results.Events := nil;
     SetLength(results.Events, NextGrow(n + 64)); // more generous allocation
   end;
-  PollConvert(pointer(fFD), pointer(results.Events), fFDCount, pointer(fTags));
+  PollConvert(pointer(fFD), pointer(results.Events), fFDCount, pointer(fTags),
+    pointer(fReadOnce));
   result := true;
 end;
 
@@ -2089,6 +2139,10 @@ type
   protected
     fEPFD: integer;
     fWakeFD: integer; // eventfd registered in epoll, to interrupt epoll_wait
+    function RegisterEvents(socket: TNetSocket; events: TPollSocketEvents;
+      tag: TPollSocketTag; op, mode: integer): boolean;
+    function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+      existing: boolean): boolean; override;
   public
     constructor Create(aOwner: TPollSockets); override;
     destructor Destroy; override;
@@ -2191,6 +2245,20 @@ end;
 
 function TPollSocketEpoll.Subscribe(socket: TNetSocket; events: TPollSocketEvents;
   tag: TPollSocketTag): boolean;
+begin
+  result := RegisterEvents(socket, events, tag, EPOLL_CTL_ADD, EPOLLMODE);
+end;
+
+function TPollSocketEpoll.ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+  existing: boolean): boolean;
+const
+  OP: array[boolean] of integer = (EPOLL_CTL_ADD, EPOLL_CTL_MOD);
+begin
+  result := RegisterEvents(socket, [pseRead], tag, OP[existing], EPOLLONESHOT);
+end;
+
+function TPollSocketEpoll.RegisterEvents(socket: TNetSocket;
+  events: TPollSocketEvents; tag: TPollSocketTag; op, mode: integer): boolean;
 var
   e: TEPoll_Event;
 begin
@@ -2206,19 +2274,21 @@ begin
   e.data.ptr := pointer(tag); // don't use data.u64
   if pseRead in events then
     if pseWrite in events then
-      e.events := EPOLLIN or EPOLLPRI or EPOLLOUT or EPOLLMODE
+      e.events := EPOLLIN or EPOLLPRI or EPOLLOUT or mode
     else
-      e.events := EPOLLIN or EPOLLPRI or EPOLLMODE
+      e.events := EPOLLIN or EPOLLPRI or mode
   else if pseWrite in events then
-    e.events := EPOLLOUT or EPOLLMODE
+    e.events := EPOLLOUT or mode
   else
     e.events := 0;
   // EPOLLERR and EPOLLHUP are always implicitly tracked
-  result := EpollCtlNoEIntr(fEPFD, EPOLL_CTL_ADD, socket, e);
-  if not result then
-    exit;
-  LockedInc32(@fCount);
-  fMaxSockets := fCount; // TPollSocketEpoll has no actual limitation
+  result := EpollCtlNoEIntr(fEPFD, op, socket, e);
+  if result and
+     (op = EPOLL_CTL_ADD) then
+  begin
+    LockedInc32(@fCount);
+    fMaxSockets := fCount; // TPollSocketEpoll has no actual limitation
+  end;
 end;
 
 function TPollSocketEpoll.Unsubscribe(socket: TNetSocket): boolean;

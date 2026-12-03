@@ -1369,6 +1369,8 @@ type
     // reference values prepared for Select() call
     fRead: TFDSet;
     fWrite: TFDSet;
+    function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+      existing: boolean): boolean; override;
   public
     constructor Create(aOwner: TPollSockets); override;
     function Subscribe(socket: TNetSocket; events: TPollSocketEvents;
@@ -1403,7 +1405,35 @@ begin
     FD_SET(socket, fWrite);
   fTagSocket[fCount] := socket;
   fTagTag[fCount] := tag;
+  if fReadOnce <> nil then
+    fReadOnce[fCount] := 0;
   inc(fCount);
+  result := true;
+end;
+
+function TPollSocketSelect.ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+  existing: boolean): boolean;
+var
+  i: PtrInt;
+begin
+  result := false;
+  if (self = nil) or
+     (socket = nil) or
+     fTerminated then
+    exit;
+  if fReadOnce = nil then
+    SetLength(fReadOnce, fMaxSockets);
+  if not existing and
+     not Subscribe(socket, [pseRead], tag) then
+    exit;
+  i := PtrUIntScanIndex(pointer(fTagSocket), fCount, PtrUInt(socket));
+  if (i < 0) or
+     (fTagTag[i] <> tag) or
+     FD_ISSET(socket, fWrite) then
+    exit;
+  fReadOnce[i] := 1;
+  if not FD_ISSET(socket, fRead) then
+    FD_SET(socket, fRead);
   result := true;
 end;
 
@@ -1426,6 +1456,8 @@ begin
     begin
       MoveFast(fTagSocket[i + 1], fTagSocket[i], n * SizeOf(fTagSocket[i]));
       MoveFast(fTagTag[i + 1], fTagTag[i], n * SizeOf(fTagTag[i]));
+      if fReadOnce <> nil then
+        MoveFast(fReadOnce[i + 1], fReadOnce[i], n);
     end;
     result := true;
   end;
@@ -1465,6 +1497,14 @@ begin
   end
   else
     wrp := nil;
+  if (rdp = nil) and
+     (wrp = nil) then
+  begin
+    // all registered reads consumed: select() with no fd would fail instantly
+    if timeoutMS > 0 then
+      SleepHiRes(timeoutMS);
+    exit;
+  end;
   SetTimeVal(timeoutMS, tv);
   if select({ignored=}0, rdp, wrp, nil, @tv) <= 0 then
     exit;
@@ -1488,7 +1528,12 @@ begin
       include(ev, pseClosed)
     else
   *)
+    begin
       include(ev, pseRead);
+      if (fReadOnce <> nil) and
+         (fReadOnce[i] <> 0) then
+        FD_CLR(sock, fRead); // keep fTagSocket/fTagTag for rearm or unsubscribe
+    end;
     if (wrp <> nil) and
        FD_ISSET(sock, wr{%H-}) then
       include(ev, pseWrite);

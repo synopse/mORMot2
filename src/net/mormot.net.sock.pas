@@ -1449,6 +1449,13 @@ type
   protected
     fMaxSockets: integer;
     fOwner: TPollSockets;
+    fReadOnce: TByteDynArray; // allocated only for one-shot registrations
+    // grant one genuine read notification, then retain a dormant registration
+    // - existing=true converts/rearms a registered read-only socket; caller
+    // owns its identity and must have consumed any previous notification
+    // - same threading rules as Subscribe() for each polling backend
+    function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+      existing: boolean): boolean; virtual;
   public
     /// initialize the polling
     constructor Create(aOwner: TPollSockets = nil); reintroduce; virtual;
@@ -1485,11 +1492,15 @@ type
   /// TPollSockets.OnGetOneIdle callback prototype
   TOnPollSocketsIdle = procedure(Sender: TObject; NowTix: Int64) of object;
 
+  /// internal commands queued by TPollSockets for select/poll
+  TPollSocketsSubscribeMode = (psmContinuous, psmReadOnce, psmReadRearm);
+
   // as used by TPollSockets.Subscribe for select/poll thread safety
   TPollSocketsSubscribe = record
     socket: TNetSocket;
     tag: TPollSocketTag;
     events: TPollSocketEvents;
+    mode: TPollSocketsSubscribeMode;
   end;
   PPollSocketsSubscribe = ^TPollSocketsSubscribe;
   TPollSocketsSubscribeDynArray = array of TPollSocketsSubscribe;
@@ -1529,6 +1540,16 @@ type
     function GetUnsubscribeCount: integer;
     function MergePendingEvents(const new: TPollSocketResults): integer;
     function MergeSubscribeEvents: boolean;
+    function SubscribeMode(socket: TNetSocket; events: TPollSocketEvents;
+      tag: TPollSocketTag; mode: TPollSocketsSubscribeMode): boolean;
+    // grant a single read notification for a transfer which reserved storage
+    // - existing=true requires the same live read-only socket/tag, serialized
+    // with Unsubscribe, and no previous pending/dispatching notification
+    // - read readiness is consumed by the backend, not by an application
+    // callback; the socket remains registered for eventual Unsubscribe()
+    // - on poll/select, success means queued, as with Subscribe()
+    function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+      existing: boolean): boolean;
     // virtual methods below could be overridden for O(1) pending state check
     function EnsurePending(tag: TPollSocketTag): boolean; virtual;
     procedure SetPending(tag: TPollSocketTag); virtual;
@@ -5220,6 +5241,13 @@ begin
 end;
 
 
+function TPollSocketAbstract.ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+  existing: boolean): boolean;
+begin
+  result := false; // optional capability for external polling descendants
+end;
+
+
 { TPollSockets }
 
 constructor TPollSockets.Create(aPollClass: TPollSocketClass);
@@ -5280,6 +5308,25 @@ end;
 
 function TPollSockets.Subscribe(socket: TNetSocket; events: TPollSocketEvents;
   tag: TPollSocketTag): boolean;
+begin
+  result := SubscribeMode(socket, events, tag, psmContinuous);
+end;
+
+function TPollSockets.ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+  existing: boolean): boolean;
+begin
+  result := false;
+  if (self = nil) or
+     fTerminated then
+    exit;
+  if existing then
+    result := SubscribeMode(socket, [pseRead], tag, psmReadRearm)
+  else
+    result := SubscribeMode(socket, [pseRead], tag, psmReadOnce);
+end;
+
+function TPollSockets.SubscribeMode(socket: TNetSocket; events: TPollSocketEvents;
+  tag: TPollSocketTag; mode: TPollSocketsSubscribeMode): boolean;
 {$ifndef POLLSOCKETEPOLL}
 var
   n: PtrInt;
@@ -5293,8 +5340,12 @@ begin
     exit;
   {$ifdef POLLSOCKETEPOLL}
   // TPollSocketEpoll is thread-safe and let epoll_wait() work in the background
-  result := fPoll[0].Subscribe(socket, events, tag);
-  if result then
+  if mode = psmContinuous then
+    result := fPoll[0].Subscribe(socket, events, tag)
+  else
+    result := fPoll[0].ArmRead(socket, tag, mode = psmReadRearm);
+  if result and
+     (mode <> psmReadRearm) then
     LockedInc32(@fCount);
   {$else}
   // fPoll[0].Subscribe() is not allowed when WaitForModified() is running
@@ -5308,6 +5359,7 @@ begin
     one^.socket := socket;
     one^.tag := tag;
     one^.events := events;
+    one^.mode := mode;
     fSubscription.SubscribeCount := n + 1;
   finally
     fSubscriptionSafe.UnLock;
@@ -5515,6 +5567,7 @@ function TPollSockets.MergeSubscribeEvents: boolean;
 var
   sub: TPollSocketsSubscribeDynArray;
   new: TPollSocketResults;
+  i: PtrInt;
 begin
   // never called in practice: pending subscription seems no bottleneck
   result := false;
@@ -5524,6 +5577,10 @@ begin
     fSubscriptionSafe.Lock;
     sub := copy(fSubscription.Subscribe, 0, fSubscription.SubscribeCount);
     fSubscriptionSafe.UnLock;
+    // a speculative poll must not consume a one-shot registration
+    for i := 0 to high(sub) do
+      if sub[i].mode <> psmContinuous then
+        exit;
     if not WaitForSeveral(sub, new, {timeoutMS=}10) then
       exit;
     fPendingSafe.Lock;
@@ -5545,6 +5602,7 @@ var
   {$ifndef POLLSOCKETEPOLL}
   n, u, s, p: PtrInt;
   poll: TPollSocketAbstract;
+  ok: boolean;
   sock: TNetSocket;
   sub: TPollSocketsSubscription;
   {$endif POLLSOCKETEPOLL}
@@ -5581,6 +5639,7 @@ begin
     last := 0;
     lastcount := fPoll[0].Count;
     {$else}
+    lastcount := 0; // avoid Delphi W1036
     last := -1;
     // manual check of all fPoll[] for subscriptions or modifications
     if fCount + fSubscription.SubscribeCount = 0 then
@@ -5599,18 +5658,23 @@ begin
       for u := 0 to sub.UnsubscribeCount - 1 do
       begin
         sock := sub.Unsubscribe[u];
+        if sock = nil then
+          continue;
         for s := 0 to sub.SubscribeCount - 1 do
           if sub.Subscribe[s].socket = sock then
           begin
             if Assigned(fOnLog) then
               fOnLog(sllTrace, 'PollForPendingEvents sub+unsub sock=%',
                 [pointer(sock)], self);
-            sub.Unsubscribe[u] := nil; // mark both no op
+            // a rearm refers to an existing registration: remove that
+            // registration below, instead of treating it as never added
+            if sub.Subscribe[s].mode <> psmReadRearm then
+              sub.Unsubscribe[u] := nil;
             sub.Subscribe[s].socket := nil;
-            if fUnsubscribeShutdownSocket then
-              sock.ShutdownAndClose({rdwr=}false);
-            break;
           end;
+        if (sub.Unsubscribe[u] = nil) and
+           fUnsubscribeShutdownSocket then
+          sock.ShutdownAndClose({rdwr=}false);
       end;
     // use fPoll[] to retrieve any pending notifications
     fPollLock.Lock;
@@ -5643,6 +5707,23 @@ begin
         begin
           poll := nil;
           n := length(fPoll);
+          if sub.Subscribe[s].mode = psmReadRearm then
+          begin
+            with sub.Subscribe[s] do
+            begin
+              for p := 0 to n - 1 do
+                if fPoll[p].ArmRead(socket, tag, {existing=}true) then
+                begin
+                  poll := fPoll[p];
+                  break;
+                end;
+              if (poll = nil) and
+                 Assigned(fOnLog) then
+                fOnLog(sllTrace, 'PollForPendingEvents ArmRead(%) failed',
+                  [pointer(socket)], self);
+            end;
+            continue; // existing registration: no change in Count
+          end;
           for p := 0 to n - 1 do
             if fPoll[p].Count < fPoll[p].MaxSockets then
             begin
@@ -5659,11 +5740,17 @@ begin
             fOnLog(sllTrace, 'PollForPendingEvents Subscribe(%) count=%',
               [pointer(sub.Subscribe[s].socket), fCount], self);
           with sub.Subscribe[s] do
-            if poll.Subscribe(socket, events, tag) then
+          begin
+            if mode = psmReadOnce then
+              ok := poll.ArmRead(socket, tag, {existing=}false)
+            else
+              ok := poll.Subscribe(socket, events, tag);
+            if ok then
               inc(fCount)
             else if Assigned(fOnLog) then
               fOnLog(sllTrace, 'PollForPendingEvents Subscribe(%) failed count=%',
                 [pointer(socket), fCount], self);
+          end;
         end;
       // eventually do the actual polling
       if fTerminated or
