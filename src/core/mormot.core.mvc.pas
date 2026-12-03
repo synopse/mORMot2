@@ -1689,12 +1689,19 @@ procedure TMvcRendererFromViews.Renders(var outContext: variant;
       // fallback to our default HTML error template, if custom one is buggy
       on E: Exception do
       begin
-        _ObjAddProps([
-          'exceptionName',    ClassNameShort(E)^,
-          'exceptionMessage', E.Message,
-          'className',        ClassNameShort(self)^], outContext);
-        fOutput.Content := TSynMustache.Parse(MUSTACHE_DEFAULTERROR).
-                           Render(outContext);
+        if roDebugException in fApplication.fRenderOptions then
+        begin
+          _ObjAddProps([
+            'exceptionName',    PClass(E)^,
+            'exceptionMessage', E.Message,
+            'className',        PClass(self)^], outContext);
+          fOutput.Content := TSynMustache.Parse(MUSTACHE_DEFAULTERROR).
+                             Render(outContext);
+        end
+        else // minimal default safe message
+          FormatUtf8('<!DOCTYPE html><html><body>' +
+            '<h1>Server Error %</h1><p>% raised</p></body></html>',
+            [status, PClass(E)^], RawUtf8(fOutput.Content));
         fOutput.Header := HTML_CONTENT_TYPE_HEADER;
       end;
     end;

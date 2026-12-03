@@ -7139,7 +7139,7 @@ begin
      Assigned(event) then
     ERestException.RaiseUtf8(
       '%.OnNotifyCallback(%) set twice: only a single WS server can be assigned',
-      [self, ClassNameShort(TObject(TMethod(event).Data))^]);
+      [self, PClass(TMethod(event).Data)^]);
   fOnNotifyCallback := event;
 end;
 

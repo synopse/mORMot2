@@ -8256,7 +8256,7 @@ begin
       field.SetValue(orm, Context.Value, Context.ValueLen, Context.WasString);
     end;
   until Context.EndOfObject = '}';
-  Context.Json := mormot.core.json.ParseEndOfObject(Context.Json, Context.Get.EndOfObject);
+  Context.Json := ParseEndOfObject(Context.Json, Context.Get.EndOfObject);
   if Context.Json <> nil then
     Context.Valid := true;
 end;
@@ -8279,7 +8279,7 @@ begin
     W.AddPropJsonShort('ClassName', ClassNameShort(PClass(Instance)^)^);
   if woIDAsIDstr in Options then
   begin
-    W.AddPropInt64('ID', TOrm(Instance).fID);
+    W.AddPropInt64('ID',     TOrm(Instance).fID);
     W.AddPropInt64('ID_str', TOrm(Instance).fID, '"'); // for AJAX
   end
   else

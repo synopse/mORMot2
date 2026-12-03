@@ -7942,14 +7942,13 @@ procedure TJsonParserContext.ParseEndOfObject;
 var
   P: PUtf8Char;
 begin
-  if Valid then
-  begin
-    P := Json;
-    if P^ <> #0 then
-      P := mormot.core.json.ParseEndOfObject(P, Get.EndOfObject);
-    Json := P;
-    Valid := P <> nil;
-  end;
+  if not Valid then
+    exit;
+  P := Json;
+  if P^ <> #0 then
+    P := mormot.core.json.ParseEndOfObject(P, Get.EndOfObject);
+  Json := P;
+  Valid := P <> nil;
 end;
 
 function TJsonParserContext.ParseNull: boolean;
