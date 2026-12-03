@@ -9707,12 +9707,6 @@ end;
 procedure TTestCoreProcess.Folders;
 var
   folder, subfolder, basefolder: TFileName;
-  {$ifdef OSANDROID}
-  rawShardNames: TRawUtf8DynArray;
-  shardName: RawUtf8;
-  slash, shardIndex: PtrInt;
-  foundShard: boolean;
-  {$endif OSANDROID}
 
   procedure DoOne(opt: TFindFilesOptions; const mask: TFileName);
   var
@@ -9803,30 +9797,12 @@ begin
     basefolder, 'data', 'synecc', 'level2']);
   Check(subfolder <> '', 'subfolder');
   Check(FileFromString('non void folder', subfolder + 'test.txt'));
-  {$ifdef OSANDROID}
-  // Reproduce SQLite shard discovery on a writable Android directory.
+  // exercise SQLite shard discovery on all platforms
   Check(FileFromString('shard', subfolder + 'test0000.dbs'));
   folder := subfolder;
-  rawShardNames := PosixFileNames(folder, false);
-  foundShard := false;
-  for shardIndex := 0 to high(rawShardNames) do
-  begin
-    shardName := rawShardNames[shardIndex];
-    slash := length(shardName);
-    while (slash > 0) and (shardName[slash] <> '/') do
-      dec(slash);
-    shardName := copy(shardName, slash + 1, maxint);
-    if shardName = 'test0000.dbs' then
-    begin
-      foundShard := true;
-      Check(IsMatchs('test0*.dbs', shardName, false), 'tagged pointer mask');
-    end;
-  end;
-  Check(foundShard, 'raw shard enumeration');
   DoOne([ffoSortByName], 'test0*.dbs'); // actual InitShards mask
-  Check(length(FindFiles(folder, 'test0*.dbs')) = 1, 'Android shard scan');
+  CheckEqual(length(FindFiles(folder, 'test0*.dbs')), 1, 'shard scan');
   Check(DeleteFile(subfolder + 'test0000.dbs'));
-  {$endif OSANDROID}
   // we can't use Executable.ProgramFilePath because of its live mormot*.log
   DoFolder(basefolder + 'data');
   DoFolder(basefolder + 'log');

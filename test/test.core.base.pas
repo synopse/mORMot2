@@ -5247,17 +5247,13 @@ begin
     Check(IsMatch('[a-z0-9]?[A-Z0-9]', V, true) = isword);
     Check(IsMatch('[A-Z0-9]*', V, true) = isword);
   end;
-  {$ifdef OSANDROID}
-  // Android64 heap strings may carry a pointer tag in their high bits.
-  // SearchNoRange must retry after '*' even when that pointer is negative
-  // when interpreted as PtrInt.
+  // SearchNoRange must retry after '*' even with ARM64 tagged pointers
   V := 'test0' + RawUtf8(StringOfChar('0', 3)) + '.dbs';
   Check(IsMatchs('test0*.dbs', V, false));
   Check(IsMatchs('*.txt;test0*.dbs', V, false, ';'));
   match.Prepare('test0*.dbs', false, true);
   Check(match.Match(V));
   Check(not match.Match('test0000.txt'));
-  {$endif OSANDROID}
 end;
 
 procedure TTestCoreBase._TExprParserMatch;
