@@ -1707,7 +1707,8 @@ begin
   HtmlEscapeString(text, result, fmt);
 end;
 
-procedure HtmlEscapeString(const text: string; var result: RawUtf8; fmt: TTextWriterHtmlFormat);
+procedure HtmlEscapeString(const text: string; var result: RawUtf8;
+  fmt: TTextWriterHtmlFormat);
 var
   temp: TTextWriterStackBuffer;
   W: TTextWriter;
@@ -1758,31 +1759,25 @@ function EntityToUcs4(entity: PUtf8Char; len: byte): Ucs4CodePoint;
 var
   by4: cardinal;
   ndx: PtrInt;
-label
-  ok;
 begin
+  result := 0;
   case len of
     2:
       begin
         case cardinal(PWord(entity)^) of
           ord('l') + ord('t') shl 8:
-            ndx := ord('<');
+            result := ord('<');
           ord('g') + ord('t') shl 8:
-            ndx := ord('>');
-        else
-          ndx := 0;
+            result := ord('>');
         end;
-        goto ok;
+        exit;
       end;
     3:
       by4 := PCardinal(entity)^ and $ffffff;
     4 .. 6:
       by4 := PCardinal(entity)^;
   else
-    begin
-      ndx := 0;
-      goto ok;
-    end;
+    exit;
   end;
   ndx := IntegerScanIndex(@HTML_UNESCAPE, length(HTML_UNESCAPE), by4) + 1;
   if ndx >= 35 then // adjust 'frac' as frac14', 'frac12' or 'frac34'
@@ -1797,14 +1792,14 @@ begin
         ord('3') + ord('4') shl 8:
           inc(ndx, 2);
       else
-        ndx := 0;
+        exit;
       end;
   if ndx <> 0 then
     if ndx <= high(HTML_UNESCAPED) then
       ndx := HTML_UNESCAPED[ndx] // non linear entities
      else
        inc(ndx, $00a0 - 7); // &nbsp; = U+00A0, &iexcl; = U+00A1, ...
-ok:result := ndx;
+  result := ndx;
 end;
 
 function NumCharToUcs4(entity: PUtf8Char; len: PtrUInt): Ucs4CodePoint;
