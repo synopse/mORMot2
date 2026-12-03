@@ -2511,9 +2511,23 @@ var
   // - this unit will make sd.Done in its finalization section
   sd: TSystemD;
 
+/// a wrapper to the Linux getrandom() syscall
+// - returns false if the kernel is unsupported (before 3.17) or if the
+// platform is not validated yet (only Linux i386, x86_64 and aarch64 by now)
+// - used e.g. by function FillSystemRandom() if available, since it makes a
+// single syscall, and /dev/urandom may be not available from some chroot
+function LinuxGetRandom(buf: pointer; len: PtrInt): boolean;
+
+/// a wrapper to the Linux prctl(PR_SET_NAME) syscall
+// - returns false if the kernel is unsupported (before 2.6.9) or on failure
+function LinuxSetProcessName(const NewName: RawUtf8): boolean;
+
+{$endif OSLINUX}
+
+{$ifdef OSLINUXANDROID}
 /// a wrapper to the Linux eventfd() syscall
 // - returns 0 if the kernel does not support eventfd2 (before 2.6.27) or if the
-// platform is not validated yet (only Linux i386/x86_64/aarch64 by now)
+// platform is not validated yet (only FPC Linux i386/x86_64/aarch64 by now)
 // - returns a file descriptor handle on success, to be eventually closed
 function LinuxEventFD(nonblocking, semaphore: boolean): integer;
 
@@ -2530,19 +2544,7 @@ procedure LinuxEventFDWrite(fd: integer; count: QWord);
 /// wrapper to wait for a eventfd() file read
 // - return true if was notified for reading, or false on timeout
 function LinuxEventFDWait(fd: integer; ms: integer): boolean; inline;
-
-/// a wrapper to the Linux getrandom() syscall
-// - returns false if the kernel is unsupported (before 3.17) or if the
-// platform is not validated yet (only Linux i386, x86_64 and aarch64 by now)
-// - used e.g. by function FillSystemRandom() if available, since it makes a
-// single syscall, and /dev/urandom may be not available from some chroot
-function LinuxGetRandom(buf: pointer; len: PtrInt): boolean;
-
-/// a wrapper to the Linux prctl(PR_SET_NAME) syscall
-// - returns false if the kernel is unsupported (before 2.6.9) or on failure
-function LinuxSetProcessName(const NewName: RawUtf8): boolean;
-
-{$endif OSLINUX}
+{$endif OSLINUXANDROID}
 
 var
   /// allow runtime-binding of complex OS API calls
