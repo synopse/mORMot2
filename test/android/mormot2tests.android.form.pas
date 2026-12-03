@@ -27,21 +27,18 @@ type
     FAssertions: Integer;
     FFailed: Integer;
     FUiThreadId: NativeUInt;
-    FRestriction: RawUtf8;
     procedure CaptureOutput(const AValue: RawUtf8);
     procedure ReportFinished;
     procedure CaptureUiThread;
   protected
     procedure Execute; override;
   public
-    constructor Create(AForm: TAndroidTestForm; const ARestriction: RawUtf8);
+    constructor Create(AForm: TAndroidTestForm);
   end;
 
   TAndroidTestForm = class(TForm)
   private
     FStartButton: TButton;
-    FFocusedButton: TButton;
-    FThreadButton: TButton;
     FShareButton: TButton;
     FStatusLabel: TLabel;
     FTerminalBackground: TRectangle;
@@ -158,12 +155,10 @@ begin
   ]);
 end;
 
-constructor TTestRunnerThread.Create(AForm: TAndroidTestForm;
-  const ARestriction: RawUtf8);
+constructor TTestRunnerThread.Create(AForm: TAndroidTestForm);
 begin
   inherited Create(True);
   FForm := AForm;
-  FRestriction := ARestriction;
   FreeOnTerminate := True;
 end;
 
@@ -185,12 +180,10 @@ begin
       RegisterX509;
       EOpenSsl.CheckAvailable(TTestRunnerThread, 'Execute');
       Tests := TAndroidIntegrationTests.Create('mORMot2 Android Regression Tests');
-      if FRestriction = 'thread-checks' then
-        Tests.Restrict := ['CoreBase._TSynQueue', 'CoreThreads.ExclusiveLocks']
-      else if FRestriction <> '' then
-        Tests.Restrict := [FRestriction];
       Tests.CustomOutput := CaptureOutput;
       FSuccess := Tests.Run;
+      // e.g. 'TSqlite3LibraryDynamicSharedMM 3.x.y with internal MM'
+      CaptureOutput(Join([#10'Using ', sqlite3.Version, #10]));
       FAssertions := Tests.Assertions;
       FFailed := Tests.AssertionsFailed;
     except
@@ -253,20 +246,6 @@ begin
   FStartButton.Height := 64;
   FStartButton.Text := 'Run tests';
   FStartButton.OnClick := StartTests;
-
-  FFocusedButton := TButton.Create(Self);
-  FFocusedButton.Parent := Self;
-  FFocusedButton.Align := TAlignLayout.Top;
-  FFocusedButton.Height := 56;
-  FFocusedButton.Text := 'Run PSS certificate tests';
-  FFocusedButton.OnClick := StartTests;
-
-  FThreadButton := TButton.Create(Self);
-  FThreadButton.Parent := Self;
-  FThreadButton.Align := TAlignLayout.Top;
-  FThreadButton.Height := 56;
-  FThreadButton.Text := 'Run thread checks';
-  FThreadButton.OnClick := StartTests;
 
   FShareButton := TButton.Create(Self);
   FShareButton.Parent := Self;
@@ -417,20 +396,13 @@ begin
     end;
   end;
   FStartButton.Enabled := False;
-  FFocusedButton.Enabled := False;
-  FThreadButton.Enabled := False;
   FShareButton.Enabled := False;
   FStatusLabel.Text := 'Tests running ...';
   FPendingOutput := '';
   FOutputMemo.Text :=
     'mORMot2 Android Test Terminal' + sLineBreak +
     'Tests started ...' + sLineBreak + sLineBreak;
-  if Sender = FThreadButton then
-    Runner := TTestRunnerThread.Create(Self, 'thread-checks')
-  else if Sender = FFocusedButton then
-    Runner := TTestRunnerThread.Create(Self, 'CoreCrypto.PssCertificates')
-  else
-    Runner := TTestRunnerThread.Create(Self, '');
+  Runner := TTestRunnerThread.Create(Self);
   Runner.Start;
 end;
 
@@ -444,11 +416,12 @@ begin
   else
     FStatusLabel.Text := Format('Failed: %d of %d assertions',
       [AFailed, AAssertions]);
-  AppendTerminal(sLineBreak + FStatusLabel.Text + sLineBreak);
+  // the regression tests expect a fresh process (e.g. RTTI registration,
+  // string interning, global arrays): a second run would report false failures
+  AppendTerminal(sLineBreak + FStatusLabel.Text + sLineBreak +
+    'Restart the app to run the tests again.' + sLineBreak);
   FlushTerminal(nil);
-  FStartButton.Enabled := True;
-  FFocusedButton.Enabled := True;
-  FThreadButton.Enabled := True;
+  FStartButton.Text := 'Restart the app to run again';
   FShareButton.Enabled := True;
 end;
 
