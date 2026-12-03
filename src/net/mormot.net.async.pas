@@ -4515,6 +4515,12 @@ begin
         begin
           if not ClearFlag(fWriteWait) then
             break; // duplicate/unexpected connect completion -> soClose
+          {$ifdef USE_WINIOCP}
+          if not fOwner.fSockets.fIocpRecvSend.GetNextConnect(fIocpSub) then
+          {$else}
+          if fSocket.GetRawSocketError <> nrOk then
+          {$endif USE_WINIOCP}
+            break; // report a refused connection before sending any HTTP header
           // setup any TLS communication once connected (if needed)
           if Assigned(fSecure) then
             try
@@ -4631,14 +4637,6 @@ var
       fOwner.DoLog(sllDebug, 'StartRequest(% %/%)=%',
         [aMethod, aUrl.Server, aUrl.Address, ToText(result)^], self);
     finally
-      {$ifdef USE_WINIOCP}
-      // ConnectEx was prepared on the accept queue, not the recv/send queue
-      if c.fIocpSub <> nil then
-      begin
-        fOwner.fIocpAccept.Unsubscribe(c.fIocpSub);
-        c.fIocpSub := nil; // a terminated queue keeps its entry until Destroy
-      end;
-      {$endif USE_WINIOCP}
       fOwner.ConnectionAbortAndNil(TAsyncConnection(c), sock);
       sock.ShutdownAndClose({rdwr=}false); // not transferred by ConnectionNew
       if (aDestFileName <> '') and
@@ -4726,8 +4724,9 @@ begin
     c.SetFlag(fWriteWait); // until AfterWrite is connected
     {$ifdef USE_WINIOCP}
     if c.fIocpSub = nil then
-      c.fIocpSub := fOwner.fIocpAccept.Subscribe(c.fSocket, tag);
-    if fOwner.fIocpAccept.PrepareNext('client', c.fIocpSub, wieConnect) then
+      c.fIocpSub := fOwner.fSockets.fIocpRecvSend.Subscribe(c.fSocket, tag);
+    if fOwner.fSockets.fIocpRecvSend.PrepareNext('client', c.fIocpSub,
+         wieConnect, @addr, addr.Size, c.fSocket) then
       result := nrOk;
     {$else}
     result := addr.SocketConnect(c.fSocket, -1); // ms=-1 for non-blocking

@@ -1774,6 +1774,8 @@ type
     /// retrieve the new socket and remote address after a GetNext(wieAccept)
     function GetNextAccept(one: PWinIocpSubscription;
       out Socket: TNetSocket; out Remote: TNetAddr): boolean;
+    /// check a completed wieConnect and apply its Winsock connection context
+    function GetNextConnect(one: PWinIocpSubscription): boolean;
     /// shutdown this IOCP process and its queue - called e.g. by Destroy
     procedure Terminate;
     /// how many processing threads are likely to call GetNext

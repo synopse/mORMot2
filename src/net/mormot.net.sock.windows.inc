@@ -167,6 +167,7 @@ const
   SO_MAXDG                 = $7009;
   SO_MAXPATHDG             = $700a;
   SO_UPDATE_ACCEPT_CONTEXT = $700b;
+  SO_UPDATE_CONNECT_CONTEXT = $7010;
   SO_CONNECT_TIME          = $700c;
 
   SOMAXCONN       = $7fffffff;
@@ -1823,6 +1824,7 @@ const
 function TWinIocp.PrepareNext(const ctxt: ShortString; one: PWinIocpSubscription;
   event: TWinIocpEvent; buf: pointer; buflen: integer; netsock: TNetSocket): boolean;
 var
+  local: TNetAddr;
   bytes, flags, err: cardinal;
   o: PIocpSubscription absolute one;
   oe: POverlappedEvent;
@@ -1908,10 +1910,14 @@ begin
           if Assigned(buf) and
              (PNetAddr(buf)^.Size = buflen) then
             if Assigned(netsock) then
-              // connectex() requires an explicit bind (implicit in plain connect)
-              DoCheck((bind(TSocket(netsock), PSockAddr(buf), buflen) = NO_ERROR) and
+            begin
+              // bind a wildcard local address of the remote address family
+              FillCharFast(local, SizeOf(local), 0);
+              PSockAddr(@local)^.sa_family := PSockAddr(buf)^.sa_family;
+              DoCheck((bind(TSocket(netsock), @local, buflen) = NO_ERROR) and
                        connectex(TSocket(netsock), PSockAddr(buf), buflen,
-                         nil, 0, bytes, @oe^.overlapped))
+                         nil, 0, bytes, @oe^.overlapped));
+            end
             else
               fatal := 'no supplied netsock'
           else
@@ -2146,6 +2152,21 @@ begin
     fAcceptSocket := nil;
   end;
   fAcceptExUsed.UnLock;
+end;
+
+function TWinIocp.GetNextConnect(one: PWinIocpSubscription): boolean;
+var
+  o: PIocpSubscription absolute one;
+  bytes, flags: cardinal;
+begin
+  result := false;
+  if one = nil then
+    exit;
+  flags := 0;
+  if WSAGetOverlappedResult(o^.socket, @o^.over[wieConnect].overlapped,
+       bytes, {wait=}0, flags) <> 0 then
+    result := setsockopt(o^.socket, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT,
+                nil, 0) = NO_ERROR;
 end;
 
 function TWinIocp.GetNextAccept(one: PWinIocpSubscription;

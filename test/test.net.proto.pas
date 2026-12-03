@@ -697,8 +697,8 @@ begin
   Run(DoHttpErrors, self, 'HttpErrors', true, false);
   Run(DoHttpLongLine, self, 'HttpLongLine', true, false);
   Run(DoHttpReadMaxBytes, self, 'HttpReadMaxBytes', true, false);
+  Run(DoHttpAsyncClient, self, 'HttpAsyncClient', true, false);
   {$ifdef OSPOSIX}
-  Run(DoHttpAsyncClient, self, 'HttpAsyncClient', true, false); // not on IOCP yet
   Run(DoUnixDomainSocket, self, 'UnixDomainSocket', true, false);
   Run(DoHttpAcceptPending, self, 'HttpAcceptPending', true, false);
   {$else}
@@ -8795,13 +8795,11 @@ begin
     st := [];
     asyncstates := [];
     CheckUtf8(uri.From('http://127.0.0.1:8875/x'), 'uri');
-    if async.Clients.StartRequest(self, uri, 'GET', '', '', nil,
-         DoHttpAsyncClientState) = nrOk then
-    begin
-      SetSt;
-      Check(hcsFailed in st, 'refused is failed');
-      Check(not (hcsFinished in st), 'refused is not finished');
-    end;
+    async.Clients.StartRequest(self, uri, 'GET', '', '', nil, DoHttpAsyncClientState);
+    SetSt; // both synchronous and asynchronous refusal notify the caller
+    Check(hcsFailed in st, 'refused is failed');
+    Check(not (hcsBeforeSendHeaders in st), 'refused before request headers');
+    Check(not (hcsFinished in st), 'refused is not finished');
   finally
     async.Free;
     origin.Free;
