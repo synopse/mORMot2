@@ -671,21 +671,37 @@ procedure THttpApiServerRequest.SendError(StatusCode: cardinal;
 var
   flags: cardinal;
   hdr: PHTTP_KNOWN_HEADER;
+  reason: PRawUtf8;
 begin
   try
-    FormatUtf8('<!DOCTYPE html><html><body style="font-family:verdana;">' +
-      '<h1>Server Error %: %</h1><p>',
-      [StatusCode, resp.SetStatus(StatusCode)^], outmsg);
     if E <> nil then
-      if E.InheritsFrom(EHttpApiServer) and // ensure still connected
+      if PClass(E)^ = ESizeOverflow then
+        StatusCode := HTTP_PAYLOADTOOLARGE
+      else if E.InheritsFrom(EHttpApiServer) and // ensure still connected
          (EHttpApiServer(E).LastApiError = HTTPAPI_ERROR_NONEXISTENTCONNECTION) then
         exit // nothing to send back on a broken connection
       else
-        FormatShort('% raised', [E], tmp) // don't include E.Message in the HTML
+        api.ExceptionErrorText(E, fErrorMessage)
     else
-      HtmlEscapeShortVar(ErrorMsg, tmp);
-    Append(outmsg, [tmp, '</p><p><small>' + XPOWEREDVALUE]);
-    resp.SetContent(datachunkmem, outmsg, HTML_CONTENT_TYPE);
+      Utf8ToStringVar(ErrorMsg, fErrorMessage);
+    reason := resp.SetStatus(StatusCode);
+    if hsoTextError in api.fOptions then
+    begin
+      if fErrorMessage = '' then
+        Make([StatusCode, ' ', reason^], outmsg)
+      else
+        Make([StatusCode, ' ', reason^, ': ', fErrorMessage], outmsg);
+      fOutContentType := TEXT_CONTENT_TYPE;
+    end
+    else
+    begin
+      HtmlEscapeString(fErrorMessage, fOutContentType, hfAnyWhere); // safety
+      FormatUtf8('<!DOCTYPE html><html><body style="font-family:verdana;">' +
+        '<h1>Server Error %: %</h1><p>%</p><p><small>%</small></p></body></html>',
+        [StatusCode, reason^, fOutContentType, XPOWEREDVALUE], outmsg);
+      fOutContentType := HTML_CONTENT_TYPE;
+    end;
+    resp.SetContent(datachunkmem, outmsg, fOutContentType);
     flags := 0;
     if Disconnect then
     begin
@@ -730,7 +746,10 @@ begin
     filehandle := FileOpen(fn, fmOpenReadShared);
     if not ValidHandle(filehandle)  then
     begin
-      SetErrorText(errmsg); // text message from OS
+      if hsoDebugError in api.fOptions then
+        SetErrorText(errmsg) // text message from OS
+      else
+        errmsg := '';
       SendError(HTTP_NOTFOUND, errmsg);
       exit;
     end;
@@ -911,6 +930,7 @@ begin
     end;
   end;
   // retrieve body
+  errmsg := ''; // recycled request may contain a previous API error
   incontlenread := 0; // actual number of entity-body bytes received
   if (HTTP_REQUEST_FLAG_MORE_ENTITY_BODY_EXISTS and req^.flags) <> 0 then
   begin
@@ -980,20 +1000,23 @@ begin
     until err <> NO_ERROR;
     if err <> NO_ERROR then
     begin
+      if not (hsoDebugError in api.fOptions) then
+        errmsg := '';
       SendError(err, errmsg, {disconnect=}true);
-      exit;
-    end;
-    if (incontenc <> '') and // optionally uncompress input body
-       (api.fCompressList.UncompressContent(incontenc, fInContent) = nil) and
-       (api.fCompressList.CompressIndex(incontenc) >= 0) then
-    begin
-      SendError(HTTP_BADREQUEST, incontenc); // keep the connection
       exit;
     end;
   end;
   exclude(fInternalFlags, ifRespSent);
   QueryPerformanceMicroSeconds(started);
   try
+    // optionally uncompress input body
+    if incontenc <> '' then
+    begin
+      i := api.fCompressList.CompressIndex(incontenc);
+      if i >= 0 then
+        api.fCompressList.Algo[i].Func(fInContent, {compress=}false,
+          api.fMaximumAllowedContentLength); // may raise exception
+    end;
     // compute response
     fRespStatus := 0;
     if api.fRoute <> nil then

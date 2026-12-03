@@ -517,7 +517,6 @@ type
   // - hsoIocpWriteDirect try to reduce IOCP async sending contention on Windows
   // - hsoDebugError will include exception messages in HTTP error responses
   // for debugging purposes - may disclose sensitive information to clients
-  // and is only supported by socket servers
   THttpServerOption = (
     hsoHeadersUnfiltered,
     hsoHeadersInterning,
