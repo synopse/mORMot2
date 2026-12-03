@@ -4094,7 +4094,7 @@ type
     // under multi-process activity
     // - this method should be called before sqlite3.initialize(), e.g. by
     // overriding the BeforeInitialization virtual method - as does the
-    // TSqlite3LibraryStatic class
+    // TSqlite3LibraryStatic class and TSqlite3LibraryDynamicSharedMM
     procedure ForceToUseSharedMemoryManager; virtual;
 
     /// Returns the current version number as a plain integer
@@ -4133,6 +4133,12 @@ type
       read GetLibraryName;
   end;
 
+  /// allow access to an external SQLite3 library engine using the internal
+  TSqlite3LibraryDynamicSharedMM = class(TSqlite3LibraryDynamic)
+  public
+    /// overriden to call ForceToUseSharedMemoryManager
+    procedure BeforeInitialization; override;
+  end;
 
 /// an internal function which calls FreeMem(p)
 // - can be used to free some PUtf8Char pointer allocated by the RTL GetMem()
@@ -5905,7 +5911,8 @@ procedure TSqlite3Library.BeforeInitialization;
 begin
   // disables mutexing on database connection and prepared statement objects
   // -> our TSqlDataBase will do explicit Lock/LockJson/UnLock calls
-  config(SQLITE_CONFIG_MULTITHREAD);
+  if Assigned(config) then
+    config(SQLITE_CONFIG_MULTITHREAD);
   // we don't check for errors here, since failure is only about performance
 end;
 
@@ -6304,6 +6311,16 @@ begin
   FreeAndNil(fLoader);
   inherited;
 end;
+
+
+{ TSqlite3LibraryDynamicSharedMM }
+
+procedure TSqlite3LibraryDynamicSharedMM.BeforeInitialization;
+begin
+  inherited BeforeInitialization;
+  ForceToUseSharedMemoryManager; // faster process, before sqlite3_initialize()
+end;
+
 
 
 { ************ High-Level Classes for SQLite3 Queries }
