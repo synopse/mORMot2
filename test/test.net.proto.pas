@@ -109,6 +109,7 @@ type
     // for HttpAsyncClient
     asyncstates: TOnHttpClientStates;
     asyncstatus: integer;
+    asyncbody: RawByteString;
     // for OutStream
     outdata: RawByteString;
     outkept: TRawByteStringStream; // supplied with aOwned=false
@@ -316,9 +317,9 @@ type
     function GetCipherName: RawUtf8;
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
-    function Receive(Buffer: pointer; var Length: integer): TNetResult;
+    function Receive(Buffer: pointer; var Length: integer): TNetResult; virtual;
     function ReceivePending: integer;
-    function Send(Buffer: pointer; var Length: integer): TNetResult;
+    function Send(Buffer: pointer; var Length: integer): TNetResult; virtual;
     function ReleaseBuffers: PtrInt;
     procedure SocketClosed;
   end;
@@ -8671,6 +8672,42 @@ begin
   result := HTTP_SUCCESS;
 end;
 
+type
+  TAsyncClientTestConnection = class(THttpAsyncClientConnection);
+
+  // deterministic short sends and fragmented input over the real loopback socket
+  TAsyncClientTestTransport = class(TFakeNetTls)
+  protected
+    fSendStep: integer;
+  public
+    function Send(Buffer: pointer; var Length: integer): TNetResult; override;
+    function Receive(Buffer: pointer; var Length: integer): TNetResult; override;
+  end;
+
+function TAsyncClientTestTransport.Send(Buffer: pointer; var Length: integer): TNetResult;
+begin
+  case fSendStep of
+    0: if Length > 5 then
+         Length := 5;
+    1: begin
+         inc(fSendStep);
+         Length := 0;
+         result := nrRetry;
+         exit;
+       end;
+  end;
+  result := fSocket.Send(Buffer, Length);
+  if result = nrOk then
+    inc(fSendStep);
+end;
+
+function TAsyncClientTestTransport.Receive(Buffer: pointer; var Length: integer): TNetResult;
+begin
+  if Length > 5 then
+    Length := 5;
+  result := fSocket.Recv(Buffer, Length);
+end;
+
 function TNetworkProtocols.DoHttpAsyncClientOrigin(
   Ctxt: THttpServerRequestAbstract): cardinal;
 begin
@@ -8681,11 +8718,22 @@ end;
 
 function TNetworkProtocols.DoHttpAsyncClientState(Sender: TObject;
   State: TOnHttpClientState; Connection: THttpAsyncClientConnection): TPollAsyncSocketOnReadWrite;
+var
+  transport: TAsyncClientTestTransport;
 begin
+  if (Sender = nil) and
+     (State = hcsBeforeSendHeaders) then
+  begin
+    transport := TAsyncClientTestTransport.Create;
+    transport.fSocket := Connection.Socket;
+    TAsyncClientTestConnection(Connection).fSecure := transport;
+  end;
   // called from the threads of the THttpAsyncServer
   safe.Lock;
   if State in [hcsFinished, hcsFailed] then
     asyncstatus := Connection.ResponseStatus;
+  if State = hcsFinished then
+    asyncbody := TAsyncClientTestConnection(Connection).fHttp.Content;
   include(asyncstates, State); // last, since the test thread waits for it
   safe.UnLock;
   result := soContinue;
@@ -8728,7 +8776,12 @@ begin
       asyncstates := [];
       asyncstatus := 0;
       CheckUtf8(uri.From('http://127.0.0.1:8876/x'), 'uri');
-      Check(async.Clients.StartRequest(self, uri, 'GET', '', '', nil,
+      if i = 3 then
+        Sender := nil // force short writes and fragmented response
+      else
+        Sender := self;
+      asyncbody := '';
+      Check(async.Clients.StartRequest(Sender, uri, 'GET', '', '', nil,
         DoHttpAsyncClientState) = nrOk, 'start');
       SetSt;
       Check(hcsBeforeSendHeaders in st, 'request sent');
@@ -8736,6 +8789,7 @@ begin
       Check(hcsFinished in st, 'finished');
       Check(not (hcsFailed in st), 'not failed');
       CheckEqual(asyncstatus, HTTP_SUCCESS, 'status');
+      CheckEqual(asyncbody, 'async client', 'response body');
     end;
     // nobody listens on this port: the request should be notified as failed
     st := [];

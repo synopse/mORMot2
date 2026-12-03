@@ -1023,6 +1023,7 @@ type
     fSecureHost: RawUtf8;
     fSender: TObject;
     procedure AfterCreate; override;
+    procedure OnClose; override;
     procedure BeforeDestroy; override;
     function OnRead: TPollAsyncSocketOnReadWrite; override;
     function AfterWrite: TPollAsyncSocketOnReadWrite; override;
@@ -4423,6 +4424,14 @@ begin
   // inherited AfterCreate; // void parent method
 end;
 
+procedure THttpAsyncClientConnection.OnClose;
+begin
+  inherited OnClose;
+  if (fHttp.State = hrsSendHeaders) and
+     (fWr.Len <> 0) then
+    NotifyStateChange(hcsFailed); // error while ProcessWrite owned the suffix
+end;
+
 procedure THttpAsyncClientConnection.BeforeDestroy;
 begin
   fHttp.ProcessDone; // ContentStream.Free
@@ -4478,11 +4487,17 @@ begin
     end;
   until (fHttp.State = hrsWaitProcessing) or
         (fHttp.State >= hrsErrorPayloadTooLarge);
-  if (fHttp.State = hrsWaitProcessing) and
-     (result = soContinue) then
-    result := NotifyStateChange(hcsFinished);
+  fRd.Remove(fRd.Len - st.Len); // retain only the unconsumed suffix
   if result = soContinue then
-    exit;
+    if fHttp.State = hrsWaitProcessing then
+    begin
+      result := NotifyStateChange(hcsFinished);
+      exit; // the consumer may close a successfully completed request
+    end
+    else if fHttp.State < hrsErrorPayloadTooLarge then
+      exit
+    else
+      result := soClose;
   fOwner.DoLog(sllWarning, 'OnRead=%: state=%',
     [ToText(result)^, HTTP_STATE[fHttp.State]], self);
   NotifyStateChange(hcsFailed);
@@ -4535,31 +4550,36 @@ begin
           data := fHttp.Head.Buffer;
           datalen := fHttp.Head.Len;
           fHttp.Head.Reset;
-          if fOwner.fSockets.RawWrite(self, data, datalen) and
-             (datalen = 0) then
+          if not fOwner.fSockets.RawWrite(self, data, datalen) then
+            break;
+          if datalen <> 0 then
           begin
-            // prepare for incoming response
-            fHttp.Headers := '';
-            fHttp.Options := [hroHeadersUnfiltered]; // useful as proxy
-            fHttp.State := hrsGetCommand;
-            result := NotifyStateChange(hcsAfterSendHeaders);
-            if (result = soContinue) and
-               fOwner.fSockets.SubscribeConnection('connect', self, pseRead) then
-            begin
-              {$ifndef USE_WINIOCP}
-              // outgoing connections may subscribe while the read poll is idle
-              if fOwner.fThreadReadPoll <> nil then
-                fOwner.fThreadReadPoll.fEvent.SetEvent;
-              {$endif USE_WINIOCP}
-              result := soDone; // register read + caller will unregister write
-            end;
+            fWr.Append(data, datalen); // ProcessWrite owns the remaining bytes
+            result := soContinue;
+            exit;
           end;
         end;
+      hrsSendHeaders:
+        ; // ProcessWrite drained the pending request header
+    else
+      break;
+    end;
+    fHttp.Headers := '';
+    fHttp.Options := [hroHeadersUnfiltered];
+    fHttp.State := hrsGetCommand;
+    result := NotifyStateChange(hcsAfterSendHeaders);
+    if (result = soContinue) and
+       fOwner.fSockets.SubscribeConnection('connect', self, pseRead) then
+    begin
+      {$ifndef USE_WINIOCP}
+      if fOwner.fThreadReadPoll <> nil then
+        fOwner.fThreadReadPoll.fEvent.SetEvent;
+      {$endif USE_WINIOCP}
+      result := soDone;
+      exit;
     end;
     break;
   until true;
-  if result = soDone then
-    exit;
   fOwner.DoLog(sllWarning, 'AfterWrite=%: state=%',
     [ToText(result)^, HTTP_STATE[fHttp.State]], self);
   NotifyStateChange(hcsFailed);

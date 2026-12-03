@@ -1897,7 +1897,7 @@ begin
   c.fStartThread := GetCurrentThreadId;
   if not fHttpServer.Async.StartClient(c, sock, aRequest, aRequestLen) then
     exit; // c may have been freed: the caller answers
-  c.fStartThread := 0; // from now on, OnClose() from any thread answers
+  c.fStartThread := TThreadID(0); // from now on, OnClose() from any thread answers
   result := true;
   if fTimeoutSec <= 0 then
     exit; // no timeout
