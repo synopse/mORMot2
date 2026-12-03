@@ -1540,7 +1540,7 @@ type
       Handle304NotModified: boolean = true;
       const DefaultFileName: TFileName = 'index.html';
       const Error404Redirect: RawUtf8 = '';
-      CacheControlMaxAgeSec: integer = 0); virtual; abstract;
+      CacheControlMaxAgeSec: integer = 0); virtual;
     /// use this method notify the caller that the resource URI has changed
     // - returns a HTTP_TEMPORARYREDIRECT status with the specified location,
     // or HTTP_MOVEDPERMANENTLY if PermanentChange is TRUE
@@ -4231,6 +4231,14 @@ begin
       AppendLine(fCall^.OutHead,
         ['Content-Disposition: attachment; filename="', AttachmentFileName, '"']);
   end;
+end;
+
+procedure TRestUriContext.ReturnFileFromFolder(
+  const FolderName: TFileName; Handle304NotModified: boolean;
+  const DefaultFileName: TFileName; const Error404Redirect: RawUtf8;
+  CacheControlMaxAgeSec: integer);
+begin
+  ERestException.RaiseUtf8('Unimplemented %.ReturnFileFromFolder', [self]);
 end;
 
 procedure TRestUriContext.Redirect(const NewLocation: RawUtf8;
