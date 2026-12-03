@@ -2418,9 +2418,13 @@ type
   end;
   PHttpCookies = ^THttpCookies;
 
+/// returns TRUE if the buffer contains a valid HTTP cookie name
+// - follows RFC 6265 section 4.1.1 token syntax
+function CookieNameValid(P: PUtf8Char; Len: PtrInt): boolean; overload;
+
 /// returns TRUE if the supplied name is a valid HTTP cookie name
-// - follows the token syntax as defined in RFC 6265 section 4.1.1
-function CookieNameValid(const Name: RawUtf8): boolean;
+function CookieNameValid(const Name: RawUtf8): boolean; overload;
+  {$ifdef HASINLINE} inline; {$endif}
 
 /// quickly parse a 'Cookie: Name=Value' from within HTTP headers
 // - returns the length of the found Value, or 0 if Name did not match
@@ -10926,18 +10930,25 @@ begin
     FastAssignNew(DestValue);
 end;
 
-function CookieNameValid(const Name: RawUtf8): boolean;
-var
-  i: PtrInt;
+function CookieNameValid(P: PUtf8Char; Len: PtrInt): boolean;
 begin
   result := false;
-  if Name = '' then
+  if (P = nil) or
+     (Len <= 0) then
     exit;
-  for i := 1 to length(Name) do // fast enough
-    if not (Name[i] in ['a'..'z', 'A'..'Z', '0'..'9', '!', '#', '$', '%',
-      '&', #39, '*', '+', '-', '.', '^', '_', '`', '|', '~']) then
+  repeat
+    if not (P^ in ['a'..'z', 'A'..'Z', '0'..'9', '!', '#', '$', '%', '&',
+                   #39, '*', '+', '-', '.', '^', '_', '`', '|', '~']) then
       exit;
+    inc(P);
+    dec(Len);
+  until Len = 0;
   result := true;
+end;
+
+function CookieNameValid(const Name: RawUtf8): boolean;
+begin
+  result := CookieNameValid(pointer(Name), length(Name));
 end;
 
 function CookieFromHeaders(Headers: PUtf8Char; const Name: RawUtf8;
