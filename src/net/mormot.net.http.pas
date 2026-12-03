@@ -3501,18 +3501,19 @@ begin
     // not automatically appended here, to distinguish a true OnBeforeBody()
     // outgoing challenge from the CRLF-trimmed incoming token from the client
     L := length(BearerToken);
-    i := 19; // = length(WWW_AUTHENTICATE) + 1
-    if (L > i + 1) and
+    if (L > length(WWW_AUTHENTICATE) + 2) and
        (BearerToken[L] = #10) and
        (BearerToken[L - 1] = #13) and // ending with CRLF = from callback
        IdemPChar(pointer(BearerToken), WWW_AUTHENTICATE) then
     begin
       // ensure a single properly framed response header
-      while (i < L - 1) and
+      i := length(WWW_AUTHENTICATE) + 1;
+      dec(L);
+      while (i < L) and
             (BearerToken[i] in [#9, ' ' .. #126]) do
         inc(i);
-      if i = L - 1 then
-        exit;
+      if i = L then
+        exit; // keep BearerToken which will be emitted as ExtraHeader
     end;
   end;
   FastAssignNew(BearerToken);
