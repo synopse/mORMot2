@@ -299,6 +299,8 @@ type
     procedure IntSubtractVariant(Ctxt: TOnInterfaceStubExecuteParamsVariant);
     procedure IntSubtractVariantVoid(Ctxt: TOnInterfaceStubExecuteParamsVariant);
     procedure MustacheViewsTranslate(var English: string);
+    procedure RestErrorMethod(Ctxt: TRestServerUriContext);
+    function RestErrorOverride(Ctxt: TRestServerUriContext; E: Exception): boolean;
   public
     { all threaded callbacks for validating all client side modes }
     /// test the client-side in RESTful mode with values transmitted as Json objects
@@ -330,6 +332,8 @@ type
     procedure ServerSide;
     /// test the security features
     procedure Security;
+    /// test automatic REST/SOA error disclosure and explicit error responses
+    procedure RestErrors;
     /// multi-threaded tests of the client-side implementation in all mode
     procedure ClientSide;
     /// test interface stubbing / mocking
@@ -1829,6 +1833,127 @@ begin
   Check(fMain.SetUser('User', 'synopse'));
   Test([1, 2, 3, 4, 5], 'restore allowed for everybody');
   FreeAndNil(fMain);
+end;
+
+type
+  ERestErrorTest = class(ESynException)
+  private
+    fPrivateInfo: RawUtf8;
+  published
+    property PrivateInfo: RawUtf8
+      read fPrivateInfo write fPrivateInfo;
+  end;
+
+  IRestErrorTest = interface(IInvokable)
+    ['{97354C2A-BF6D-4D4B-95D8-B78AD6950F88}']
+    procedure Fail;
+  end;
+
+  TServiceRestError = class(TInterfacedObject, IRestErrorTest)
+  public
+    procedure Fail;
+  end;
+
+function NewRestError: ERestErrorTest;
+begin
+  result := ERestErrorTest.Create('private detail');
+  result.PrivateInfo := 'private property';
+end;
+
+procedure TServiceRestError.Fail;
+begin
+  raise NewRestError;
+end;
+
+procedure TTestServiceOrientedArchitecture.RestErrorMethod(
+  Ctxt: TRestServerUriContext);
+begin
+  case Ctxt.InputInt['kind'] of
+    0: raise NewRestError;
+    1: raise EInterfaceFactory.Create('private detail');
+    2:
+      try
+        raise NewRestError;
+      except
+        on E: Exception do
+          Ctxt.Error(E, 'public %', ['context'], HTTP_BADREQUEST);
+      end;
+    else
+      Ctxt.Error('public error', HTTP_BADREQUEST);
+  end;
+end;
+
+function TTestServiceOrientedArchitecture.RestErrorOverride(
+  Ctxt: TRestServerUriContext; E: Exception): boolean;
+begin
+  Ctxt.Error('public override', HTTP_BADREQUEST);
+  result := false;
+end;
+
+procedure TTestServiceOrientedArchitecture.RestErrors;
+var
+  srv: TRestServerDB;
+  opt: integer;
+  debug: boolean;
+
+  procedure Ask(const url, meth, body: RawUtf8; status: integer;
+    const classname: RawUtf8 = ''; const publicmsg: RawUtf8 = '');
+  var
+    call: TRestUriParams;
+  begin
+    call.Init(url, meth, JSON_CONTENT_TYPE_HEADER, body);
+    call.RestAccessRights := @FULL_ACCESS_RIGHTS;
+    srv.Uri(call);
+    CheckEqual(call.OutStatus, status, url);
+    if classname <> '' then
+    begin
+      Check(PosEx(classname, call.OutBody) > 0, 'exception class');
+      Check((PosEx('private detail', call.OutBody) > 0) = debug,
+        'exception message');
+      if classname = 'ERestErrorTest' then
+        Check((PosEx('private property', call.OutBody) > 0) = debug,
+          'exception property');
+      if not debug then
+        Check(PosEx('"' + classname + '":{}', call.OutBody) > 0,
+          'class-only JSON');
+    end;
+    if publicmsg <> '' then
+      Check(PosEx(publicmsg, call.OutBody) > 0, 'public message');
+    if classname = '' then
+      Check(PosEx('private detail', call.OutBody) = 0, 'no private detail');
+  end;
+
+begin
+  srv := TRestServerDB.CreateWithOwnModel([TOrmPeople], false);
+  try
+    srv.ServiceMethodRegister('resterror', RestErrorMethod, true, [mGET]);
+    Check(srv.ServiceRegister(TServiceRestError,
+      [TypeInfo(IRestErrorTest)], sicShared) <> nil);
+    Check(not (rsoDebugError in srv.Options), 'safe default');
+    for opt := 0 to 2 do // also test disabling debugging again
+    begin
+      debug := opt = 1;
+      if debug then
+        srv.Options := srv.Options + [rsoDebugError]
+      else
+        srv.Options := srv.Options - [rsoDebugError];
+      srv.ServicesRouting := TRestServerRoutingRest;
+      Ask('root/resterror?kind=0', 'GET', '', HTTP_SERVERERROR, 'ERestErrorTest');
+      Ask('root/resterror?kind=1', 'GET', '', HTTP_NOTACCEPTABLE, 'EInterfaceFactory');
+      Ask('root/resterror?kind=2', 'GET', '', HTTP_BADREQUEST,
+        'ERestErrorTest', 'public context');
+      Ask('root/resterror?kind=3', 'GET', '', HTTP_BADREQUEST, '', 'public error');
+      Ask('root/RestErrorTest.Fail', 'POST', '[]', HTTP_SERVERERROR, 'ERestErrorTest');
+      srv.ServicesRouting := TRestServerRoutingJsonRpc;
+      Ask('root/RestErrorTest', 'POST', '{"method":"Fail","params":[]}',
+        HTTP_SERVERERROR, 'ERestErrorTest');
+      srv.OnErrorUri := RestErrorOverride;
+      Ask('root/resterror?kind=0', 'GET', '', HTTP_BADREQUEST, '', 'public override');
+      srv.OnErrorUri := nil;
+    end;
+  finally
+    srv.Free;
+  end;
 end;
 
 procedure TTestServiceOrientedArchitecture.ClientSide;
