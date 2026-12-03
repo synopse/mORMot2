@@ -116,7 +116,7 @@ begin
   end;
   WriteLn(Format('  %-4s %-40s %-12s %-3s %s',
     ['ID', 'Title', 'Status', 'Pri', 'Priority']));
-  WriteLn(StringOfChar('-', 75));
+  WriteLn(RawUtf8OfChar('-', 75));
   for i := 0 to High(Items) do
     PrintTaskRow(Items[i]);
   WriteLn('');

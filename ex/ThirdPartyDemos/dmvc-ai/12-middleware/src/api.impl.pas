@@ -36,7 +36,7 @@ function TMiddlewareApiService.Index: RawUtf8;
 begin
   // Port of DMVC controller returning repeated characters
   // Middleware will add custom headers to this response
-  Result := StringOfChar('*', 1024);
+  Result := RawUtf8OfChar('*', 1024);
 
   TSynLog.Add.Log(sllTrace, 'Index: Returning % bytes of data', [Length(Result)]);
 end;

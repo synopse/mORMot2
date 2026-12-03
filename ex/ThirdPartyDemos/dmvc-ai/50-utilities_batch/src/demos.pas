@@ -98,9 +98,9 @@ end;
 procedure PrintHeader(const aTitle: string);
 begin
   WriteLn;
-  WriteLn('=' + StringOfChar('=', Length(aTitle) + 2) + '=');
+  WriteLn('=' + RawUtf8OfChar('=', Length(aTitle) + 2) + '=');
   WriteLn('| ' + aTitle + ' |');
-  WriteLn('=' + StringOfChar('=', Length(aTitle) + 2) + '=');
+  WriteLn('=' + RawUtf8OfChar('=', Length(aTitle) + 2) + '=');
   WriteLn;
 end;
 
