@@ -2253,7 +2253,7 @@ begin
     if wioUnsubscribeShutdownSocket in fOptions then
     begin
       // preserve graceful shutdown: FIN first, then drain pending receive I/O
-      shutdown(o^.socket, SHUT_WR); // = SD_SEND
+      TNetSocket(o^.socket).ShutdownSend;
       o^.recvclosing := true;
     end;
     o^.retired := true; // no new completion may be dispatched to a caller

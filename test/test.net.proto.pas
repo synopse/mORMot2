@@ -219,6 +219,8 @@ type
     procedure DoHttpLongLine(Sender: TObject);
     /// validate that THttpAsyncServer streams a big body by ReadMaxBytes blocks
     procedure DoHttpReadMaxBytes(Sender: TObject);
+    /// verify that TCP FIN does not close the opposite direction
+    procedure DoTcpHalfClose(Sender: TObject);
     procedure DoHttpAsyncClient(Sender: TObject);
     procedure DoHttpAsyncClientFirstRead(Sender: TPollAsyncConnection);
     function DoHttpAsyncClientOrigin(Ctxt: THttpServerRequestAbstract): cardinal;
@@ -700,6 +702,7 @@ begin
   Run(DoHttpLongLine, self, 'HttpLongLine', true, false);
   Run(DoHttpReadMaxBytes, self, 'HttpReadMaxBytes', true, false);
   Run(DoHttpAsyncClient, self, 'HttpAsyncClient', true, false);
+  Run(DoTcpHalfClose, self, 'TcpHalfClose', true, false);
   {$ifdef OSPOSIX}
   Run(DoUnixDomainSocket, self, 'UnixDomainSocket', true, false);
   Run(DoHttpAcceptPending, self, 'HttpAcceptPending', true, false);
@@ -8705,7 +8708,7 @@ begin
     result := soClose;
     with TAsyncDialTestSockets(fOwner.Sockets) do
       if FinishConnect(self) and
-         SubscribeConnection('test', self, pseRead) then
+         SubscribeClientRead(self) then
         result := soDone;
   end;
 end;
@@ -8792,6 +8795,56 @@ begin
     result := soClose // a successful consumer may close its connection
   else
     result := soContinue;
+end;
+
+procedure TNetworkProtocols.DoTcpHalfClose(Sender: TObject);
+const
+  REQUEST: RawByteString = 'request'#0#13#10'payload';
+  RESPONSE: RawByteString = 'response'#0#13#10'payload';
+var
+  listener: TCrtSocket;
+  client, peer: TNetSocket;
+  addr: TNetAddr;
+
+  function SendAndFinish(source, dest: TNetSocket;
+    const data: RawByteString): boolean;
+  var
+    received: RawByteString;
+  begin
+    result := false;
+    if not Check(source.SendAll(pointer(data), length(data)) = nrOk, 'send') or
+       not Check(source.ShutdownSend = nrOk, 'send half-close') then
+      exit;
+    SetLength(received, length(data));
+    if not Check(dest.RecvAll(5000, pointer(received), length(data)) = nrOk,
+        'data before EOF') then
+      exit;
+    CheckEqual(received, data, 'binary payload');
+    result := Check(dest.RecvWait(5000, received) = nrClosed, 'directional EOF');
+  end;
+
+begin
+  client := nil;
+  peer := nil;
+  Check(client.ShutdownSend = nrNoSocket, 'undefined socket');
+  listener := TCrtSocket.Bind('127.0.0.1:0');
+  try
+    if not Check(NewTcpClientSocket('127.0.0.1', listener.Port, 5000,
+        client) = nrOk, 'connect') or
+       not Check(neRead in listener.Sock.WaitFor(5000, [neRead]), 'accept ready') or
+       not Check(listener.Sock.Accept(peer, addr, {async=}false) = nrOk,
+         'accept') then
+      exit;
+    if not SendAndFinish(client, peer, REQUEST) then
+      exit;
+    // a request ending with FIN is not a full disconnect: the other endpoint
+    // can still send a response, which the first endpoint must receive intact
+    SendAndFinish(peer, client, RESPONSE);
+  finally
+    client.ShutdownAndClose({rdwr=}true);
+    peer.ShutdownAndClose({rdwr=}true);
+    listener.Free;
+  end;
 end;
 
 procedure TNetworkProtocols.DoHttpAsyncClient(Sender: TObject);

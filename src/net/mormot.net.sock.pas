@@ -423,6 +423,11 @@ type
     function Available(loerr: PNetErrorInt = nil; nowait: boolean = false): boolean;
     /// call shutdown() on this socket - may be used to simulate a disconnection
     procedure RawShutdown;
+    /// shut down only the sending direction of a connected plain TCP socket
+    // - queued socket output is followed by FIN; receiving remains possible
+    // - caller should have sent any user-space pending output before this call
+    // - does not close the socket or perform any TLS close notification
+    function ShutdownSend: TNetResult;
     /// finalize a socket, calling Close after shutdown() if needed
     function ShutdownAndClose(rdwr: boolean; waitms: integer = 0): TNetResult;
     /// close the socket - consider ShutdownAndClose() for clean closing
@@ -3947,6 +3952,14 @@ procedure TNetSocketWrap.RawShutdown;
 begin
   if @self <> nil then
     shutdown(TSocket(@self), SHUT_RDWR);
+end;
+
+function TNetSocketWrap.ShutdownSend: TNetResult;
+begin
+  if @self = nil then
+    result := nrNoSocket
+  else
+    result := NetCheck(shutdown(TSocket(@self), SHUT_WR));
 end;
 
 function TNetSocketWrap.ShutdownAndClose(rdwr: boolean; waitms: integer): TNetResult;

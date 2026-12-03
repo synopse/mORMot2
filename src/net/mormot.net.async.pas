@@ -513,6 +513,7 @@ type
     function GetTotal: integer;
       {$ifdef HASINLINE} inline; {$endif}
     procedure RegisterConnection(connection: TPollAsyncConnection); override;
+    function SubscribeClientRead(connection: TPollAsyncConnection): boolean;
     // just log the error, and close connection if acoOnErrorContinue is not set
     function OnError(connection: TPollAsyncConnection;
       events: TPollSocketEvents): boolean; override;
@@ -2542,6 +2543,17 @@ end;
 procedure TAsyncConnectionsSockets.RegisterConnection(connection: TPollAsyncConnection);
 begin
   fOwner.ConnectionAdd(TAsyncConnection(connection));
+end;
+
+function TAsyncConnectionsSockets.SubscribeClientRead(
+  connection: TPollAsyncConnection): boolean;
+begin
+  result := SubscribeConnection('client', connection, pseRead);
+  {$ifndef USE_WINIOCP}
+  if result and
+     (fOwner.fThreadReadPoll <> nil) then
+    fOwner.fThreadReadPoll.fEvent.SetEvent;
+  {$endif USE_WINIOCP}
 end;
 
 
@@ -4641,12 +4653,8 @@ begin
     fHttp.State := hrsGetCommand;
     result := NotifyStateChange(hcsAfterSendHeaders);
     if (result = soContinue) and
-       fOwner.fSockets.SubscribeConnection('connect', self, pseRead) then
+       fOwner.fSockets.SubscribeClientRead(self) then
     begin
-      {$ifndef USE_WINIOCP}
-      if fOwner.fThreadReadPoll <> nil then
-        fOwner.fThreadReadPoll.fEvent.SetEvent;
-      {$endif USE_WINIOCP}
       result := soDone;
       exit;
     end;
@@ -5505,7 +5513,7 @@ begin
     aConnection.Free; // was not registered
     exit;
   end;
-  if fSockets.SubscribeConnection('client', aConnection, pseRead) then
+  if fSockets.SubscribeClientRead(aConnection) then
     result := fSockets.Write(aConnection, aRequest, aRequestLen); // closes on error
   if not result then
     ConnectionAbortAndNil(aConnection); // calls OnClose, unless already closed
