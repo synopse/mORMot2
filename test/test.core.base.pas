@@ -9161,6 +9161,9 @@ begin
   U1 := 'abc';
   Check(Utf8TruncateToUnicodeLength(U1, 0));
   CheckEqual(U1, '');
+  U1 := 'abc';
+  Check(Utf8TruncateToUnicodeLength(U1, -1));
+  CheckEqual(U1, '');
   U1 := 'abc' + U;
   Check(Utf8TruncateToUnicodeLength(U1, 0));
   CheckEqual(U1, '');

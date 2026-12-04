@@ -1851,7 +1851,7 @@ type
     fFDCount: integer;
     procedure FDVacuum;
     function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
-      existing: boolean): boolean; override;
+      mode: TPollSocketsSubscribeMode): boolean; override;
   public
     constructor Create(aOwner: TPollSockets); override;
     function Subscribe(socket: TNetSocket; events: TPollSocketEvents;
@@ -1942,7 +1942,7 @@ begin
 end;
 
 function TPollSocketPoll.ArmRead(socket: TNetSocket; tag: TPollSocketTag;
-  existing: boolean): boolean;
+  mode: TPollSocketsSubscribeMode): boolean;
 var
   i: PtrInt;
   s: integer;
@@ -1954,7 +1954,7 @@ begin
     exit;
   if fReadOnce = nil then
     SetLength(fReadOnce, MaxPtrInt(length(fFD), 1));
-  if not existing and
+  if (mode = psmReadOnce) and
      not Subscribe(socket, [pseRead], tag) then
     exit;
   s := PtrUInt(socket);
@@ -1966,7 +1966,10 @@ begin
          (fFD[i].events <> PseToPollEvent([pseRead])) then
         exit;
       fReadOnce[i] := 1;
-      fFD[i].fd := s;
+      if mode = psmReadPause then
+        fFD[i].fd := not s // poll() ignores negative descriptors
+      else
+        fFD[i].fd := s;
       fFD[i].revents := 0;
       result := true;
       exit;
@@ -2188,7 +2191,7 @@ type
     function RegisterEvents(socket: TNetSocket; events: TPollSocketEvents;
       tag: TPollSocketTag; op, mode: integer): boolean;
     function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
-      existing: boolean): boolean; override;
+      mode: TPollSocketsSubscribeMode): boolean; override;
   public
     constructor Create(aOwner: TPollSockets); override;
     destructor Destroy; override;
@@ -2311,11 +2314,17 @@ begin
 end;
 
 function TPollSocketEpoll.ArmRead(socket: TNetSocket; tag: TPollSocketTag;
-  existing: boolean): boolean;
+  mode: TPollSocketsSubscribeMode): boolean;
 const
   OP: array[boolean] of integer = (EPOLL_CTL_ADD, EPOLL_CTL_MOD);
 begin
-  result := RegisterEvents(socket, [pseRead], tag, OP[existing], EPOLLONESHOT);
+  if mode = psmReadPause then
+    // epoll can still report ERR/HUP with an empty interest mask: consume
+    // that one-shot notification internally, and restore the tag on rearm
+    result := RegisterEvents(socket, [], TPollSocketTag(@fEPFD),
+      EPOLL_CTL_MOD, EPOLLONESHOT)
+  else
+    result := RegisterEvents(socket, [pseRead], tag, OP[mode <> psmReadOnce], EPOLLONESHOT);
 end;
 
 function TPollSocketEpoll.RegisterEvents(socket: TNetSocket;
@@ -2330,7 +2339,7 @@ begin
      (fEPFD <= 0) or
      (PtrUInt(socket) = PtrUInt(fEPFD)) or
      (PtrUInt(socket) = PtrUInt(fWakeFD)) or
-     (byte(events) = 0) then
+     ((events = []) and (mode <> EPOLLONESHOT)) then
     exit;
   e.data.ptr := pointer(tag); // don't use data.u64
   if pseRead in events then
@@ -2341,7 +2350,7 @@ begin
   else if pseWrite in events then
     e.events := EPOLLOUT or mode
   else
-    e.events := 0;
+    e.events := mode;
   // EPOLLERR and EPOLLHUP are always implicitly tracked
   result := EpollCtlNoEIntr(fEPFD, op, socket, e);
   if result and
@@ -2433,7 +2442,8 @@ begin
     if (fOwner <> nil) and (fOwner.fWakeRead <> nil) and
        (ee^.data.ptr = @fOwner.fWakeRead) then
       fOwner.DrainWake
-    else if ee^.data.ptr <> @fWakeFD then // never expose internal wakeup as a socket
+    else if (ee^.data.ptr <> @fWakeFD) and
+            (ee^.data.ptr <> @fEPFD) then
     begin
       ev := ee^.events;
       {$ifdef FPC}
@@ -2466,7 +2476,7 @@ begin
       inc(er);
       inc(results.Count);
     end
-    else if not fTerminated then
+    else if (ee^.data.ptr = @fWakeFD) and not fTerminated then
     begin
       LinuxEventFDRead(fWakeFD); // consume an owner-control wake, not a read
       if fTerminated then // do not swallow a concurrent Terminate() wake

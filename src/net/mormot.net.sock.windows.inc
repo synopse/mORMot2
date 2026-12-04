@@ -1370,7 +1370,7 @@ type
     fRead: TFDSet;
     fWrite: TFDSet;
     function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
-      existing: boolean): boolean; override;
+      mode: TPollSocketsSubscribeMode): boolean; override;
   public
     constructor Create(aOwner: TPollSockets); override;
     function Subscribe(socket: TNetSocket; events: TPollSocketEvents;
@@ -1452,7 +1452,7 @@ begin
 end;
 
 function TPollSocketSelect.ArmRead(socket: TNetSocket; tag: TPollSocketTag;
-  existing: boolean): boolean;
+  mode: TPollSocketsSubscribeMode): boolean;
 var
   i: PtrInt;
 begin
@@ -1463,7 +1463,7 @@ begin
     exit;
   if fReadOnce = nil then
     SetLength(fReadOnce, fMaxSockets);
-  if not existing and
+  if (mode = psmReadOnce) and
      not Subscribe(socket, [pseRead], tag) then
     exit;
   i := PtrUIntScanIndex(pointer(fTagSocket), fCount, PtrUInt(socket));
@@ -1472,7 +1472,9 @@ begin
      FD_ISSET(socket, fWrite) then
     exit;
   fReadOnce[i] := 1;
-  if not FD_ISSET(socket, fRead) then
+  if mode = psmReadPause then
+    FD_CLR(socket, fRead)
+  else if not FD_ISSET(socket, fRead) then
     FD_SET(socket, fRead);
   result := true;
 end;

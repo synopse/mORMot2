@@ -9032,7 +9032,11 @@ var
       // existing level-triggered registrations still report unread data
       if not Ready or
          not Ready or
-         not Check(poll.ArmRead(peer, TAG, {existing=}true), 'convert to once') or
+         not Check(poll.ArmRead(peer, TAG, psmReadPause),
+           'pause continuous read') or
+         not Check(not poll.GetOne(0, 'once', notif), 'pause hides unread data') or
+         not CheckEqual(poll.Count, 2, 'pause keeps registration') or
+         not Check(poll.ArmRead(peer, TAG, psmReadRearm), 'resume as one-shot') or
          not Ready then
         exit;
       for i := 1 to length(DATA) do
@@ -9054,7 +9058,7 @@ var
           Check(cli.ShutdownSend = nrOk, 'FIN while credit exhausted');
           Check(not poll.GetOne(0, 'once', notif), 'FIN does not grant credit');
         end;
-        if not Check(poll.ArmRead(peer, TAG, {existing=}true), 'next read grant') or
+        if not Check(poll.ArmRead(peer, TAG, psmReadRearm), 'next read grant') or
            not Ready then
           exit;
       end;
@@ -9062,13 +9066,15 @@ var
       Check(peer.Recv(@ch, len) = nrClosed, 'EOF after all data');
       Check(not poll.GetOne(0, 'once', notif), 'no repeated EOF');
       CheckEqual(poll.Count, 1, 'dormant registration still owned');
-      // cancel a queued rearm as well as the existing subscription
-      Check(poll.ArmRead(peer, TAG, {existing=}true), 'rearm before remove');
+      // cancel queued interest changes as well as the existing subscription
+      Check(poll.ArmRead(peer, TAG, psmReadRearm), 'rearm before remove');
+      Check(poll.ArmRead(peer, TAG, psmReadPause),
+        'pause before remove');
       poll.Unsubscribe(peer, TAG);
       Check(not poll.GetOne(0, 'once', notif), 'removed registration');
       CheckEqual(poll.Count, 0, 'removed count');
       // fresh one-shot registration, then remove it while dormant
-      if not Check(poll.ArmRead(peer, TAG, {existing=}false), 'fresh once') or
+      if not Check(poll.ArmRead(peer, TAG, psmReadOnce), 'fresh once') or
          not Ready then
         exit;
       poll.Unsubscribe(peer, TAG);
@@ -9082,7 +9088,7 @@ var
       poll.Unsubscribe(peer, TAG);
       Check(not poll.GetOne(0, 'once', notif), 'removed ordinary reuse');
       // cancel a new registration before the poll owner applies it
-      Check(poll.ArmRead(peer, TAG, {existing=}false), 'arm before remove');
+      Check(poll.ArmRead(peer, TAG, psmReadOnce), 'arm before remove');
       poll.Unsubscribe(peer, TAG);
       Check(not poll.GetOne(0, 'once', notif), 'canceled new registration');
       CheckEqual(poll.Count, 0, 'no canceled registration left');
@@ -9092,6 +9098,20 @@ var
       ch := #0;
       Check(cli.RecvAll(5000, @ch, 1) = nrOk, 'receive reverse');
       CheckEqual(ord(ch), ord('x'), 'reverse byte');
+      // epoll can report a full hangup even with no read interest.
+      if not Check(poll.Subscribe(peer, [pseRead], TAG), 'subscribe before hangup') then
+        exit;
+      if not Check(poll.ArmRead(peer, TAG, psmReadPause),
+          'pause before hangup') then
+        exit;
+      Check(peer.ShutdownSend = nrOk, 'complete half-close');
+      cli.Close;
+      cli := nil;
+      Check(not poll.GetOne(0, 'once', notif), 'paused hangup stays internal');
+      Check(not poll.GetOne(0, 'once', notif), 'no repeated paused hangup');
+      if Check(poll.ArmRead(peer, TAG, psmReadRearm), 'resume after hangup') then
+        Ready;
+      poll.Unsubscribe(peer, TAG);
     finally
       poll.Free;
       cli.ShutdownAndClose({rdwr=}true);

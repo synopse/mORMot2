@@ -1434,6 +1434,17 @@ type
   end;
   {$M-}
 
+  /// internal commands queued by TPollSockets for select/poll
+  // - psmContinuous triggers the regular TPollSockets.Subscribe() process
+  // - psmReadOnce adds a dormant read-only registration
+  // - psmReadRearm grants one read on an existing dormant registration
+  // - psmReadPause disables read interest on an existing registration
+  TPollSocketsSubscribeMode = (
+    psmContinuous,
+    psmReadOnce,
+    psmReadRearm,
+    psmReadPause);
+
   /// abstract parent class for efficient socket polling
   // - on Linux, FollowEpoll=true uses the epoll API in level-triggered (LT) mode
   // - on other systems (Windows or BSD), fallback to select or poll API, with
@@ -1451,11 +1462,12 @@ type
     fOwner: TPollSockets;
     fReadOnce: TByteDynArray; // allocated only for one-shot registrations
     // grant one genuine read notification, then retain a dormant registration
-    // - existing=true converts/rearms a registered read-only socket; caller
-    // owns its identity and must have consumed any previous notification
+    // - psmReadOnce adds a dormant read-only registration
+    // - psmReadRearm grants one read on an existing dormant registration
+    // - psmReadPause disables read interest on an existing registration
     // - same threading rules as Subscribe() for each polling backend
     function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
-      existing: boolean): boolean; virtual;
+      mode: TPollSocketsSubscribeMode): boolean; virtual;
     function WakeUp: boolean; virtual;
   public
     /// initialize the polling
@@ -1492,9 +1504,6 @@ type
 
   /// TPollSockets.OnGetOneIdle callback prototype
   TOnPollSocketsIdle = procedure(Sender: TObject; NowTix: Int64) of object;
-
-  /// internal commands queued by TPollSockets for select/poll
-  TPollSocketsSubscribeMode = (psmContinuous, psmReadOnce, psmReadRearm);
 
   // as used by TPollSockets.Subscribe for select/poll thread safety
   TPollSocketsSubscribe = record
@@ -1548,13 +1557,15 @@ type
     function SubscribeMode(socket: TNetSocket; events: TPollSocketEvents;
       tag: TPollSocketTag; mode: TPollSocketsSubscribeMode): boolean;
     // grant a single read notification for a transfer which reserved storage
-    // - existing=true requires the same live read-only socket/tag, serialized
+    // - rearm/pause require the same live read-only socket/tag, serialized
     // with Unsubscribe, and no previous pending/dispatching notification
+    // - pause disables read interest without removing or closing the socket
+    // where already fetched notifications have been consumed or invalidated
     // - read readiness is consumed by the backend, not by an application
     // callback; the socket remains registered for eventual Unsubscribe()
     // - on poll/select, success means queued, as with Subscribe()
     function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
-      existing: boolean): boolean;
+      mode: TPollSocketsSubscribeMode): boolean;
     // virtual methods below could be overridden for O(1) pending state check
     function EnsurePending(tag: TPollSocketTag): boolean; virtual;
     procedure SetPending(tag: TPollSocketTag); virtual;
@@ -5256,13 +5267,11 @@ begin
   fOwner := aOwner;
 end;
 
-
 function TPollSocketAbstract.ArmRead(socket: TNetSocket; tag: TPollSocketTag;
-  existing: boolean): boolean;
+  mode: TPollSocketsSubscribeMode): boolean;
 begin
   result := false; // optional capability for external polling descendants
 end;
-
 
 function TPollSocketAbstract.WakeUp: boolean;
 begin
@@ -5355,16 +5364,14 @@ begin
 end;
 
 function TPollSockets.ArmRead(socket: TNetSocket; tag: TPollSocketTag;
-  existing: boolean): boolean;
+  mode: TPollSocketsSubscribeMode): boolean;
 begin
-  result := false;
   if (self = nil) or
-     fTerminated then
-    exit;
-  if existing then
-    result := SubscribeMode(socket, [pseRead], tag, psmReadRearm)
+     fTerminated or
+     not (mode in [psmReadOnce, psmReadRearm, psmReadPause]) then
+    result := false
   else
-    result := SubscribeMode(socket, [pseRead], tag, psmReadOnce);
+    result := SubscribeMode(socket, [pseRead], tag, mode);
 end;
 
 function TPollSockets.SubscribeMode(socket: TNetSocket; events: TPollSocketEvents;
@@ -5385,9 +5392,9 @@ begin
   if mode = psmContinuous then
     result := fPoll[0].Subscribe(socket, events, tag)
   else
-    result := fPoll[0].ArmRead(socket, tag, mode = psmReadRearm);
+    result := fPoll[0].ArmRead(socket, tag, mode);
   if result and
-     (mode <> psmReadRearm) then
+     not (mode in [psmReadRearm, psmReadPause]) then
     LockedInc32(@fCount);
   {$else}
   // fPoll[0].Subscribe() is not allowed when WaitForModified() is running
@@ -5713,9 +5720,9 @@ begin
             if Assigned(fOnLog) then
               fOnLog(sllTrace, 'PollForPendingEvents sub+unsub sock=%',
                 [pointer(sock)], self);
-            // a rearm refers to an existing registration: remove that
+            // a pause or rearm refers to an existing registration: remove that
             // registration below, instead of treating it as never added
-            if sub.Subscribe[s].mode <> psmReadRearm then
+            if sub.Subscribe[s].mode in [psmContinuous, psmReadOnce] then
               sub.Unsubscribe[u] := nil;
             sub.Subscribe[s].socket := nil;
           end;
@@ -5754,12 +5761,12 @@ begin
         begin
           poll := nil;
           n := length(fPoll);
-          if sub.Subscribe[s].mode = psmReadRearm then
+          if sub.Subscribe[s].mode in [psmReadRearm, psmReadPause] then
           begin
             with sub.Subscribe[s] do
             begin
               for p := 0 to n - 1 do
-                if fPoll[p].ArmRead(socket, tag, {existing=}true) then
+                if fPoll[p].ArmRead(socket, tag, mode) then
                 begin
                   poll := fPoll[p];
                   break;
@@ -5789,7 +5796,7 @@ begin
           with sub.Subscribe[s] do
           begin
             if mode = psmReadOnce then
-              ok := poll.ArmRead(socket, tag, {existing=}false)
+              ok := poll.ArmRead(socket, tag, psmReadOnce)
             else
               ok := poll.Subscribe(socket, events, tag);
             if ok then
