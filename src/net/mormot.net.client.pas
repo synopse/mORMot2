@@ -391,6 +391,7 @@ type
   // - hcoNoAuthRetry returns 401/407 instead of invoking challenge callbacks
   // (preemptive Basic/Bearer credentials are still sent if configured)
   // - hcoHeadersUnfiltered keeps all parsed response headers in Http.Headers
+  // - hcoHeadersSanitize rejects embedded #0 in response header lines
   // - authentication challenges and HTTP redirections are not transport retries
   THttpClientOption = (
     hcoNoRetry,
@@ -398,7 +399,8 @@ type
     hcoNoRetryNonIdempotent,
     hcoExpect100Continue,
     hcoNoAuthRetry,
-    hcoHeadersUnfiltered);
+    hcoHeadersUnfiltered,
+    hcoHeadersSanitize);
 
   /// optional HTTP client request behaviors
   // - default [] preserves the legacy automatic retry on transport errors
@@ -4374,6 +4376,8 @@ begin
   parseropts := savedopts;
   if hcoHeadersUnfiltered in fExtendedOptions.RequestOptions then
     include(parseropts, hroHeadersUnfiltered);
+  if hcoHeadersSanitize in fExtendedOptions.RequestOptions then
+    include(parseropts, hroHeadersSanitize);
   mustclose := false;
   informational := 0;
   idle := 0;

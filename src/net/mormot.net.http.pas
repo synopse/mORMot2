@@ -4456,6 +4456,12 @@ begin
         Http.State := hrsErrorPayloadTooLarge;
       break;
     end;
+    if (hroHeadersSanitize in Http.Options) and
+       (StrLen(PUtf8Char(@line)) <> len) then
+    begin
+      Http.State := hrsErrorRejected;
+      break;
+    end;
     Http.ParseHeader(@line, len, HeadersUnFiltered);
   until Http.State <> hrsNoStateMachine;
   if Http.State = hrsNoStateMachine then
