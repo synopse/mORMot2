@@ -4459,6 +4459,19 @@ begin
     d.ClientFlush(f);
     Check(server.ComputeResponse(d) > 0, 'bad opt54');
     Check(d.SendType = dmtAck, 'bad opt54 type');
+    // removing the middle MAC reservation should preserve both neighbors
+    Join([MacToText(@macs[1512]), '=192.168.0.122'], txt);
+    Check(server.AddStatic(txt));
+    Check(server.AddStatic(Join([MacToText(@macs[1513]), '=192.168.0.123'])));
+    Check(server.RemoveStatic('192.168.0.122'));
+    d.ClientFlush(d.ClientNew(dmtDiscover, macs[1510]));
+    Check(server.ComputeResponse(d) > 0);
+    CheckEqual(d.Send.yiaddr, ToIP4('192.168.0.121'), 'static121 after delete');
+    d.ClientFlush(d.ClientNew(dmtDiscover, macs[1513]));
+    Check(server.ComputeResponse(d) > 0);
+    CheckEqual(d.Send.yiaddr, ToIP4('192.168.0.123'), 'static123 after delete');
+    Check(server.RemoveStatic('192.168.0.123'));
+    Check(server.AddStatic(txt), 'restore static122');
     // no relay: FindScope uses ciaddr of a configured client, then RecvIp4 as
     // the bound server IP which received the frame - not the client source IP
     settings.AddScope(TDhcpScopeSettings.Create).SubnetMask := '10.0.0.1/24';
