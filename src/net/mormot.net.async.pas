@@ -255,9 +255,11 @@ type
   // - paoWritePollOnly will delay TPollAsyncSockets.Write() sending to the
   // poll/epoll/iocp subscription pool
   // - paoWriteNoLoop will disable socket send() loop until short-write occurs
+  // - paoRelayWork enables the wake channel needed by queued relay work
   TPollAsyncSocketsOptions = set of (
     paoWritePollOnly,
-    paoWriteNoLoop
+    paoWriteNoLoop,
+    paoRelayWork
   );
 
   /// callback prototype for TPollAsyncSockets.OnStart events
@@ -489,18 +491,33 @@ type
     State: TAsyncRelaySlotState;
   end;
 
+  /// coalesced relay actions, scheduled on the existing writer
+  TAsyncRelayWork = set of (arwForwardRead, arwReverseRead,
+    arwForwardWrite, arwReverseWrite, arwForwardArm, arwReverseArm, arwClose);
+
   /// bounded payload ownership for two connected asynchronous endpoints
   // - no socket or connection pointer is owned here: the caller must keep both
   // the relay and the relevant endpoint alive throughout each borrowed span
   // - all transitions are protected by a short pair lock; no I/O, callback or
   // endpoint locking is done under this lock
   // - one immutable segment per direction: never receive into a pending send
-  // - the actual owner scheduling and connection attachment are separate
-  TAsyncConnectionRelay = class
+  // - a queued work item retains this instance through TInterfacedObject
+  // - connection attachment and actual I/O remain separate
+  TAsyncConnectionRelay = class(TInterfacedObject)
   protected
     fSafe: TLightLock;
     fSlot: array[TAsyncRelayDirection] of TAsyncRelaySlot;
-    fAborted: boolean;
+    fWorkOwner: TAsyncConnections;    // identity only, not a retained owner
+    fWorkNext: TAsyncConnectionRelay; // linked list of pending relay actions
+    fWork: TAsyncRelayWork;           // 8-bit
+    fWorkQueued: boolean;             // 8-bit
+    fAborted: boolean;                // 8-bit
+    procedure Retain;
+    procedure Release;
+    // called by the existing writer, without pair or registry locks
+    // - bounded and non-blocking; must not call owner.Shutdown()
+    procedure ProcessWork(aOwner: TAsyncConnections;
+      aWork: TAsyncRelayWork); virtual;
     // reserve the empty slot before arming/performing a real receive
     // - result=0 means no credit; a nonzero result owns a writable span
     // - match every successful claim with ReadEnd, even after Abort
@@ -640,7 +657,7 @@ type
     destructor Destroy; override;
     /// a TObject instance which will be owned by this thread once assigned
     // - Destroy will delete it when needed
-    // - could be used to maintain some thread-speficic resource, e.g. a raw 
+    // - could be used to maintain some thread-speficic resource, e.g. a raw
     // DB connection or a (set of) COM object(s)
     property CustomObject: TObject
       read fCustomObject write fCustomObject;
@@ -659,6 +676,7 @@ type
   // unless acoOnErrorContinue is defined
   // - acoNoLogRead and acoNoLogWrite could reduce the log verbosity
   // - acoVerboseLog will log transmitted frames content, for debugging purposes
+  // - acoRelayWork enables queued relay actions on the existing writer
   // - acoWritePollOnly and acoWriteNoLoop will be translated into
   // paoWritePollOnly/paoWriteNoLoop raw async TPollAsyncSockets options
   // - acoDebugReadWriteLog would make low-level send/receive logging
@@ -692,7 +710,8 @@ type
     acoThreadSmooting,
     acoWriteNoLoop,
     acoIocpWriteDirect,
-    acoCreateSuspended
+    acoCreateSuspended,
+    acoRelayWork
   );
 
   /// dynamic array of TAsyncConnectionsThread instances
@@ -714,6 +733,9 @@ type
     fSockets: TAsyncConnectionsSockets;
     fThreads: TAsyncConnectionsThreads;
     fConnectionLock: TRWLock;  // write lock/block only on connection add/remove
+    fRelayWorkSafe: TLightLock;
+    fRelayWorkHead, fRelayWorkTail: TAsyncConnectionRelay;
+    fRelayWorkClosed: boolean;
     fConnectionCount: integer; // only subscribed - not just after accept()
     fConnectionHigh: integer;
     fWakeupSafe: TLightLock;   // protect ThreadPollingWakeupLocked
@@ -768,6 +790,12 @@ type
     procedure DoLog(Level: TSynLogLevel; TextFmt: PUtf8Char;
       const TextArgs: array of const; Instance: TObject);
     procedure ProcessIdleTix(Sender: TObject; NowTix: Int64); virtual;
+    // caller owns a relay reference; queued work acquires its own reference
+    function QueueRelayWork(relay: TAsyncConnectionRelay;
+      work: TAsyncRelayWork): boolean;
+    function WakeupRelayWork: boolean;
+    procedure ProcessRelayWork(run: boolean = true);
+    procedure StopRelayWork;
     function ProcessClientStart(Sender: TPollAsyncConnection): boolean;
     procedure IdleEverySecond; virtual;
     {$ifndef USE_WINIOCP}
@@ -1684,7 +1712,7 @@ begin
   {$else}
   fRead := TPollReadSockets.Create;
   fRead.UnsubscribeShouldShutdownSocket := true;
-  fWrite := TPollWriteSockets.Create;
+  fWrite := TPollWriteSockets.Create(nil, paoRelayWork in aOptions);
   {$endif USE_WINIOCP}
 end;
 
@@ -2539,6 +2567,22 @@ begin
     fSlot[d].Data.Reserve(ASYNC_RELAY_SLOT_SIZE);
 end;
 
+procedure TAsyncConnectionRelay.Retain;
+begin
+  _AddRef;
+end;
+
+procedure TAsyncConnectionRelay.Release;
+begin
+  _Release;
+end;
+
+procedure TAsyncConnectionRelay.ProcessWork(aOwner: TAsyncConnections;
+  aWork: TAsyncRelayWork);
+begin
+  EAsyncConnections.RaiseUtf8('%.ProcessWork: no attached endpoints', [self]);
+end;
+
 function TAsyncConnectionRelay.ReadBegin(aDirection: TAsyncRelayDirection;
   out aData: pointer): integer;
 begin
@@ -3083,6 +3127,8 @@ begin
   SetLength(fGC2.Items, 512);
   // setup associated event-driven sockets polling
   opt := [];
+  if acoRelayWork in aOptions then
+    include(opt, paoRelayWork);
   if acoWritePollOnly in aOptions then
     include(opt, paoWritePollOnly);
   if acoWriteNoLoop in aOptions then
@@ -3323,6 +3369,137 @@ begin
   conn.Items := nil;
 end;
 
+function TAsyncConnections.QueueRelayWork(relay: TAsyncConnectionRelay;
+  work: TAsyncRelayWork): boolean;
+var
+  wake: boolean;
+begin
+  result := false;
+  if (self = nil) or (relay = nil) or (work = []) or
+     not (acoRelayWork in fOptions) then
+    exit;
+  fRelayWorkSafe.Lock;
+  try
+    if Terminated or fRelayWorkClosed then
+      exit;
+    relay.fSafe.Lock;
+    try
+      if (relay.fWorkOwner <> nil) and (relay.fWorkOwner <> self) then
+        exit;
+      relay.fWork := relay.fWork + work;
+      if relay.fWorkQueued then
+      begin
+        result := true;
+        exit;
+      end;
+      wake := fRelayWorkHead = nil;
+      relay.Retain; // the queue owns this reference until dispatch or shutdown
+      relay.fWorkQueued := true;
+      relay.fWorkNext := nil;
+      relay.fWorkOwner := self;
+      if fRelayWorkTail = nil then
+        fRelayWorkHead := relay
+      else
+        fRelayWorkTail.fWorkNext := relay;
+      fRelayWorkTail := relay;
+      result := true;
+    finally
+      relay.fSafe.UnLock;
+    end;
+    if wake and not WakeupRelayWork then
+    begin
+      // The writer cannot pop while the queue lock is held.
+      fRelayWorkHead := nil;
+      fRelayWorkTail := nil;
+      relay.fSafe.Lock;
+      relay.fWork := [];
+      relay.fWorkQueued := false;
+      relay.fWorkNext := nil;
+      relay.fSafe.UnLock;
+      relay.Release;
+      result := false;
+    end;
+  finally
+    fRelayWorkSafe.UnLock;
+  end;
+end;
+
+function TAsyncConnections.WakeupRelayWork: boolean;
+begin
+  {$ifdef USE_WINIOCP}
+  result := fIocpAccept.WakeUp;
+  {$else}
+  result := fSockets.fWrite.WakeUp;
+  if InheritsFrom(THttpAsyncConnections) then
+    // HTTP may be waiting on its own event, rather than fWrite.GetOne()
+    THttpAsyncConnections(self).WakeupServerMainThread;
+  {$endif USE_WINIOCP}
+end;
+
+procedure TAsyncConnections.ProcessRelayWork(run: boolean);
+var
+  relay: TAsyncConnectionRelay;
+  work: TAsyncRelayWork;
+begin
+  if not (acoRelayWork in fOptions) then
+    exit;
+  repeat
+    fRelayWorkSafe.Lock;
+    relay := fRelayWorkHead;
+    if (relay = nil) or (run and fRelayWorkClosed) then
+    begin
+      fRelayWorkSafe.UnLock;
+      exit;
+    end;
+    fRelayWorkHead := relay.fWorkNext;
+    if fRelayWorkHead = nil then
+      fRelayWorkTail := nil;
+    relay.fSafe.Lock;
+    relay.fWorkNext := nil;
+    work := relay.fWork;
+    relay.fWork := [];
+    relay.fWorkQueued := false;
+    relay.fSafe.UnLock;
+    fRelayWorkSafe.UnLock;
+    try
+      if run and not Terminated then
+        try
+          relay.ProcessWork(self, work);
+        except
+          relay.Abort;
+          DoLog(sllWarning, 'ProcessRelayWork: % failed', [relay], self);
+        end
+      else
+        relay.Abort;
+    finally
+      relay.Release;
+    end;
+  until false;
+end;
+
+procedure TAsyncConnections.StopRelayWork;
+{$ifndef USE_WINIOCP}
+var
+  writer: THttpAsyncServer;
+{$endif USE_WINIOCP}
+begin
+  fRelayWorkSafe.Lock;
+  fRelayWorkClosed := true;
+  fRelayWorkSafe.UnLock;
+  {$ifndef USE_WINIOCP}
+  if InheritsFrom(THttpAsyncConnections) then
+  begin
+    writer := THttpAsyncConnections(self).fAsyncServer;
+    if (writer <> nil) and not writer.Suspended and
+       (GetCurrentThreadId <> writer.ThreadID) then
+    begin
+      WakeupRelayWork; // Terminated is visible in both HTTP writer wait paths
+      writer.WaitFor;
+    end;
+  end;
+  {$endif USE_WINIOCP}
+end;
+
 procedure TAsyncConnections.Shutdown;
 var
   i, n: PtrInt;
@@ -3332,6 +3509,8 @@ begin
     exit;             // use this counter to avoid duplicated calls
   inc(fFlag1);
   Terminate; // mark the accept thread as terminating BEFORE waking its IOCP
+  if acoRelayWork in fOptions then
+    StopRelayWork;
   {$ifdef USE_WINIOCP}
   fIocpAccept.Terminate;  // notify the IOCP queue - no Unsubscribe(fIocpAcceptSub)
   {$endif USE_WINIOCP}
@@ -3392,6 +3571,8 @@ begin
   if fSockets <> nil then
     fSockets.ClosePendingRead; // purge fRead.fPending[]
   {$endif USE_WINIOCP}
+  if acoRelayWork in fOptions then
+    ProcessRelayWork(false); // writers joined; retire remaining queue references
   FreeAndNilSafe(fSockets);    // release main TAsyncConnectionsSockets
   // there may be some trailing connection instances to be released
   if not (acoNoConnectionTrack in fOptions) then // we own them
@@ -4422,6 +4603,7 @@ var
   sub: PWinIocpSubscription;
   s: TNetSocket;
   e: TWinIocpEvent;
+  wakeup: boolean;
   {$ifdef IOCP_ACCEPT_PREALLOCATE_SOCKETS}
   sockets: TNetSocketDynArray;
   socketsalloc: PtrInt;
@@ -4463,13 +4645,17 @@ begin
     socketsalloc := 0; // we have pre-allocated 10000 sockets
     {$endif IOCP_ACCEPT_PREALLOCATE_SOCKETS}
     {$else}
-    async := false; // at least first Accept() will be blocking
+    async := (acoRelayWork in fOptions) and not fExecuteAcceptOnly;
     if not fExecuteAcceptOnly then
-      // setup the main bound connection to be polling together with the writes
+    begin
+      // the owner must be wakeable even before the first incoming connection
+      if async and (fServer.Sock.MakeAsync <> nrOk) then
+        EAsyncConnections.RaiseUtf8('%.Execute: accept nonblocking', [self]);
       if fSockets.fWrite.Subscribe(fServer.Sock, [pseRead], {tag=}0) then
-        fSockets.fWrite.PollForPendingEvents(0) // actually subscribe
+        fSockets.fWrite.PollForPendingEvents(0)
       else
         EAsyncConnections.RaiseUtf8('%.Execute: accept subscribe', [self]);
+    end;
     {$endif USE_WINIOCP}
     // main socket accept/send processing loop
     SetExecuteState(esRunning);
@@ -4478,9 +4664,14 @@ begin
     begin
       PQWord(@notif)^ := 0; // direct blocking accept() by default
       {$ifdef USE_WINIOCP}
-      sub := fIocpAccept.GetNext(INFINITE, e, bytes);
+      ProcessRelayWork;
+      wakeup := false;
+      sub := fIocpAccept.GetNext(INFINITE, e, bytes, @wakeup);
       if sub = nil then
-        break; // terminated
+        if wakeup then
+          continue // owner work, not an AcceptEx/WSASend notification
+        else
+          break; // terminated
       try
       res := nrFatalError;
       case e of
@@ -4554,9 +4745,12 @@ begin
       begin
       {$else}
       bytes := 0; // only set with IOCP (wieSend)
-      if async and
-         not fSockets.fWrite.GetOne(1000, 'AW', notif) then
-        continue;
+      if async then
+      begin
+        ProcessRelayWork;
+        if not fSockets.fWrite.GetOne(1000, 'AW', notif) then
+          continue;
+      end;
       if ResToTag(notif) = 0 then // no tag = main accept()
       begin
         // could we Accept one or several incoming connection(s)?
@@ -4689,6 +4883,7 @@ var
   {$ifdef USE_WINIOCP}
   e: TWinIocpEvent;
   sub: PWinIocpSubscription;
+  wakeup: boolean;
   {$endif USE_WINIOCP}
 begin
   try
@@ -4698,10 +4893,15 @@ begin
         ThreadClientsConnect;
     while not Terminated do
     begin
+      ProcessRelayWork;
       {$ifdef USE_WINIOCP}
-      sub := fIocpAccept.GetNext(INFINITE, e, bytes);
+      wakeup := false;
+      sub := fIocpAccept.GetNext(INFINITE, e, bytes, @wakeup);
       if sub = nil then
-        break; // terminated
+        if wakeup then
+          continue
+        else
+          break; // terminated
       try
         if e <> wieSend then
           continue;
@@ -5830,6 +6030,8 @@ begin
     aco := ASYNC_OPTION_VERBOSE // for server debugging
   else
     aco := ASYNC_OPTION_PROD;   // default is to log only errors/warnings
+  if hsoRelayWork in ProcessOptions then
+    include(aco, acoRelayWork);
   if hsoHeadersInterning in ProcessOptions then
   begin
     fInterning := AllocMem(SizeOf(fInterning^));
@@ -5842,7 +6044,7 @@ begin
   if hsoThreadSmooting in ProcessOptions then
     include(aco, acoThreadSmooting)
   else // our thread smooting algorithm excludes CPU affinity
-  begin 
+  begin
     if hsoThreadCpuAffinity in ProcessOptions then
       include(aco, acoThreadCpuAffinity);
     if hsoThreadSocketAffinity in ProcessOptions then
@@ -6268,7 +6470,11 @@ begin
     while not (fShutdownInProgress or
                Terminated or
                fAsync.Terminated) do
+    begin
       {$ifndef USE_WINIOCP}
+      fAsync.ProcessRelayWork;
+      if fAsync.Terminated or fShutdownInProgress then
+        break;
       if fAsync.fSockets.fWrite.SubscribeCount +
          fAsync.fSockets.fWrite.Count = 0  then
       {$endif USE_WINIOCP}
@@ -6314,6 +6520,7 @@ begin
         end;
       {$endif USE_WINIOCP}
       end;
+    end;
   except
     on E: Exception do
       // callback exceptions should all be catched: so we assume that any

@@ -225,6 +225,8 @@ type
     procedure DoPollReadOnce(Sender: TObject);
     /// validate bounded bidirectional payload ownership and directional EOF
     procedure DoTcpRelaySlots(Sender: TObject);
+    /// verify owner-control wake, coalescing and queue-owned references
+    procedure DoTcpRelayWork(Sender: TObject);
     procedure DoHttpAsyncClient(Sender: TObject);
     procedure DoHttpAsyncClientFirstRead(Sender: TPollAsyncConnection);
     function DoHttpAsyncClientOrigin(Ctxt: THttpServerRequestAbstract): cardinal;
@@ -711,6 +713,7 @@ begin
   Run(DoTcpHalfClose, self, 'TcpHalfClose', true, false);
   Run(DoPollReadOnce, self, 'PollReadOnce', true, false);
   Run(DoTcpRelaySlots, self, 'TcpRelaySlots', true, false);
+  Run(DoTcpRelayWork, self, 'TcpRelayWork', true, false);
   {$ifdef OSPOSIX}
   Run(DoUnixDomainSocket, self, 'UnixDomainSocket', true, false);
   Run(DoHttpAcceptPending, self, 'HttpAcceptPending', true, false);
@@ -9112,6 +9115,289 @@ end;
 
 type
   TAsyncRelaySlotTest = class(TAsyncConnectionRelay);
+  TAsyncRelayWorkOwner = class(TAsyncConnections)
+    function QueueClosed: boolean;
+  end;
+
+  TAsyncRelayStopThread = class(TThreadAbstract)
+  protected
+    Owner: TAsyncConnections;
+    procedure Execute; override;
+  end;
+
+  TPollWakeTest = class(TPollSockets);
+  TPollWakeGroup = class(TPollSocketAbstract);
+  TPollWakeWaiter = class(TThreadAbstract)
+  protected
+    Poll: TPollWakeTest;
+    Started: TSynEvent;
+    Received: boolean;
+    Notification: TPollSocketResult;
+    procedure Execute; override;
+  end;
+
+  PAsyncRelayWorkTestState = ^TAsyncRelayWorkTestState;
+  TAsyncRelayWorkTestState = record
+    Entered, Proceed, Destroyed: TSynEvent;
+    Calls: integer;
+    First, Second: TAsyncRelayWork;
+    TimedOut: boolean;
+  end;
+
+  TAsyncRelayWorkTest = class(TAsyncConnectionRelay)
+  protected
+    fTest: PAsyncRelayWorkTestState;
+    procedure ProcessWork(aOwner: TAsyncConnections;
+      aWork: TAsyncRelayWork); override;
+  public
+    destructor Destroy; override;
+  end;
+
+function TAsyncRelayWorkOwner.QueueClosed: boolean;
+begin
+  fRelayWorkSafe.Lock;
+  result := fRelayWorkClosed;
+  fRelayWorkSafe.UnLock;
+end;
+
+procedure TAsyncRelayStopThread.Execute;
+begin
+  Owner.Shutdown;
+end;
+
+procedure TPollWakeWaiter.Execute;
+begin
+  Started.SetEvent;
+  Received := Poll.GetOne(5000, 'relay-wait', Notification);
+end;
+
+procedure TAsyncRelayWorkTest.ProcessWork(aOwner: TAsyncConnections;
+  aWork: TAsyncRelayWork);
+begin
+  inc(fTest^.Calls);
+  if fTest^.Calls = 1 then
+  begin
+    fTest^.First := aWork;
+    TAsyncRelayWorkOwner(aOwner).QueueRelayWork(self, [arwForwardArm]);
+    fTest^.Entered.SetEvent;
+    // test-only barrier: publish new work while the current batch owns us
+    fTest^.TimedOut := not fTest^.Proceed.WaitFor(5000);
+  end
+  else
+    fTest^.Second := aWork;
+end;
+
+destructor TAsyncRelayWorkTest.Destroy;
+begin
+  if fTest <> nil then
+    fTest^.Destroyed.SetEvent;
+  inherited Destroy;
+end;
+
+procedure TNetworkProtocols.DoTcpRelayWork(Sender: TObject);
+var
+  raw: TAsyncServer;
+  http: THttpAsyncServer;
+
+  procedure CheckWake;
+  var
+    poll: TPollSockets;
+    notif: TPollSocketResult;
+    start: Int64;
+    {$ifdef OSWINDOWS}
+    iocp: TWinIocp;
+    ev: TWinIocpEvent;
+    bytes: cardinal;
+    wakeup: boolean;
+    {$endif OSWINDOWS}
+  begin
+    poll := TPollSockets.Create(nil, {aWakeup=}true);
+    try
+      if Check(poll.WakeUp, 'poll control wake') then
+      begin
+        start := GetTickCount64;
+        Check(not poll.GetOne(5000, 'relay-work', notif), 'no socket event');
+        Check(GetTickCount64 - start < 1000, 'no poll timeout');
+        CheckEqual(poll.Pending, 0, 'no pending socket event');
+        CheckEqual(poll.Count, 0, 'no subscription');
+      end;
+    finally
+      poll.Free;
+    end;
+    {$ifdef OSWINDOWS}
+    iocp := TWinIocp.Create;
+    try
+      if Check(iocp.WakeUp, 'IOCP control wake') then
+      begin
+        wakeup := false;
+        Check(iocp.GetNext(5000, ev, bytes, @wakeup) = nil, 'no I/O reference');
+        Check(wakeup, 'control notification');
+        CheckEqual(iocp.Posted, 0, 'no outstanding I/O');
+        CheckEqual(iocp.Count, 0, 'no subscription');
+        iocp.Terminate;
+        wakeup := true;
+        Check(iocp.GetNext(5000, ev, bytes, @wakeup) = nil, 'terminated queue');
+        Check(not wakeup, 'termination is not a control wake');
+      end;
+    finally
+      iocp.Free;
+    end;
+    {$endif OSWINDOWS}
+  end;
+
+  procedure CheckActiveWait;
+  var
+    poll: TPollWakeTest;
+    waiter: TPollWakeWaiter;
+    first, second: TNetSocket;
+    addr: TNetAddr;
+    start: Int64;
+    token: byte;
+    i: integer;
+  begin
+    first := nil;
+    second := nil;
+    poll := TPollWakeTest.Create(nil, true);
+    try
+      if not Check(NewSocket('127.0.0.1', '0', nlUdp, true, 0, 0, 0, 0,
+          first) = nrOk) or
+         not Check(NewSocket('127.0.0.1', '0', nlUdp, true, 0, 0, 0, 0,
+          second) = nrOk) or
+         not Check(second.GetName(addr) = nrOk) then
+        exit;
+      if not PollSocketClass.FollowEpoll then
+        TPollWakeGroup(poll.fPoll[0]).fMaxSockets := 2; // control + first
+      Check(poll.Subscribe(first, [pseRead], 11));
+      Check(poll.Subscribe(second, [pseRead], 22));
+      poll.PollForPendingEvents(0); // install both, consume subscription wakes
+      if not PollSocketClass.FollowEpoll then
+      begin
+        CheckEqual(length(poll.fPoll), 2);
+        poll.fPollIndex := 0; // enter group 1 on the next wait
+      end;
+      token := 1;
+      for i := 0 to 1 do
+      begin
+        waiter := TPollWakeWaiter.Create(true);
+        try
+          waiter.Poll := poll;
+          waiter.Started := TSynEvent.Create;
+          waiter.Start;
+          start := GetTickCount64;
+          Check(waiter.Started.WaitFor(1000), 'waiter started');
+          if i = 0 then
+            Check(poll.WakeUp, 'interrupt active wait')
+          else
+            Check(first.SendTo(@token, 1, addr) = nrOk, 'genuine socket readiness');
+          waiter.WaitFor;
+          Check(GetTickCount64 - start < 1000, 'returned before timeout');
+          Check(waiter.Received = (i = 1));
+          if waiter.Received then
+            CheckEqual(ResToTag(waiter.Notification), 22);
+          CheckEqual(poll.Pending, 0);
+        finally
+          waiter.Free;
+          waiter.Started.Free;
+        end;
+      end;
+    finally
+      poll.Free;
+      if first <> nil then
+        first.Close;
+      if second <> nil then
+        second.Close;
+    end;
+  end;
+
+  procedure CheckWork(owner: TAsyncConnections; discard: boolean);
+  var
+    state: TAsyncRelayWorkTestState;
+    relay: TAsyncRelayWorkTest;
+    stop: TAsyncRelayStopThread;
+    deadline: Int64;
+  begin
+    relay := nil;
+    FillCharFast(state, SizeOf(state), 0);
+    state.Entered := TSynEvent.Create;
+    state.Proceed := TSynEvent.Create;
+    state.Destroyed := TSynEvent.Create;
+    try
+      relay := TAsyncRelayWorkTest.Create;
+      relay.Retain; // caller owns a reference until both publications
+      relay.fTest := @state;
+      if not Check(TAsyncRelayWorkOwner(owner).QueueRelayWork(relay,
+           [arwForwardRead]), 'queue first action') or
+         not Check(state.Entered.WaitFor(5000), 'writer woke without socket I/O') then
+        exit;
+      Check(state.First = [arwForwardRead], 'first batch');
+      if not Check(TAsyncRelayWorkOwner(owner).QueueRelayWork(relay,
+           [arwForwardWrite]), 'queue next action') or
+         not Check(TAsyncRelayWorkOwner(owner).QueueRelayWork(relay,
+           [arwReverseRead, arwForwardWrite]), 'coalesce next actions') then
+        exit;
+      relay.Release; // only current and queued work may retain the instance
+      relay := nil;
+      if discard then
+      begin
+        stop := TAsyncRelayStopThread.Create(true);
+        try
+          stop.Owner := owner;
+          stop.Start;
+          deadline := GetTickCount64 + 3000;
+          while not TAsyncRelayWorkOwner(owner).QueueClosed and
+                (GetTickCount64 < deadline) do
+            SleepHiRes(1);
+          Check(TAsyncRelayWorkOwner(owner).QueueClosed, 'closed during dispatch');
+        finally
+          state.Proceed.SetEvent;
+          stop.WaitFor;
+          stop.Free;
+        end;
+      end
+      else
+        state.Proceed.SetEvent;
+      if not Check(state.Destroyed.WaitFor(5000), 'last queue reference released') then
+        exit;
+      Check(not state.TimedOut, 'dispatch barrier');
+      if discard then
+        CheckEqual(state.Calls, 1, 'no dispatch after termination')
+      else
+      begin
+        CheckEqual(state.Calls, 2, 'one entry for merged work');
+        Check(state.Second = [arwForwardWrite, arwReverseRead, arwForwardArm], 'merged work bits');
+      end;
+    finally
+      state.Proceed.SetEvent;
+      if relay <> nil then
+        relay.Release;
+      owner.Shutdown; // join consumers before freeing the test state
+      state.Destroyed.Free;
+      state.Proceed.Free;
+      state.Entered.Free;
+    end;
+  end;
+
+begin
+  CheckWake;
+  CheckActiveWait;
+  // raw writer must wake even before its first accepted connection
+  raw := TAsyncServer.Create('0', nil, nil, TAsyncDialTestConnection,
+    'relay-work', TSynLog, [acoRelayWork], 2);
+  try
+    raw.WaitStarted(5);
+    CheckWork(raw, false);
+  finally
+    raw.Free;
+  end;
+  // HTTP uses a different writer wait on POSIX
+  http := THttpAsyncServer.Create('0', nil, nil, 'relay-work', 2, 30, [hsoRelayWork]);
+  try
+    http.WaitStarted;
+    CheckWork(http.Async, true);
+  finally
+    http.Free;
+  end;
+end;
 
 procedure TNetworkProtocols.DoTcpRelaySlots(Sender: TObject);
 const
@@ -9296,8 +9582,10 @@ begin
     if not Check(res = nrRetry, 'empty nonblocking receive') or
        not Check(not relay.Aborted, 'retry not fatal') then
       exit;
+    {$ifdef OSPOSIX}
     client.SendBufferSize := 128 shl 10;
     front.RecvBufferSize := 128 shl 10;
+    {$endif OSPOSIX}
     if not Check(client.SendAll(pointer(sent), length(sent)) = nrOk, 'forward data') or
        not Check(client.ShutdownSend = nrOk, 'forward EOF') or
        not ReceiveSlot(ardForward, front, res) or

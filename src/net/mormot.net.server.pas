@@ -517,6 +517,7 @@ type
   // - hsoIocpWriteDirect try to reduce IOCP async sending contention on Windows
   // - hsoDebugError will include exception messages in HTTP error responses
   // for debugging purposes - may disclose sensitive information to clients
+  // - hsoRelayWork enables queued relay actions on THttpAsyncServer
   THttpServerOption = (
     hsoHeadersUnfiltered,
     hsoHeadersInterning,
@@ -540,7 +541,8 @@ type
     hsoRejectBotUserAgent,
     hsoTextError,
     hsoIocpWriteDirect,
-    hsoDebugError);
+    hsoDebugError,
+    hsoRelayWork);
 
   /// how a THttpServerGeneric class is expected to process incoming requests
   THttpServerOptions = set of THttpServerOption;
@@ -5042,7 +5044,7 @@ end;
 destructor THttpServerEphemeral.Destroy;
 begin
   inherited Destroy;
-  fReceived.Free; 
+  fReceived.Free;
 end;
 
 function THttpServerEphemeral.Request(Ctxt: THttpServerRequestAbstract): cardinal;

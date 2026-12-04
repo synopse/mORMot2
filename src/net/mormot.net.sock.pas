@@ -1456,6 +1456,7 @@ type
     // - same threading rules as Subscribe() for each polling backend
     function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
       existing: boolean): boolean; virtual;
+    function WakeUp: boolean; virtual;
   public
     /// initialize the polling
     constructor Create(aOwner: TPollSockets = nil); reintroduce; virtual;
@@ -1532,10 +1533,14 @@ type
     fPollClass: TPollSocketClass;
     fOnLog: TSynLogProc;
     fOnGetOneIdle: TOnPollSocketsIdle;
+    fWakeRead, fWakeWrite: TNetSocket; // private control channel, single consumer
+    fWakeReceived: boolean; // single writer, reset before each interruptible wait
     // used for select/poll (FollowEpoll=false) with multiple thread-unsafe fPoll[]
     fSubscription: TPollSocketsSubscription;
     fPollLock: TOSLightLock;
     // note: $ifdef POLLSOCKETEPOLL is not possible here
+    procedure DrainWake;
+    function SignalWakeSocket: boolean;
     function GetSubscribeCount: integer;
     function GetUnsubscribeCount: integer;
     function MergePendingEvents(const new: TPollSocketResults): integer;
@@ -1563,7 +1568,9 @@ type
     // $ * hard nofile 65535
     // - you can specify PollFewSocketClass as aPollClass if only a few
     // sockets are likely to be tracked (to use lighter poll instead of epoll)
-    constructor Create(aPollClass: TPollSocketClass = nil);
+    // - aWakeup enables WakeUp() on select/poll, without extra socket events
+    constructor Create(aPollClass: TPollSocketClass = nil;
+      aWakeup: boolean = false);
     /// finalize the sockets polling, and release all used memory
     destructor Destroy; override;
     /// track modifications on one specified TSocket and tag
@@ -1614,6 +1621,10 @@ type
     function DeleteSeveralPending(aTag: PPollSocketTag; aTagCount: integer): integer;
     /// returns PendingCount - PendingIndex in a thread-safe way
     function Pending: PtrInt;
+    /// interrupt the single owning GetOne() thread without a socket result
+    // - does not add a pending socket event or change any registration
+    // - returns false if the backend cannot interrupt its current wait
+    function WakeUp: boolean;
     /// notify any GetOne waiting method to stop its polling loop
     procedure Terminate; override;
     /// indicates that Unsubscribe() should also call ShutdownAndClose(socket)
@@ -1800,8 +1811,13 @@ type
     // - for wieConnect, start using the socket, e.g. with wieRecv/wieSend events
     // - for wieCustom*, it depends on your own custom logic
     // - every non-nil result owns an active reference until FinishNext()
+    // - a nil result with wakeup^=true is an owner-control notification
     function GetNext(timeoutms: cardinal;
-      out event: TWinIocpEvent; out bytes: cardinal): PWinIocpSubscription;
+      out event: TWinIocpEvent; out bytes: cardinal;
+      wakeup: PTerminated = nil): PWinIocpSubscription;
+    /// interrupt the owner GetNext() wait without an I/O or subscription reference
+    // - only use on a queue with a single consumer supplying the wakeup flag
+    function WakeUp: boolean;
     /// release a non-nil GetNext() result exactly once, in a finally block
     // - also required for direct Enqueue events, possibly on another IOCP
     procedure FinishNext(one: PWinIocpSubscription);
@@ -5248,9 +5264,15 @@ begin
 end;
 
 
+function TPollSocketAbstract.WakeUp: boolean;
+begin
+  result := false;
+end;
+
+
 { TPollSockets }
 
-constructor TPollSockets.Create(aPollClass: TPollSocketClass);
+constructor TPollSockets.Create(aPollClass: TPollSocketClass; aWakeup: boolean);
 begin
   inherited Create;
   if aPollClass = nil then
@@ -5266,6 +5288,22 @@ begin
   {$else}
   fPollLock.Init;
   {$endif POLLSOCKETEPOLL}
+  if aWakeup then
+    {$ifdef POLLSOCKETEPOLL}
+    if not ((fPoll[0] is TPollSocketEpoll) and
+            (TPollSocketEpoll(fPoll[0]).fWakeFD > 0)) then
+    {$endif POLLSOCKETEPOLL}
+    begin
+      if not NewPollWakePair(fWakeRead, fWakeWrite) then
+        raise ENetSock.Create('Could not create poll wake sockets', self, []);
+      {$ifdef POLLSOCKETEPOLL}
+      if not fPoll[0].Subscribe(fWakeRead, [pseRead], TPollSocketTag(@fWakeRead)) then
+        raise ENetSock.Create('Could not register poll wake socket', self, []);
+      {$else}
+      SetLength(fPoll, 1);
+      fPoll[0] := fPollClass.Create(self);
+      {$endif POLLSOCKETEPOLL}
+    end;
   {$ifdef OSPOSIX}
   SetFileOpenLimit(GetFileOpenLimit(true)); // set soft limit to hard value
   {$endif OSPOSIX}
@@ -5302,6 +5340,10 @@ begin
   end;
   fPollLock.Done;
   {$endif POLLSOCKETEPOLL}
+  if fWakeWrite <> nil then
+    fWakeWrite.Close;
+  if fWakeRead <> nil then
+    fWakeRead.Close;
   fPendingSafe.Done; // mandatory for TOSLightLock
   inherited Destroy;
 end;
@@ -5364,6 +5406,8 @@ begin
   finally
     fSubscriptionSafe.UnLock;
   end;
+  if fWakeWrite <> nil then
+    WakeUp; // apply queued changes in the owner
   result := true;
   {$endif POLLSOCKETEPOLL}
 end;
@@ -5386,6 +5430,8 @@ begin
   AddPtrUInt(TPtrUIntDynArray(fSubscription.Unsubscribe),
     fSubscription.UnsubscribeCount, PtrUInt(socket));
   fSubscriptionSafe.UnLock;
+  if fWakeWrite <> nil then
+    WakeUp;
   {$endif POLLSOCKETEPOLL}
 end;
 
@@ -5642,7 +5688,8 @@ begin
     lastcount := 0; // avoid Delphi W1036
     last := -1;
     // manual check of all fPoll[] for subscriptions or modifications
-    if fCount + fSubscription.SubscribeCount = 0 then
+    if (fCount + fSubscription.SubscribeCount = 0) and
+       (fWakeRead = nil) then
       exit; // caller would loop
     fSubscriptionSafe.Lock;
     MoveFast(fSubscription, sub, SizeOf(sub));  // quick copy with no refcnt
@@ -5754,12 +5801,14 @@ begin
         end;
       // eventually do the actual polling
       if fTerminated or
-         (fCount = 0) then
+         ((fCount = 0) and (fWakeRead = nil)) then
         exit; // nothing to track any more (all Unsubscribe)
       n := length(fPoll);
       if n = 0 then
         exit;
-      if timeoutMS > 0 then
+      if (fWakeRead <> nil) and (n > 1) then
+        timeoutMS := MinPtrInt(timeoutMS, 10) // bound time until other groups are sampled
+      else if timeoutMS > 0 then
       begin
         timeoutMS := timeoutMS div n;
         if timeoutMS = 0 then
@@ -5774,7 +5823,9 @@ begin
         begin
           last := p;
           break;
-        end;
+        end
+        else if fWakeRead <> nil then
+          timeoutMS := 0;
       if last < 0 then
         for p := 0 to fPollIndex do
           // search from beginning up to fPollIndex
@@ -5784,7 +5835,9 @@ begin
           begin
             last := p;
             break;
-          end;
+          end
+          else if fWakeRead <> nil then
+            timeoutMS := 0;
       if last < 0 then
         exit;
       // WaitForModified() did return some events in new local list
@@ -5941,6 +5994,28 @@ begin
   if Assigned(fOnGetOneIdle) then
     fOnGetOneIdle(self, mormot.core.os.GetTickCount64);
   {$else}
+  if fWakeRead <> nil then
+  begin
+    // A single group sleeps in the OS. Multiple groups need a bounded
+    // rescan; all groups include the same private read descriptor.
+    endtix := mormot.core.os.GetTickCount64 + timeoutMS;
+    fWakeReceived := false;
+    LockedInc32(@fGettingOne);
+    try
+      repeat
+        PollForPendingEvents(timeoutMS);
+        result := GetOnePending(notif, call);
+        tix := mormot.core.os.GetTickCount64;
+        if Assigned(fOnGetOneIdle) then
+          fOnGetOneIdle(self, tix);
+        if result or fWakeReceived or fTerminated or (tix >= endtix) then
+          exit;
+        timeoutMS := endtix - tix;
+      until false;
+    finally
+      LockedDec32(@fGettingOne);
+    end;
+  end;
   // non-blocking call of PollForPendingEvents()
   PQWord(@notif)^ := 0;
   start := 0;
@@ -5965,7 +6040,7 @@ begin
          (timeoutMS = 0) then
         exit;
       // wait a little for something to happen
-      tix := SleepStep(start, @fTerminated); // 0/1/5/50/120-250 ms steps
+      tix := SleepStep(start, @fTerminated);
       if endtix = 0 then
         endtix := start + timeoutMS
       else if Assigned(fOnGetOneIdle) then
@@ -5981,11 +6056,46 @@ begin
   {$endif POLLSOCKETEPOLL}
 end;
 
+procedure TPollSockets.DrainWake;
+var
+  buf: array[byte] of byte;
+  n: integer;
+begin
+  fWakeReceived := true;
+  n := SizeOf(buf);
+  fWakeRead.Recv(@buf, n); // bounded; remaining bytes keep the descriptor ready
+end;
+
+function TPollSockets.SignalWakeSocket: boolean;
+var
+  n: integer;
+  token: byte;
+begin
+  token := 1;
+  n := 1;
+  result := fWakeWrite.Send(@token, n) in [nrOk, nrRetry];
+end;
+
+function TPollSockets.WakeUp: boolean;
+begin
+  result := false;
+  if (self = nil) or fTerminated then
+    exit;
+  if fWakeWrite <> nil then
+    result := SignalWakeSocket
+  {$ifdef POLLSOCKETEPOLL}
+  else
+    result := fPoll[0].WakeUp
+  {$endif POLLSOCKETEPOLL};
+end;
+
 procedure TPollSockets.Terminate;
 var
   i: PtrInt;
 begin
-  inherited Terminate; // set fTerminated flag
+  inherited Terminate; // publish shutdown before interrupting the wait
+  if fWakeWrite <> nil then
+    SignalWakeSocket;
   for i := 0 to high(fPoll) do
     fPoll[i].Terminate;
 end;

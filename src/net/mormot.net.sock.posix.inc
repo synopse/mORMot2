@@ -1800,6 +1800,36 @@ end;
 
 { ******************** Efficient Multiple Sockets Polling }
 
+{$ifndef FPC}
+function fpSocketPair(domain, kind, protocol: integer; fd: PInteger): integer;
+  cdecl; external clib name 'socketpair' + LIBC_SUFFIX;
+{$endif FPC}
+
+function NewPollWakePair(out rd, wr: TNetSocket): boolean;
+var
+  fd: TFilDes;
+begin
+  result := fpSocketPair(AF_UNIX, SOCK_STREAM {$ifdef OSLINUX} or O_CLOEXEC {$endif},
+    0, @fd[0]) = 0;
+  if not result then
+    exit;
+  rd := TNetSocket(PtrUInt(fd[0]));
+  wr := TNetSocket(PtrUInt(fd[1]));
+  result := (rd <> nil) and (wr <> nil) and
+            {$ifndef OSLINUX}
+            (fpfcntl(fd[0], F_SETFD, 1) = 0) and
+            (fpfcntl(fd[1], F_SETFD, 1) = 0) and
+            {$endif OSLINUX}
+            (rd.MakeAsync = nrOk) and (wr.MakeAsync = nrOk);
+  if not result then
+  begin
+    FileClose(fd[0]);
+    FileClose(fd[1]);
+    rd := nil;
+    wr := nil;
+  end;
+end;
+
 function PseToPollEvent(events: TPollSocketEvents): integer; inline;
 begin
   if pseRead in events then
@@ -1835,6 +1865,8 @@ constructor TPollSocketPoll.Create(aOwner: TPollSockets);
 begin
   inherited Create(aOwner);
   fMaxSockets := 20000;
+  if (aOwner <> nil) and (aOwner.fWakeRead <> nil) then
+    Subscribe(aOwner.fWakeRead, [pseRead], 0); // permanent first slot, included in capacity
 end;
 
 function TPollSocketPoll.Subscribe(socket: TNetSocket; events: TPollSocketEvents;
@@ -2046,6 +2078,19 @@ begin
     exit;
   // here fCount=0 would not permit next async subscription
   n := PollNoEintr(pointer(fFD), fFDCount, timeoutMS, err); // ignoring EINTR
+  if (n > 0) and (fOwner <> nil) and (fOwner.fWakeRead <> nil) and
+     (fFD[0].revents <> 0) then
+  begin
+    fOwner.DrainWake;
+    fFD[0].revents := 0;
+    dec(n);
+    if n = 0 then
+    begin
+      results.Count := 0;
+      result := true; // return to owner, no application notification
+      exit;
+    end;
+  end;
   results.Count := n;
   if n <= 0 then
     exit;
@@ -2139,6 +2184,7 @@ type
   protected
     fEPFD: integer;
     fWakeFD: integer; // eventfd registered in epoll, to interrupt epoll_wait
+    function WakeUp: boolean; override;
     function RegisterEvents(socket: TNetSocket; events: TPollSocketEvents;
       tag: TPollSocketTag; op, mode: integer): boolean;
     function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
@@ -2205,6 +2251,21 @@ begin
     FileClose(fWakeFD);
   fWakeFD := -1;
   inherited;
+end;
+
+function TPollSocketEpoll.WakeUp: boolean;
+var
+  one: QWord;
+  n: integer;
+begin
+  result := (fWakeFD > 0) and not fTerminated;
+  if not result then
+    exit;
+  one := 1;
+  repeat
+    n := fpwrite(fWakeFD, @one, SizeOf(one));
+  until (n >= 0) or (fpgeterrno <> ESysEINTR);
+  result := (n = SizeOf(one)) or ((n < 0) and (fpgeterrno = ESysEAGAIN));
 end;
 
 procedure TPollSocketEpoll.Terminate;
@@ -2369,7 +2430,10 @@ begin
   ee := @tmp;
   er := pointer(results.Events);
   repeat
-    if ee^.data.ptr <> @fWakeFD then // never expose internal wakeup as a socket
+    if (fOwner <> nil) and (fOwner.fWakeRead <> nil) and
+       (ee^.data.ptr = @fOwner.fWakeRead) then
+      fOwner.DrainWake
+    else if ee^.data.ptr <> @fWakeFD then // never expose internal wakeup as a socket
     begin
       ev := ee^.events;
       {$ifdef FPC}
@@ -2401,6 +2465,12 @@ begin
       {$endif CPU32}
       inc(er);
       inc(results.Count);
+    end
+    else if not fTerminated then
+    begin
+      LinuxEventFDRead(fWakeFD); // consume an owner-control wake, not a read
+      if fTerminated then // do not swallow a concurrent Terminate() wake
+        LinuxEventFDWrite(fWakeFD, 1);
     end;
     inc(ee);
     dec(n)

@@ -1380,12 +1380,52 @@ type
       timeoutMS: integer): boolean; override;
   end;
 
+function NewPollWakePair(out rd, wr: TNetSocket): boolean;
+var
+  listener: TNetSocket;
+  addr, peer: TNetAddr;
+  port: RawUtf8;
+begin
+  result := false;
+  rd := nil;
+  wr := nil;
+  if NewSocket('127.0.0.1', '0', nlTcp, true, 0, 0, 0, 0, listener) <> nrOk then
+    exit;
+  try
+    if listener.GetName(addr) <> nrOk then
+      exit;
+    addr.PortText(port);
+    if NewSocket('127.0.0.1', port, nlTcp, false, 1000, 0, 0, 0, wr) <> nrOk then
+      exit;
+    if (listener.MakeAsync <> nrOk) or
+       (listener.Accept(rd, peer, true) <> nrOk) or
+       (wr.GetName(addr) <> nrOk) or (peer.Port <> addr.Port) or
+       not peer.IPEqual(addr) or (wr.MakeAsync <> nrOk) then
+      exit;
+    wr.SetNoDelay(true);
+    result := true;
+  finally
+    listener.Close;
+    if not result then
+    begin
+      if rd <> nil then
+        rd.Close;
+      if wr <> nil then
+        wr.Close;
+      rd := nil;
+      wr := nil;
+    end;
+  end;
+end;
+
 constructor TPollSocketSelect.Create(aOwner: TPollSockets);
 begin
   inherited Create(aOwner);
   fMaxSockets := FD_SETSIZE; // 512 in our unit!
   SetLength(fTagSocket, FD_SETSIZE);
   SetLength(fTagTag, FD_SETSIZE);
+  if (aOwner <> nil) and (aOwner.fWakeRead <> nil) then
+    Subscribe(aOwner.fWakeRead, [pseRead], 0); // reserve one slot in each group
 end;
 
 function TPollSocketSelect.Subscribe(socket: TNetSocket;
@@ -1529,6 +1569,12 @@ begin
     else
   *)
     begin
+      if (fOwner <> nil) and (sock = fOwner.fWakeRead) then
+      begin
+        fOwner.DrainWake;
+        result := true;
+        continue;
+      end;
       include(ev, pseRead);
       if (fReadOnce <> nil) and
          (fReadOnce[i] <> 0) then
@@ -1749,6 +1795,13 @@ procedure TWinIocp.FreeSubscription(one: PLockedListOne);
 begin
   // TLockedList reuses untyped zero-filled memory, so finalize managed fields
   IocpFreeSub(pointer(one));
+end;
+
+function TWinIocp.WakeUp: boolean;
+begin
+  // non-nil key + nil OVERLAPPED: no subscription and no fPosted ownership
+  result := (self <> nil) and not fTerminated and
+            IocpPostQueuedStatus(fIocp, 0, pointer(1), nil);
 end;
 
 procedure TWinIocp.Terminate;
@@ -2122,7 +2175,8 @@ begin
 end;
 
 function TWinIocp.GetNext(timeoutms: cardinal;
-  out event: TWinIocpEvent; out bytes: cardinal): PWinIocpSubscription;
+  out event: TWinIocpEvent; out bytes: cardinal;
+  wakeup: PTerminated): PWinIocpSubscription;
 var
   ov, completionkey, sock, seq: pointer;
   e: PtrUInt;
@@ -2132,6 +2186,8 @@ var
   oe: POverlappedEvent;
 begin
   result := nil;
+  if wakeup <> nil then
+    wakeup^ := false;
   if (self = nil) or
      fTerminated then
     exit;
@@ -2144,11 +2200,22 @@ begin
     LockedInc32(@fWaiting);
     err := NO_ERROR;
     if not IocpGetQueuedStatus(fIocp, bytes, completionkey, ov, timeoutms) then
-      if ov <> nil then
+      if ov = nil then
+        completionkey := nil // unspecified on timeout or port closure
+      else
         err := GetLastError; // decoded by WSAGetOverlappedResult() below
     LockedDec32(@fWaiting);
-    if (ov = nil) or // timeout or wake-up from Terminate()
-       (completionkey = nil) then
+    if ov = nil then // timeout, Terminate() or WakeUp()
+    begin
+      if (completionkey = pointer(1)) and not fTerminated then
+      begin
+        if wakeup = nil then
+          continue; // legacy consumer ignores owner-control notifications
+        wakeup^ := true;
+      end;
+      exit;
+    end;
+    if completionkey = nil then
       exit;
     LockedDec32(@fPosted);
     if fTerminated then
