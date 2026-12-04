@@ -270,6 +270,9 @@ type
     procedure WinIocpLog(Level: TSynLogLevel; const Format: RawUtf8;
       const Args: array of const; Instance: TObject = nil);
     {$endif OSWINDOWS}
+    // some DHCP tests
+    procedure DoDHCPSetupStaticMac;
+    procedure DoDHCPSetupStaticUuid;
   published
     {$ifdef USEWININET}
     {$ifdef USEHTTPSYS}
@@ -285,8 +288,6 @@ type
     procedure DNSAndLDAP;
     /// validate our DHCP process
     procedure DHCP;
-    procedure DHCPSetupStaticMac;
-    procedure DHCPSetupStaticUuid;
     /// validate THttpPeerCache process
     procedure _THttpPeerCache;
     /// some HTTP shared/low-level process
@@ -3251,7 +3252,7 @@ begin
     result := IP4ToText(@d.Send.yiaddr);
 end;
 
-procedure TNetworkProtocols.DHCPSetupStaticMac;
+procedure TNetworkProtocols.DoDHCPSetupStaticMac;
 const
   DYNAMIC_MAC: TNetMac = ($02, 0, 0, 0, 0, 2);
   RULE_MAC: TNetMac = ($02, 0, 0, 0, 0, 3);
@@ -3296,7 +3297,7 @@ begin
   end;
 end;
 
-procedure TNetworkProtocols.DHCPSetupStaticUuid;
+procedure TNetworkProtocols.DoDHCPSetupStaticUuid;
 const
   UUID_HEX = '00112233445566778899aabbccddeeff';
   RESERVATION = UUID_HEX + '=' + DHCP_SETUP_IP;
@@ -3475,6 +3476,8 @@ var
   end;
 
 begin
+  DoDHCPSetupStaticMac;
+  DoDHCPSetupStaticUuid;
   Run(DoDhcpServerShutdown, self, 'DHCPShutdown', true, false);
   rnd := ThreadRandom; // use the TLecuyer of this thread
   // validate some DHCP protocol definitions
