@@ -13390,6 +13390,16 @@ var
   len: integer;
   //sock: TNetSocket;
 begin
+  // validate #852
+  {$ifdef OSPOSIX}
+  Check(ValidHandle(THandle(0)));
+  Check(ValidHandle(THandle(1)));
+  Check(ValidHandle(THandle(2)));
+  Check(not ValidHandle(THandle(-1)));
+  {$if SizeOf(THandle) = 8}
+  Check(not ValidHandle(THandle($00000000FFFFFFFF)));
+  {$ifend}
+  {$endif OSPOSIX}
   // validate UserAgentParse()
   Check(not UserAgentParse('toto (mozilla)', n, v, os));
   Check(UserAgentParse('myprogram/3.1.0.2W', n, v, os));
