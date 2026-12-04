@@ -109,6 +109,7 @@ type
     fRelayWriting,
     fRelayActive);
   TPollAsyncConnectionFlags = set of TPollAsyncConnectionFlag;
+  PPollAsyncConnectionFlags = ^TPollAsyncConnectionFlags;
 
   /// abstract parent to store information about one TPollAsyncSockets connection
   TPollAsyncConnection = class(TSynPersistent)
@@ -941,6 +942,12 @@ type
     // - could be executed e.g. from a TAsyncConnection.OnRead method
     function WriteString(connection: TAsyncConnection; const data: RawByteString;
       timeout: integer = 5000): boolean;
+    // start a relay from two connected plain TCP sockets owned by the caller
+    // - sockets must not be registered with any poller
+    // - validation failures leave them with the caller; once accepted both
+    // arguments are nil and this method owns cleanup, including on failure
+    // - use on a running relay-enabled owner, serialized with owner shutdown
+    function StartTcpRelay(var aFront, aBack: TNetSocket): TNetResult;
     /// low-level method to connect a client to this server
     // - is called e.g. from fThreadClients
     function ThreadClientsConnect: TAsyncConnection;
@@ -1459,7 +1466,6 @@ function TPollAsyncConnection.HasAnyFlag(
   const aFlags: TPollAsyncConnectionFlags): boolean;
 var
   snapshot: cardinal;
-  flags: TPollAsyncConnectionFlags absolute snapshot;
 begin
   {$ifndef CPUINTEL}
   if aFlags * ASYNC_CAS_FLAGS <> [] then
@@ -1467,8 +1473,7 @@ begin
   else
   {$endif CPUINTEL}
     snapshot := fFlags;
-  // A Delphi set can be smaller than a cardinal. Test it as a set.
-  result := flags * aFlags <> [];
+  result := PPollAsyncConnectionFlags(@snapshot)^ * aFlags <> [];
 end;
 
 function TPollAsyncConnection.HasFlagFast(const aFlag: TPollAsyncConnectionFlag): boolean;
@@ -2185,8 +2190,8 @@ begin
           if not result then
             connection.ClearFlag(fSubWrite);
         end;
-        if result then
-          connection.OnAfterWriteSubscribe; // overridden in THttpAsyncConnection
+        if result and not connection.HasFlagFast(fRelayActive) then
+          connection.OnAfterWriteSubscribe; // native protocol writer wake
         {$endif USE_WINIOCP}
       end;
   else
@@ -4436,6 +4441,81 @@ begin
        aConnection.HasFlagFast(fFromGC)], self);
   result := true;
   // aConnection owns aSocket; caller must call Start or ConnectionAbortAndNil
+end;
+
+function TAsyncConnections.StartTcpRelay(var aFront, aBack: TNetSocket): TNetResult;
+var
+  front, back: TAsyncConnection;
+  frontSocket, backSocket: TNetSocket;
+  frontAddr, backAddr: TNetAddr;
+
+  function RegisterEndpoint(var sock: TNetSocket; const addr: TNetAddr;
+    out conn: TAsyncConnection): boolean;
+  begin
+    conn := fConnectionClass.Create(self, addr);
+    // Transfer ownership even if ConnectionNew fails before publication.
+    conn.fSocket := sock;
+    sock := nil;
+    result := ConnectionNew(conn.fSocket, conn);
+  end;
+
+begin
+  result := nrNotImplemented;
+  if not (acoRelayWork in fOptions) or (acoNoConnectionTrack in fOptions) then
+    exit;
+  result := nrNoSocket;
+  if Terminated then
+    exit;
+  result := nrInvalidParameter;
+  if (aFront = nil) or (aBack = nil) or (aFront = aBack) then
+    exit;
+  result := aFront.GetPeer(frontAddr);
+  if result <> nrOk then
+    exit;
+  result := aBack.GetPeer(backAddr);
+  if result <> nrOk then
+    exit;
+  front := nil;
+  back := nil;
+  frontSocket := aFront;
+  backSocket := aBack;
+  aFront := nil;
+  aBack := nil;
+  try
+    result := frontSocket.MakeAsync;
+    if result <> nrOk then
+      exit;
+    result := backSocket.MakeAsync;
+    if result <> nrOk then
+      exit;
+    result := nrNoSocket;
+    if not RegisterEndpoint(frontSocket, frontAddr, front) or
+       not RegisterEndpoint(backSocket, backAddr, back) or
+       not front.TryLock(false) then
+      exit;
+    try
+      if not back.TryLock(false) then
+        exit;
+      try
+        if front.StartRelay(back) then
+          result := nrOk;
+      finally
+        back.UnLock(false);
+      end;
+    finally
+      front.UnLock(false);
+    end;
+  finally
+    if result <> nrOk then
+    begin
+      ConnectionAbortAndNil(back);
+      ConnectionAbortAndNil(front);
+      if backSocket <> nil then
+        backSocket.Close;
+      if frontSocket <> nil then
+        frontSocket.Close;
+    end;
+  end;
 end;
 
 function TAsyncConnections.LockedConnectionDelete(aConnection: TAsyncConnection;

@@ -9621,6 +9621,12 @@ end;
 
 type
   TAsyncRelaySlotTest = class(TAsyncConnectionRelay);
+  TAsyncRelayTestServer = class(TAsyncServer);
+  TAsyncRelayTestConnection = class(TAsyncConnection)
+  protected
+    function OnRead: TPollAsyncSocketOnReadWrite; override;
+    procedure OnAfterWriteSubscribe; override;
+  end;
   TAsyncRelayWorkOwner = class(TAsyncConnections)
     function QueueClosed: boolean;
   end;
@@ -9698,6 +9704,16 @@ begin
   if fTest <> nil then
     fTest^.Destroyed.SetEvent;
   inherited Destroy;
+end;
+
+function TAsyncRelayTestConnection.OnRead: TPollAsyncSocketOnReadWrite;
+begin
+  result := soClose; // any native read would stop the relay
+end;
+
+procedure TAsyncRelayTestConnection.OnAfterWriteSubscribe;
+begin
+  raise Exception.Create('unexpected protocol write subscription');
 end;
 
 procedure TNetworkProtocols.DoTcpRelayWork(Sender: TObject);
@@ -9882,7 +9898,79 @@ var
     end;
   end;
 
+  procedure CheckFlow;
+  var
+    server: TAsyncRelayTestServer;
+    listener: TCrtSocket;
+    client, origin, front, back, same: TNetSocket;
+    addr: TNetAddr;
+    payload, received: RawByteString;
+    deadline: Int64;
+
+    function Connect(var outer, inner: TNetSocket): boolean;
+    begin
+      result := Check(NewTcpClientSocket('127.0.0.1', listener.Port, 5000,
+                  outer) = nrOk, 'relay socket connect') and
+                Check(neRead in listener.Sock.WaitFor(5000, [neRead]),
+                  'relay socket accept ready') and
+                Check(listener.Sock.Accept(inner, addr, false) = nrOk,
+                  'relay socket accept');
+    end;
+
+    function ForwardAndFinish(source, dest: TNetSocket): boolean;
+    begin
+      SetLength(received, length(payload));
+      result := Check(source.SendAll(pointer(payload), length(payload)) = nrOk,
+                  'send relay payload') and
+                Check(source.ShutdownSend = nrOk, 'send FIN') and
+                Check(dest.RecvAll(5000, pointer(received), length(received)) = nrOk,
+                  'receive relay payload') and
+                CheckEqual(received, payload, 'ordered relay payload') and
+                Check(dest.RecvWait(5000, received) = nrClosed, 'receive FIN');
+    end;
+
+  begin
+    client := nil;
+    origin := nil;
+    front := nil;
+    back := nil;
+    server := nil;
+    listener := TCrtSocket.Bind('127.0.0.1:0');
+    try
+      server := TAsyncRelayTestServer.Create('0', nil, nil, TAsyncRelayTestConnection,
+        'relay-flow', TSynLog, [acoRelayWork], 2);
+      server.WaitStarted(5);
+      if not Connect(client, front) or not Connect(origin, back) then
+        exit;
+      same := front;
+      Check(server.StartTcpRelay(front, same) = nrInvalidParameter,
+        'reject pairing a socket with itself');
+      if not Check((front <> nil) and (front = same), 'reject keeps ownership') or
+         not Check(server.StartTcpRelay(front, back) = nrOk, 'start TCP relay') or
+         not Check((front = nil) and (back = nil), 'relay took both sockets') then
+        exit;
+      payload := RandomWinAnsi(2 * ASYNC_RELAY_SLOT_SIZE + 17) + #0;
+      if not ForwardAndFinish(client, origin) then
+        exit;
+      payload := 'response after FIN';
+      if not ForwardAndFinish(origin, client) then
+        exit;
+      deadline := GetTickCount64 + 5000;
+      while (server.ConnectionCount <> 0) and (GetTickCount64 < deadline) do
+        SleepHiRes(1);
+      CheckEqual(server.ConnectionCount, 0, 'relay endpoints retired');
+    finally
+      server.Free;
+      listener.Free;
+      client.Close;
+      origin.Close;
+      front.Close;
+      back.Close;
+    end;
+  end;
+
 begin
+  CheckFlow;
   CheckWake;
   CheckActiveWait;
   // raw writer must wake even before its first accepted connection
