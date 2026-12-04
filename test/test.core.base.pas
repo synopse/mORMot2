@@ -12246,13 +12246,15 @@ end;
 
 const
   // test data shared by TTestCoreBase.MimeTypes and MultiPartDecoder
-  MIM: array[0 .. 27 * 2 - 1] of RawUtf8 = (
+  MIM: array[0 .. 36 * 2 - 1] of RawUtf8 = (
     'png',      'image/png',
     'PNg',      'image/png',
     'gif',      'image/gif',
     'tif',      'image/tiff',
     'tiff',     'image/tiff',
     'heic',     'image/heic',
+    'avif',     'image/avif',
+    'avi',      'video/x-msvideo',
     'jpg',      'image/jpeg',
     'JPG',      'image/jpeg',
     'jpeg',     'image/jpeg',
@@ -12268,7 +12270,14 @@ const
     'pdf',      'application/pdf',
     'PDF',      'application/pdf',
     'Json',     JSON_CONTENT_TYPE,
+    'woff',     'font/woff',
+    'woff2',    'font/woff2',
+    'ttf',      'font/ttf',
+    'otf',      'font/otf',
+    'jxl',      'image/jxl',
+    'webm',     'video/webm',
     'webp',     'image/webp',
+    'webmanifest', 'application/manifest+json',
     'manifest', 'text/cache-manifest',
     'appcache', 'text/cache-manifest',
     'h264',     'video/H264',
