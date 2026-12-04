@@ -5031,6 +5031,7 @@ var
   i: PtrInt;
   s: PDhcpScope;
   new: TDhcpScopes;
+  name: TFileName;
 begin
   owned := aSettings = nil;
   if owned then
@@ -5056,8 +5057,7 @@ begin
     end;
     fScope := new; // replace
     // support FileName/MetricsFolder background persistence
-    if aSettings.FileName <> '' then
-      SetFileName(aSettings.FileName); // LoadFromFile() once fScope[] are set
+    name := aSettings.FileName;
     fFileFlushSeconds := aSettings.FileFlushSeconds;
     fDnsScriptThreads := aSettings.DnsScriptThreads;
     fMetricsCsvSeconds := aSettings.MetricsCsvMinutes * SecsPerMin;
@@ -5072,6 +5072,8 @@ begin
     if owned then
       aSettings.Free; // avoid memory leak
   end;
+  if name <> '' then
+    SetFileName(name); // loading leases takes the scope write lock
 end;
 
 function TDhcpProcess.AddStatic(const macip: RawUtf8): boolean;
