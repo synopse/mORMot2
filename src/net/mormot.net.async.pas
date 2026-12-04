@@ -101,7 +101,8 @@ type
     fFromGC,
     fInGC,
     fSeparateWLock,
-    fProcessing);
+    fProcessing,
+    fRelayUnlock); // route unlock through relay wake handling until recycle
   TPollAsyncConnectionFlags = set of TPollAsyncConnectionFlag;
 
   /// abstract parent to store information about one TPollAsyncSockets connection
@@ -585,6 +586,7 @@ type
     fRemoteIP: RawUtf8;   // follow RemoteIPLocalHostAsVoidInServers
     fOwner: TAsyncConnections;
     fRelay: TAsyncConnectionRelay; // retained, guarded by fOwner.fRelayWorkSafe
+    fRelayOnUnlock: TAsyncRelayWork; // guarded by the same lock
     // called during owner-controlled setup with both endpoint locks held
     // - both endpoints must be live, tracked plain TCP connections
     // - this only binds lifetime; dispatch must be installed before takeover
@@ -592,6 +594,7 @@ type
     // caller releases the returned reference after using it
     function AcquireRelay: TAsyncConnectionRelay;
     procedure DetachRelay;
+    procedure UnlockRelay;
     // called after TAsyncConnections.GetLastOperationIdleSeconds of no activity
     // - Sender.Write() could be used to send e.g. a hearbeat frame
     // - should finish quickly and be non-blocking
@@ -830,6 +833,12 @@ type
     // caller owns a relay reference; queued work acquires its own reference
     function QueueRelayWork(relay: TAsyncConnectionRelay;
       work: TAsyncRelayWork): boolean;
+    // Resolve a live endpoint and try its execution lock once.
+    // nil with deferred=true means its unlock will publish work again.
+    // A non-nil result must be released with UnLock(false).
+    function TryLockRelayEndpoint(relay: TAsyncConnectionRelay;
+      endpoint: TAsyncRelayDirection; work: TAsyncRelayWork;
+      out deferred: boolean): TAsyncConnection;
     function WakeupRelayWork: boolean;
     procedure ProcessRelayWork(run: boolean = true);
     procedure StopRelayWork;
@@ -1562,7 +1571,10 @@ end;
 procedure TPollAsyncConnection.UnLock(writer: boolean);
 begin
   if self <> nil then
-    fRWSafe[ord(writer and HasFlagFast(fSeparateWLock))].UnLock;
+    if HasFlagFast(fRelayUnlock) then
+      TAsyncConnection(self).UnlockRelay
+    else
+      fRWSafe[ord(writer and HasFlagFast(fSeparateWLock))].UnLock;
 end;
 
 procedure TPollAsyncConnection.OnClose;
@@ -1619,7 +1631,7 @@ begin
     else
       ReleaseWriteSecure;
   finally
-    fRWSafe[0].UnLock;
+    UnLock(false);
   end;
 end;
 
@@ -2968,6 +2980,8 @@ begin
       relay.Retain;
       fRelay := relay;
       aPeer.fRelay := relay;
+      SetFlag(fRelayUnlock);
+      aPeer.SetFlag(fRelayUnlock);
       result := true;
     finally
       fOwner.fRelayWorkSafe.UnLock;
@@ -3003,10 +3017,42 @@ begin
   begin
     relay.Abort;
     fRelay := nil;
+    fRelayOnUnlock := [];
   end;
   fOwner.fRelayWorkSafe.UnLock;
   if relay <> nil then
     relay.Release;
+end;
+
+procedure TAsyncConnection.UnlockRelay;
+var
+  owner: TAsyncConnections;
+  relay: TAsyncConnectionRelay;
+  work: TAsyncRelayWork;
+begin
+  owner := fOwner;
+  relay := nil;
+  owner.fRelayWorkSafe.Lock;
+  try
+    fRWSafe[0].UnLock;
+    if (fRelayOnUnlock <> []) and
+       not fRWSafe[0].IsLocked then
+    begin
+      work := fRelayOnUnlock;
+      fRelayOnUnlock := [];
+      relay := fRelay;
+      relay.Retain;
+    end;
+  finally
+    owner.fRelayWorkSafe.UnLock;
+  end;
+  if relay <> nil then
+    try
+      if not owner.QueueRelayWork(relay, work) then
+        relay.Abort;
+    finally
+      relay.Release;
+    end;
 end;
 
 procedure TAsyncConnection.Recycle(const aRemoteIP: TNetAddr);
@@ -3669,6 +3715,42 @@ begin
     end;
   finally
     fRelayWorkSafe.UnLock;
+  end;
+end;
+
+function TAsyncConnections.TryLockRelayEndpoint(relay: TAsyncConnectionRelay;
+  endpoint: TAsyncRelayDirection; work: TAsyncRelayWork;
+  out deferred: boolean): TAsyncConnection;
+var
+  conn: TAsyncConnection;
+begin
+  result := nil;
+  deferred := false;
+  if (relay = nil) or (relay.fWorkOwner <> self) or Terminated then
+    exit;
+  fConnectionLock.ReadOnlyLock;
+  try
+    conn := LockedConnectionSearch(relay.fEndpoint[endpoint]);
+    if conn = nil then
+      exit;
+    // Unlock takes this same lock before releasing the endpoint, so it
+    // cannot miss a waiter installed after a failed TryLock.
+    fRelayWorkSafe.Lock;
+    try
+      if fRelayWorkClosed or (conn.fRelay <> relay) then
+        exit;
+      if conn.TryLock(false) then
+        result := conn
+      else if (work <> []) and not conn.IsClosed then
+      begin
+        conn.fRelayOnUnlock := conn.fRelayOnUnlock + work;
+        deferred := true;
+      end;
+    finally
+      fRelayWorkSafe.UnLock;
+    end;
+  finally
+    fConnectionLock.ReadOnlyUnLock;
   end;
 end;
 
