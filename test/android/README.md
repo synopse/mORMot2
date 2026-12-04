@@ -56,7 +56,6 @@ physical device is connected, checks the guest ABI, and waits for Android to
 finish booting. The test suite still starts only when **Run tests** is tapped.
 
 The suite covers core, ORM, and SOA cases. It may take several minutes on a
-phone. Tap **Run PSS certificate tests** to run the isolated Android RSA-PSS
-certificate checks, or **Run thread checks** for the queue/main-thread and
-exclusive-lock regressions. Results appear in the app and can be shared after
-completion.
+phone. Results appear in the app and can be shared after completion. The
+tests expect a fresh process, so the app runs them only once: restart it for
+another run.

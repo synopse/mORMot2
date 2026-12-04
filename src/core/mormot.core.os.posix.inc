@@ -1741,11 +1741,10 @@ end;
 
 function ValidHandle(Handle: THandle): boolean;
 begin // FPC doc states THandle should be stated opaque
-  {$if SizeOf(THandle) = 8}
-  result := PtrInt(Handle) >= 0;
-  {$else}
-  result := integer(Handle) >= 0; // 32-bit integer even on POSIX 64-bit targets
-  {$ifend}
+  // POSIX file descriptors are 32-bit C int even on 64-bit targets, and the
+  // Delphi POSIX RTL returns INVALID_HANDLE_VALUE = DWORD(-1) = $ffffffff
+  // within its 64-bit NativeUInt THandle, so PtrInt(Handle) would be >= 0
+  result := integer(Handle) >= 0;
 end; // 0=StdIn is a valid POSIX file descriptor
 
 function FileHandleToUnixTimeUtc(F: THandle): TUnixTime;
