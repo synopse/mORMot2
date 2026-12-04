@@ -278,6 +278,7 @@ type
     procedure DoDHCPStaticLeaseConsistency;
     procedure DoDHCPLeaseImport;
     procedure DoDHCPStaticRemoval;
+    procedure DoDHCPSharedLeaseLifecycle;
   published
     {$ifdef USEWININET}
     {$ifdef USEHTTPSYS}
@@ -3883,6 +3884,185 @@ begin
   end;
 end;
 
+procedure DhcpAbortResponse(Sender: TDhcpProcess; var State: TDhcpState);
+begin
+  State.SendEnd := nil;
+end;
+
+procedure TNetworkProtocols.DoDHCPSharedLeaseLifecycle;
+const
+  IP1 = '192.168.1.10';
+  IP2 = '192.168.1.11';
+  IP3 = '192.168.1.12';
+  MAC2: TNetMac = ($02, 0, 0, 0, 0, 2);
+  MAC3: TNetMac = ($02, 0, 0, 0, 0, 3);
+var
+  server: TDhcpProcess;
+  settings: TDhcpServerSettings;
+  scope: TDhcpScopeSettings;
+  pool: PDhcpPool;
+  p: PDhcpLease;
+  d: TDhcpState;
+  f: PAnsiChar;
+  now, expiry: cardinal;
+  mac, saved: RawUtf8;
+
+  procedure Frame(kind: TDhcpMessageType; const m: TNetMac; const ip: RawUtf8);
+  begin
+    f := d.ClientNew(kind, m);
+    if ip <> '' then
+      DhcpAddOption32(f, doRequestedAddress, ToIP4(ip));
+    d.ClientFlush(f);
+  end;
+
+begin
+  server := TDhcpProcess.Create;
+  settings := TDhcpServerSettings.Create;
+  try
+    scope := settings.AddScope(TDhcpScopeSettings.Create);
+    scope.Main.Min := IP1;
+    scope.Main.Max := '192.168.1.13';
+    scope.LeaseTimeSeconds := 120;
+    scope.Options := scope.Options + [dsoInformRateLimit];
+    server.Setup(settings);
+    pool := @server.Scope[0].Main;
+    FillCharFast(d, SizeOf(d), 0);
+    now := GetUptimeSec;
+    d.BootTix32 := now;
+    mac := MacToText(@DHCP_SETUP_MAC);
+    Frame(dmtDiscover, DHCP_SETUP_MAC, IP1);
+    Check(server.ComputeResponse(d) > 0);
+    CheckEqual(d.Send.yiaddr, ToIP4(IP1));
+    Frame(dmtDiscover, DHCP_SETUP_MAC, '');
+    Check(server.ComputeResponse(d) > 0);
+    CheckEqual(d.Send.yiaddr, ToIP4(IP1), 'retransmitted OFFER keeps IP');
+    Frame(dmtRequest, DHCP_SETUP_MAC, IP1);
+    Check(server.ComputeResponse(d) > 0);
+    p := pool^.FindIp4(ToIP4(IP1));
+    if CheckFailed(p <> nil, 'dynamic binding') then
+      exit;
+    Check(p^.State = lsAck);
+    CheckEqual(p^.Expired, now + 120);
+    d.BootTix32 := now + 1;
+    Frame(dmtDiscover, DHCP_SETUP_MAC, IP2);
+    Check(server.ComputeResponse(d) > 0);
+    CheckEqual(d.Send.yiaddr, ToIP4(IP1));
+    Check(p^.State = lsAck, 'DISCOVER preserves ACK');
+    CheckEqual(p^.Expired, now + 120);
+    Check(PosEx(' ' + mac + ' ' + IP1, server.SaveToText) <> 0, 'ACK still persisted');
+    p := pool^.FindIp4(ToIP4(IP1)); // SaveToText may compact
+    if CheckFailed(p <> nil, 'expected binding') then
+      exit;
+    pool^.AddRule(['{mac:"', mac, '",always:{"lease-time":3600}}']);
+    Frame(dmtRequest, DHCP_SETUP_MAC, IP1);
+    Check(server.ComputeResponse(d) > 0);
+    expiry := now + 1 + 3600;
+    CheckEqual(p^.Expired, expiry, 'dynamic custom lease time');
+    Check(pool^.DeleteRule(0));
+    Frame(dmtRequest, DHCP_SETUP_MAC, '');
+    d.Recv.ciaddr := ToIP4(IP1);
+    Check(server.ComputeResponse(d) > 0);
+    CheckEqual(p^.Expired, expiry, 'shorter ACK preserves expiry');
+    Frame(dmtRequest, DHCP_SETUP_MAC, IP2);
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtNak, 'wrong option 50');
+    Frame(dmtRequest, DHCP_SETUP_MAC, '');
+    d.Recv.ciaddr := ToIP4(IP2);
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtNak, 'wrong ciaddr');
+    CheckEqual(p^.Expired, expiry);
+    pool^.AddRule(['{mac:"', mac, '",always:{"lease-time":7200}}']);
+    server.OnComputeResponse := DhcpAbortResponse;
+    Frame(dmtRequest, DHCP_SETUP_MAC, IP1);
+    CheckEqual(server.ComputeResponse(d), 0);
+    Check(p^.State = lsAck);
+    CheckEqual(p^.Expired, expiry, 'aborted ACK preserves old binding');
+    Frame(dmtRequest, MAC2, IP2);
+    CheckEqual(server.ComputeResponse(d), 0);
+    Check(pool^.FindIp4(ToIP4(IP2)) = nil, 'aborted new ACK not committed');
+    server.OnComputeResponse := nil;
+    Check(pool^.DeleteRule(0));
+    // INFORM tracking must never downgrade or duplicate an acknowledged lease
+    server.OnIdle(Int64(now) * 1000); // enable optional per-second tracking
+    p := pool^.FindIp4(ToIP4(IP1));
+    if CheckFailed(p <> nil, 'expected binding') then
+      exit;
+    Frame(dmtInform, DHCP_SETUP_MAC, '');
+    d.Recv.ciaddr := ToIP4(IP1);
+    Check(server.ComputeResponse(d) > 0);
+    Check(p^.State = lsAck, 'INFORM preserves ACK');
+    CheckEqual(p^.Expired, expiry);
+    Frame(dmtInform, MAC2, '');
+    d.Recv.ciaddr := ToIP4(IP1);
+    Check(server.ComputeResponse(d) > 0);
+    CheckEqual(server.Count, 1, 'INFORM cannot duplicate another binding');
+    Frame(dmtDecline, DHCP_SETUP_MAC, IP2);
+    CheckEqual(server.ComputeResponse(d), 0);
+    Check(p^.State = lsAck, 'mismatched DECLINE preserves lease');
+    Check(pool^.FindIp4(ToIP4(IP2)) = nil);
+    f := d.ClientNew(dmtDecline, DHCP_SETUP_MAC);
+    DhcpAddOption32(f, doRequestedAddress, ToIP4(IP1));
+    DhcpAddOption32(f, doServerIdentifier, ToIP4('192.168.1.2'));
+    d.ClientFlush(f);
+    CheckEqual(server.ComputeResponse(d), 0);
+    Check(p^.State = lsAck, 'DECLINE for another server ignored');
+    Frame(dmtDecline, DHCP_SETUP_MAC, IP1);
+    CheckEqual(server.ComputeResponse(d), 0);
+    p := pool^.FindIp4(ToIP4(IP1));
+    if CheckFailed(p <> nil, 'DECLINE after ACK') then
+      exit;
+    Check(p^.State = lsUnavailable);
+    Check(IsZero(p^.Mac));
+    // infinite dynamic lease is representable both on the wire and on disk
+    pool^.AddRule(['{mac:"', MacToText(@MAC2), '",always:{"lease-time":4294967295}}']);
+    Frame(dmtRequest, MAC2, IP2);
+    Check(server.ComputeResponse(d) > 0);
+    p := pool^.FindIp4(ToIP4(IP2));
+    if CheckFailed(p <> nil, 'expected binding') then
+      exit;
+    CheckEqual(p^.Expired, high(cardinal));
+    saved := server.SaveToText;
+    Check(PosEx('0 ' + MacToText(@MAC2) + ' ' + IP2, saved) <> 0,
+      'infinite lease persisted');
+    Check(server.LoadFromText(saved));
+    p := pool^.FindIp4(ToIP4(IP2));
+    if CheckFailed(p <> nil, 'infinite lease restored') then
+      exit;
+    Check(p^.State = lsAck);
+    CheckEqual(p^.Expired, high(cardinal));
+    scope.Main.Min := IP3;
+    server.Setup(settings);
+    pool := @server.Scope[0].Main;
+    p := pool^.FindIp4(ToIP4(IP2));
+    if CheckFailed(p <> nil, 'range shrink retains outstanding IP') then
+      exit;
+    Check(p^.State = lsUnavailable);
+    Check(IsZero(p^.Mac));
+    CheckEqual(p^.Expired, high(cardinal));
+    scope.Main.Min := IP1;
+    server.Setup(settings);
+    pool := @server.Scope[0].Main;
+    Check(not server.AddStatic(MacToText(@MAC3) + '=' + IP2), 'range restored: hold remains');
+    Frame(dmtRequest, MAC3, IP2);
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtNak, 'retired address cannot be reallocated');
+    // INFORM-only hold must not be re-used as a DHCP binding of that MAC
+    Frame(dmtInform, MAC3, '');
+    d.Recv.ciaddr := ToIP4(IP3);
+    Check(server.ComputeResponse(d) > 0);
+    p := pool^.FindIp4(ToIP4(IP3));
+    if CheckFailed(p <> nil, 'INFORM-only hold') then
+      exit;
+    Check(p^.State = lsUnavailable);
+    Frame(dmtRequest, MAC3, IP3);
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtNak, 'INFORM hold not a reusable lease');
+  finally
+    server.Free;
+    settings.Free;
+  end;
+end;
+
 const
   FND_RESP = [doSubnetMask, doLeaseTime, doMessageType,
     doServerIdentifier, doRenewalTime, doRebindingTime];
@@ -4022,6 +4202,7 @@ begin
   DoDHCPStaticLeaseConsistency;
   DoDHCPLeaseImport;
   DoDHCPStaticRemoval;
+  DoDHCPSharedLeaseLifecycle;
   Run(DoDhcpServerShutdown, self, 'DHCPShutdown', true, false);
   rnd := ThreadRandom; // use the TLecuyer of this thread
   // validate some DHCP protocol definitions
