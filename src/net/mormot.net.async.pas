@@ -6318,6 +6318,13 @@ begin
     fHttp.State := hrsErrorMisuse
   else if fServer.fShutdownInProgress then
     fHttp.State := hrsErrorShutdownInProgress
+  else if (hroDiscardBody in fHttp.Options) and
+          (fServer.Async.fLastOperationSec > fHeadersSec) then
+  begin
+    // do not let an unauthenticated peer slowly trickle an unwanted body
+    fServer.IncStat(grTimeout);
+    result := DoReject(HTTP_TIMEOUT);
+  end
   else
   begin
     previous := fHttp.State;
@@ -6361,7 +6368,12 @@ begin
           else
             case fHttp.State of
               hrsErrorPayloadTooLarge:
-                result := DoReject(HTTP_PAYLOADTOOLARGE);
+                if (hroDiscardBody in fHttp.Options) and
+                   (fHttp.ContentMaxSize <> fServer.MaximumAllowedContentLength) then
+                  // internal drain budget exhausted: close, but don't ban
+                  result := DoReject(HTTP_UNAUTHORIZED, fHttp.BearerToken)
+                else
+                  result := DoReject(HTTP_PAYLOADTOOLARGE);
               hrsErrorContentStreamWrite: // e.g. ENOSPC on spool file
                 result := DoReject(HTTP_INSUFFICIENTSTORAGE);
             else
@@ -6535,24 +6547,56 @@ end;
 function THttpAsyncServerConnection.DoReject(status: integer;
   const ExtraHeader: RawUtf8; E: Exception): TPollAsyncSocketOnReadWrite;
 var
-  len: integer; // should not be PtrInt
+  len, sent: integer; // should not be PtrInt
+  www, keepalive: boolean;
+  headers: RawUtf8;
 begin
   result := soClose;
   if status = HTTP_TEAPOT then // from hsoRejectBotUserAgent
   begin
     len := ord(HTTP_BANIP_RESPONSE[0]);
-    Send(@HTTP_BANIP_RESPONSE[1], len); // 418 I'm a teapot
+    if pWrite in fPipelineState then
+      fWr.Append(@HTTP_BANIP_RESPONSE[1], len)
+    else
+      Send(@HTTP_BANIP_RESPONSE[1], len); // 418 I'm a teapot
   end
   else
   begin
-    if fServer.ComputeRejectBody(
-         fHttp.Content, fConnectionID, status, ExtraHeader, E) then
-      result := soContinue; // for grWwwAuthenticate
+    // an authentication challenge does not imply a complete HTTP request
+    keepalive := (fHttp.State = hrsWaitProcessing) and
+                 not (hfConnectionClose in fHttp.HeaderFlags) and
+                 (fKeepAliveMaxSec <> 0) and
+                 (fServer.Async.fLastOperationSec <= fKeepAliveMaxSec);
+    headers := ExtraHeader;
+    if (status = HTTP_UNAUTHORIZED) and
+       not keepalive then
+      headers := headers + 'Connection: close'#13#10;
+    www := fServer.ComputeRejectBody(fHttp.Content, fConnectionID, status, headers, E);
     len := length(fHttp.Content);
-    Send(pointer(fHttp.Content), len); // no polling nor ProcessWrite
-    if result = soContinue then
+    if www and // www=true for grWwwAuthenticate / 401
+       (fHttp.CommandMethod = 'HEAD') then
+    begin
+      // HEAD has no response body, even for an authentication challenge
+      sent := PosEx(#13#10#13#10, RawUtf8(fHttp.Content), 1);
+      if sent <> 0 then
+        len := sent + 3
+      else
+        keepalive := false;
+    end;
+    if pWrite in fPipelineState then
+      fWr.Append(pointer(fHttp.Content), len) // preserve response order
+    else
+    begin
+      sent := len;
+      if (Send(pointer(fHttp.Content), sent) <> nrOK) or
+         (sent <> len) then
+        keepalive := false; // never reuse after a truncated response
+    end;
+    if www then
     begin
       fServer.IncStat(grWwwAuthenticate);
+      if not keepalive then
+        include(fHttp.HeaderFlags, hfConnectionClose);
       fHttp.State := hrsResponseDone;
       result := AfterWrite;
       exit;
@@ -6609,6 +6653,9 @@ end;
 
 const
   HTTP_CONTINUE_RESPONSE: TShort31 = 'HTTP/1.1 100 Continue'#13#10#13#10;
+  // keep authentication handshakes, but never drain an arbitrarily large body
+  HTTP_AUTH_DRAIN_MAX = 1 shl 20;
+  HTTP_AUTH_DRAIN_SECONDS = 5;
 
 function THttpAsyncServerConnection.DoHeaders: TPollAsyncSocketOnReadWrite;
 var
@@ -6628,10 +6675,25 @@ begin
   status := DecodeHeaders; // may handle hfConnectionUpgrade when overriden
   if status <> HTTP_SUCCESS then
   begin
-    // on fatal error (e.g. OnBeforeBody) direct reject and close the connection
     fHttp.SetBearerTokenAsHeaderOnReject(status);
-    result := DoReject(status, {extraHeader=}fHttp.BearerToken);
-    exit;
+    if (status <> HTTP_UNAUTHORIZED) or
+       ((fHttp.BearerToken = '') and (fServer.Authorize = hraNone)) or
+       not (fHttp.State in [hrsGetBodyChunkedHexFirst, hrsGetBodyContentLengthFirst]) or
+       (hfConnectionClose in fHttp.HeaderFlags) or
+       (hfExpect100 in fHttp.HeaderFlags) or
+       (fKeepAliveMaxSec = 0) or
+       (fServer.Async.fLastOperationSec > fKeepAliveMaxSec) or
+       (fHttp.ContentLength > HTTP_AUTH_DRAIN_MAX) then
+    begin
+      // immediate rejection, also for authentication with no safe drain
+      result := DoReject(status, {extraHeader=}fHttp.BearerToken);
+      exit;
+    end;
+    // drain the framed body without allocating, copying or decompressing it
+    fHttp.ContentStream := TFakeWriterStream.Create;
+    include(fHttp.ResponseFlags, rfContentStreamNeedFree);
+    include(fHttp.Options, hroDiscardBody);
+    fHeadersSec := fServer.Async.fLastOperationSec + HTTP_AUTH_DRAIN_SECONDS;
   end;
   // now THttpAsyncServerConnection.OnRead can get the body
   fServer.IncStat(grHeaderReceived);
@@ -6641,6 +6703,12 @@ begin
   // implement Expect: 100-Continue for a framed request body
   if hfExpect100 in fHttp.HeaderFlags then
   begin
+    if (pWrite in fPipelineState) and
+       (FlushPipelinedWrite <> soContinue) then
+    begin
+      result := soClose;
+      exit;
+    end;
     // client waits for the server to parse the headers and return 100
     // before sending the request body: send this interim response at once
     // from this thread, as DoResponse() does for the final response, so that
@@ -6665,6 +6733,13 @@ begin
   // and whether OnBodyDownload supplies a stream for it or not: the header
   // check above only applies to an explicit Content-Length
   fHttp.ContentMaxSize := fServer.MaximumAllowedContentLength;
+  if status <> HTTP_SUCCESS then
+  begin
+    if (fHttp.ContentMaxSize <= 0) or
+       (fHttp.ContentMaxSize > HTTP_AUTH_DRAIN_MAX) then
+      fHttp.ContentMaxSize := HTTP_AUTH_DRAIN_MAX;
+    exit; // never call OnBodyDownload for rejected content
+  end;
   // OnBodyDownload callback can supply a stream for the body - even for HEAD
   if not (hfConnectionUpgrade in fHttp.HeaderFlags) and
      Assigned(fServer.fOnBodyDownload) then
@@ -6690,7 +6765,21 @@ begin
   // process could reuse the ContentStream field - it remains available to the
   // request as InContentStream, and is released by ProcessDone afterwards
   if fHttp.ContentStream <> nil then
-    fHttp.ContentInputDone;
+    if hroDiscardBody in fHttp.Options then
+    begin
+      // the parser reached hrsWaitProcessing: the entire body is consumed
+      fHttp.ProcessDone; // release the server-owned TFakeWriterStream
+      if fServer.Async.fLastOperationSec > fHeadersSec then
+      begin
+        fServer.IncStat(grTimeout);
+        result := DoReject(HTTP_TIMEOUT);
+      end
+      else
+        result := DoReject(HTTP_UNAUTHORIZED, {extraHeader=}fHttp.BearerToken);
+      exit; // never decompress or dispatch a rejected request
+    end
+    else
+      fHttp.ContentInputDone;
   // optionaly uncompress content
   if fHttp.ContentEncoding <> nil then
     try

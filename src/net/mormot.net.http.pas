@@ -332,9 +332,11 @@ type
   /// customize THttpRequestContext process
   // - hroHeadersUnfiltered will store all headers in memory, even the most common
   // - hroHeadersSanitize will ensure that no #0 appear in any header line
+  // - hroDiscardBody marks a server-owned sink for a pending 401 rejection
   THttpRequestOptions = set of (
     hroHeadersUnfiltered,
-    hroHeadersSanitize);
+    hroHeadersSanitize,
+    hroDiscardBody);
 
   /// map the presence of some HTTP headers for THttpRequestContext.HeaderFlags
   // - separated from THttpRequestResponseFlags so that they would both be stored
