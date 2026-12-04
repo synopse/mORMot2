@@ -3848,12 +3848,13 @@ end;
 function DoFindPool(iple: cardinal; sub: PDhcpPool): PDhcpPool;
 var
   n: integer;
-begin // Pools[] may not yet be sorted during settings preparation
+begin // Pools[] are sorted before any reservation is registered
   result := sub;
   n := PDALen(PAnsiChar(sub) - _DALEN)^ + _DAOFF;
-  repeat // brute force O(n) search seems fast enough
-    if (iple >= result^.IpMinLE) and
-       (iple <= result^.IpMaxLE) then
+  repeat // brute force O(n) search with early termination
+    if iple < result^.IpMinLE then
+      break;
+    if iple <= result^.IpMaxLE then
       exit;  // found in this inclusive min..max range
     inc(result);
     dec(n);
@@ -3985,6 +3986,33 @@ begin // ensure p[i].IpMinLE <= p[i + 1].IpMinLE
   result := CompareCardinal(TDhcpPool(A).IpMinLE, TDhcpPool(B).IpMinLE);
 end;
 
+// cold path: reorder the ranges and their selectors together, if necessary
+procedure OrderScopePools(scope: PDhcpScope; var ndx: TIntegerDynArray);
+var
+  i, n: PtrInt;
+  p: TDhcpPools;
+  r: TDhcpRules;
+begin
+  ndx := nil; // nil denotes the original order
+  n := length(scope^.Pools);
+  i := 1;
+  while (i < n) and (scope^.Pools[i - 1].IpMinLE <= scope^.Pools[i].IpMinLE) do
+    inc(i);
+  if i >= n then
+    exit; // already sorted, no allocation/reordering
+  DynArray(TypeInfo(TDhcpPools), scope^.Pools).
+    CreateOrderedIndex(ndx, SortPoolByIpMin);
+  SetLength(p, n);
+  SetLength(r, n);
+  for i := 0 to n - 1 do
+  begin
+    p[i] := scope^.Pools[ndx[i]];
+    r[i] := scope^.PoolRules[ndx[i]];
+  end;
+  scope^.Pools := p;
+  scope^.PoolRules := r;
+end;
+
 procedure TDhcpScope.AfterFill(log: TSynLog);
 var
   i, n: PtrInt;
@@ -3992,8 +4020,6 @@ var
   bootlog: RawUtf8;
   ndx: TIntegerDynArray;
   dp: PDhcpPool;
-  p: TDhcpPools;
-  r: TDhcpRules;
 begin
   // validate all settings values from the actual subnet
   if Gateway <> 0 then
@@ -4001,39 +4027,26 @@ begin
   CheckSubnet('server-identifier', ServerIdentifier);
   if Broadcast <> 0 then
     CheckSubNet('broadcast-address', Broadcast);
-  AddStatic(IP4ToText(@ServerIdentifier));
-  // validate IP range pools settings
+  // also support direct AfterFill() callers: sort before FindPool/AddStatic
+  Main.PrepareRange;
+  for i := 0 to high(Pools) do
+    Pools[i].PrepareRange;
+  OrderScopePools(@self, ndx);
   Main.SubPools := pointer(Pools); // for NextIp4
+  AddStatic(IP4ToText(@ServerIdentifier));
   Main.AfterFill(log);
   n := length(Pools);
-  if n <> 0 then
+  dp := pointer(Pools);
+  for i := 0 to n - 1 do
   begin
-    // validate IP range pools
-    dp := pointer(Pools);
-    for i := 1 to n do
-    begin
-      dp^.AfterFill(log);
-      if dp^.IpMinLE < Main.IpMinLE then
-        InvalidRange('too small min', dp^.IpMin)
-      else if dp^.IpMaxLE > Main.IpMaxLE then
-        InvalidRange('too big max', dp^.IpMax);
-      inc(dp);
-    end;
-    // ensure Pools[] and PoolRules[] stored in little-endian increasing order
-    DynArray(TypeInfo(TDhcpPools), Pools).CreateOrderedIndex(ndx, SortPoolByIpMin);
-    SetLength(p, n);
-    SetLength(r, n);
-    dec(n);
-    for i := 0 to n do
-      p[i] := Pools[ndx[i]];
-    for i := 0 to n do
-      r[i] := PoolRules[ndx[i]];
-    for i := 0 to n - 1 do
-      if p[i].IpMaxLE >= p[i + 1].IpMinLE then
-        InvalidRange('overlap in max', p[i].IpMax);
-    Pools := p;
-    PoolRules := r;
-    Main.SubPools := pointer(p);
+    dp^.AfterFill(log);
+    if dp^.IpMinLE < Main.IpMinLE then
+      InvalidRange('too small min', dp^.IpMin)
+    else if dp^.IpMaxLE > Main.IpMaxLE then
+      InvalidRange('too big max', dp^.IpMax);
+    if (i <> 0) and (Pools[i - 1].IpMaxLE >= dp^.IpMinLE) then
+      InvalidRange('overlap in max', Pools[i - 1].IpMax);
+    inc(dp);
   end;
   // log the scope settings and the computed sub-network context
   if Assigned(log) then
@@ -5210,7 +5223,8 @@ procedure TDhcpScopeSettings.PrepareScope(Sender: TDhcpProcess;
   var Scope: TDhcpScope);
 var
   mask: TNetIP4;
-  i, n: PtrInt;
+  i, j, n: PtrInt;
+  ndx: TIntegerDynArray;
 begin
   Scope.ModifSequence := @Sender.fModifSequence;
   // convert the main settings into Scope.* fields - raise EDhcp on error
@@ -5285,8 +5299,15 @@ begin
     fPool[i].PrepareRule(Scope.PoolRules[i]);
     fPool[i].PreparePoolRange(Scope, Scope.Pools[i]);
   end;
+  // DoFindPool() may now terminate early even while rules are prepared
+  OrderScopePools(@Scope, ndx);
   for i := 0 to n - 1 do
-    fPool[i].PreparePoolContent(Scope, Scope.Pools[i]);
+  begin
+    j := i;
+    if ndx <> nil then
+      j := ndx[i]; // original settings index corresponding to the sorted pool
+    fPool[j].PreparePoolContent(Scope, Scope.Pools[i]);
+  end;
   fMain.PreparePoolContent(Scope, Scope.Main);
   // validate all settings values from the actual subnet
   Scope.AfterFill(Sender.Log.Add); // may raise an EDhcp exception
@@ -7209,7 +7230,8 @@ begin
     dmtDiscover:
       begin
         inc(State.Scope^.Metrics.Current[dsmDiscover]);
-        if (p = nil) or (p^.IP4 = 0) then // first time or after DECLINE
+        if (p = nil) or
+           (p^.IP4 = 0) then // first time or after DECLINE
         begin
           // select a new address only when there is no previous IP
           State.Ip4 := DhcpIP4(@State.Recv, State.RecvLens[doRequestedAddress]);

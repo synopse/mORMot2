@@ -3504,7 +3504,9 @@ begin
     CheckEqual(DhcpDiscoverOffer(server, mac), '', 'main pool exhausted');
     // a MAC-style option 61 must not suppress a matching option 97 UUID
     Check(server.AddStatic(UUID_HEX + '=192.168.1.17'));
-    uuid := #0 + HexToBin(UUID_HEX);
+    uuid := HexToBin('00' + UUID_HEX);
+    CheckEqual(length(uuid), 17, 'UUID97 size');
+    CheckEqual(BinToHexLower(uuid), '00' + UUID_HEX, 'UUID97 bytes');
     f := d.ClientNew(dmtDiscover, DHCP_SETUP_MAC);
     DhcpAddOptionBuf(f, doClientIdentifier, @DHCP_SETUP_MAC, SizeOf(TNetMac));
     DhcpAddOptionBuf(f, doUuidClientIdentifier, pointer(uuid), length(uuid));
