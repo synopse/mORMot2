@@ -4153,7 +4153,7 @@ procedure THttpClientSocket.OpenBind(const aServer, aPort: RawUtf8; doBind,
   aTLS: boolean; aLayer: TNetLayer; aSock: TNetSocket; aReusePort: boolean);
 var
   bak: TUri;
-  port: RawUtf8;
+  server, port: RawUtf8;
 begin
   if doBind then
     EHttpSocket.RaiseUtf8('%.OpenBind with doBind=true', [self]);
@@ -4168,6 +4168,8 @@ begin
   begin
     // plain http:// proxy is implemented in RequestSendHeader not via CONNECT
     bak := Tunnel;
+    server := aServer; // local copy since OpenBind() overwrites fServer/fPort
+    port := aPort;
     try
       Tunnel.Clear; // no CONNECT
       inherited OpenBind(bak.Server, bak.Port, false, bak.Https, bak.Layer);
@@ -4177,11 +4179,11 @@ begin
       fSocketLayer := aLayer;
       include(fFlags, fProxyHttp);
       if Assigned(OnLog) then
-        OnLog(sllTrace, 'Open(%:%) via proxy %', [aServer, aPort, fProxyUrl], self);
+        OnLog(sllTrace, 'Open(%:%) via proxy %', [server, port, fProxyUrl], self);
     finally
       // always restore server and tunnel params for proper retry
-      fServer := aServer;
-      fPort := aPort; // good enough to keep '' for default port 80
+      fServer := server;
+      fPort := port; // good enough to keep '' for default port 80
       exclude(fFlags, fServerTlsEnabled); // any TLS was about the proxy
       Tunnel := bak;
     end;
