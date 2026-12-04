@@ -4176,8 +4176,9 @@ begin
                   include(cltservsock.Http.HeaderFlags, hfConnectionClose);
                   Process(cltservsock, 0, self);
                 end;
-              grClosed,      // e.g. gracefully disconnected
-              grIntercepted: // handled by OnHeaderParsed event -> no ban
+              grWwwAuthenticate, // expected authentication challenge -> no ban
+              grClosed,          // e.g. gracefully disconnected
+              grIntercepted:     // handled by OnHeaderParsed event -> no ban
                 ;
             else
               if (hsoBan40xIP in fOptions) and
@@ -4452,8 +4453,13 @@ begin
       grIntercepted:
         ; // response was sent by OnHeaderParsed()
       grWwwAuthenticate:
-        // return 401 and wait for the "Authorize:" answer in the thread pool
-        aHeaderResult := GetRequest(false, fServer.HeaderRetrieveAbortTix);
+        begin
+          // don't parse another request if the rejected body was not read
+          if not KeepAliveClient then
+            exit;
+          aHeaderResult := GetRequest(false, fServer.HeaderRetrieveAbortTix);
+          continue; // process the retry result, even if it is not a 401
+        end;
     else
       begin
         if Assigned(fServer.Sock.OnLog) then
@@ -4465,7 +4471,8 @@ begin
           fServer.IncStat(grBanned);
       end;
     end;
-  until aHeaderResult <> grWwwAuthenticate; // continue handshake in this thread
+    break; // any result other than grWwwAuthenticate
+  until false;
 end;
 
 constructor THttpServerSocket.Create(aServer: THttpServer);
@@ -4670,11 +4677,31 @@ begin
         if status <> HTTP_SUCCESS then
         begin
           Http.SetBearerTokenAsHeaderOnReject(status);
+          if (status = HTTP_UNAUTHORIZED) and
+             ((Http.ContentLength <> 0) or
+              (hfTransferChunked in Http.HeaderFlags) or
+              not fKeepAliveClient or fServer.fMonoThread) then
+          begin
+            // never read an unauthorized body in a blocking worker thread
+            fKeepAliveClient := false;
+            include(Http.HeaderFlags, hfConnectionClose);
+            Http.BearerToken := Http.BearerToken + 'Connection: close'#13#10;
+          end;
           if fServer.ComputeRejectBody(
                Http.Content, fRemoteConnectionID, status, Http.BearerToken) then
             result := grWwwAuthenticate
           else
             result := grRejected;
+          if (result = grWwwAuthenticate) and
+             (Http.CommandMethod = 'HEAD') then
+          begin
+            // HEAD must not send a response body on a persistent connection
+            pending := PosEx(#13#10#13#10, RawUtf8(Http.Content), 1);
+            if pending <> 0 then
+              SetLength(Http.Content, pending + 3)
+            else
+              fKeepAliveClient := false;
+          end;
           SockSendFlush(Http.Content);
           exit;
         end;
