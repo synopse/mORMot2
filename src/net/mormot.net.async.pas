@@ -1711,7 +1711,9 @@ begin
   fIocpRecvSend := TWinIocp.Create(aThreadCount,
     [wioUnsubscribeShutdownSocket {, wioLockEvent} ]);
   {$else}
-  fRead := TPollReadSockets.Create;
+  // relay credit can be returned by the writer while the reader is polling
+  // - queued read interest changes will interrupt poll/select on relay owners
+  fRead := TPollReadSockets.Create(nil, paoRelayWork in aOptions);
   fRead.UnsubscribeShouldShutdownSocket := true;
   fWrite := TPollWriteSockets.Create(nil, paoRelayWork in aOptions);
   {$endif USE_WINIOCP}
