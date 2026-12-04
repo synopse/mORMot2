@@ -88,6 +88,7 @@ type
   // - fRelayUnlock route unlock through relay wake handling until recycle
   // - fRelayWriting marks that destination fWr holds this relay slot
   // - fRelayActive is set by TAsyncConnection.StartRelay 
+  // - fRelayDial identifies the outbound relay dial connection class
   // - all flags share an aligned cardinal; keep the number of items <= 32
   TPollAsyncConnectionFlag = (
     fWasActive,
@@ -107,7 +108,8 @@ type
     fProcessing,
     fRelayUnlock,
     fRelayWriting,
-    fRelayActive);
+    fRelayActive,
+    fRelayDial);
   TPollAsyncConnectionFlags = set of TPollAsyncConnectionFlag;
   PPollAsyncConnectionFlags = ^TPollAsyncConnectionFlags;
 
@@ -1461,6 +1463,20 @@ const
     {$ifndef USE_WINIOCP} , fSubRead, fSubWrite {$endif USE_WINIOCP}];
 {$endif CPUINTEL}
 
+type
+  // the pending dial owns the frontend until connect completion: it is never
+  // recycled as a native connection by the owner's connection class pool
+  TAsyncRelayDialConnection = class(TAsyncConnection)
+  protected
+    fFrontSocket: TNetSocket; // published and claimed under fRelayWorkSafe
+    fFrontAddr: TNetAddr;
+    function TakeFrontend: TNetSocket;
+    procedure CloseFrontend;
+    function OnRead: TPollAsyncSocketOnReadWrite; override;
+    function AfterWrite: TPollAsyncSocketOnReadWrite; override;
+    procedure OnClose; override;
+  end;
+
 function TPollAsyncConnection.HasFlag(const aFlag: TPollAsyncConnectionFlag): boolean;
 begin
   {$ifndef CPUINTEL} // CAS only when HasFlagFast() is not enough
@@ -2062,13 +2078,13 @@ begin
      fTerminated or
      connection.IsClosed then
     exit;
-  if connection.HasFlagFast(fRelayUnlock) then
+  if connection.HasAnyFlag([fRelayUnlock, fRelayDial]) then
     exit; // the relay owns this connection's output
   // try and wait for another ProcessWrite
   LockedInc32(@fProcessingWrite);
   if connection.WaitLock({writer=}true, timeout) then
   try
-    if connection.HasFlagFast(fRelayUnlock) then
+    if connection.HasAnyFlag([fRelayUnlock, fRelayDial]) then
     begin
       closeOnFailure := false; // ownership changed while acquiring the lock
       exit;
@@ -3478,7 +3494,11 @@ begin
   finally
     if (connection <> nil) and
        (connection.fSocket = nil) then
+    begin
+      if connection.HasFlagFast(fRelayDial) then
+        TAsyncRelayDialConnection(connection).CloseFrontend;
       TAsyncConnection(connection).DetachRelay;
+    end;
   end;
 end;
 
@@ -4530,44 +4550,50 @@ begin
   end;
 end;
 
-type
-  // the pending dial owns the frontend until connect completion: it is never
-  // recycled as a native connection by the owner's connection class pool
-  TAsyncRelayDialConnection = class(TAsyncConnection)
-  protected
-    fFrontSocket: TNetSocket;
-    fFrontAddr: TNetAddr;
-    function OnRead: TPollAsyncSocketOnReadWrite; override;
-    function AfterWrite: TPollAsyncSocketOnReadWrite; override;
-    procedure OnClose; override;
-  end;
-
 function TAsyncRelayDialConnection.OnRead: TPollAsyncSocketOnReadWrite;
 begin
   result := soClose; // reads are enabled only by the relay
 end;
 
+function TAsyncRelayDialConnection.TakeFrontend: TNetSocket;
+begin
+  fOwner.fRelayWorkSafe.Lock;
+  result := fFrontSocket;
+  fFrontSocket := nil;
+  fOwner.fRelayWorkSafe.UnLock;
+end;
+
+procedure TAsyncRelayDialConnection.CloseFrontend;
+var
+  sock: TNetSocket;
+begin
+  sock := TakeFrontend;
+  if sock <> nil then
+    sock.Close;
+end;
+
 procedure TAsyncRelayDialConnection.OnClose;
 begin
   inherited OnClose;
-  if fFrontSocket <> nil then
-  begin
-    fFrontSocket.Close;
-    fFrontSocket := nil;
-  end;
+  CloseFrontend;
 end;
 
 function TAsyncRelayDialConnection.AfterWrite: TPollAsyncSocketOnReadWrite;
 var
   front: TAsyncConnection;
+  sock: TNetSocket;
 begin
   result := soClose;
   if not fOwner.fSockets.FinishConnect(self) then
     exit;
-  front := fOwner.fConnectionClass.Create(fOwner, fFrontAddr);
+  sock := TakeFrontend;
+  if sock = nil then
+    exit; // stopped while connect was completing
+  front := nil;
   try
-    front.fSocket := fFrontSocket;
-    fFrontSocket := nil;
+    front := fOwner.fConnectionClass.Create(fOwner, fFrontAddr);
+    front.fSocket := sock;
+    sock := nil;
     if not fOwner.ConnectionNew(front.fSocket, front) or not front.TryLock(false) then
       exit;
     try
@@ -4580,7 +4606,11 @@ begin
     end;
   finally
     if result = soClose then
+    begin
       fOwner.ConnectionAbortAndNil(front);
+      if sock <> nil then
+        sock.Close;
+    end;
   end;
 end;
 
@@ -4615,6 +4645,7 @@ begin
     sock := nil;
     dial.fFrontAddr := frontAddr;
     dial.fFrontSocket := aFront;
+    dial.SetFlag(fRelayDial);
     aFront := nil;
     result := dial.fFrontSocket.MakeAsync;
     if result <> nrOk then

@@ -9441,7 +9441,7 @@ var
     data: RawByteString;
   begin
     retryrequests := 0;
-    clt := THttpClientSocket.Open('127.0.0.1', srv.SockPort, nlTcp, 1000);
+    clt := THttpClientSocket.Open('127.0.0.1', srv.Sock.Port, nlTcp, 1000);
     try
       Check(clt.RequestOptions = [], 'default retry options');
       clt.RequestOptions := options;
@@ -9473,7 +9473,7 @@ var
     opt: THttpRequestExtendedOptions;
   begin
     retryrequests := 0;
-    if not Check(uri.From(Make(['http://127.0.0.1:', srv.SockPort]))) then
+    if not Check(uri.From(Make(['http://127.0.0.1:', srv.Sock.Port]))) then
       exit;
     opt.Init;
     opt.Proxy := 'none';
@@ -10359,6 +10359,14 @@ end;
 type
   TAsyncRelaySlotTest = class(TAsyncConnectionRelay);
   TAsyncRelayTestServer = class(TAsyncServer);
+  {$ifdef USE_WINIOCP}
+  TAsyncRelayIocpTestServer = class(TAsyncServer)
+  protected
+    ReadEntered, ReadProceed: TSynEvent;
+    ReadTimedOut: boolean;
+    procedure HoldFirstRead(Sender: TPollAsyncConnection);
+  end;
+  {$endif USE_WINIOCP}
   TAsyncRelayTestConnection = class(TAsyncConnection)
   protected
     function OnRead: TPollAsyncSocketOnReadWrite; override;
@@ -10401,6 +10409,14 @@ type
   public
     destructor Destroy; override;
   end;
+
+{$ifdef USE_WINIOCP}
+procedure TAsyncRelayIocpTestServer.HoldFirstRead(Sender: TPollAsyncConnection);
+begin
+  ReadEntered.SetEvent;
+  ReadTimedOut := not ReadProceed.WaitFor(20000);
+end;
+{$endif USE_WINIOCP}
 
 function TAsyncRelayWorkOwner.QueueClosed: boolean;
 begin
@@ -10585,6 +10601,79 @@ var
     end;
   end;
 
+  procedure CheckStoppedDial(owner: TAsyncConnections; existing: integer);
+  var
+    listener: TCrtSocket;
+    client, front: TNetSocket;
+    addr: TNetAddr;
+    handles: TConnectionAsyncHandleDynArray;
+    received: RawByteString;
+  begin
+    client := nil;
+    front := nil;
+    listener := TCrtSocket.Bind('127.0.0.1:0');
+    try
+      if not Check(NewTcpClientSocket('127.0.0.1', listener.Port, 5000,
+                  client) = nrOk, 'cancellation client connect') or
+         not Check(neRead in listener.Sock.WaitFor(5000, [neRead])) or
+         not Check(listener.Sock.Accept(front, addr, false) = nrOk) or
+         not Check(listener.Sock.GetName(addr) = nrOk) or
+         not Check(owner.DialTcpRelay(front, addr) = nrOk, 'start pending dial') or
+         not Check(front = nil, 'pending dial owns frontend') or
+         not Check(neRead in listener.Sock.WaitFor(5000, [neRead]),
+           'pending dial reached upstream') then
+        exit;
+      // The connect consumer is blocked. The dial has the newest handle.
+      handles := owner.GetConnectionHandles;
+      if CheckEqual(length(handles), existing + 1, 'pending dial registered') and
+         Check(owner.ConnectionRemove(handles[existing]), 'cancel pending dial') then
+      begin
+        Check(client.RecvWait(1000, received) = nrClosed, 'cancel closed frontend');
+        CheckEqual(owner.ConnectionCount, existing, 'pending dial removed');
+      end;
+    finally
+      listener.Free;
+      client.Close;
+      front.Close;
+    end;
+  end;
+  {$ifdef USE_WINIOCP}
+  procedure CheckIocpStoppedDial;
+  var
+    server: TAsyncRelayIocpTestServer;
+    blocker: TNetSocket;
+    token: byte;
+  begin
+    blocker := nil;
+    server := TAsyncRelayIocpTestServer.Create('0', nil, nil,
+      TAsyncRelayTestConnection, 'relay-dial-cancel', TSynLog, [acoRelayWork], 1);
+    try
+      server.ReadEntered := TSynEvent.Create;
+      server.ReadProceed := TSynEvent.Create;
+      server.WaitStarted(5);
+      server.Sockets.OnFirstRead := server.HoldFirstRead;
+      token := 1;
+      if not Check(NewTcpClientSocket('127.0.0.1', server.Server.Port, 5000,
+                  blocker) = nrOk, 'IOCP blocker connect') or
+         not Check(blocker.SendAll(@token, 1) = nrOk, 'IOCP blocker send') or
+         not Check(server.ReadEntered.WaitFor(5000), 'IOCP worker blocked') then
+        exit;
+      // The only recv/send worker is in HoldFirstRead, so it cannot dispatch
+      // the ConnectEx completion. The listener uses its own completion port.
+      CheckStoppedDial(server, 1);
+    finally
+      if server.ReadProceed <> nil then
+        server.ReadProceed.SetEvent;
+      blocker.Close;
+      server.Shutdown; // join the recv/send worker before freeing its events
+      Check(not server.ReadTimedOut, 'IOCP read barrier');
+      server.ReadProceed.Free;
+      server.ReadEntered.Free;
+      server.Free;
+    end;
+  end;
+  {$endif USE_WINIOCP}
+
   procedure CheckWork(owner: TAsyncConnections; discard: boolean);
   var
     state: TAsyncRelayWorkTestState;
@@ -10605,6 +10694,10 @@ var
          not Check(state.Entered.WaitFor(5000), 'writer woke without socket I/O') then
         exit;
       Check(state.First = [arwForwardRead], 'first batch');
+      {$ifndef USE_WINIOCP}
+      if not discard then
+        CheckStoppedDial(owner, 0);
+      {$endif USE_WINIOCP}
       if not Check(TAsyncRelayWorkOwner(owner).QueueRelayWork(relay,
            [arwForwardWrite]), 'queue next action') or
          not Check(TAsyncRelayWorkOwner(owner).QueueRelayWork(relay,
@@ -10789,6 +10882,9 @@ begin
   CheckFlow(true);
   CheckWake;
   CheckActiveWait;
+  {$ifdef USE_WINIOCP}
+  CheckIocpStoppedDial;
+  {$endif USE_WINIOCP}
   // raw writer must wake even before its first accepted connection
   raw := TAsyncServer.Create('0', nil, nil, TAsyncDialTestConnection,
     'relay-work', TSynLog, [acoRelayWork], 2);

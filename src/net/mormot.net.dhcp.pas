@@ -909,7 +909,7 @@ type
     function RemoveStatic(ip4: TNetIP4): boolean;
     /// efficient search of a MAC address in all Pools[]/Main.Entry[]
     function FindMac(mac: Int64; var pool: PDhcpPool): PDhcpLease;
-      {$ifdef HASINLINE} inline; {$endif}
+      {$ifdef FPC} inline; {$endif}
     /// efficient search of a static UUID in all Pools[]/Main.Entry[]
     function FindStaticUuid(bin: pointer; len: TStrLen; var pool: PDhcpPool): TNetIP4;
       {$ifdef FPC} inline; {$endif}
@@ -2709,7 +2709,7 @@ begin
         end;
       ptMsg53:
         if (len = 1) and
-           (ord(v^) <= ord(high(TDhcpMessageType))) then
+           (byte(v^) <= byte(high(TDhcpMessageType))) then // ord() fails on Delphi
         begin
           W.AddJsonString(DHCP_TXT[TDhcpMessageType(v^)]);
           exit;
