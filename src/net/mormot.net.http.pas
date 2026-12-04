@@ -4907,7 +4907,15 @@ begin
   if Handle304NotModified then
   begin
     result := HTTP_NOTMODIFIED;
-    if FileLastModified > 0 then
+    h := FindNameValuePointer(pointer(fInHeaders), 'IF-NONE-MATCH: ', hl);
+    if h <> nil then
+    begin
+      e := FindNameValuePointer(pointer(fOutCustomHeaders), 'ETAG: ', el);
+      if (e <> nil) and
+         CsvContains(e, h, el, hl, ',', {casesens=}true, {trim=}true) then
+        exit;
+    end
+    else if FileLastModified > 0 then
     begin
       h := FindNameValuePointer(pointer(fInHeaders), 'IF-MODIFIED-SINCE: ', hl);
       if h <> nil then
@@ -4916,14 +4924,6 @@ begin
         if IdemPropName(date, h, hl) then
           exit;
       end;
-    end;
-    e := FindNameValuePointer(pointer(fOutCustomHeaders), 'ETAG: ', el);
-    if e <> nil then
-    begin
-      h := FindNameValuePointer(pointer(fInHeaders), 'IF-NONE-MATCH: ', hl);
-      if (h <> nil) and
-         CsvContains(e, h, el, hl, ',', {casesens=}true, {trim=}true) then
-        exit;
     end;
   end;
   result := HTTP_SUCCESS;

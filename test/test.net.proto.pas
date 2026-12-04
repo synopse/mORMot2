@@ -6102,6 +6102,8 @@ const
     'cookone: value'#13#10#13#10;
 
 procedure TNetworkProtocols.HTTP;
+const
+  MODIFIED = 'If-Modified-Since: Thu, 01 Jan 1970 00:00:01 GMT';
 var
   met: TUriMethod;
   s: RawUtf8;
@@ -6117,6 +6119,17 @@ var
   dest: TRawByteStringBuffer;
   ms: TRawByteStringStream;
   req: THttpServerRequest;
+
+  procedure CheckFileStatus(const Headers: RawUtf8; Status: integer);
+  var
+    outheaders: RawUtf8;
+  begin
+    Check(FileHttp304NotModified(123, 1000, pointer(Headers), outheaders) =
+      (Status = HTTP_NOTMODIFIED), 'file validators');
+    req.InHeaders := Headers;
+    CheckEqual(req.SetOutFile('remote', true, 123, 1000), Status,
+      'remote validators');
+  end;
 
   procedure CheckResponse(Code: integer; DefaultOk, InformationalOk: boolean);
   var
@@ -7073,9 +7086,16 @@ begin
   CheckResponse(200, true, true);
   CheckResponse(599, true, true);
   CheckResponse(600, false, false);
-  // validate OutContentStreamToBuffer() for the non-streaming servers
   req := THttpServerRequest.Create(nil, 0, nil, 0, [], nil);
   try
+    s := '';
+    Check(not FileHttp304NotModified(123, 1000, nil, s));
+    req.OutCustomHeaders := s;
+    Check(FindNameValue(req.OutCustomHeaders, 'ETAG:', s));
+    CheckFileStatus('If-None-Match: "old"'#13#10 + MODIFIED, HTTP_SUCCESS);
+    CheckFileStatus(MODIFIED, HTTP_NOTMODIFIED);
+    CheckFileStatus('If-None-Match: ' + s, HTTP_NOTMODIFIED);
+    // validate OutContentStreamToBuffer() for the non-streaming servers
     req.SetOutStream(TRawByteStringStream.Create('1234567890'), [hosOwned]);
     Check(req.OutContentStreamToBuffer, 'buffer ok');
     CheckEqual(req.OutContent, '1234567890', 'buffer content');
