@@ -825,8 +825,6 @@ type
     FreeList: TIntegerDynArray;
     // on TDhcpScope.Main, redirect to IpMinLE-ordered pointer(TDhcpScope.Pools)
     SubPools: PDhcpPool;
-    function FindStaticMac(mac64: Int64): PDhcpLease;
-    function FindDynamicMac(mac64: Int64): PDhcpLease;
     procedure PrepareRange;
     procedure EntryPreallocate;
   end;
@@ -2077,8 +2075,6 @@ begin
     // just ignore unsupported options
     p := @p[ord(p^) + 1];
   end;
-  if len = 0 then // no END marker
-    exit;
   // validate message consistency
   if len = 0 then // missing END marker
     exit;
@@ -3285,15 +3281,18 @@ begin
             (ip4 <= IpMaxLE);
 end;
 
-function TDhcpPool.FindStaticMac(mac64: Int64): PDhcpLease;
+function TDhcpPool.FindMac(mac64: Int64): PDhcpLease;
 begin
-  result := DoFindMac(pointer(StaticMac), mac64, length(StaticMac));
-  if result <> nil then
-    result^.State := lsStatic; // force for ComputeResponse() logic
-end;
-
-function TDhcpPool.FindDynamicMac(mac64: Int64): PDhcpLease;
-begin
+  // a static reservation takes precedence over any cached dynamic lease
+  if StaticMac <> nil then
+  begin
+    result := DoFindMac(pointer(StaticMac), mac64, length(StaticMac));
+    if result <> nil then
+    begin
+      result^.State := lsStatic; // force for ComputeResponse() logic
+      exit;
+    end;
+  end;
   // naive but efficient lookup of the last added lease during DHCP negotiation
   if cardinal(LastDiscover) < cardinal(Count) then
   begin
@@ -3302,15 +3301,10 @@ begin
       exit;
   end;
   // O(n) brute force search in L1/L2 cache is fine up to 100,000 items
-  result := DoFindMac(pointer(Entry), mac64, Count);
-end;
-
-function TDhcpPool.FindMac(mac64: Int64): PDhcpLease;
-begin
-  // a runtime reservation takes precedence over any cached dynamic lease
-  result := FindStaticMac(mac64);
-  if result = nil then
-    result := FindDynamicMac(mac64);
+  if Count <> 0 then
+    result := DoFindMac(pointer(Entry), mac64, Count)
+  else
+    result := nil;
 end;
 
 function TDhcpPool.FindIp4(ip4: TNetIP4): PDhcpLease;
@@ -3714,32 +3708,62 @@ end;
 
 function TDhcpScope.FindMac(mac: Int64; var pool: PDhcpPool): PDhcpLease;
 var
-  i: PtrInt;
+  n, i: PtrInt;
+  p: PDhcpPool;
 begin
   mac := mac and MAC_MASK;
-  // search all static reservations before any dynamic lease in this scope
   pool := @Main;
-  result := Main.FindStaticMac(mac);
-  if result <> nil then
-    exit;
-  for i := 0 to high(Pools) do
+  p := pointer(Pools);
+  if p = nil then
   begin
-    pool := @Pools[i];
-    result := pool^.FindStaticMac(mac);
-    if result <> nil then
-      exit;
+    // common case: one pool, with FindMac() inlined on FPC
+    result := Main.FindMac(mac);
+    if result = nil then
+      pool := nil;
+    exit;
   end;
+  n := PDALen(PAnsiChar(p) - _DALEN)^ + _DAOFF;
+  i := n;
+  // search all static reservations before any dynamic lease
+  repeat
+    if pool^.StaticMac <> nil then
+    begin
+      result := DoFindMac(pointer(pool^.StaticMac), mac, length(pool^.StaticMac));
+      if result <> nil then
+      begin
+        result^.State := lsStatic; // force for ComputeResponse() logic
+        exit;
+      end;
+    end;
+    if i = 0 then
+      break;
+    pool := p;
+    inc(p);
+    dec(i);
+  until false;
+  // then search dynamic leases, Main first, using the LastDiscover cache
   pool := @Main;
-  result := Main.FindDynamicMac(mac);
-  if result <> nil then
-    exit;
-  for i := 0 to high(Pools) do
-  begin
-    pool := @Pools[i];
-    result := pool^.FindDynamicMac(mac);
-    if result <> nil then
-      exit;
-  end;
+  p := pointer(Pools);
+  repeat
+    if cardinal(pool^.LastDiscover) < cardinal(pool^.Count) then
+    begin
+      result := @pool^.Entry[pool^.LastDiscover];
+      if PInt64(result)^ shr 16 = mac then
+        exit;
+    end;
+    if pool^.Count <> 0 then
+    begin
+      result := DoFindMac(pointer(pool^.Entry), mac, pool^.Count);
+      if result <> nil then
+        exit;
+    end;
+    if n = 0 then
+      break;
+    pool := p;
+    inc(p);
+    dec(n);
+  until false;
+  result := nil;
   pool := nil;
 end;
 
