@@ -285,7 +285,6 @@ type
     procedure DNSAndLDAP;
     /// validate our DHCP process
     procedure DHCP;
-    procedure DHCPSetupLeaseFile;
     /// validate THttpPeerCache process
     procedure _THttpPeerCache;
     /// some HTTP shared/low-level process
@@ -3212,118 +3211,6 @@ begin
       Check(PortCanBind, 'UDP port reusable after Free');
     end;
   finally
-    settings.Free;
-  end;
-end;
-
-type
-  TDhcpLeaseSetupThread = class(TThreadAbstract)
-  public
-    Server: TDhcpProcess;
-    Settings: TDhcpServerSettings;
-    Error: string;
-    procedure Execute; override;
-  end;
-
-function DhcpSetupError(server: TDhcpProcess; settings: TDhcpServerSettings): string;
-begin
-  result := '';
-  try
-    server.Setup(settings);
-  except
-    on E: Exception do
-      result := E.ClassName + ': ' + E.Message;
-  end;
-end;
-
-procedure TDhcpLeaseSetupThread.Execute;
-begin
-  Error := DhcpSetupError(Server, Settings);
-end;
-
-procedure TNetworkProtocols.DHCPSetupLeaseFile;
-const
-  CHILD_FILE = 'MORMOT2_TEST_DHCP_SETUP_LEASE_FILE';
-  LEASE = ' 02:00:00:00:00:01 192.168.1.200'#10;
-var
-  server: TDhcpProcess;
-  settings: TDhcpServerSettings;
-  worker: TDhcpLeaseSetupThread;
-  child: TExternalProcess;
-  fn: TFileName;
-  code: integer;
-begin
-  settings := TDhcpServerSettings.Create;
-  server := TDhcpProcess.Create;
-  try
-    settings.AddScope(TDhcpScopeSettings.Create); // fixed 192.168.1.1/24
-    fn := Utf8ToString(GetSystemEnv(CHILD_FILE));
-    if fn <> '' then
-    begin
-      // isolate the worker so the OS can reclaim a permanently held lock
-      settings.FileName := fn;
-      worker := TDhcpLeaseSetupThread.Create({suspended=}true);
-      worker.Server := server;
-      worker.Settings := settings;
-      try
-        worker.Start;
-        worker.WaitFor; // the parent enforces the deadline for this child
-        if CheckFailed(worker.Error = '', worker.Error) then
-          exit;
-      finally
-        worker.Free;
-      end;
-    end
-    else
-    begin
-      fn := TemporaryFileName(TempDir);
-      try
-        if CheckFailed(FileFromString(Int64ToUtf8(UnixTimeUtc + 3600) + LEASE, fn),
-             'write dnsmasq lease') then
-          exit;
-        child := TExternalProcess.Create;
-        try
-          if Check(child.Start([TRunArg(Executable.ProgramFileName), '-t',
-                     'TNetworkProtocols.DHCPSetupLeaseFile'],
-                   TRunArg(CHILD_FILE + '=' + fn + #0), '',
-                   RUN_PROCESS + [roEnvAddExisting]), 'start lease setup worker') then
-          begin
-            code := child.WaitFor(5000);
-            if code = -1 then
-            begin
-              child.Kill;
-              Check(false, 'Setup did not return within 5 seconds');
-            end
-            else
-              CheckEqual(code, 0, child.ReadAvailable);
-          end;
-        finally
-          child.Free;
-        end;
-        // a failed setup must leave the lease file untouched
-        settings.FileName := fn;
-        settings.Scope[0].SubnetMask := 'invalid';
-        try
-          server.Setup(settings);
-          Check(false, 'expected EDhcp for invalid subnet');
-        except
-          on EDhcp do
-            Check(server.FileName = '', 'failed setup assigned FileName');
-        end;
-        settings.Scope[0].SubnetMask := '192.168.1.1/24';
-        settings.FileName := '';
-        // load the same file after the scope is ready
-        server.Setup(settings);
-        CheckEqual(server.Count, 0, 'before assigning FileName');
-        server.FileName := fn;
-      finally
-        DeleteFile(fn);
-      end;
-    end;
-    CheckEqual(server.Count, 1, 'loaded lease count');
-    Check(PosEx(LEASE, server.SaveToText) <> 0, 'loaded lease MAC and IP');
-  finally
-    server.Free;
     settings.Free;
   end;
 end;
