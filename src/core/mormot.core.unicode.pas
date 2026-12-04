@@ -3843,8 +3843,11 @@ begin
         dec(maxUtf16);
         if maxUtf16 <> 0 then
           continue;     // fast path
-ok:     SetLength(text, source - pointer(text));
-        result := true; // reached end of requested UTF-16 input size
+ok:     if TStrLen(source - pointer(text)) >=
+             PStrLen(PAnsiChar(pointer(Text)) - _STRLEN)^ then
+          break;
+        SetLength(text, source - pointer(text));
+        result := true;
         exit;
       end
       else if c > UTF8_MAX then
