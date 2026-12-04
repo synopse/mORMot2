@@ -720,7 +720,10 @@ begin
   Run(DoHttpAsyncResponses, self, 'HttpAsyncResponses', true, false);
   Run(DoHttpKeepAliveOptions, self, 'HttpKeepAliveOptions', true, false);
   {$ifdef USE_OPENSSL}
-  Run(DoTlsGroups, self, 'TlsGroups', true, false);
+  {$ifdef FPCPOSIX}
+  if not IsDebuggerPresent then // SIGPIPE is not debugger friendly
+  {$endif FPCPOSIX}
+    Run(DoTlsGroups, self, 'TlsGroups', true, false);
   {$endif USE_OPENSSL}
   Run(DoHttpClientRetry, self, 'HttpClientRetry', true, false);
   Run(DoHttpClientWire, self, 'HttpClientWire', true, false);
