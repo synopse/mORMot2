@@ -4181,6 +4181,10 @@ begin
 end;
 
 procedure THttpClientSocket.RequestInternal(var ctxt: THttpClientRequest);
+var
+  parseropts, savedopts: THttpRequestOptions;
+  mustclose: boolean;
+  informational: integer;
 
   procedure DoRetry(const Fmt: RawUtf8; const Args: array of const;
     FatalErrorCode: integer = HTTP_CLIENTERROR; BeforeSend: boolean = false);
@@ -4214,14 +4218,18 @@ procedure THttpClientSocket.RequestInternal(var ctxt: THttpClientRequest);
       ctxt.Status := FatalErrorCode;
     end
     else if rMain in ctxt.Retry then
-      // we should retry once -> return error only if failed twice
-      ctxt.Status := FatalErrorCode
+    begin
+      // the second attempt failed: never reuse an incomplete exchange
+      Close;
+      ctxt.Status := FatalErrorCode;
+    end
     else
       try
         // recreate the connection and try again - like TCrtSocket.ReOpen()
         Close;
         OpenBind(fServer, fPort, {bind=}false, ServerTls, fSocketLayer);
         HttpStateReset;
+        Http.Options := savedopts;
         include(ctxt.Retry, rMain);
         fLastRequestTix := 0;
         RequestInternal(ctxt); // retry once
@@ -4234,9 +4242,107 @@ procedure THttpClientSocket.RequestInternal(var ctxt: THttpClientRequest);
       end;
   end;
 
+  procedure ProtocolError(const msg: RawUtf8;
+    status: integer = HTTP_CLIENTERROR);
+  begin
+    AppendLine(fRequestContext, [msg]);
+    Close;
+    ctxt.Status := status;
+  end;
+
+  // Return 1 for one complete header block, 0 for an allowed idle timeout,
+  // -1 for a transport/protocol failure (DoRetry may already have run).
+  function ReadResponse(waitms: integer; allowtimeout: boolean): integer;
+  var
+    cmd: PUtf8Char;
+    pending: TCrtSocketPending;
+    loerr, status: integer;
+    http10: boolean;
+  begin
+    result := -1;
+    if SockInPending(-1) > 0 then
+      pending := cspDataAvailable // the next response may be buffered already
+    else
+      pending := SockReceivePending(waitms, @loerr);
+    case pending of
+      cspDataAvailable:
+        ;
+      cspDataAvailableOnClosedSocket:
+        mustclose := true;
+      cspNoData:
+        begin
+          if allowtimeout then
+          begin
+            result := 0;
+            exit;
+          end;
+          DoRetry('NoData waiting %ms for headers', [waitms]);
+          exit;
+        end;
+    else
+      DoRetry('% % waiting %ms for headers',
+        [ToText(pending)^, NetErrorText(loerr), waitms]);
+      exit;
+    end;
+    HttpStateReset;
+    Http.Options := parseropts;
+    Http.CommandResp := '';
+    SockRecvLn(Http.CommandResp);
+    cmd := pointer(Http.CommandResp);
+    if Http.CommandResp = '' then
+    begin
+      DoRetry('Broken Link - timeout=%ms', [waitms]);
+      exit;
+    end;
+    if (length(Http.CommandResp) < 12) or
+       not IdemPChar(cmd, 'HTTP/1.') or
+       not (cmd[7] in ['0', '1']) then
+    begin
+      ProtocolError(Http.CommandResp, HTTP_HTTPVERSIONNONSUPPORTED);
+      exit;
+    end;
+    if (cmd[8] <> ' ') or
+       not (cmd[9] in ['1' .. '5']) or
+       not (cmd[10] in ['0' .. '9']) or
+       not (cmd[11] in ['0' .. '9']) or
+       not (cmd[12] in [#0, ' ']) then
+    begin
+      ProtocolError('Invalid HTTP status line');
+      exit;
+    end;
+    http10 := cmd[7] = '0';
+    status := (ord(cmd[9]) - 48) * 100 + (ord(cmd[10]) - 48) * 10 +
+              ord(cmd[11]) - 48;
+    if not GetHeader((hroHeadersUnfiltered in parseropts) or
+                     IsHead(ctxt.Method), {NoHttpReset=}true) then
+    begin
+      ProtocolError('Invalid HTTP response headers');
+      exit;
+    end;
+    if http10 then
+      include(Http.ResponseFlags, rfHttp10);
+    if (status = 101) then // the WebSocket client has its own upgrade handshake
+    begin
+      ProtocolError('Unexpected HTTP protocol switch');
+      exit;
+    end;
+    if status < 200 then
+    begin
+      inc(informational);
+      if (informational > 32) or (Http.ContentLength >= 0) or
+         (hfTransferChunked in Http.HeaderFlags) then
+      begin
+        ProtocolError('Invalid or excessive informational HTTP response');
+        exit;
+      end;
+    end;
+    if mustclose then
+      include(Http.HeaderFlags, hfConnectionClose);
+    ctxt.Status := status;
+    result := 1;
+  end;
+
 var
-  cmd: PUtf8Char;
-  pending: TCrtSocketPending;
   res: TNetResult;
   bodystream: TStream;
   loerr, buflen: integer;
@@ -4244,6 +4350,10 @@ var
   dat: RawByteString;
   start: Int64;
 begin
+  savedopts := Http.Options;
+  parseropts := savedopts;
+  mustclose := false;
+  informational := 0;
   idle := 0;
   tix := fExtendedOptions.RecreateConnectionAfterSecs;
   if tix <> 0 then
@@ -4317,82 +4427,28 @@ begin
           if Assigned(OnLog) then
              OnLog(sllTrace, 'RequestInternal: response during SockSendStream %',
                [ctxt.InStream], self);
-          include(Http.HeaderFlags, hfConnectionClose); // socket state is wrong
+          mustclose := true; // upload interrupted, never reuse the connection
         end;
       end;
-      // wait for the HTTP response
-      pending := SockReceivePending(ReceiveTimeout, @loerr); // select/poll
-      case pending of
-        cspDataAvailable:
-          ; // ok
-        cspDataAvailableOnClosedSocket:
-          begin
-            include(Http.HeaderFlags, hfConnectionClose); // socket is closed
-            if (fSecure = nil) and
-               not Sock.Available(@loerr, {nowait=}true) then // e.g. on Windows
-            begin
-              DoRetry('Closed FIN/RST during headers', [NetErrorText(loerr)]);
-              exit;
-            end;
-          end;
-        cspNoData:
-          // timeout may happen not because the server took its time, but
-          // because the network is down: sadly, the socket is still reported
-          // as OK - SockConnected=true - by the OS (on both Windows and POSIX)
-          begin
-            include(Http.HeaderFlags, hfConnectionClose);
-            DoRetry('NoData waiting %ms for headers with peer=%',
-              [ReceiveTimeout, SockConnected]); // retry if permitted
-            exit;
-          end;
-      else // cspSocketError, cspSocketClosed
-        begin
-          DoRetry('% % waiting %ms for headers',
-            [ToText(pending)^, NetErrorText(loerr), ReceiveTimeout]);
+      // informational responses (including unsolicited 100/103) have no body
+      repeat
+        if ReadResponse(ReceiveTimeout, {allowtimeout=}false) <> 1 then
           exit;
-        end;
-      end;
-      // retrieve HTTP command line response
-      SockRecvLn(Http.CommandResp); // will raise ENetSock on any error
-      cmd := pointer(Http.CommandResp);
-      if IdemPChar(cmd, 'HTTP/1.') and
-         (cmd[7] in ['0', '1']) then
-      begin
-        if cmd[7] = '0' then
-          include(Http.ResponseFlags, rfHttp10);
-        // get http numeric status code (200,404...) from 'HTTP/1.x ###'
-        ctxt.Status := GetCardinal(cmd + 9);
-        if (ctxt.Status < 200) or
-           (ctxt.Status > 599) then // the HTTP standard requires three digits
-        begin
-          AppendLine(fRequestContext, ['Invalid ', Http.CommandResp]);
-          exit; // abort but returns the received number (may be 0)
-        end;
-      end
-      else
-      begin
-        // error on reading answer -> 505=wrong format
-        if Http.CommandResp = '' then
-          DoRetry('Broken Link - timeout=%ms', [ReceiveTimeout])
-        else
-          DoRetry('Command=%', [Http.CommandResp], HTTP_HTTPVERSIONNONSUPPORTED);
-        exit;
-      end;
-      // retrieve all HTTP headers
-      GetHeader((hroHeadersUnfiltered in Http.Options) or
-                IsHead(ctxt.Method));
+      until ctxt.Status >= HTTP_SUCCESS;
       if (rfHttp10 in Http.ResponseFlags) and // implicit keepalive in HTTP/1.1
          not (hfConnectionKeepAlive in Http.HeaderFlags) then
         include(Http.HeaderFlags, hfConnectionClose);
-      // retrieve Body content (if any) - see RFC 7230 #3.3.3
-      if (ctxt.Status >= HTTP_SUCCESS) and
-         // status 100..109,204,304 -> no body (RFC 2616 #4.3)
-         (((ctxt.Status <> HTTP_NOCONTENT) and
-           (ctxt.Status <> HTTP_NOTMODIFIED)) or
-          (Http.ContentLength > 0) or // server bug of 204,304 with body
-          (hfTransferChunked in Http.HeaderFlags)) and
-         not IsHead(ctxt.Method) then // HEAD has no body
+      // RFC 9112 6.3: HEAD, 204 and 304 are terminated by their headers
+      if (ctxt.Status = HTTP_NOCONTENT) and
+         ((Http.ContentLength > 0) or (hfTransferChunked in Http.HeaderFlags)) then
+        include(Http.HeaderFlags, hfConnectionClose); // malformed 204
+      if (ctxt.Status <> HTTP_NOCONTENT) and
+         (ctxt.Status <> HTTP_NOTMODIFIED) and
+         not IsHead(ctxt.Method) then
       begin
+        if (Http.ContentLength < 0) and
+           not (hfTransferChunked in Http.HeaderFlags) then
+          include(Http.HeaderFlags, hfConnectionClose); // close-delimited body
         // specific TStreamRedirect expectations
         bodystream := ctxt.OutStream;
         if (bodystream <> nil) and
@@ -4418,11 +4474,11 @@ begin
         fLastRequestTix  := GetTickSec;
     except
       on E: Exception do
-        if E.InheritsFrom(ENetSock) or
-           E.InheritsFrom(EHttpSocket) then
-          // network layer problem - typically EHttpSocket
+        if E.InheritsFrom(ENetSock) then
           DoRetry('% raised after % [%]',
             [E, ToText(ENetSock(E).LastError)^, E.Message])
+        else if E.InheritsFrom(EHttpSocket) then
+          DoRetry('% raised [%]', [E, E.Message])
         else
         begin
           // propagate custom exceptions to the caller (e.g. from progression)
@@ -4434,6 +4490,7 @@ begin
     if Assigned(OnLog) then
        OnLog(sllTrace, 'RequestInternal status=% flags=% in %',
          [ctxt.Status, ToText(Http.HeaderFlags), MicroSecFrom(start)], self);
+    Http.Options := savedopts; // do not leak derived parser flags
     if hfConnectionClose in Http.HeaderFlags then
       Close;
   end;

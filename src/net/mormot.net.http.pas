@@ -2730,20 +2730,23 @@ end;
 
 function IsIdempotent(const method: RawUtf8): boolean;
 begin
-  if length(method) >= 3 then
-    case PCardinal(method)^ of // case-sensitive check of the first 3-4 chars
-      GET_24,
-      PUT_24,
-      HEAD_32,
-      DELE_32,
-      OPTI_32,
-      TRAC_32:
-        result := true;
-    else
-      result := false;
-    end
+  case length(method) of // exact method names, including their suffix
+    3:
+      result := (PCardinal(method)^ = GET_24) or
+                (PCardinal(method)^ = PUT_24);
+    4:
+      result := PCardinal(method)^ = HEAD_32;
+    5:
+      result := (PCardinal(method)^ = TRAC_32) and (method[5] = 'E');
+    6:
+      result := (PCardinal(method)^ = DELE_32) and
+                (PWord(PAnsiChar(method) + 4)^ = $4554); // TE
+    7:
+      result := (PCardinal(method)^ = OPTI_32) and
+                (PCardinal(PAnsiChar(method) + 4)^ = $00534e4f); // ONS#0
   else
     result := false;
+  end;
 end;
 
 function IsUrlFavIcon(P: PUtf8Char): boolean;

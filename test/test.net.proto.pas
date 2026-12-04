@@ -217,6 +217,8 @@ type
     /// regression #859: retry policies for already transmitted requests
     procedure DoHttpClientRetry(Sender: TObject);
     function DoHttpRetryRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+    /// HTTP client wire-level response regression tests
+    procedure DoHttpClientWire(Sender: TObject);
     /// validate hsoTextError and hsoDebugError on both socket server families
     procedure DoHttpErrors(Sender: TObject);
     function DoHttpErrorRequest(Ctxt: THttpServerRequestAbstract): cardinal;
@@ -712,6 +714,7 @@ begin
   Run(DoHttpAsyncResponses, self, 'HttpAsyncResponses', true, false);
   Run(DoHttpKeepAliveOptions, self, 'HttpKeepAliveOptions', true, false);
   Run(DoHttpClientRetry, self, 'HttpClientRetry', true, false);
+  Run(DoHttpClientWire, self, 'HttpClientWire', true, false);
   Run(DoHttpErrors, self, 'HttpErrors', true, false);
   Run(DoHttpLongLine, self, 'HttpLongLine', true, false);
   Run(DoHttpReadMaxBytes, self, 'HttpReadMaxBytes', true, false);
@@ -8740,6 +8743,135 @@ begin
   finally
     srv.Free;
   end;
+end;
+
+type
+  THttpClientWirePeer = class
+  public
+    Listener: TCrtSocket;
+    Reply, NextReply: RawByteString;
+    Error: RawUtf8;
+    procedure Serve(Sender: TObject);
+    procedure ReadRequest(Peer: TCrtSocket);
+  end;
+
+procedure THttpClientWirePeer.ReadRequest(Peer: TCrtSocket);
+var
+  line: RawUtf8;
+  len: integer;
+begin
+  len := 0;
+  repeat
+    line := '';
+    Peer.SockRecvLn(line);
+    if IdemPChar(pointer(line), 'CONTENT-LENGTH:') then
+      len := Utf8ToInteger(TrimU(copy(line, 16, MaxInt)), 0);
+  until line = '';
+  if len > 0 then
+    Peer.SockInRead(len);
+end;
+
+procedure THttpClientWirePeer.Serve(Sender: TObject);
+var
+  peer: TCrtSocket;
+begin
+  try
+    if not (neRead in Listener.Sock.WaitFor(5000, [neRead, neError])) then
+      raise Exception.Create('accept timeout');
+    peer := Listener.AcceptIncoming;
+    if peer = nil then
+      raise Exception.Create('accept failed');
+    try
+      peer.SetTimeouts(5000, 5000, 5000);
+      ReadRequest(peer);
+      peer.SndLow(Reply);
+      if NextReply <> '' then
+      begin
+        ReadRequest(peer);
+        peer.SndLow(NextReply);
+      end;
+    finally
+      peer.Free;
+    end;
+  except
+    on E: Exception do
+      StringToUtf8(E.Message, Error);
+  end;
+end;
+
+procedure TNetworkProtocols.DoHttpClientWire(Sender: TObject);
+const
+  OK = 'HTTP/1.1 200 OK'#13#10'Content-Length: 2'#13#10#13#10'ok';
+var
+  content, headers: RawByteString;
+  http10: boolean;
+
+  procedure Exchange(const reply, next: RawByteString;
+    options: THttpClientOptions; expected: integer);
+  var
+    wire: THttpClientWirePeer;
+    worker: TLoggedWorkThread;
+    clt: THttpClientSocket;
+  begin
+    wire := THttpClientWirePeer.Create;
+    worker := nil;
+    clt := nil;
+    try
+      wire.Reply := reply;
+      wire.NextReply := next;
+      wire.Listener := TCrtSocket.Bind('127.0.0.1:0');
+      worker := TLoggedWorkThread.Create(TSynLog, 'http-client-wire', wire,
+        wire.Serve, {suspended=}false, {ManualWaitForAndFree=}true);
+      clt := THttpClientSocket.Open('127.0.0.1', wire.Listener.Port, nlTcp, 3000);
+      clt.RequestOptions := options + [hcoNoRetry];
+      CheckEqual(clt.Get('/wire', 10000), expected);
+      content := clt.Content;
+      headers := clt.Headers;
+      http10 := rfHttp10 in clt.Http.ResponseFlags;
+      if next <> '' then
+      begin
+        CheckEqual(clt.Get('/next', 10000), HTTP_SUCCESS, 'next response');
+        CheckEqual(clt.Content, 'ok');
+      end;
+    finally
+      clt.Free;
+      if worker <> nil then
+      begin
+        worker.WaitFor;
+        worker.Free;
+      end;
+      CheckEqual(wire.Error, '', 'wire peer');
+      wire.Listener.Free;
+      wire.Free;
+    end;
+  end;
+
+begin
+  Check(IsIdempotent('GET'));
+  Check(IsIdempotent('HEAD'));
+  Check(IsIdempotent('PUT'));
+  Check(IsIdempotent('DELETE'));
+  Check(IsIdempotent('OPTIONS'));
+  Check(IsIdempotent('TRACE'));
+  Check(not IsIdempotent('POST'));
+  Check(not IsIdempotent('HEADERS'));
+  Check(not IsIdempotent('TRACK'));
+  Check(not IsIdempotent('DELETEALL'));
+  Check(not IsIdempotent(''));
+  Exchange('HTTP/1.1 103 Early Hints'#13#10'Link: </x>'#13#10#13#10 +
+    'HTTP/1.1 100 Continue'#13#10#13#10 + OK, '', [], HTTP_SUCCESS);
+  CheckEqual(content, 'ok');
+  Check(PosEx('Link:', headers) = 0, 'interim headers discarded');
+  Exchange('HTTP/1.1 304 Not Modified'#13#10'Content-Length: 999'#13#10#13#10,
+    OK, [], HTTP_NOTMODIFIED);
+  CheckEqual(content, '');
+  Exchange('HTTP/1.1 204 No Content'#13#10#13#10, OK, [], HTTP_NOCONTENT);
+  CheckEqual(content, '');
+  Exchange('HTTP/1.0 200 OK'#13#10'Content-Length: 2'#13#10#13#10'ok',
+    '', [], HTTP_SUCCESS);
+  Check(http10, 'HTTP/1.0 flag survives header parsing');
+  Exchange('HTTP/1.1 200 OK'#13#10#13#10'close delimited', '', [], HTTP_SUCCESS);
+  CheckEqual(content, 'close delimited');
 end;
 
 type
