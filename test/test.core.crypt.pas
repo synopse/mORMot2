@@ -49,6 +49,7 @@ type
     function DigestUser(const User, Realm: RawUtf8;
       out HA0: THash512Rec): TAuthServerResult;
     procedure CatalogRunAsym(Context: TObject);
+    procedure CatalogRunKem(Context: TObject);
     procedure CatalogRunCert(Context: TObject);
     procedure CatalogRunCertMismatch(const Cert: ICryptCert;
       Other: TCryptAsymAlgo);
@@ -4597,6 +4598,119 @@ begin
   {$endif USE_OPENSSL}
 end;
 
+procedure TTestCoreCrypto.CatalogRunKem(Context: TObject);
+const
+  KEM_NAME: array[0..3] of RawUtf8 = (
+    'ML-KEM-512', 'ML-KEM-768', 'ML-KEM-1024', 'X25519MLKEM768');
+  // public key, private key, encapsulation and shared secret sizes in bytes
+  KEM_SIZE: array[0..3, 0..3] of integer = (
+    (800,  1632, 768,  32),  // from FIPS 203
+    (1184, 2400, 1088, 32),
+    (1568, 3168, 1568, 32),
+    (1216, 2432, 1120, 64)); // ML-KEM-768 + X25519
+  // NIST ACVP ML-KEM-encapDecap-FIPS203 decapsulation vector tcId=76
+  _mlkem512dk =
+    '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' +
+    'NawcGBL+E9QRYygn';
+  _mlkem512c =
+    'L7zm2HbNyb4+6v5AxdUzhF23aMfj9wrdAxmTGQ377llkPJj2L6EDcqPFIXJnIVfVrKZ/6BMa' +
+    'FBa/31GGV6piPgjckVcFJMZ+GEXUIs14tS+RCrI85H1aikuKWPWhQKUHm6ljodVY8aQRmP83' +
+    'uWAHVzNRLhSjFtpY6Tfcm5fIYZtDqBMsSQ+y+DluNaUNzaPbcm9gSDNs+YmagBu3MoBaG9YP' +
+    'PHOU2zLcm57zVdmb7vSh1QshqJcl2QLTYfPmwDZURkhTYGdzbke7R//3gRyFan21GtIZMNYQ' +
+    'M+YUhIKb2xMOKcUF2Uq78mwjlAbvaYTNChZ0P+EimKXFir52Gk09Lx2T651SEbiBUxrxX2wZ' +
+    '4C3CXCiVSM+ObXQEewEaRRTNYjyJgJr0aBLBqR9w/L07c6xM+6VjWs8rwZkT24E9aQM5UBYx' +
+    '2x4g9fHZSjN1iZ8n0qVBYp+DM/tMeEmd6BsY+spmS8l2TiK8JC2lgBMpZPpznvfu8TDPUnCY' +
+    'hKyYMRQIpThGRObRZPjPmDUqM2H/XksAagQXvQ8qx7gLLP6qqysHgIw7zhPhccW3ijnD0t1h' +
+    '4hVWvydbtxftGEj/SptC5gZY3gwRIm1gJTs6izNC5CbD6u6rMG28c3EYi1rfQ6s9tJV16A8I' +
+    'P8S6+Aed60PzXLF1xxNYELVumcnoyw9+kimzFN81y9Qua5FPTC0FM+w2wXghZuOmV4RJp243' +
+    '0gTau5FPnuakNA8MxNChRQEgfzgSM+7t9t5pOW26x8477z0eIPWZz+3ZAzoJarMYxSYtTcFz' +
+    'Rb89Db4TOsy1ntGNVTjR+cvs3W0rvxxCiNXYS4q8F6FSnA8qr7FnfXZ8Bsdfre/pm48M1Vud' +
+    '8Rsbp+8aHVmBGvFguQE6lWR7itoApdqsrwhJVbsy569EjcmUXF9oh8eSrRg0OXkC4DjFzXP4' +
+    'tf1a1qqBnn5EQeqC2c6rn7YfTWbBQDBV5jQ8rNGqdwG+sy168X+85uuT9M7TtRtnrHiHoNCf' +
+    'x+5KUSILb/p6CsjZ';
+  _mlkem512k =
+    'F09D5760C772973A8416EF530725D295ED038CC3A7F5688AFEA8DB20A0DE577B';
+var
+  kem: TCryptKem absolute Context;
+  pub, priv, pub2, priv2, c, c2, s, s2: RawByteString;
+  i: PtrInt;
+begin
+  Check(mormot.crypt.factory.Kem(kem.AlgoName) = kem);
+  Check(mormot.crypt.factory.Kem(LowerCase(kem.AlgoName)) = kem);
+  kem.Generate(pub, priv);
+  kem.Generate(pub2, priv2);
+  Check(pub <> pub2);
+  Check(priv <> priv2);
+  Check(kem.Encapsulate(pub, c, s), 'encapsulate');
+  Check(kem.Encapsulate(pub, c2, s2));
+  Check(c <> c2, 'randomized');
+  Check(s <> s2);
+  i := FindRawUtf8(KEM_NAME, kem.AlgoName);
+  if i >= 0 then
+  begin
+    CheckEqual(length(pub),  KEM_SIZE[i, 0], 'pub');
+    CheckEqual(length(priv), KEM_SIZE[i, 1], 'priv');
+    CheckEqual(length(c),    KEM_SIZE[i, 2], 'cipher');
+    CheckEqual(length(s),    KEM_SIZE[i, 3], 'secret');
+  end;
+  Check(kem.Decapsulate(priv, c, s2), 'decapsulate');
+  Check(s2 = s, 'shared');
+  Check(kem.Decapsulate(priv, c2, s2));
+  Check(s2 <> s);
+  // another key or a tampered encapsulation return an unrelated secret
+  Check(kem.Decapsulate(priv2, c, s2));
+  Check(s2 <> s, 'another key');
+  c2 := c;
+  c2[1] := AnsiChar(ord(c2[1]) xor 1);
+  Check(kem.Decapsulate(priv, c2, s2));
+  Check(s2 <> s, 'tampered');
+  // unexpected lengths are rejected
+  Check(not kem.Encapsulate('', c2, s2));
+  Check(not kem.Encapsulate(copy(pub, 2, maxInt), c2, s2), 'truncated pub');
+  Check(c2 = '');
+  Check(s2 = '');
+  Check(not kem.Encapsulate(priv, c2, s2), 'private as public');
+  Check(not kem.Decapsulate(priv, copy(c, 2, maxInt), s2), 'truncated cipher');
+  Check(s2 = '');
+  Check(not kem.Decapsulate(priv, '', s2));
+  Check(not kem.Decapsulate(pub, c, s2), 'public as private');
+  // the raw encodings are the FIPS 203 ones
+  if i <> 0 then
+    exit;
+  Check(kem.Decapsulate(
+    Base64ToBin(_mlkem512dk), Base64ToBin(_mlkem512c), s2), 'acvp');
+  CheckEqual(BinToHex(s2), _mlkem512k);
+end;
+
 procedure TTestCoreCrypto.CatalogRunCert(Context: TObject);
 var
   crt: TCryptCertAlgo absolute Context;
@@ -5268,6 +5382,10 @@ begin
     Run(CatalogRunAsym, asy, asy.AlgoName,
       {threaded=} (asy.KeyAlgo in CKA_RSA) and fCatalogAllGenerate);
   end;
+  // validate Kem() High-Level Algorithms Factory
+  alg := TCryptKem.Instances;
+  for a := 0 to high(alg) do
+    Run(CatalogRunKem, alg[a], alg[a].AlgoName, {threaded=}false);
   // validate Cert() High-Level Algorithms Factory
   alg := TCryptCertAlgo.Instances;
   for a := 0 to high(alg) do

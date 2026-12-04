@@ -2277,6 +2277,107 @@ begin
 end;
 
 
+type
+  /// Key Encapsulation Mechanism using OpenSSL 3.5+
+  // - AlgoName is the OpenSSL key type, e.g. 'ML-KEM-768' or 'X25519MLKEM768'
+  TCryptKemOsl = class(TCryptKem)
+  public
+    procedure Generate(out pub, priv: RawByteString); override;
+    function Encapsulate(const pub: RawByteString;
+      out cipher, secret: RawByteString): boolean; override;
+    function Decapsulate(const priv, cipher: RawByteString;
+      out secret: RawByteString): boolean; override;
+  end;
+
+
+{ TCryptKemOsl }
+
+procedure TCryptKemOsl.Generate(out pub, priv: RawByteString);
+var
+  ctx: PEVP_PKEY_CTX;
+  key: PEVP_PKEY;
+  publen, privlen: PtrUInt;
+begin
+  ctx := EVP_PKEY_CTX_new_from_name(nil, pointer(fName), nil);
+  if ctx = nil then
+    ECrypt.RaiseUtf8('%.Generate: unsupported %', [self, fName]);
+  key := nil;
+  try
+    EOpenSsl.Check(EVP_PKEY_keygen_init(ctx));
+    EOpenSsl.Check(EVP_PKEY_keygen(ctx, @key));
+    EOpenSsl.Check(EVP_PKEY_get_raw_public_key(key, nil, @publen));
+    EOpenSsl.Check(EVP_PKEY_get_raw_private_key(key, nil, @privlen));
+    EOpenSsl.Check(EVP_PKEY_get_raw_public_key(
+      key, FastNewRawByteString(pub, publen), @publen));
+    EOpenSsl.Check(EVP_PKEY_get_raw_private_key(
+      key, FastNewRawByteString(priv, privlen), @privlen));
+  finally
+    key.Free;
+    EVP_PKEY_CTX_free(ctx);
+  end;
+end;
+
+function TCryptKemOsl.Encapsulate(const pub: RawByteString;
+  out cipher, secret: RawByteString): boolean;
+var
+  ctx: PEVP_PKEY_CTX;
+  key: PEVP_PKEY;
+  clen, slen: PtrUInt;
+begin
+  result := false;
+  key := EVP_PKEY_new_raw_public_key_ex(
+           nil, pointer(fName), nil, pointer(pub), length(pub));
+  if key = nil then
+    exit;
+  ctx := EVP_PKEY_CTX_new(key, nil);
+  if ctx <> nil then
+  begin
+    result := (EVP_PKEY_encapsulate_init(ctx, nil) = OPENSSLSUCCESS) and
+              (EVP_PKEY_encapsulate(ctx, nil, @clen, nil, @slen) = OPENSSLSUCCESS) and
+              (EVP_PKEY_encapsulate(ctx,
+                 FastNewRawByteString(cipher, clen), @clen,
+                 FastNewRawByteString(secret, slen), @slen) = OPENSSLSUCCESS);
+    EVP_PKEY_CTX_free(ctx);
+  end;
+  key.Free;
+  if result then
+    exit;
+  FillZero(secret);
+  cipher := '';
+  secret := '';
+end;
+
+function TCryptKemOsl.Decapsulate(const priv, cipher: RawByteString;
+  out secret: RawByteString): boolean;
+var
+  ctx: PEVP_PKEY_CTX;
+  key: PEVP_PKEY;
+  slen: PtrUInt;
+begin
+  result := false;
+  key := EVP_PKEY_new_raw_private_key_ex(
+           nil, pointer(fName), nil, pointer(priv), length(priv));
+  if key = nil then
+    exit;
+  ctx := EVP_PKEY_CTX_new(key, nil);
+  if ctx <> nil then
+  begin
+    result := (EVP_PKEY_decapsulate_init(ctx, nil) = OPENSSLSUCCESS) and
+              (EVP_PKEY_decapsulate(ctx, nil, @slen,
+                 pointer(cipher), length(cipher)) = OPENSSLSUCCESS) and
+              (EVP_PKEY_decapsulate(ctx,
+                 FastNewRawByteString(secret, slen), @slen,
+                 pointer(cipher), length(cipher)) = OPENSSLSUCCESS);
+    EVP_PKEY_CTX_free(ctx);
+  end;
+  key.Free;
+  if result then
+    exit;
+  FillZero(secret);
+  secret := '';
+end;
+
+
 { TCryptPublicKeyOpenSsl }
 
 destructor TCryptPublicKeyOpenSsl.Destroy;
@@ -3917,6 +4018,8 @@ begin
       end;
     end;
   CryptStoreOpenSsl := TCryptStoreAlgoOpenSsl.Implements(['x509-store']);
+  if OpenSslVersion >= OPENSSL35_VERNUM then
+    TCryptKemOsl.Implements('ML-KEM-512,ML-KEM-768,ML-KEM-1024,X25519MLKEM768');
   // OpenSSL is slower than our SSE2 mormot.crypt.other.pas RawSCrypt() :)
   {$ifndef ASMSSE2}
   if OpenSslVersion >= OPENSSL3_VERNUM then // OpenSSL 1.1 use macros for SCrypt

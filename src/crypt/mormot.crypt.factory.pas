@@ -340,6 +340,31 @@ type
       const hashername: RawUtf8 = ''): boolean; overload;
   end;
 
+  /// Key Encapsulation Mechanism (KEM) parent class, as returned by Kem()
+  // - e.g. the FIPS 203 ML-KEM post-quantum algorithms
+  // - keys, encapsulation and shared secret use the raw binary encoding of
+  // each algorithm, with no ASN.1 nor PEM envelope
+  TCryptKem = class(TCryptAlgo)
+  public
+    /// generate a public/private pair of keys
+    // - pub is the encapsulation key, to be sent to the other party
+    // - priv is the decapsulation key, which should remain private
+    procedure Generate(out pub, priv: RawByteString); virtual; abstract;
+    /// generate a new shared secret and its encapsulation for a public key
+    // - cipher is to be sent to the owner of the associated private key
+    // - secret should not be used directly as key, but through a KDF
+    // - returns false e.g. if pub is not a valid key for this algorithm
+    function Encapsulate(const pub: RawByteString;
+      out cipher, secret: RawByteString): boolean; virtual; abstract;
+    /// retrieve the shared secret of an encapsulation using a private key
+    // - returns false e.g. if priv or cipher have not the expected length
+    // - a tampered cipher of the expected length is not detected by ML-KEM,
+    // but returns true with an unrelated secret: both parties should confirm
+    // that they share the same key before using it
+    function Decapsulate(const priv, cipher: RawByteString;
+      out secret: RawByteString): boolean; virtual; abstract;
+  end;
+
   /// the supported asymmetric algorithms, following the JWT high-level naming
   // - caaES256, caaES384, caaES512 and caaES256K match OpenSSL EVP_PKEY_EC with
   // prime256v1, NID_secp384r1, NID_secp521r1 and NID_secp256k1 curves
@@ -1831,6 +1856,14 @@ function Decrypt(const name, hash, secret, salt: RawUtf8; rounds: integer): ICry
 // 'ML-DSA-87' post-quantum digital signatures of FIPS 204
 // - the shared TCryptAsym of this algorithm is returned: caller should NOT free it
 function Asym(const name: RawUtf8): TCryptAsym;
+
+/// main resolver for Key Encapsulation Mechanism (KEM) algorithms
+// - with OpenSSL 3.5+, mormot.crypt.openssl.pas will define the 'ML-KEM-512',
+// 'ML-KEM-768' and 'ML-KEM-1024' post-quantum algorithms of FIPS 203, and the
+// 'X25519MLKEM768' hybrid, which concatenates ML-KEM-768 and X25519 keys,
+// encapsulations and shared secrets as the TLS group of the same name
+// - the shared TCryptKem of this algorithm is returned: caller should NOT free it
+function Kem(const name: RawUtf8): TCryptKem;
 
 /// main resolver for Certificates algorithms
 // - mormot.crypt.ecc.pas defines 'syn-es256' for our TEccCertificate proprietary
@@ -4620,7 +4653,7 @@ end;
 
 var // cache the last used algorithm for each factory function
   LastRnd, LastHasher, LastSigner, LastCipher,
-  LastAsym, LastCert, LastStore: TCryptAlgo;
+  LastAsym, LastKem, LastCert, LastStore: TCryptAlgo;
 
 function Rnd(const name: RawUtf8): TCryptRandom;
 begin
@@ -4730,6 +4763,11 @@ end;
 function Asym(const name: RawUtf8): TCryptAsym;
 begin
   result := TCryptAsym.InternalFind(name, LastAsym);
+end;
+
+function Kem(const name: RawUtf8): TCryptKem;
+begin
+  result := TCryptKem.InternalFind(name, LastKem);
 end;
 
 function CertAlgo(const name: RawUtf8): TCryptCertAlgo;
