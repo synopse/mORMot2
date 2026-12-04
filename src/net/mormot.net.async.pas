@@ -325,6 +325,12 @@ type
     {$ifndef USE_WINIOCP}
     procedure ClosePendingRead;
     {$endif USE_WINIOCP}
+    // Change read interest without removing the connection or its socket.
+    // Relay callers serialize with Stop and consume any outstanding readiness
+    // before changing mode. IOCP grants one zero-byte receive per post:
+    // pausing means leaving the completed receive unposted.
+    function SetReadInterest(const caller: ShortString;
+      connection: TPollAsyncConnection; mode: TPollSocketsSubscribeMode): boolean;
     function SubscribeConnection(const caller: ShortString;
       connection: TPollAsyncConnection; sub: TPollSocketEvent): boolean;
     // start a non-blocking connect on a new, registered and non-blocking socket
@@ -2045,6 +2051,47 @@ begin
   //DoLog('Write: done fProcessingWrite=%', [fProcessingWrite]);
 end;
 
+function TPollAsyncSockets.SetReadInterest(const caller: ShortString;
+  connection: TPollAsyncConnection; mode: TPollSocketsSubscribeMode): boolean;
+var
+  tag: TPollSocketTag absolute connection;
+begin
+  result := false;
+  if fTerminated or (connection.fSocket = nil) then
+    exit;
+  {$ifdef USE_WINIOCP}
+  if connection.fIocpSub = nil then
+  begin
+    if mode in [psmReadRearm, psmReadPause] then
+      exit;
+    connection.fIocpSub := fIocpRecvSend.Subscribe(connection.fSocket, tag);
+    if connection.fIocpSub = nil then
+      exit;
+  end;
+  if mode = psmReadPause then
+    result := true // previous readiness already consumed; leave it dormant
+  else
+    result := fIocpRecvSend.PrepareNext(caller, connection.fIocpSub, wieRecv);
+  {$else}
+  case mode of
+    psmContinuous, psmReadOnce:
+      begin
+        if connection.HasFlag(fSubRead) then
+          exit;
+        if mode = psmContinuous then
+          result := fRead.Subscribe(connection.fSocket, [pseRead], tag)
+        else
+          result := fRead.ArmRead(connection.fSocket, tag, mode);
+        if result then
+          connection.SetFlag(fSubRead);
+      end;
+    psmReadRearm, psmReadPause:
+      if connection.HasFlag(fSubRead) then
+        result := fRead.ArmRead(connection.fSocket, tag, mode);
+  end;
+  {$endif USE_WINIOCP}
+end;
+
 function TPollAsyncSockets.SubscribeConnection(const caller: ShortString;
   connection: TPollAsyncConnection; sub: TPollSocketEvent): boolean;
 var
@@ -2053,38 +2100,30 @@ begin
   if not connection.HasFlag(fRegistered) then // not already registered
     RegisterConnection(connection);
   result := false;
-  if not (sub in [pseRead, pseWrite]) then
+  case sub of
+    pseRead:
+      result := SetReadInterest('sub', connection, psmContinuous);
+    pseWrite:
+      begin
+        {$ifdef USE_WINIOCP}
+        if connection.fIocpSub = nil then
+          connection.fIocpSub := fIocpRecvSend.Subscribe(connection.fSocket, tag);
+        if connection.fIocpSub <> nil then
+          result := fIocpRecvSend.PrepareNext('sub', connection.fIocpSub, wieSend);
+        {$else}
+        if connection.HasFlag(fSubWrite) then
+          exit;
+        result := fWrite.Subscribe(connection.fSocket, [pseWrite], tag);
+        if result then
+        begin
+          connection.SetFlag(fSubWrite);
+          connection.OnAfterWriteSubscribe; // overriden in THttpAsyncConnection
+        end;
+        {$endif USE_WINIOCP}
+      end;
+  else
     exit;
-  {$ifdef USE_WINIOCP}
-  if connection.fIocpSub = nil then
-    connection.fIocpSub := fIocpRecvSend.Subscribe(connection.fSocket, tag);
-  result := connection.fIocpSub <> nil;
-  if result then
-    case sub of
-      pseRead:
-        result := fIocpRecvSend.PrepareNext('sub', connection.fIocpSub, wieRecv);
-      pseWrite:
-        result := fIocpRecvSend.PrepareNext('sub', connection.fIocpSub, wieSend);
-    end;
-  {$else}
-  if sub = pseRead then
-    if connection.HasFlag(fSubRead) then
-      exit
-    else
-      result := fRead.Subscribe(connection.fSocket, [pseRead], tag)
-  else if connection.HasFlag(fSubWrite) then
-      exit
-    else
-      result := fWrite.Subscribe(connection.fSocket, [pseWrite], tag);
-  if result then
-     if sub = pseRead then
-       connection.SetFlag(fSubRead)
-     else
-     begin
-       connection.SetFlag(fSubWrite);
-       connection.OnAfterWriteSubscribe; // overriden in THttpAsyncConnection
-     end;
-  {$endif USE_WINIOCP}
+  end;
   if fDebugLog <> nil then
     fDebugLog.Add.Log(sllDebug, 'Subscribe(%,%)=% % handle=%',
       [pointer(connection.fSocket), POLL_SOCKET_EVENT[sub], BOOL_STR[result],
@@ -2346,7 +2385,7 @@ begin
         begin
           {$ifdef USE_WINIOCP}
           // IOCP requires per-notification subscription
-          if not fIocpRecvSend.PrepareNext('next', connection.fIocpSub, wieRecv) then
+          if not SetReadInterest('next', connection, psmReadRearm) then
           {$else}
           if {$ifndef CPUINTEL} (not connection.HasFlagFast(fSubRead)) and {$endif}
              (not connection.HasFlag(fSubRead))then
@@ -2369,7 +2408,7 @@ begin
         SleepHiRes(0); // avoid switch threads for nothing
         {$ifdef USE_WINIOCP}
         // IOCP requires per-notification subscription
-        if not fIocpRecvSend.PrepareNext('next', connection.fIocpSub, wieRecv) then
+        if not SetReadInterest('next', connection, psmReadRearm) then
           CloseConnection(connection, 'ProcessRead waitlock iocp');
         {$endif USE_WINIOCP}
         result := false; // retry later
@@ -3244,10 +3283,12 @@ begin
             // wait for the sub-threads to wake up this one
             if Terminated then
               break;
-            if (read.fPending.Count = 0) and
+            if not (acoRelayWork in fOwner.fOptions) and
+               (read.fPending.Count = 0) and
                (read.SubscribeCount = 0) and
                (read.Count = 0) then
-              // there is no connection any more: wait for next accept
+              // wait for the next accept; relay owners stay on the poller's
+              // wake channel, which also handles the first one-shot read
               fEvent.WaitForEver
             else
               // always release current thread to avoid CPU burning
