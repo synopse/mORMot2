@@ -8749,8 +8749,9 @@ type
   THttpClientWirePeer = class
   public
     Listener: TCrtSocket;
-    Reply, NextReply: RawByteString;
+    Reply, NextReply, Interim, ReceivedBody: RawByteString;
     Error: RawUtf8;
+    CheckExpect, RejectBody, LateContinue: boolean;
     procedure Serve(Sender: TObject);
     procedure ReadRequest(Peer: TCrtSocket);
   end;
@@ -8758,17 +8759,40 @@ type
 procedure THttpClientWirePeer.ReadRequest(Peer: TCrtSocket);
 var
   line: RawUtf8;
-  len: integer;
+  len, expectcount: integer;
 begin
   len := 0;
+  expectcount := 0;
   repeat
     line := '';
     Peer.SockRecvLn(line);
+    if line = '' then
+      break;
     if IdemPChar(pointer(line), 'CONTENT-LENGTH:') then
-      len := Utf8ToInteger(TrimU(copy(line, 16, MaxInt)), 0);
-  until line = '';
+      len := Utf8ToInteger(TrimU(copy(line, 16, MaxInt)), 0)
+    else if IdemPChar(pointer(line), 'EXPECT:') then
+      if PropNameEquals(TrimU(copy(line, 8, MaxInt)), '100-continue') then
+        inc(expectcount);
+  until false;
+  if CheckExpect then
+  begin
+    if expectcount <> 1 then
+      raise Exception.Create('missing or duplicate Expect header');
+    if Peer.SockInPending(30) <> 0 then
+      raise Exception.Create('body sent before Continue');
+    if RejectBody then
+      exit;
+    if LateContinue then
+    begin
+      ReceivedBody := Peer.SockInRead(1 shl 20);
+      Peer.SndLow(Interim);
+      dec(len, 1 shl 20);
+    end
+    else if Interim <> '' then
+      Peer.SndLow(Interim);
+  end;
   if len > 0 then
-    Peer.SockInRead(len);
+    ReceivedBody := ReceivedBody + Peer.SockInRead(len);
 end;
 
 procedure THttpClientWirePeer.Serve(Sender: TObject);
@@ -8803,8 +8827,8 @@ procedure TNetworkProtocols.DoHttpClientWire(Sender: TObject);
 const
   OK = 'HTTP/1.1 200 OK'#13#10'Content-Length: 2'#13#10#13#10'ok';
 var
-  content, headers: RawByteString;
-  http10: boolean;
+  content, headers, upload, interim: RawByteString;
+  http10, expectheader, rejectbody, streambody, explicitexpect, latecontinue: boolean;
 
   procedure Exchange(const reply, next: RawByteString;
     options: THttpClientOptions; expected: integer);
@@ -8812,19 +8836,40 @@ var
     wire: THttpClientWirePeer;
     worker: TLoggedWorkThread;
     clt: THttpClientSocket;
+    stream: TRawByteStringStream;
+    head: RawUtf8;
   begin
     wire := THttpClientWirePeer.Create;
     worker := nil;
     clt := nil;
+    stream := nil;
     try
       wire.Reply := reply;
       wire.NextReply := next;
+      wire.Interim := interim;
+      wire.CheckExpect := expectheader;
+      wire.RejectBody := rejectbody;
+      wire.LateContinue := latecontinue;
       wire.Listener := TCrtSocket.Bind('127.0.0.1:0');
       worker := TLoggedWorkThread.Create(TSynLog, 'http-client-wire', wire,
         wire.Serve, {suspended=}false, {ManualWaitForAndFree=}true);
       clt := THttpClientSocket.Open('127.0.0.1', wire.Listener.Port, nlTcp, 3000);
       clt.RequestOptions := options + [hcoNoRetry];
-      CheckEqual(clt.Get('/wire', 10000), expected);
+      clt.ExpectContinueTimeoutMS := 250;
+      head := '';
+      if explicitexpect then
+        head := 'Expect: 100-continue';
+      if upload = '' then
+        CheckEqual(clt.Get('/wire', 10000), expected)
+      else if streambody then
+      begin
+        stream := TRawByteStringStream.Create(upload);
+        CheckEqual(clt.Request('/wire', 'POST', 10000, head, '',
+          BINARY_CONTENT_TYPE, false, stream), expected);
+      end
+      else
+        CheckEqual(clt.Request('/wire', 'POST', 10000, head, upload,
+          BINARY_CONTENT_TYPE), expected);
       content := clt.Content;
       headers := clt.Headers;
       http10 := rfHttp10 in clt.Http.ResponseFlags;
@@ -8841,12 +8886,24 @@ var
         worker.Free;
       end;
       CheckEqual(wire.Error, '', 'wire peer');
+      if rejectbody then
+        CheckEqual(wire.ReceivedBody, '', 'no upload after final response')
+      else
+        CheckEqual(wire.ReceivedBody, upload, 'entire upload received');
+      stream.Free;
       wire.Listener.Free;
       wire.Free;
     end;
   end;
 
 begin
+  upload := '';
+  interim := '';
+  expectheader := false;
+  rejectbody := false;
+  streambody := false;
+  explicitexpect := false;
+  latecontinue := false;
   Check(IsIdempotent('GET'));
   Check(IsIdempotent('HEAD'));
   Check(IsIdempotent('PUT'));
@@ -8872,6 +8929,36 @@ begin
   Check(http10, 'HTTP/1.0 flag survives header parsing');
   Exchange('HTTP/1.1 200 OK'#13#10#13#10'close delimited', '', [], HTTP_SUCCESS);
   CheckEqual(content, 'close delimited');
+  // 103 then 100, a caller-supplied Expect header, and the timeout fallback
+  upload := 'request body';
+  expectheader := true;
+  interim := 'HTTP/1.1 103 Early Hints'#13#10#13#10 +
+             'HTTP/1.1 100 Continue'#13#10#13#10;
+  Exchange(OK, '', [hcoExpect100Continue], HTTP_SUCCESS);
+  explicitexpect := true;
+  Exchange(OK, '', [hcoExpect100Continue], HTTP_SUCCESS);
+  Exchange(OK, '', [], HTTP_SUCCESS);
+  explicitexpect := false;
+  interim := '';
+  Exchange(OK, '', [hcoExpect100Continue], HTTP_SUCCESS);
+  // A final response before 100 must suppress the body entirely
+  rejectbody := true;
+  Exchange('HTTP/1.1 413 Content Too Large'#13#10'Content-Length: 0'#13#10#13#10,
+    '', [hcoExpect100Continue], 413);
+  Exchange('HTTP/1.1 417 Expectation Failed'#13#10'Content-Length: 0'#13#10#13#10,
+    '', [hcoExpect100Continue], 417);
+  rejectbody := false;
+  // The late 100 after the initial wait must not truncate a streamed upload
+  upload := RandomWinAnsi(3 shl 20);
+  streambody := true;
+  latecontinue := true;
+  interim := 'HTTP/1.1 100 Continue'#13#10#13#10;
+  Exchange(OK, '', [hcoExpect100Continue], HTTP_SUCCESS);
+  upload := '';
+  interim := '';
+  expectheader := false;
+  streambody := false;
+  latecontinue := false;
 end;
 
 type

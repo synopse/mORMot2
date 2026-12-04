@@ -385,11 +385,15 @@ type
   // request may have been transmitted to the server
   // - hcoNoRetryNonIdempotent applies the latter restriction only to methods
   // other than GET, HEAD, PUT, DELETE, OPTIONS and TRACE (RFC 9110 9.2.2)
+  // - hcoExpect100Continue sends Expect: 100-continue for non-empty bodies
+  // and waits briefly before sending them (RFC 9110 10.1.1); a 417 is returned
+  // to the caller, not automatically replayed
   // - authentication challenges and HTTP redirections are not transport retries
   THttpClientOption = (
     hcoNoRetry,
     hcoNoRetryAfterSend,
-    hcoNoRetryNonIdempotent);
+    hcoNoRetryNonIdempotent,
+    hcoExpect100Continue);
 
   /// optional HTTP client request behaviors
   // - default [] preserves the legacy automatic retry on transport errors
@@ -435,6 +439,10 @@ type
     /// optional request execution policies - currently THttpClientSocket only
     // - default [] preserves the legacy behavior
     RequestOptions: THttpClientOptions;
+    /// initial wait for 100 Continue before sending the request body
+    // - 0 or negative means 1000 ms, capped by a positive ReceiveTimeout
+    // - also used for an explicit Expect: 100-continue request header
+    ExpectContinueTimeoutMS: integer;
     /// force THttpClientSocket to close and reopen its socket on idle connection
     RecreateConnectionAfterSecs: cardinal;
     /// allow to customize the User-Agent header
@@ -1069,10 +1077,14 @@ type
     // - default is 0 - i.e. no redirection
     property RedirectMax: integer
       read fExtendedOptions.RedirectMax write fExtendedOptions.RedirectMax;
-    /// optional behaviors of the automatic transport retry
+    /// optional behaviors of HTTP client request execution
     // - can be changed between requests, without reconnecting
     property RequestOptions: THttpClientOptions
       read fExtendedOptions.RequestOptions write fExtendedOptions.RequestOptions;
+    /// maximum initial wait for 100 Continue (0 = default 1000 ms)
+    property ExpectContinueTimeoutMS: integer
+      read fExtendedOptions.ExpectContinueTimeoutMS
+      write fExtendedOptions.ExpectContinueTimeoutMS;
     /// the effective 'Location:' URI after 3xx redirection(s) of Request()
     property Redirected: RawUtf8
       read fRedirected;
@@ -4126,6 +4138,7 @@ begin
             SameNetTlsContext(TLS, aOptions.TLS) and
             fExtendedOptions.SameAuth(@aOptions) and
             (fExtendedOptions.RequestOptions = aOptions.RequestOptions) and
+            (fExtendedOptions.ExpectContinueTimeoutMS = aOptions.ExpectContinueTimeoutMS) and
             SameTunnelForUri(aUri, @aOptions);
 end;
 
@@ -4345,10 +4358,12 @@ var
 var
   res: TNetResult;
   bodystream: TStream;
-  loerr, buflen: integer;
+  loerr, buflen, rd, rr, waitms: integer;
   tix, idle: cardinal;
-  dat: RawByteString;
-  start: Int64;
+  dat, chunk: RawByteString;
+  expectvalue: RawUtf8;
+  expectcontinue, hasbody, gotfinal, sent: boolean;
+  start, deadline, remaining: Int64;
 begin
   savedopts := Http.Options;
   parseropts := savedopts;
@@ -4407,34 +4422,102 @@ begin
          (not IsGet(ctxt.Method) and // no message body len/type for GET/HEAD
           not IsHead(ctxt.Method)) then
         CompressDataAndWriteHeaders(ctxt.DataMimeType, dat, ctxt.InStream);
+      hasbody := dat <> '';
+      if ctxt.InStream <> nil then
+        hasbody := hasbody or (ctxt.InStream.Size > 0);
+      expectcontinue := false;
+      if hasbody then
+        if mormot.net.http.GetHeader(ctxt.Header, 'Expect', expectvalue) then
+          expectcontinue := PropNameEquals(TrimU(expectvalue), '100-continue')
+        else if hcoExpect100Continue in fExtendedOptions.RequestOptions then
+        begin
+          SockSend('Expect: 100-continue');
+          expectcontinue := true;
+        end;
       if ctxt.Header <> '' then
         SockSendHeaders(ctxt.Header); // normalizing CRLF
       if Http.CompressList <> nil then
         SockSendHeaders(Http.CompressList^.AcceptEncodingClient); // advertise
       SockSendCRLF;
-      // flush headers and Data/InStream body
-      SockSendFlush(dat);
+      // preserve the usual single-send fast path without Expect
+      if expectcontinue then
+        SockSendFlush // headers only
+      else
+        SockSendFlush(dat);
       if fExtendedOptions.Auth.Scheme in [wraBasic, wraBearer] then
         FillCharFast(pointer(fSndBuf)^, buflen, 0); // hide SPI bearer
-      if ctxt.InStream <> nil then
+      gotfinal := false;
+      if expectcontinue then
       begin
-        res := SockSendStream(ctxt.InStream, 1 shl 20,
-             {noraise=}false, {checkrecv=}true);
-        AppendLine(fRequestContext, [ctxt.InStream, ' = ', _NR[res]]);
-        if res = nrRetry then
-        begin
-          // the server interrupted the upload by sending something (e.g. 413)
-          if Assigned(OnLog) then
-             OnLog(sllTrace, 'RequestInternal: response during SockSendStream %',
-               [ctxt.InStream], self);
-          mustclose := true; // upload interrupted, never reuse the connection
-        end;
+        waitms := fExtendedOptions.ExpectContinueTimeoutMS;
+        if waitms <= 0 then
+          waitms := 1000;
+        if (ReceiveTimeout > 0) and (waitms > ReceiveTimeout) then
+          waitms := ReceiveTimeout;
+        deadline := mormot.core.os.GetTickCount64 + waitms;
+        repeat
+          remaining := deadline - mormot.core.os.GetTickCount64;
+          if remaining <= 0 then
+            break; // an older server/proxy may not send a 100 at all
+          rr := ReadResponse(integer(remaining), {allowtimeout=}true);
+          if rr < 0 then
+            exit;
+          if rr = 0 then
+            break;
+          if ctxt.Status >= HTTP_SUCCESS then
+          begin
+            // final rejection/redirect/authentication before the body
+            gotfinal := true;
+            mustclose := true; // no body was sent despite Content-Length
+            include(Http.HeaderFlags, hfConnectionClose);
+            break;
+          end;
+        until ctxt.Status = 100;
+        if not gotfinal then
+          SockSendFlush(dat);
+      end;
+      if not gotfinal and (ctxt.InStream <> nil) then
+      begin
+        // A 100/103 can arrive during an upload, not just before it. Do not
+        // stop sending a stream on an informational response. If sending a
+        // chunk failed, never resume from its (possibly advanced) position.
+        SetLength(chunk, 1 shl 20);
+        repeat
+          rd := ctxt.InStream.Read(pointer(chunk)^, length(chunk));
+          if rd <= 0 then
+            break;
+          sent := TrySndLow(pointer(chunk), rd, @res, @loerr);
+          repeat
+            if (SockInPending(-1) <= 0) and (SockReceiveHasData <= 0) then
+              break;
+            rr := ReadResponse(0, {allowtimeout=}true);
+            if rr < 0 then
+              exit;
+            if rr = 0 then
+              break;
+            if ctxt.Status >= HTTP_SUCCESS then
+            begin
+              gotfinal := true;
+              mustclose := true;
+              include(Http.HeaderFlags, hfConnectionClose);
+              break;
+            end;
+          until false;
+          if gotfinal then
+            break;
+          if not sent then
+          begin
+            DoRetry('Stream send failed: % %', [_NR[res], NetErrorText(loerr)]);
+            exit;
+          end;
+        until Aborted;
       end;
       // informational responses (including unsolicited 100/103) have no body
-      repeat
-        if ReadResponse(ReceiveTimeout, {allowtimeout=}false) <> 1 then
-          exit;
-      until ctxt.Status >= HTTP_SUCCESS;
+      if not gotfinal then
+        repeat
+          if ReadResponse(ReceiveTimeout, {allowtimeout=}false) <> 1 then
+            exit;
+        until ctxt.Status >= HTTP_SUCCESS;
       if (rfHttp10 in Http.ResponseFlags) and // implicit keepalive in HTTP/1.1
          not (hfConnectionKeepAlive in Http.HeaderFlags) then
         include(Http.HeaderFlags, hfConnectionClose);
@@ -4679,6 +4762,7 @@ begin
         ctxt.Data := '';
         ctxt.DataMimeType := '';
         ctxt.InStream := nil;
+        ctxt.Header := DeleteHeader(ctxt.Header, 'Expect');
         // HTTP_TEMPORARYREDIRECT and HTTP_PERMANENTREDIRECT preserve the method
       end;
       if (OutStream <> nil) and
