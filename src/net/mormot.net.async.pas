@@ -2113,14 +2113,18 @@ begin
   case mode of
     psmContinuous, psmReadOnce:
       begin
-        if connection.HasFlag(fSubRead) then
+        // claim before publishing the socket: epoll can report it immediately
+        if connection.SetFlag(fSubRead) then
           exit;
-        if mode = psmContinuous then
-          result := fRead.Subscribe(connection.fSocket, [pseRead], tag)
-        else
-          result := fRead.ArmRead(connection.fSocket, tag, mode);
-        if result then
-          connection.SetFlag(fSubRead);
+        try
+          if mode = psmContinuous then
+            result := fRead.Subscribe(connection.fSocket, [pseRead], tag)
+          else
+            result := fRead.ArmRead(connection.fSocket, tag, mode);
+        finally
+          if not result then
+            connection.ClearFlag(fSubRead);
+        end;
       end;
     psmReadRearm, psmReadPause:
       if connection.HasFlag(fSubRead) then
@@ -2134,8 +2138,8 @@ function TPollAsyncSockets.SubscribeConnection(const caller: ShortString;
 var
   tag: TPollSocketTag absolute connection;
 begin
-  if not connection.HasFlag(fRegistered) then // not already registered
-    RegisterConnection(connection);
+  if not connection.HasFlagFast(fRegistered) then
+    RegisterConnection(connection); // ConnectionAdd claims the flag atomically
   result := false;
   case sub of
     pseRead:
@@ -2148,14 +2152,16 @@ begin
         if connection.fIocpSub <> nil then
           result := fIocpRecvSend.PrepareNext('sub', connection.fIocpSub, wieSend);
         {$else}
-        if connection.HasFlag(fSubWrite) then
+        if connection.SetFlag(fSubWrite) then
           exit;
-        result := fWrite.Subscribe(connection.fSocket, [pseWrite], tag);
-        if result then
-        begin
-          connection.SetFlag(fSubWrite);
-          connection.OnAfterWriteSubscribe; // overriden in THttpAsyncConnection
+        try
+          result := fWrite.Subscribe(connection.fSocket, [pseWrite], tag);
+        finally
+          if not result then
+            connection.ClearFlag(fSubWrite);
         end;
+        if result then
+          connection.OnAfterWriteSubscribe; // overridden in THttpAsyncConnection
         {$endif USE_WINIOCP}
       end;
   else
@@ -2430,8 +2436,8 @@ begin
           // IOCP requires per-notification subscription
           if not SetReadInterest('next', connection, psmReadRearm) then
           {$else}
-          if {$ifndef CPUINTEL} (not connection.HasFlagFast(fSubRead)) and {$endif}
-             (not connection.HasFlag(fSubRead))then
+          if not connection.HasFlagFast(fSubRead)
+             {$ifndef CPUINTEL} and not connection.HasFlag(fSubRead) {$endif} then
             // it is time to subscribe for any future read on this connection
             if not SubscribeConnection('read', connection, pseRead) then
           {$endif USE_WINIOCP}
@@ -3231,7 +3237,7 @@ begin
          (fHandle <= 0) or (aPeer.fHandle <= 0) or
          not HasFlag(fRegistered) or not aPeer.HasFlag(fRegistered) or
          HasFlag(fWriteWait) or aPeer.HasFlag(fWriteWait) or
-         HasFlag(fSeparateWLock) or aPeer.HasFlag(fSeparateWLock) or
+         HasFlagFast(fSeparateWLock) or aPeer.HasFlagFast(fSeparateWLock) or
          (fSecure <> nil) or (aPeer.fSecure <> nil) or
          (fWr.Len <> 0) or (aPeer.fWr.Len <> 0) or
          (fRelay <> nil) or (aPeer.fRelay <> nil) then
@@ -3265,7 +3271,7 @@ begin
      {$else}
      HasFlag(fSubRead) or aPeer.HasFlag(fSubRead) or
      HasFlag(fSubWrite) or aPeer.HasFlag(fSubWrite) or
-     HasFlag(fReadPending) or aPeer.HasFlag(fReadPending) or
+     HasFlagFast(fReadPending) or aPeer.HasFlagFast(fReadPending) or
      {$endif USE_WINIOCP}
      not AttachRelay(aPeer) then
     exit;
