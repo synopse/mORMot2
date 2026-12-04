@@ -1024,6 +1024,19 @@ begin
   Check(not EqualFileNameNotNull(fn, '/Var/toto.ext'));
 end;
 
+type
+  TIniFileSettingsTest = class(TSynJsonFileSettings)
+  private
+    fTimeout: integer;
+    fText: RawUtf8;
+  published
+    property Timeout: integer
+      read fTimeout write fTimeout;
+    property Text: RawUtf8
+      read fText write fText;
+  end;
+
+
 procedure TTestCoreBase.IniFiles;
 var
   Content, S, N, V: RawUtf8;
@@ -1032,6 +1045,100 @@ var
   P: PUtf8Char;
 const
   VUP: array[0..3] of PAnsiChar = ('VALUE', 'value', 'value2', nil);
+
+  procedure TestSettings;
+  const
+    GENERAL = '[General]'#10'; general comment'#10'Name=abc';
+    LDAP = '[ldap_search]'#10'; timeout in seconds'#10;
+    OTHER = #10#10'[Second]'#10'Timeout=1'#10'Text=second'#10;
+  var
+    a, b: TIniFileSettingsTest;
+    fn: TFileName;
+    before, after, expected: RawUtf8;
+    k: integer;
+  begin
+    fn := WorkDir + 'test-settings.ini';
+    a := TIniFileSettingsTest.Create;
+    b := TIniFileSettingsTest.Create;
+    try
+      // missing section in an existing INI with no trailing line feed
+      Check(FileFromString(GENERAL, fn));
+      a.Timeout := 30;
+      a.Text := 'one=1';
+      Check(not a.LoadFromFile(fn, 'ldap_search'));
+      Check(fsoWriteIni in a.SettingsOptions);
+      Check(a.SaveIfNeeded);
+      after := RawUtf8FromFile(fn);
+      Check(Pos(GENERAL + #10, after) = 1, 'preserve existing INI');
+      CheckEqual(FindIniEntry(after, 'ldap_search', 'Timeout'), '30');
+      CheckEqual(FindIniEntry(after, 'ldap_search', 'Text'), 'one=1');
+      Check(not a.SaveIfNeeded, 'unchanged new section');
+      // existing section: keep comments, unknown keys, order and separators
+      before := GENERAL + #10#10 + LDAP +
+        'Timeout = 30'#10#10'; keep text comment = yes'#10 +
+        'Text: one=1'#10'Custom=keep' + OTHER;
+      Check(FileFromString(before, fn));
+      Check(a.LoadFromFile(fn, 'ldap_search'));
+      CheckEqual(a.Timeout, 30);
+      CheckEqual(a.Text, 'one=1');
+      Check(b.LoadFromFile(fn, 'Second'));
+      Check(not a.SaveIfNeeded, 'unchanged commented INI');
+      CheckEqual(RawUtf8FromFile(fn), before);
+      a.Timeout := 60;
+      a.Text := 'a=b=c';
+      Check(a.SaveIfNeeded);
+      expected := GENERAL + #10#10 + LDAP +
+        'Timeout = 60'#10#10'; keep text comment = yes'#10 +
+        'Text: a=b=c'#10'Custom=keep' + OTHER;
+      CheckEqual(RawUtf8FromFile(fn), expected);
+      // another instance loaded before a.SaveIfNeeded() must not revert it
+      b.Timeout := 2;
+      Check(b.SaveIfNeeded);
+      after := RawUtf8FromFile(fn);
+      CheckEqual(GetSectionContent(after, 'ldap_search'),
+        GetSectionContent(expected, 'ldap_search'));
+      CheckEqual(FindIniEntry(after, 'Second', 'Timeout'), '2');
+      Check(not a.SaveIfNeeded, 'unrelated section changed');
+      CheckEqual(RawUtf8FromFile(fn), after);
+      // multiline text containing '=' is not a set of INI entries
+      a.Text := 'one=1'#10'two=2';
+      Check(a.SaveIfNeeded);
+      after := RawUtf8FromFile(fn);
+      CheckEqual(FindIniEntry(after, 'ldap_search', 'Text', #0), #0);
+      CheckEqual(TrimRight(GetSectionContent(after, 'Text')), a.Text);
+      a.Text := 'one=3'#10'three=4';
+      Check(a.SaveIfNeeded);
+      after := RawUtf8FromFile(fn);
+      CheckEqual(TrimRight(GetSectionContent(after, 'Text')), a.Text);
+      CheckEqual(FindIniEntry(after, 'Second', 'Timeout'), '2');
+      Check(b.LoadFromFile(fn, 'ldap_search'));
+      CheckEqual(b.Timeout, a.Timeout);
+      CheckEqual(TrimRight(b.Text), a.Text);
+      Check(not a.SaveIfNeeded, 'unchanged multiline section');
+      // the extension alone selects INI for a missing or empty file
+      for k := 0 to 1 do
+      begin
+        DeleteFile(fn);
+        if k = 1 then
+          Check(FileFromString('', fn));
+        a.SettingsOptions := [];
+        a.Timeout := 7;
+        a.Text := 'default';
+        Check(not a.LoadFromFile(fn, 'ldap_search'));
+        Check(fsoWriteIni in a.SettingsOptions);
+        Check(a.SaveIfNeeded);
+        after := RawUtf8FromFile(fn);
+        CheckEqual(FindIniEntry(after, 'ldap_search', 'Timeout'), '7');
+        CheckEqual(FindIniEntry(after, 'ldap_search', 'Text'), 'default');
+        Check(not a.SaveIfNeeded);
+      end;
+    finally
+      b.Free;
+      a.Free;
+      DeleteFile(fn);
+    end;
+  end;
+
 begin
   Content := '';
   for i := 1 to 1000 do
@@ -1107,6 +1214,37 @@ begin
   Check(S = '567890');
   Check(not FindNameValue(Content, 'H', S));
   Check(S = '');
+  // relaxed INI syntax: update only the value, never duplicate the key
+  Content := '[Test]'#13#10'; keep me = yes'#13#10 +
+    #9'Name'#9'= old '#13#10'Other: old'#13#10'Blank = '#13#10 +
+    '[Other]'#13#10'Name=untouched';
+  UpdateIniEntry(Content, 'test', 'name', 'new=value');
+  UpdateIniEntry(Content, 'test', 'Other', 'new');
+  UpdateIniEntry(Content, 'test', 'Blank', 'x');
+  CheckEqual(Content, '[Test]'#13#10'; keep me = yes'#13#10 +
+    #9'Name'#9'= new=value '#13#10'Other: new'#13#10'Blank = x'#13#10 +
+    '[Other]'#13#10'Name=untouched');
+  S := Content;
+  UpdateIniEntry(Content, 'test', 'NAME', 'new=value');
+  CheckEqual(Content, S, 'unchanged INI entry');
+  UpdateIniEntry(Content, 'test', 'Blank', '');
+  CheckEqual(FindIniEntry(Content, 'test', 'Blank', #0), '');
+  // empty sections must not consume the next section
+  Content := '[Empty]'#10'[Next]'#10'Name=value'#10;
+  CheckEqual(GetSectionContent(Content, 'Empty'), '');
+  CheckEqual(GetSectionContent(Content, 'Next'), 'Name=value'#10);
+  UpdateIniEntry(Content, 'Empty', 'Name', 'new');
+  CheckEqual(FindIniEntry(Content, 'Empty', 'Name'), 'new');
+  CheckEqual(GetSectionContent(Content, 'Next'), 'Name=value'#10);
+  // insertion after an unterminated header or value at EOF
+  Content := '[Last]';
+  UpdateIniEntry(Content, 'Last', 'Name', 'new');
+  CheckEqual(FindIniEntry(Content, 'Last', 'Name'), 'new');
+  Content := '[Last]'#10'Name=old';
+  UpdateIniEntry(Content, 'New', 'Name', 'new');
+  CheckEqual(FindIniEntry(Content, 'Last', 'Name'), 'old');
+  CheckEqual(FindIniEntry(Content, 'New', 'Name'), 'new');
+  TestSettings;
 end;
 
 procedure TTestCoreBase.Soundex;
