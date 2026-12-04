@@ -4469,10 +4469,10 @@ begin
   result := nrInvalidParameter;
   if (aFront = nil) or (aBack = nil) or (aFront = aBack) then
     exit;
-  result := aFront.GetPeer(frontAddr);
+  result := aFront.GetTcpPeer(frontAddr);
   if result <> nrOk then
     exit;
-  result := aBack.GetPeer(backAddr);
+  result := aBack.GetTcpPeer(backAddr);
   if result <> nrOk then
     exit;
   front := nil;

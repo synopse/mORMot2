@@ -9902,7 +9902,7 @@ var
   var
     server: TAsyncRelayTestServer;
     listener: TCrtSocket;
-    client, origin, front, back, same: TNetSocket;
+    client, origin, front, back, same, udp, unconnected: TNetSocket;
     addr: TNetAddr;
     payload, received: RawByteString;
     deadline: Int64;
@@ -9934,6 +9934,8 @@ var
     origin := nil;
     front := nil;
     back := nil;
+    udp := nil;
+    unconnected := nil;
     server := nil;
     listener := TCrtSocket.Bind('127.0.0.1:0');
     try
@@ -9946,6 +9948,21 @@ var
       Check(server.StartTcpRelay(front, same) = nrInvalidParameter,
         'reject pairing a socket with itself');
       if not Check((front <> nil) and (front = same), 'reject keeps ownership') or
+         not Check(addr.SetFrom('127.0.0.1', listener.Port, nlTcp) = nrOk) then
+        exit;
+      udp := addr.NewSocket(nlUdp);
+      unconnected := addr.NewSocket(nlTcp);
+      if not Check((udp <> nil) and (unconnected <> nil), 'preflight sockets') or
+         not Check(addr.SocketConnect(udp, 5000) = nrOk, 'UDP connected') or
+         not Check(udp.GetPeer(addr) = nrOk, 'UDP has a peer address') or
+         not Check(server.StartTcpRelay(front, udp) = nrInvalidParameter,
+           'reject connected UDP') or
+         not Check((front = same) and (udp <> nil), 'UDP rejection keeps ownership') or
+         not Check(server.StartTcpRelay(front, unconnected) <> nrOk,
+           'reject unconnected TCP') or
+         not Check((front = same) and (unconnected <> nil),
+           'unconnected rejection keeps ownership') or
+         not CheckEqual(server.ConnectionCount, 0, 'no registration on rejection') or
          not Check(server.StartTcpRelay(front, back) = nrOk, 'start TCP relay') or
          not Check((front = nil) and (back = nil), 'relay took both sockets') then
         exit;
@@ -9966,6 +9983,8 @@ var
       origin.Close;
       front.Close;
       back.Close;
+      udp.Close;
+      unconnected.Close;
     end;
   end;
 

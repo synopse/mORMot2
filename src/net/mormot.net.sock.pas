@@ -359,6 +359,9 @@ type
     function GetIP(out ip: RawUtf8; withport: boolean = true): TNetResult;
     /// retrieve the peer address associated on this connected socket
     function GetPeer(out addr: TNetAddr): TNetResult;
+    /// retrieve the peer address of a connected TCP/IPv4 or TCP/IPv6 socket
+    // - returns nrInvalidParameter for a connected non-TCP socket
+    function GetTcpPeer(out addr: TNetAddr): TNetResult;
     /// retrieve the raw SO_ERROR option value on this socket
     function GetRawSocketError: TNetResult;
     /// wrap WaitFor() and GetRawSocketError() methods
@@ -3864,6 +3867,26 @@ begin
     result := nrNoSocket
   else
     result := NetCheck(ioctlsocket(TSocket(@self), FIONBIO, @async));
+end;
+
+function TNetSocketWrap.GetTcpPeer(out addr: TNetAddr): TNetResult;
+var
+  nodelay: integer;
+  len: TSockLen;
+begin
+  result := GetPeer(addr);
+  if result <> nrOk then
+    exit;
+  len := SizeOf(nodelay);
+  // a connected UDP socket also has an IP peer address: query an option
+  // specific to TCP without changing the socket's configuration
+  if not (addr.Family in [nfIP4, nfIP6]) or
+     (getsockopt(TSocket(@self), IPPROTO_TCP, TCP_NODELAY, @nodelay, @len) <>
+      NO_ERROR) then
+  begin
+    addr.Clear;
+    result := nrInvalidParameter;
+  end;
 end;
 
 function TNetSocketWrap.MakeAsync: TNetResult;
