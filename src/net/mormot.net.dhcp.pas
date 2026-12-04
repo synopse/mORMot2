@@ -1273,6 +1273,8 @@ type
     fMax: RawUtf8;
     fRule: TDhcpRuleSettingsObjArray;
   public
+    /// finalize this instance and the associated Rule[] nested objects
+    destructor Destroy; override;
     /// append at runtime a new "rule" settings for this IP pool
     // - call without any TDhcpRuleSettings parameter to create a default one
     // - supplied one will be owned by this instance from now on
@@ -4754,6 +4756,12 @@ end;
 
 { TDhcpPoolSettings }
 
+destructor TDhcpPoolSettings.Destroy;
+begin
+  ObjArrayClear(fRule);
+  inherited Destroy;
+end;
+
 function TDhcpPoolSettings.AddRule(one: TDhcpRuleSettings): TDhcpRuleSettings;
 begin
   if one = nil then
@@ -5042,7 +5050,7 @@ var
   i: PtrInt;
   s: PDhcpScope;
   new: TDhcpScopes;
-  name: TFileName;
+  name, folder: TFileName;
 begin
   owned := aSettings = nil;
   if owned then
@@ -5073,18 +5081,18 @@ begin
     fDnsScriptThreads := aSettings.DnsScriptThreads;
     fMetricsCsvSeconds := aSettings.MetricsCsvMinutes * SecsPerMin;
     fMetricsFolder := '';
-    if aSettings.MetricsFolder <> '' then
-      SetMetricsFolder(aSettings.MetricsFolder);
+    folder := aSettings.MetricsFolder;
     fOptions := aSettings.Options;
-    // success
-    fState := sSetup;
   finally
     fScopeSafe.WriteUnLock;
     if owned then
       aSettings.Free; // avoid memory leak
   end;
+  if folder <> '' then
+    SetMetricsFolder(folder); // loading metrics takes the scope read lock
   if name <> '' then
-    SetFileName(name); // loading leases takes the scope write lock
+    SetFileName(name);        // loading leases takes the scope write lock
+  fState := sSetup;           // ready only after persistence initialization
 end;
 
 function TDhcpProcess.AddStatic(const macip: RawUtf8): boolean;

@@ -3366,7 +3366,7 @@ var
   xid: cardinal;
   d: TDhcpState;
   i, n, l, ndx: PtrInt;
-  server: TDhcpProcess;
+  server, restored: TDhcpProcess;
   pool: PDhcpPool;
   settings: TDhcpServerSettings;
   macs: TNetMacs;
@@ -4028,6 +4028,18 @@ begin
     server.ComputeMetrics(m2);
     Check(IsEqual(m1, m2), 'ComputeMetrics12');
     server.SaveMetricsFolder({csv=}true);
+    // Setup() should reload persisted metrics without a nested scope lock
+    settings.MetricsFolder := WorkDir;
+    restored := TDhcpProcess.Create;
+    try
+      restored.Setup(settings);
+      Check(restored.MetricsFolder <> '', 'setup metrics folder');
+      restored.ComputeMetrics(m2);
+      Check(IsEqual(m1, m2), 'metrics after Setup');
+    finally
+      restored.Free;
+      settings.MetricsFolder := '';
+    end;
     // clear all previous leases
     server.ClearLeases;
     server.ComputeMetrics(m2);
