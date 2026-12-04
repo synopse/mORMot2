@@ -277,6 +277,7 @@ type
     procedure DoDHCPSubPools;
     procedure DoDHCPStaticLeaseConsistency;
     procedure DoDHCPLeaseImport;
+    procedure DoDHCPStaticRemoval;
   published
     {$ifdef USEWININET}
     {$ifdef USEHTTPSYS}
@@ -3290,7 +3291,7 @@ begin
     Check(server.AddStatic(MacToText(@RUNTIME_MAC) + '=' + RUNTIME_IP));
     CheckEqual(DhcpDiscoverOffer(server, RUNTIME_MAC), RUNTIME_IP);
     server.Setup(settings);
-    CheckEqual(server.Count, 0, 'drop lease now reserved by rule');
+    CheckEqual(server.Count, 1, 'removed runtime OFFER is still held');
     CheckEqual(DhcpDiscoverOffer(server, RULE_MAC), ip, 'static MAC rule');
     ip := DhcpDiscoverOffer(server, RUNTIME_MAC);
     if Check(ip <> '', 'expected an offer after reload') then
@@ -3622,7 +3623,7 @@ begin
     // same-MAC conversion through settings reload, including a subpool
     scope.Main.Static := CsvToRawUtf8DynArray(third + '=' + SUBIP);
     server.Setup(settings);
-    CheckEqual(server.Count, 0, 'reload converts matching lease');
+    CheckEqual(server.Count, 1, 'reload converts matching lease and holds old IP');
     CheckEqual(DhcpDiscoverOffer(server, THIRD_MAC), SUBIP);
     scope.Main.Static := nil;
     server.Setup(settings);
@@ -3726,6 +3727,9 @@ begin
       'skip expired conflict and convert matching static');
     CheckEqual(server.Count, 2);
     Check(s^.FindPool(ToIP4(STATIC_IP))^.FindIp4(ToIP4(STATIC_IP)) = nil);
+    Check(server.RemoveStatic(STATIC_IP), 'remove imported static binding');
+    Check(not server.AddStatic(MacToText(@MAC2) + '=' + STATIC_IP),
+      'imported active expiry was retained');
     // a conflicting startup file must not enable the server
     FreeAndNil(server);
     server := TDhcpProcess.Create;
@@ -3739,6 +3743,143 @@ begin
     server.Free;
     settings.Free;
     DeleteFile(fn);
+  end;
+end;
+
+procedure TNetworkProtocols.DoDHCPStaticRemoval;
+const
+  IP = '192.168.1.10';
+  MAC2: TNetMac = ($02, 0, 0, 0, 0, 2);
+  UUID_HEX = '00112233445566778899aabbccddeeff';
+var
+  server: TDhcpProcess;
+  settings: TDhcpServerSettings;
+  scope: TDhcpScopeSettings;
+  pool: PDhcpPool;
+  p: PDhcpLease;
+  d: TDhcpState;
+  f: PAnsiChar;
+  now, expiry: cardinal;
+  total: integer;
+  mac, other: RawUtf8;
+  uuid: RawByteString;
+begin
+  server := TDhcpProcess.Create;
+  settings := TDhcpServerSettings.Create;
+  try
+    scope := settings.AddScope(TDhcpScopeSettings.Create);
+    scope.Main.Min := IP;
+    scope.Main.Max := '192.168.1.11';
+    scope.LeaseTimeSeconds := 120;
+    mac := MacToText(@DHCP_SETUP_MAC);
+    other := MacToText(@MAC2);
+    scope.Main.Static := CsvToRawUtf8DynArray(mac + '=' + IP + ',192.168.1.11');
+    server.Setup(settings);
+    pool := @server.Scope[0].Main;
+    // never used: no hold is needed
+    Check(server.RemoveStatic(IP));
+    Check(pool^.FindIp4(ToIP4(IP)) = nil);
+    Check(server.AddStatic(mac + '=' + IP));
+    FillCharFast(d, SizeOf(d), 0);
+    now := GetUptimeSec;
+    d.BootTix32 := now;
+    f := d.ClientNew(dmtRequest, DHCP_SETUP_MAC);
+    DhcpAddOption32(f, doRequestedAddress, ToIP4(IP));
+    d.ClientFlush(f);
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtAck);
+    expiry := pool^.StaticMac[0].Expired;
+    CheckEqual(expiry, now + 120, 'static ACK expiry');
+    pool^.AddRule(['{mac:"', mac, '",always:{"lease-time":3600}}']);
+    d.ClientFlush(d.ClientNew(dmtRequest, DHCP_SETUP_MAC));
+    Check(server.ComputeResponse(d) > 0);
+    expiry := pool^.StaticMac[0].Expired;
+    CheckEqual(expiry, now + 3600, 'custom option 51 expiry');
+    Check(pool^.DeleteRule(0));
+    d.ClientFlush(d.ClientNew(dmtRequest, DHCP_SETUP_MAC));
+    Check(server.ComputeResponse(d) > 0);
+    CheckEqual(pool^.StaticMac[0].Expired, expiry, 'shorter ACK keeps old expiry');
+    d.ClientFlush(d.ClientNew(dmtDiscover, DHCP_SETUP_MAC));
+    Check(server.ComputeResponse(d) > 0);
+    CheckEqual(pool^.StaticMac[0].Expired, expiry, 'OFFER keeps ACK expiry');
+    d.ClientFlush(d.ClientNew(dmtInform, DHCP_SETUP_MAC));
+    d.Recv.ciaddr := ToIP4(IP);
+    Check(server.ComputeResponse(d) > 0);
+    CheckEqual(pool^.StaticMac[0].Expired, expiry, 'INFORM keeps ACK expiry');
+    server.Setup(settings); // unchanged reservation retains its expiry
+    pool := @server.Scope[0].Main;
+    CheckEqual(pool^.StaticMac[0].Expired, expiry, 'reload keeps ACK expiry');
+    scope.Main.Static := CsvToRawUtf8DynArray(other + '=' + IP + ',192.168.1.11');
+    Check(DhcpSetupError(server, settings) <> '', 'reject active owner change');
+    scope.Main.Static := CsvToRawUtf8DynArray('192.168.1.11');
+    server.Setup(settings); // remove the reservation through reload
+    pool := @server.Scope[0].Main;
+    p := pool^.FindIp4(ToIP4(IP));
+    if CheckFailed(p <> nil, 'removed reservation hold') then
+      exit;
+    Check(p^.State = lsUnavailable);
+    Check(IsZero(p^.Mac));
+    CheckEqual(p^.Expired, expiry);
+    CheckEqual(pool^.NextIp4, 0, 'exhausted pool cannot recycle hold');
+    Check(not server.AddStatic(other + '=' + IP), 'hold also blocks static registration');
+    Check(not server.LoadFromText(Int64ToUtf8(UnixTimeUtc + 3600) + ' ' +
+      other + ' ' + IP), 'import cannot override hold');
+    Check(server.LoadFromText(''), 'live import preserves holds');
+    p := pool^.FindIp4(ToIP4(IP));
+    if CheckFailed(p <> nil, 'hold survived import') then
+      exit;
+    total := 0;
+    pool^.Scope^.CheckOutdated(expiry + 1, total);
+    CheckEqual(pool^.NextIp4, ToIP4(IP), 'hold recycled after expiration');
+    // valid RELEASE of a known static MAC clears its individual expiry
+    Check(server.AddStatic(mac + '=' + IP));
+    pool^.AddRule(['{mac:"', mac, '",always:{"lease-time":4294967295}}']);
+    d.ClientFlush(d.ClientNew(dmtRequest, DHCP_SETUP_MAC));
+    Check(server.ComputeResponse(d) > 0);
+    CheckEqual(pool^.StaticMac[0].Expired, high(cardinal), 'infinite lease');
+    Check(pool^.DeleteRule(0));
+    d.ClientFlush(d.ClientNew(dmtRelease, DHCP_SETUP_MAC));
+    d.Recv.ciaddr := ToIP4(IP);
+    CheckEqual(server.ComputeResponse(d), 0);
+    Check(server.RemoveStatic(IP));
+    Check(pool^.FindIp4(ToIP4(IP)) = nil, 'released static MAC not held');
+    // anonymous UUID: conservative scope watermark, no per-reservation array
+    Check(server.AddStatic(UUID_HEX + '=' + IP));
+    uuid := HexToBin(UUID_HEX);
+    f := d.ClientNew(dmtRequest, MAC2);
+    DhcpAddOptionBuf(f, doClientIdentifier, pointer(uuid), length(uuid));
+    DhcpAddOption32(f, doRequestedAddress, ToIP4(IP));
+    d.ClientFlush(f);
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtAck);
+    Check(server.RemoveStatic(IP));
+    p := pool^.FindIp4(ToIP4(IP));
+    if CheckFailed(p <> nil, 'removed UUID held') then
+      exit;
+    Check(p^.State = lsUnavailable);
+    Check(p^.Expired > now);
+    CheckEqual(pool^.NextIp4, 0, 'UUID hold prevents reuse');
+    total := 0;
+    pool^.Scope^.CheckOutdated(p^.Expired + 1, total);
+    CheckEqual(pool^.NextIp4, ToIP4(IP));
+    // rule with IP assignment must stop offering it after RemoveStatic()
+    pool^.AddRule(['{all:{"user-class":"hold"},ip:"', IP,
+      '",always:{"domain-name":"test"}}']);
+    f := d.ClientNew(dmtRequest, MAC2);
+    DhcpAddOptionShort(f, doUserClass, 'hold');
+    DhcpAddOption32(f, doRequestedAddress, ToIP4(IP));
+    d.ClientFlush(f);
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtAck);
+    Check(server.RemoveStatic(IP));
+    CheckEqual(pool^.Policies[0].ip, 0, 'rule no longer assigns removed IP');
+    f := d.ClientNew(dmtDiscover, MAC2);
+    DhcpAddOptionShort(f, doUserClass, 'hold');
+    d.ClientFlush(f);
+    CheckEqual(server.ComputeResponse(d), 0, 'removed rule cannot bypass hold');
+  finally
+    server.Free;
+    settings.Free;
   end;
 end;
 
@@ -3880,6 +4021,7 @@ begin
   DoDHCPSubPools;
   DoDHCPStaticLeaseConsistency;
   DoDHCPLeaseImport;
+  DoDHCPStaticRemoval;
   Run(DoDhcpServerShutdown, self, 'DHCPShutdown', true, false);
   rnd := ThreadRandom; // use the TLecuyer of this thread
   // validate some DHCP protocol definitions
@@ -4957,13 +5099,12 @@ begin
     d.ClientFlush(f);
     Check(server.ComputeResponse(d) > 0, 'static selecting nak');
     Check(d.SendType = dmtNak, 'static selecting nak type');
-    // RENEWING through ciaddr is deliberately left with the existing behavior:
-    // only an explicit option 50 conflict triggers the static-reservation NAK
+    // RENEWING a retired reservation must not ACK a different address
     d.ClientFlush(d.ClientNew(dmtRequest, macs[1510]));
     d.Recv.ciaddr := ip4;
     Check(server.ComputeResponse(d) > 0, 'static renewing');
-    Check(d.SendType = dmtAck, 'static renewing type');
-    CheckEqual(d.Send.yiaddr, sip4, 'static renewing reserved ip');
+    Check(d.SendType = dmtNak, 'static renewing type');
+    CheckEqual(d.Send.yiaddr, 0, 'static renewing NAK IP');
     // after a NAK, DISCOVER offers the configured reservation
     d.ClientFlush(d.ClientNew(dmtDiscover, macs[1510]));
     Check(server.ComputeResponse(d) > 0, 'discover after nak');
