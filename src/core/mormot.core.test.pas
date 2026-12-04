@@ -1662,8 +1662,9 @@ begin
                   AddFailed(E.ClassName + ': ' + E.Message);
                   if nfo <> nil then
                     DoTextLn(['! ', nfo^.IdentTestName]);
+                  DoTextLn(['! Raised ', E.ClassName, ': ', E.Message]);
                   {$ifndef NOEXCEPTIONINTERCEPT}
-                  DoTextLn(['! ', GetLastExceptionText]); // with extended info
+                  DoTextLn(['! Last intercepted: ', GetLastExceptionText]);
                   {$endif NOEXCEPTIONINTERCEPT}
                   DoColor(ccDefault);
                 finally
