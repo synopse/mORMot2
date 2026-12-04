@@ -4682,7 +4682,8 @@ begin
               (hfTransferChunked in Http.HeaderFlags) or
               not fKeepAliveClient or fServer.fMonoThread) then
           begin
-            // never read an unauthorized body in a blocking worker thread
+            // closing here avoids blocking a worker thread on an unauthorized body
+            // but Digest is connection-bound: authenticate with GET/HEAD first
             fKeepAliveClient := false;
             include(Http.HeaderFlags, hfConnectionClose);
             Http.BearerToken := Http.BearerToken + 'Connection: close'#13#10;
