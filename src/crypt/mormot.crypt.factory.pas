@@ -292,7 +292,10 @@ type
     ckaEcc384,
     ckaEcc512,
     ckaEcc256k,
-    ckaEdDSA);
+    ckaEdDSA,
+    ckaMlDsa44,
+    ckaMlDsa65,
+    ckaMlDsa87);
 
   /// asymmetric public-key cryptography parent class, as returned by Asym()
   TCryptAsym = class(TCryptAlgo)
@@ -345,6 +348,8 @@ type
   // - caaPS256, caaPS384 and caaPS512 match OpenSSL EVP_PKEY_RSA_PSS with
   // SHA-256, SHA-384 and SHA-512 digest method
   // - caaEdDSA match OpenSSL EVP_PKEY_ED25519 curve
+  // - caaMLDSA44, caaMLDSA65 and caaMLDSA87 match the FIPS 204 ML-DSA
+  // post-quantum signatures of OpenSSL 3.5+ (128, 192 and 256-bit of security)
   // - mormot.crypt.ecc unit implements caaES256 with native pascal
   // - mormot.crypt.rsa unit implements all caaRS256 .. caaPS512 algorithms
   // - mormot.crypt.openssl unit implements all those algorithms
@@ -362,7 +367,10 @@ type
     caaPS256,
     caaPS384,
     caaPS512,
-    caaEdDSA);
+    caaEdDSA,
+    caaMLDSA44,
+    caaMLDSA65,
+    caaMLDSA87);
 
   /// set of supported asymmetric algorithms
   TCryptAsymAlgos = set of TCryptAsymAlgo;
@@ -694,7 +702,10 @@ const
     'PS256',      // caaPS256
     'PS384',      // caaPS384
     'PS512',      // caaPS512
-    'EdDSA');     // caaEdDSA
+    'EdDSA',      // caaEdDSA
+    'ML-DSA-44',  // caaMLDSA44
+    'ML-DSA-65',  // caaMLDSA65
+    'ML-DSA-87'); // caaMLDSA87
 
   /// the JWS ECC curve names according to our known asymmetric algorithms
   // - see https://www.iana.org/assignments/jose/jose.xhtml#web-key-elliptic-curve
@@ -709,7 +720,10 @@ const
     '',          // caaPS256
     '',          // caaPS384
     '',          // caaPS512
-    'Ed25519');  // caaEdDSA
+    'Ed25519',   // caaEdDSA
+    '',          // caaMLDSA44
+    '',          // caaMLDSA65
+    '');         // caaMLDSA87
 
   /// the THashAlgo according to our known asymmetric algorithms
   CAA_HF: array[TCryptAsymAlgo] of THashAlgo = (
@@ -723,7 +737,10 @@ const
     hfSHA256,     // caaPS256
     hfSHA384,     // caaPS384
     hfSHA512,     // caaPS512
-    hfSHA512);    // caaEdDSA - SHA-512 is included in the algorithm
+    hfSHA512,     // caaEdDSA - SHA-512 is included in the algorithm
+    hfShake256,   // caaMLDSA44 - SHAKE-256 is included in the algorithm
+    hfShake256,   // caaMLDSA65
+    hfShake256);  // caaMLDSA87
 
   /// the TCryptKeyAlgo according to our known asymmetric algorithms
   CAA_CKA: array[TCryptAsymAlgo] of TCryptKeyAlgo = (
@@ -737,7 +754,10 @@ const
     ckaRsaPss,    // caaPS256
     ckaRsaPss,    // caaPS384
     ckaRsaPss,    // caaPS512
-    ckaEdDSA);    // caaEdDSA
+    ckaEdDSA,     // caaEdDSA
+    ckaMlDsa44,   // caaMLDSA44
+    ckaMlDsa65,   // caaMLDSA65
+    ckaMlDsa87);  // caaMLDSA87
 
   /// the known asymmetric algorithms which implement ECC cryptography
   CAA_ECC = [caaES256, caaES384, caaES512, caaES256K, caaEdDSA];
@@ -748,14 +768,20 @@ const
   /// the known asymmetric algorithms which implement RSA-PSS cryptography
   CAA_PSS = [caaPS256 .. caaPS512];
 
+  /// the known asymmetric algorithms which implement ML-DSA cryptography
+  CAA_MLDSA = [caaMLDSA44 .. caaMLDSA87];
+
   /// the known asymmetric algorithms which expects no ASN1_SEQ in JWT/JWS
-  CAA_RAWSIGNATURE = CAA_RSA + [caaEdDSA];
+  CAA_RAWSIGNATURE = CAA_RSA + CAA_MLDSA + [caaEdDSA];
 
   /// the known key algorithms which implement ECC cryptography
   CKA_ECC = [ckaEcc256, ckaEcc384, ckaEcc512, ckaEcc256k, ckaEdDSA];
 
   /// the known key algorithms which implement RSA cryptography
   CKA_RSA = [ckaRsa, ckaRsaPss];
+
+  /// the known key algorithms which implement ML-DSA cryptography
+  CKA_MLDSA = [ckaMlDsa44 .. ckaMlDsa87];
 
   /// such a Certificate could be used for anything
   CU_ALL = [low(TCryptCertUsage) .. high(TCryptCertUsage)];
@@ -1783,6 +1809,8 @@ function Decrypt(const name, hash, secret, salt: RawUtf8; rounds: integer): ICry
 // which are synonymous of our secp256r1 ECDSA and ECDHE pascal code
 // - mormot.crypt.openssl.pas will define 'es256' .. 'EdDSA' including
 // 'rs256' for the well known 2048-bit RSA + SHA256 digital signature
+// - with OpenSSL 3.5+, it will also define the 'ML-DSA-44', 'ML-DSA-65' and
+// 'ML-DSA-87' post-quantum digital signatures of FIPS 204
 // - the shared TCryptAsym of this algorithm is returned: caller should NOT free it
 function Asym(const name: RawUtf8): TCryptAsym;
 
@@ -1792,6 +1820,8 @@ function Asym(const name: RawUtf8): TCryptAsym;
 // limited Usage and Subjects support
 // - mormot.crypt.openssl.pas will define 'x509-es256' .. 'x509-eddsa' including
 // 'x509-rs256' for the well established 2048-bit RSA + SHA256 certificates
+// - with OpenSSL 3.5+, it will also define the 'x509-ml-dsa-44', 'x509-ml-dsa-65'
+// and 'x509-ml-dsa-87' post-quantum certificates
 // - the shared TCryptCertAlgo of this algorithm is returned: caller should
 // NOT free it
 function CertAlgo(const name: RawUtf8): TCryptCertAlgo;
@@ -1921,7 +1951,10 @@ const
     '1.3.132.0.34',           // ckaEcc384  (with ASN1_OID_X962_PUBLICKEY)
     '1.3.132.0.35',           // ckaEcc512  (with ASN1_OID_X962_PUBLICKEY)
     '1.3.132.0.10',           // ckaEcc256k (with ASN1_OID_X962_PUBLICKEY)
-    '1.3.101.112');           // ckaEdDSA
+    '1.3.101.112',            // ckaEdDSA
+    '2.16.840.1.101.3.4.3.17',  // ckaMlDsa44
+    '2.16.840.1.101.3.4.3.18',  // ckaMlDsa65
+    '2.16.840.1.101.3.4.3.19'); // ckaMlDsa87
 
 /// cipher a PrivateKeyInfo DER binary into standard PKCS#8 encryptedPrivateKeyInfo
 function PrivateKeyToPkcs8(Algorithm: TCryptKeyAlgo;
@@ -3023,7 +3056,10 @@ const
     'syne384',    // ckaEcc384
     'syne512',    // ckaEcc512
     'synecck',    // ckaEcc256k
-    'syneddsa');  // ckaEdDSA
+    'syneddsa',   // ckaEdDSA
+    'synmld44',   // ckaMlDsa44
+    'synmld65',   // ckaMlDsa65
+    'synmld87');  // ckaMlDsa87
 
   /// per algorithm PrivateKeyEncrypt/PrivateKeyDecrypt AF-32 rounds
   // - ckaRsa/ckaRsaPss share the same public/private key files by definition
@@ -3036,7 +3072,10 @@ const
     23,    // ckaEcc384
     15,    // ckaEcc512
     31,    // ckaEcc256k
-    31);   // ckaEdDSA
+    31,    // ckaEdDSA
+    31,    // ckaMlDsa44
+    31,    // ckaMlDsa65
+    31);   // ckaMlDsa87
 
 { TCryptAbstractKey }
 
@@ -4492,7 +4531,7 @@ begin
   FastAssignNew(result);
   if (x = '') or
      (y = '') or
-     (algo in [caaEdDSA]) then // EDSA not yet supported (single "x" parameter)
+     (algo in CAA_MLDSA + [caaEdDSA]) then // not yet supported (single parameter)
     exit;
   bx := BinToBase64uri(x);
   by := BinToBase64uri(y);
@@ -4743,7 +4782,10 @@ const
     0,   // caaPS256
     0,   // caaPS384
     0,   // caaPS512
-    32); // caaEdDSA
+    32,  // caaEdDSA
+    32,  // caaMLDSA44 = NIST security category 2 (128-bit)
+    48,  // caaMLDSA65 = NIST security category 3 (192-bit)
+    64); // caaMLDSA87 = NIST security category 5 (256-bit)
 function GetSignatureSecurityBits(a: TCryptAsymAlgo; len: integer): integer;
 begin
   result := 0;
@@ -4752,7 +4794,8 @@ begin
     exit;
   result := CAA_SIZE[a];
   if result <> 0 then
-    // ECC security size is half of its X,Y coordinates storage size
+    // ECC security size is half of its X,Y coordinates storage size, and
+    // ML-DSA security does not depend on its signature size
     result := result shl 2
   else
     // RSA security depends on the signature size, not the hash size
@@ -4846,7 +4889,12 @@ begin
   else if oid = CKA_OID[ckaEdDSA] then
     result := ckaEdDSA
   else
+  begin
+    for result := ckaMlDsa44 to ckaMlDsa87 do
+      if oid = CKA_OID[result] then
+        exit;
     result := ckaNone;
+  end;
 end;
 
 function CkaToSeq(cka: TCryptKeyAlgo): RawByteString;
@@ -4858,7 +4906,8 @@ begin
                   ASN1_NULL_VALUE // optional
                 ]);
     ckaRsaPss,
-    ckaEdDSA:
+    ckaEdDSA,
+    ckaMlDsa44 .. ckaMlDsa87:
       result := Asn(ASN1_SEQ, [
                   AsnOid(pointer(CKA_OID[cka]))
                 ]);

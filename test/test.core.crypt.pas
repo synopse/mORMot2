@@ -4275,13 +4275,20 @@ begin
 end;
 
 procedure TTestCoreCrypto.CatalogRunAsym(Context: TObject);
+const
+  // FIPS 204 public key and signature sizes in bytes, and security strength
+  MLDSA_PUB:  array[ckaMlDsa44 .. ckaMlDsa87] of integer = (1312, 1952, 2592);
+  MLDSA_SIG:  array[ckaMlDsa44 .. ckaMlDsa87] of integer = (2420, 3309, 4627);
+  MLDSA_BITS: array[ckaMlDsa44 .. ckaMlDsa87] of integer = (128, 192, 256);
 var
   asy: TCryptAsym absolute Context;
   pk: ICryptPublicKey;
   sk: ICryptPrivateKey;
   pub, pub2, priv, priv2: RawUtf8;
-  n, s: RawByteString;
+  n, s, raw: RawByteString;
   timer: TPrecisionTimer;
+  cka, other: TCryptKeyAlgo;
+  caa: TCryptAsymAlgo;
 begin
   Check(mormot.crypt.factory.Asym(asy.AlgoName) = asy);
   if (asy.KeyAlgo in CKA_RSA) and
@@ -4318,6 +4325,32 @@ begin
     sk := CryptPrivateKey[ckaEcc256].Create;
     Check(not sk.Load(ckaEcc256, nil, pub, ''), 'public as private');
   end;
+  // post-quantum ML-DSA have fixed sizes and no ASN1_SEQ in their signatures
+  cka := asy.KeyAlgo;
+  if not (cka in CKA_MLDSA) then
+    exit;
+  caa := TCryptAsymAlgo(ord(caaMLDSA44) + ord(cka) - ord(ckaMlDsa44));
+  Check(CAA_CKA[caa] = cka);
+  Check(OidToCka(CKA_OID[cka], '') = cka, 'oid');
+  CheckEqual(length(s), MLDSA_SIG[cka], 'sig');
+  CheckEqual(GetSignatureSecurityBits(caa, length(s)), MLDSA_BITS[cka]);
+  CheckEqual(GetSignatureSecurityRaw(caa, s), BinToBase64uri(s), 'jws');
+  sk := CryptPrivateKey[cka].Create;
+  Check(sk.Load(cka, nil, priv, ''), 'sk');
+  raw := sk.ToSubjectPublicKey; // raw FIPS 204 encoding
+  CheckEqual(length(raw), MLDSA_PUB[cka], 'pub');
+  pk := CryptPublicKey[cka].Create;
+  Check(pk.Load(cka, raw), 'pk');
+  Check(pk.Verify(caa, n, s), 'verify');
+  Check(pk.Verify(caa, n, sk.Sign(caa, n)), 'sign');
+  inc(n[1]);
+  Check(not pk.Verify(caa, n, s), 'tampered');
+  if cka = ckaMlDsa87 then
+    other := ckaMlDsa44
+  else
+    other := succ(cka);
+  pk := CryptPublicKey[other].Create;
+  Check(not pk.Load(other, raw), 'another parameter set');
 end;
 
 procedure TTestCoreCrypto.CatalogRunCert(Context: TObject);
@@ -4336,6 +4369,7 @@ var
   fields: TCryptCertFields;
   cpe: TCryptCertPerUsage;
   eccpub: TEccPublicKey;
+  nfo: TX509Parsed;
 begin
   timer.Start;
   check(PosEx(UpperCase(CAA_JWT[crt.AsymAlgo]), UpperCase(crt.AlgoName)) > 0);
@@ -4378,6 +4412,13 @@ begin
   cv := c1.Verify(c1);
   CheckUtf8(cv = cvValidSelfSigned, 'cvValidSelfSigned2=%', [ToText(cv)^]);
   Check(c1.GetSignatureInfo <> '');
+  if caa in CAA_MLDSA then
+  begin
+    // e.g. '192 id-ml-dsa-65' and 'ML-DSA-65' from a key with no legacy NID
+    Check(PosEx(LowerCase(CAA_JWT[caa]), c1.GetSignatureInfo) > 0, 'siginfo');
+    Check(X509Parse(c1.Save(cccCertOnly, '', ccfBinary), nfo), 'parse');
+    CheckEqual(nfo.PubAlg, CAA_JWT[caa], 'pubalg');
+  end;
   Check(c1.HasPrivateSecret);
   jwt := c1.JwtCompute([], {iss=}'myself', {sub=}'me', '', 0, 10);
   check(jwt <> '');

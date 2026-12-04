@@ -909,7 +909,9 @@ begin
 end;
 
 const
-  JWT_MAXSIZE = 4096; // coherent with HTTP headers limitations
+  // coherent with HTTP headers limitations - 4096 was not enough for the
+  // 4412 or 6170 base-64 chars of a ML-DSA-65 or ML-DSA-87 signature
+  JWT_MAXSIZE = 8192;
 
 function TJwtAbstract.Compute(const DataNameValue: array of const;
   const Issuer, Subject, Audience: RawUtf8; NotBefore: TDateTime;

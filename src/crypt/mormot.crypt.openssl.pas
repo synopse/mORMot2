@@ -410,7 +410,8 @@ function OpenSslVerify(const Algorithm: RawUtf8; const PublicKeyPassword: SpiUtf
   const Engine: RawUtf8 = ''): boolean;
 
 /// check if an OpenSSL given type of public/private pair of keys is supported
-// - some older OpenSSL versions do not support e.g. EVP_PKEY_ED25519
+// - some older OpenSSL versions do not support e.g. EVP_PKEY_ED25519, and
+// EVP_PKEY_ML_DSA_44/65/87 require OpenSSL 3.5+
 function OpenSslSupports(EvpType: integer): boolean; overload;
 
 /// check if a TCryptAsymAlgo of public/private pair of keys is supported
@@ -421,7 +422,7 @@ function OpenSslSupports(Algo: TCryptAsymAlgo): boolean; overload;
 // BitsOrCurve is the number of bits of the key
 // - if EvpType is EVP_PKEY_EC, BitsOrCurve is the curve NID (e.g.
 // NID_X9_62_prime256v1)
-// - if EvpType is EVP_PKEY_ED25519, BitsOrCurve is ignored
+// - if EvpType is EVP_PKEY_ED25519 or EVP_PKEY_ML_DSA_xx, BitsOrCurve is ignored
 // - caller should result.Free once done with the private key returned instance
 function OpenSslGenerateKeys(EvpType, BitsOrCurve: integer): PEVP_PKEY; overload;
 
@@ -430,7 +431,7 @@ function OpenSslGenerateKeys(EvpType, BitsOrCurve: integer): PEVP_PKEY; overload
 // BitsOrCurve is the number of bits of the key
 // - if EvpType is EVP_PKEY_EC, BitsOrCurve is the Elliptic curve NID (e.g.
 // NID_X9_62_prime256v1)
-// - if EvpType is EVP_PKEY_ED25519, BitsOrCurve is ignored
+// - if EvpType is EVP_PKEY_ED25519 or EVP_PKEY_ML_DSA_xx, BitsOrCurve is ignored
 procedure OpenSslGenerateKeys(EvpType, BitsOrCurve: integer;
   out PrivateKey, PublicKey: RawUtf8; const PrivateKeyPassWord: SpiUtf8 = ''); overload;
 
@@ -439,7 +440,7 @@ procedure OpenSslGenerateKeys(EvpType, BitsOrCurve: integer;
 // BitsOrCurve is the number of bits of the key
 // - if EvpType is EVP_PKEY_EC, BitsOrCurve is the Elliptic curve NID (e.g.
 // NID_X9_62_prime256v1)
-// - if EvpType is EVP_PKEY_ED25519, BitsOrCurve is ignored
+// - if EvpType is EVP_PKEY_ED25519 or EVP_PKEY_ML_DSA_xx, BitsOrCurve is ignored
 procedure OpenSslGenerateBinaryKeys(EvpType, BitsOrCurve: integer;
   out PrivateKey, PublicKey: RawByteString; const PrivateKeyPassWord: SpiUtf8 = '');
 
@@ -531,7 +532,10 @@ const
     EVP_PKEY_RSA_PSS,     // caaPS256
     EVP_PKEY_RSA_PSS,     // caaPS384
     EVP_PKEY_RSA_PSS,     // caaPS512
-    EVP_PKEY_ED25519);    // caaEdDSA
+    EVP_PKEY_ED25519,     // caaEdDSA
+    EVP_PKEY_ML_DSA_44,   // caaMLDSA44
+    EVP_PKEY_ML_DSA_65,   // caaMLDSA65
+    EVP_PKEY_ML_DSA_87);  // caaMLDSA87
 
 var
   /// the default parameters used for keys generation
@@ -547,7 +551,10 @@ var
     RSA_DEFAULT_GENERATION_BITS, // caaPS256
     RSA_DEFAULT_GENERATION_BITS, // caaPS384
     RSA_DEFAULT_GENERATION_BITS, // caaPS512
-    0);                          // caaEdDSA
+    0,                           // caaEdDSA
+    0,                           // caaMLDSA44
+    0,                           // caaMLDSA65
+    0);                          // caaMLDSA87
 
 
 { ************** JWT Implementation using any OpenSSL Algorithm }
@@ -1361,7 +1368,10 @@ const
     'SHA256', // caaPS256
     'SHA384', // caaPS384
     'SHA512', // caaPS512
-    'null');  // caaEdDSA Ed25519 includes its own SHA-512
+    'null',   // caaEdDSA Ed25519 includes its own SHA-512
+    'null',   // caaMLDSA44 ML-DSA includes its own SHAKE-256
+    'null',   // caaMLDSA65
+    'null');  // caaMLDSA87
 
 function OpenSslGetMd(Algorithm: THashAlgo): PEVP_MD;
 var
@@ -1442,6 +1452,10 @@ begin
       (EvpType = EVP_PKEY_ED25519)) and
      (OpenSslVersion < OPENSSL11_VERNUM) then
     ctx := nil // those curves require at least OpenSSL 1.1.1
+  else if (EvpType >= EVP_PKEY_ML_DSA_44) and
+          (EvpType <= EVP_PKEY_ML_DSA_87) and
+          (OpenSslVersion < OPENSSL35_VERNUM) then
+    ctx := nil // post-quantum ML-DSA require at least OpenSSL 3.5
   else
     ctx := EVP_PKEY_CTX_new_id(EvpType, nil);
   if ctx = nil then
@@ -1503,7 +1517,8 @@ begin
         end;
       EVP_PKEY_RSA,
       EVP_PKEY_RSA_PSS,
-      EVP_PKEY_ED25519:
+      EVP_PKEY_ED25519,
+      EVP_PKEY_ML_DSA_44 .. EVP_PKEY_ML_DSA_87:
         begin
           EOpenSsl.Check(EVP_PKEY_keygen_init(ctx));
           case EvpType of
@@ -1636,7 +1651,10 @@ const
     EVP_PKEY_EC,        // ckaEcc384
     EVP_PKEY_EC,        // ckaEcc512
     EVP_PKEY_EC,        // ckaEcc256k
-    EVP_PKEY_ED25519);  // ckaEdDSA
+    EVP_PKEY_ED25519,    // ckaEdDSA
+    EVP_PKEY_ML_DSA_44,  // ckaMlDsa44
+    EVP_PKEY_ML_DSA_65,  // ckaMlDsa65
+    EVP_PKEY_ML_DSA_87); // ckaMlDsa87
 
   CKA_BITSORCURVE: array[TCryptKeyAlgo] of integer = (
     0,                            // ckaNone
@@ -1646,7 +1664,10 @@ const
     NID_secp384r1,                // ckaEcc384
     NID_secp521r1,                // ckaEcc512
     NID_secp256k1,                // ckaEcc256k
-    0);                           // ckaEdDSA
+    0,                            // ckaEdDSA
+    0,                            // ckaMlDsa44
+    0,                            // ckaMlDsa65
+    0);                           // ckaMlDsa87
 
   CKA_JWK: array[ckaEcc256 .. ckaEcc256k] of RawUtf8 = (
     'P-256',        // ckaEcc256
@@ -3631,6 +3652,9 @@ begin
     x509-ps384 = 912 673 RSASSA-PSS SHA384 RSASSA-PSS 192
     x509-ps512 = 912 674 RSASSA-PSS SHA512 RSASSA-PSS 256
     x509-eddsa = 1087 0 ED25519 UNDEF ED25519 128
+    x509-ml-dsa-44 = 1457 0 id-ml-dsa-44 UNDEF id-ml-dsa-44 128
+    x509-ml-dsa-65 = 1458 0 id-ml-dsa-65 UNDEF id-ml-dsa-65 192
+    x509-ml-dsa-87 = 1459 0 id-ml-dsa-87 UNDEF id-ml-dsa-87 256
   }
   case X509_get_signature_nid(x) of
     NID_sha256WithRSAEncryption:
@@ -3659,6 +3683,12 @@ begin
         result := caaPS256; // is likely to be unsupported anyway
     NID_ED25519:
       result := caaEdDSA;
+    NID_ML_DSA_44:
+      result := caaMLDSA44;
+    NID_ML_DSA_65:
+      result := caaMLDSA65;
+    NID_ML_DSA_87:
+      result := caaMLDSA87;
   end;
   if result = caaES256K then
     raise EOpenSslCert.Create('Unexpected X509Algo()');
