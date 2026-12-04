@@ -4281,6 +4281,7 @@ var
     loerr, status: integer;
     http10: boolean;
   begin
+    loerr := 0;
     result := -1;
     if SockInPending(-1) > 0 then
       pending := cspDataAvailable // the next response may be buffered already

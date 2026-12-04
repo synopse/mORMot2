@@ -1069,7 +1069,7 @@ const
       Check(fsoWriteIni in a.SettingsOptions);
       Check(a.SaveIfNeeded);
       after := RawUtf8FromFile(fn);
-      Check(Pos(GENERAL + #10, after) = 1, 'preserve existing INI');
+      Check(PosEx(GENERAL + #10, after) = 1, 'preserve existing INI');
       CheckEqual(FindIniEntry(after, 'ldap_search', 'Timeout'), '30');
       CheckEqual(FindIniEntry(after, 'ldap_search', 'Text'), 'one=1');
       Check(not a.SaveIfNeeded, 'unchanged new section');
