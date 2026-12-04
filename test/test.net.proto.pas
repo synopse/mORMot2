@@ -9323,7 +9323,6 @@ var
     state.Destroyed := TSynEvent.Create;
     try
       relay := TAsyncRelayWorkTest.Create;
-      relay.Retain; // caller owns a reference until both publications
       relay.fTest := @state;
       if not Check(TAsyncRelayWorkOwner(owner).QueueRelayWork(relay,
            [arwForwardRead]), 'queue first action') or

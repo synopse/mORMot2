@@ -501,11 +501,12 @@ type
   // - all transitions are protected by a short pair lock; no I/O, callback or
   // endpoint locking is done under this lock
   // - one immutable segment per direction: never receive into a pending send
-  // - a queued work item retains this instance through TInterfacedObject
+  // - queue/attachment ownership is tracked by an explicit reference count
   // - connection attachment and actual I/O remain separate
-  TAsyncConnectionRelay = class(TInterfacedObject)
+  TAsyncConnectionRelay = class
   protected
     fSafe: TLightLock;
+    fRefCount: integer; // creator, queued work and attached endpoints own refs
     fSlot: array[TAsyncRelayDirection] of TAsyncRelaySlot;
     fWorkOwner: TAsyncConnections;    // identity only, not a retained owner
     fWorkNext: TAsyncConnectionRelay; // linked list of pending relay actions
@@ -2561,6 +2562,7 @@ var
   d: TAsyncRelayDirection;
 begin
   inherited Create;
+  fRefCount := 1; // initial creator reference
   // TRawByteStringBuffer.Reserve allocates exact capacity and resets Len.
   // Both slots are regular managed class fields, not TLockedList raw memory.
   for d := low(TAsyncRelayDirection) to high(TAsyncRelayDirection) do
@@ -2569,12 +2571,13 @@ end;
 
 procedure TAsyncConnectionRelay.Retain;
 begin
-  _AddRef;
+  InterlockedIncrement(fRefCount);
 end;
 
 procedure TAsyncConnectionRelay.Release;
 begin
-  _Release;
+  if InterlockedDecrement(fRefCount) = 0 then
+    Free;
 end;
 
 procedure TAsyncConnectionRelay.ProcessWork(aOwner: TAsyncConnections;
