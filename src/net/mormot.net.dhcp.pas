@@ -3487,7 +3487,7 @@ begin
   for i := 0 to n do
     if p^.IP4 = ip4 then
     begin
-      UnmanagedDynArrayDelete(StaticMac, n, i, SizeOf(TNetMac));
+      UnmanagedDynArrayDelete(StaticMac, n, i, SizeOf(TDhcpLease));
       SetLength(StaticMac, n);
       exit; // one IP should not be in StaticMac[] and StaticUuid[]
     end
