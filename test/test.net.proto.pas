@@ -273,6 +273,8 @@ type
     // some DHCP tests
     procedure DoDHCPSetupStaticMac;
     procedure DoDHCPSetupStaticUuid;
+    procedure DoDHCPParserAndBounds;
+    procedure DoDHCPSubPools;
   published
     {$ifdef USEWININET}
     {$ifdef USEHTTPSYS}
@@ -3344,6 +3346,175 @@ begin
   end;
 end;
 
+procedure TNetworkProtocols.DoDHCPParserAndBounds;
+const
+  ARCH: array[0..1] of byte = (0, 7);
+var
+  d: TDhcpState;
+  f: PAnsiChar;
+  lens: TDhcpParsed;
+  server: TDhcpProcess;
+  settings: TDhcpServerSettings;
+  scope: TDhcpScopeSettings;
+  rule: TDhcpRuleSettings;
+  value: RawUtf8;
+begin
+  FillCharFast(d, SizeOf(d), 0);
+  d.ClientNew(dmtDiscover, DHCP_SETUP_MAC, []);
+  f := @d.Recv.options;
+  FillCharFast(f^, 256, 0); // PAD before option 53: offset must be a word
+  inc(f, 256);
+  DhcpAddOptionByte(f, 53, ord(dmtDiscover));
+  f^ := #0; // odd number of PAD bytes between TLVs
+  inc(f);
+  DhcpAddOptionU(f, byte(56), 'marker');
+  DhcpAddOptionBuf(f, doClientArchitecture, @ARCH, SizeOf(ARCH));
+  d.ClientFlush(f);
+  Check(DhcpParse(@d.Recv, d.RecvLen, lens) = dmtDiscover, 'late option 53');
+  CheckEqual(lens[doMessageType], 257);
+  Check(lens[doClientArchitecture] > 255, 'late option 93');
+  Check(DhcpFindOption(@d.Recv, 56) <> nil, 'raw option after PAD');
+  Check(PosEx('"message-type":"DISCOVER"',
+    DhcpParseToJson(@d.Recv, d.RecvLen)) <> 0, 'PAD in JSON decoder');
+  Check(DhcpParse(@d.Recv, DHCP_PACKET_HEADER, lens) = dmtUndefined);
+  Check(DhcpParse(@d.Recv, DHCP_PACKET_HEADER + 1, lens) = dmtUndefined);
+  Check(DhcpParse(@d.Recv, d.RecvLen - 1, lens) = dmtUndefined, 'missing END');
+  server := TDhcpProcess.Create;
+  settings := TDhcpServerSettings.Create;
+  try
+    scope := settings.AddScope(TDhcpScopeSettings.Create);
+    scope.Boot.X64 := 'x64.efi';
+    rule := scope.Main.AddRule;
+    rule.All := Join(['{boot:"', BOOT_TXT[dcbX64], '",56:"marker"}']);
+    rule.Always := '{domain-name:"pxe.local"}';
+    server.Setup(settings);
+    Check(server.ComputeResponse(d) > 0, 'large request');
+    Check(d.RecvBoot = dcbX64, 'late architecture');
+    Check(PosEx('pxe.local', d.SendToJson) <> 0, 'boot and raw option rule');
+    // malformed relay-agent sub-option header must not leave decoded offsets
+    f := d.ClientNew(dmtDiscover, DHCP_SETUP_MAC);
+    DhcpAddOptionByte(f, 82, 1);
+    d.ClientFlush(f);
+    Check(d.Parse, 'outer TLV is valid');
+    CheckEqual(d.RecvLensRai[dorCircuitId], 0, 'truncated RAI');
+    // four legal options fit the full packet, but exceed the options-only size
+    rule := scope.Main.AddRule;
+    value := RawUtf8(StringOfChar('x', 245));
+    rule.Always := Join(['{200:"', value, '",201:"', value, '",202:"',
+      value, '",203:"', value, '"}']);
+    server.Setup(settings);
+    f := d.ClientNew(dmtDiscover, DHCP_SETUP_MAC);
+    d.ClientFlush(f);
+    Check(server.ComputeResponse(d) > DHCP_MAX_OPTIONS, 'valid large response');
+    Check(d.SendLen <= SizeOf(d.Send));
+    Check(DhcpParse(@d.Send, d.SendLen, lens) = dmtOffer, 'large OFFER');
+    // the same precomputed blob must be rejected before writing past Send
+    value := RawUtf8(StringOfChar('x', 250));
+    rule.Always := Join(['{200:"', value, '",201:"', value, '",202:"',
+      value, '",203:"', value, '",204:"', value, '"}']);
+    server.Setup(settings);
+    f := d.ClientNew(dmtDiscover, DHCP_SETUP_MAC);
+    d.ClientFlush(f);
+    d.BootTix32 := 12345;
+    CheckEqual(server.ComputeResponse(d), 0, 'oversized always blob');
+    CheckEqual(d.SendLen, 0);
+    CheckEqual(d.BootTix32, 12345, 'no write after Send');
+  finally
+    settings.Free;
+    server.Free;
+  end;
+  // the last available byte can hold END; a 256-byte TLV cannot be encoded
+  FillCharFast(d, SizeOf(d), 0);
+  d.SendEnd := @d.Send.options[high(d.Send.options)];
+  CheckEqual(d.Flush, SizeOf(d.Send), 'exact packet capacity');
+  CheckEqual(d.Send.options[high(d.Send.options)], 255);
+  d.SendEnd := @d.Send.options;
+  d.SendOptions := [];
+  value := RawUtf8(StringOfChar('x', 256));
+  d.AddOptionOnceU(doDomainName, pointer(value));
+  CheckEqual(d.Flush, 0, 'TLV length overflow');
+end;
+
+procedure TNetworkProtocols.DoDHCPSubPools;
+const
+  RULE_MAC: TNetMac = ($02, 0, 0, 0, 0, 2);
+  DYNAMIC_MAC: TNetMac = ($02, 0, 0, 0, 0, 3);
+  POOL_A_MAC: TNetMac = ($02, 0, 0, 0, 0, 4);
+  POOL_B_MAC: TNetMac = ($02, 0, 0, 0, 0, 5);
+  UUID_HEX = '00112233445566778899aabbccddeeff';
+var
+  server: TDhcpProcess;
+  settings: TDhcpServerSettings;
+  scope: TDhcpScopeSettings;
+  a, b: TDhcpPoolSettings;
+  rule: TDhcpRuleSettings;
+  d: TDhcpState;
+  f: PAnsiChar;
+  mac: TNetMac;
+  uuid: RawByteString;
+  i: integer;
+begin
+  server := TDhcpProcess.Create;
+  settings := TDhcpServerSettings.Create;
+  try
+    scope := settings.AddScope(TDhcpScopeSettings.Create);
+    scope.Main.Min := '192.168.1.10';
+    scope.Main.Max := '192.168.1.17';
+    // intentionally unsorted; a rule in A reserves an IP in later pool B
+    a := scope.AddPool;
+    a.Min := '192.168.1.16';
+    a.Max := '192.168.1.17';
+    a.Mac := MacToText(@POOL_A_MAC);
+    rule := a.AddRule;
+    rule.Mac := MacToText(@RULE_MAC);
+    rule.IP := '192.168.1.11';
+    b := scope.AddPool;
+    b.Min := '192.168.1.10';
+    b.Max := '192.168.1.11';
+    b.Mac := MacToText(@POOL_B_MAC);
+    scope.Main.Static := CsvToRawUtf8DynArray(
+      MacToText(@DHCP_SETUP_MAC) + '=192.168.1.10');
+    server.Setup(settings);
+    CheckEqual(DhcpDiscoverOffer(server, DHCP_SETUP_MAC), '192.168.1.10');
+    CheckEqual(DhcpDiscoverOffer(server, RULE_MAC), '192.168.1.11');
+    // a main-pool client cannot request a free IP belonging to a subpool
+    FillCharFast(d, SizeOf(d), 0);
+    f := d.ClientNew(dmtDiscover, DYNAMIC_MAC);
+    DhcpAddOption32(f, doRequestedAddress, ToIP4('192.168.1.16'));
+    d.ClientFlush(f);
+    Check(server.ComputeResponse(d) > 0);
+    CheckEqual(IP4ToText(@d.Send.yiaddr), '192.168.1.12', 'pool ownership');
+    // a new static reservation overrides even the cached dynamic lease
+    Check(server.AddStatic(MacToText(@DYNAMIC_MAC) + '=192.168.1.16'));
+    CheckEqual(DhcpDiscoverOffer(server, DYNAMIC_MAC), '192.168.1.16');
+    // fill the remaining main pool; wrapping must skip the initial subpool
+    mac := DYNAMIC_MAC;
+    for i := 13 to 15 do
+    begin
+      mac[5] := i;
+      CheckEqual(DhcpDiscoverOffer(server, mac),
+        '192.168.1.' + Int32ToUtf8(i));
+    end;
+    mac[5] := 18;
+    CheckEqual(DhcpDiscoverOffer(server, mac), '', 'main pool exhausted');
+    // a MAC-style option 61 must not suppress a matching option 97 UUID
+    Check(server.AddStatic(UUID_HEX + '=192.168.1.17'));
+    uuid := #0 + HexToBin(UUID_HEX);
+    f := d.ClientNew(dmtDiscover, DHCP_SETUP_MAC);
+    DhcpAddOptionBuf(f, doClientIdentifier, @DHCP_SETUP_MAC, SizeOf(TNetMac));
+    DhcpAddOptionBuf(f, doUuidClientIdentifier, pointer(uuid), length(uuid));
+    d.ClientFlush(f);
+    Check(server.ComputeResponse(d) > 0);
+    CheckEqual(IP4ToText(@d.Send.yiaddr), '192.168.1.17', 'UUID fallback');
+    server.Setup(settings);
+    CheckEqual(DhcpDiscoverOffer(server, DHCP_SETUP_MAC), '192.168.1.10');
+    CheckEqual(DhcpDiscoverOffer(server, RULE_MAC), '192.168.1.11');
+  finally
+    settings.Free;
+    server.Free;
+  end;
+end;
+
 const
   FND_RESP = [doSubnetMask, doLeaseTime, doMessageType,
     doServerIdentifier, doRenewalTime, doRebindingTime];
@@ -3478,6 +3649,8 @@ var
 begin
   DoDHCPSetupStaticMac;
   DoDHCPSetupStaticUuid;
+  DoDHCPParserAndBounds;
+  DoDHCPSubPools;
   Run(DoDhcpServerShutdown, self, 'DHCPShutdown', true, false);
   rnd := ThreadRandom; // use the TLecuyer of this thread
   // validate some DHCP protocol definitions

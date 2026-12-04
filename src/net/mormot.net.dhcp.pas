@@ -825,6 +825,8 @@ type
     FreeList: TIntegerDynArray;
     // on TDhcpScope.Main, redirect to IpMinLE-ordered pointer(TDhcpScope.Pools)
     SubPools: PDhcpPool;
+    function FindStaticMac(mac64: Int64): PDhcpLease;
+    function FindDynamicMac(mac64: Int64): PDhcpLease;
     procedure PrepareRange;
     procedure EntryPreallocate;
   end;
@@ -1071,6 +1073,8 @@ type
     procedure ClientFlush(current: PAnsiChar);
   private
     // methods for internal use
+    function ReserveSend(len: PtrUInt): PAnsiChar;
+      {$ifdef HASINLINE} inline; {$endif}
     procedure AddOptionSafe(const op: byte; b: pointer; len: PtrUInt);
       {$ifdef HASINLINE} inline; {$endif}
     function NotifyDnsScript(opt81: PAnsiChar; len: PtrInt; plain: boolean): boolean;
@@ -1272,6 +1276,8 @@ type
     fMin: RawUtf8;
     fMax: RawUtf8;
     fRule: TDhcpRuleSettingsObjArray;
+    procedure PreparePoolRange(var Scope: TDhcpScope; var Pool: TDhcpPool);
+    procedure PreparePoolContent(var Scope: TDhcpScope; var Pool: TDhcpPool);
   public
     /// finalize this instance and the associated Rule[] nested objects
     destructor Destroy; override;
@@ -1951,11 +1957,15 @@ end;
 function DhcpFindOption(dhcp: PDhcpPacket; op: byte): PAnsiChar;
 begin
   result := @dhcp^.options;
-  repeat
+  while result^ <> #255 do
+  begin
     if result[0] = AnsiChar(op) then // quickly parse Type-Length-Value encoding
       exit;
-    result := @result[ord(result[1]) + 2];
-  until result[0] = #255;
+    if result^ = #0 then // PAD has no length byte
+      inc(result)
+    else
+      result := @result[ord(result[1]) + 2];
+  end;
   result := nil;
 end;
 
@@ -2025,7 +2035,7 @@ var
   p: PAnsiChar;
   m: PNetMac;
   opt: TDhcpOption;
-  dmt: byte;   // TDhcpMessageType
+  b: byte; // TDhcpMessageType
 begin
   result := dmtUndefined;
   if found <> nil then
@@ -2037,10 +2047,21 @@ begin
   // parse DHCP options store as Type-Length-Value (TLV)
   dec(len, DHCP_PACKET_HEADER);
   p := @dhcp^.options;
-  repeat
-    // check len to avoid buffer overflow on malformatted input
+  while len > 0 do
+  begin
+    if p^ = #255 then
+      break;
+    if p^ = #0 then // RFC 2132 PAD is a single byte
+    begin
+      inc(p);
+      dec(len);
+      continue;
+    end;
+    // check the TLV header before reading the length byte
+    if len < 2 then
+      exit;
     dec(len, ord(p[1]) + 2);
-    if len < 1 then
+    if len < 1 then // reserve one byte for the END marker
       exit;
     // fast O(1) option number lookup and lens[]/found^ filling
     opt := doPad;
@@ -2055,15 +2076,19 @@ begin
     end;
     // just ignore unsupported options
     p := @p[ord(p^) + 1];
-  until p^ = #255;
-  // validate message consistency
-  dmt := lens[doMessageType];
-  if (dmt = 0) or                   // not set
-     (dhcp^.options[dmt] <> 1) then // length
+  end;
+  if len = 0 then // no END marker
     exit;
-  dmt := dhcp^.options[dmt + 1];    // value
-  if (dmt > byte(high(TDhcpMessageType))) or
-     (DHCP_BOOT[TDhcpMessageType(dmt)] <> dhcp^.op) then // inconsistent type
+  // validate message consistency
+  if len = 0 then // missing END marker
+    exit;
+  len := lens[doMessageType];
+  if (len = 0) or
+     (dhcp^.options[len] <> 1) then
+    exit;
+  b := dhcp^.options[len + 1];
+  if (b > byte(high(TDhcpMessageType))) or
+     (DHCP_BOOT[TDhcpMessageType(b)] <> dhcp^.op) then // inconsistent type
     exit;
   // here we have a valid DHCP frame
   if mac <> nil then
@@ -2073,7 +2098,7 @@ begin
       m := @dhcp^.chaddr; // option 61 is no MAC: fallback to BOOTP value
     mac^ := m^; // copy
   end;
-  result := TDhcpMessageType(dmt);
+  result := TDhcpMessageType(b);
 end;
 
 function DhcpRequestList(dhcp: PDhcpPacket; const lens: TDhcpParsed): TDhcpOptions;
@@ -2682,7 +2707,8 @@ begin
           exit;
         end;
       ptMsg53:
-        if len = 1 then
+        if (len = 1) and
+           (ord(v^) <= ord(high(TDhcpMessageType))) then
         begin
           W.AddJsonString(DHCP_TXT[TDhcpMessageType(v^)]);
           exit;
@@ -2777,7 +2803,18 @@ begin
   // parse and serialize all option fields in packet order
   dec(len, DHCP_PACKET_HEADER);
   o := @p^.options;
-  repeat
+  while len > 0 do
+  begin
+    if o^ = #255 then
+      break;
+    if o^ = #0 then
+    begin
+      inc(o);
+      dec(len);
+      continue;
+    end;
+    if len < 2 then
+      break;
     dec(len, ord(o[1]) + 2);
     if len < 1 then
       break; // avoid buffer overflow
@@ -2785,7 +2822,7 @@ begin
     ParseTypeJson(pointer(o), W, true);
     W.AddComma;
     o := @o[ord(o[1]) + 2];
-  until o^ = #255;
+  end;
   // end with main sllServer decoded/parsed state fields in fields
   if s <> nil then
   begin
@@ -2854,7 +2891,8 @@ begin
     v.kind := pvkTlv // TlvFromJson() accept only numbers, not DHCP options
   else if v.num <> 0 then
     // "77": "iPXE"  or  77: "iPXE"
-    if v.num <= high(DHCP_OPTION_INV) then
+    if (v.num <= high(DHCP_OPTION_INV)) and
+       (DHCP_OPTION_INV[v.num] <> doPad) then
     begin
       TDhcpOption(v.mac[0]) := DHCP_OPTION_INV[v.num]; // known option
       v.kind := pvkOpt;
@@ -3247,7 +3285,14 @@ begin
             (ip4 <= IpMaxLE);
 end;
 
-function TDhcpPool.FindMac(mac64: Int64): PDhcpLease;
+function TDhcpPool.FindStaticMac(mac64: Int64): PDhcpLease;
+begin
+  result := DoFindMac(pointer(StaticMac), mac64, length(StaticMac));
+  if result <> nil then
+    result^.State := lsStatic; // force for ComputeResponse() logic
+end;
+
+function TDhcpPool.FindDynamicMac(mac64: Int64): PDhcpLease;
 begin
   // naive but efficient lookup of the last added lease during DHCP negotiation
   if cardinal(LastDiscover) < cardinal(Count) then
@@ -3256,13 +3301,16 @@ begin
     if PInt64(result)^ shr 16 = mac64 then
       exit;
   end;
-  // search if this MAC has a static IP allocated
-  result := DoFindMac(pointer(StaticMac), mac64, length(StaticMac));
-  if result <> nil then
-    result^.State := lsStatic // force for ComputeResponse() logic
-  else
-    // O(n) brute force search in L1/L2 cache is fine up to 100,000 items
-    result := DoFindMac(pointer(Entry), mac64, Count);
+  // O(n) brute force search in L1/L2 cache is fine up to 100,000 items
+  result := DoFindMac(pointer(Entry), mac64, Count);
+end;
+
+function TDhcpPool.FindMac(mac64: Int64): PDhcpLease;
+begin
+  // a runtime reservation takes precedence over any cached dynamic lease
+  result := FindStaticMac(mac64);
+  if result = nil then
+    result := FindDynamicMac(mac64);
 end;
 
 function TDhcpPool.FindIp4(ip4: TNetIP4): PDhcpLease;
@@ -3333,9 +3381,10 @@ begin
       end
       else
       begin
-        // wrap around the IP range once
+        // wrap around and check subpools again, including IpMinLE
         looped := true;
-        result := IpMinLE;
+        result := IpMinLE - 1;
+        continue;
       end;
     le := result;
     result := bswap32(result);     // back to network order
@@ -3599,6 +3648,7 @@ begin
     begin
       if (p^.IP4 <> 0) and
          Match(p^.IP4) and
+         (Scope^.FindPool(p^.IP4) = @self) and
          not IsStaticIP(p^.IP4) then
       begin
         if n <> i then
@@ -3628,13 +3678,12 @@ end;
 function DoFindPool(iple: cardinal; sub: PDhcpPool): PDhcpPool;
 var
   n: integer;
-begin // increasing little-endian order in Pools[]
+begin // Pools[] may not yet be sorted during settings preparation
   result := sub;
   n := PDALen(PAnsiChar(sub) - _DALEN)^ + _DAOFF;
   repeat // brute force O(n) search seems fast enough
-    if iple < result^.IpMinLE then
-      break; // not in any sub for sure
-    if iple <= result^.IpMaxLE then
+    if (iple >= result^.IpMinLE) and
+       (iple <= result^.IpMaxLE) then
       exit;  // found in this inclusive min..max range
     inc(result);
     dec(n);
@@ -3665,24 +3714,32 @@ end;
 
 function TDhcpScope.FindMac(mac: Int64; var pool: PDhcpPool): PDhcpLease;
 var
-  n: integer;
+  i: PtrInt;
 begin
   mac := mac and MAC_MASK;
+  // search all static reservations before any dynamic lease in this scope
   pool := @Main;
-  result := Main.FindMac(mac);
+  result := Main.FindStaticMac(mac);
   if result <> nil then
     exit;
-  pool := pointer(Pools);
-  if pool = nil then
-    exit;
-  n := PDALen(PAnsiChar(pool) - _DALEN)^ + _DAOFF;
-  repeat
-    result := pool^.FindMac(mac);
+  for i := 0 to high(Pools) do
+  begin
+    pool := @Pools[i];
+    result := pool^.FindStaticMac(mac);
     if result <> nil then
       exit;
-    inc(pool);
-    dec(n);
-  until n = 0;
+  end;
+  pool := @Main;
+  result := Main.FindDynamicMac(mac);
+  if result <> nil then
+    exit;
+  for i := 0 to high(Pools) do
+  begin
+    pool := @Pools[i];
+    result := pool^.FindDynamicMac(mac);
+    if result <> nil then
+      exit;
+  end;
   pool := nil;
 end;
 
@@ -4099,6 +4156,24 @@ begin
     result := @Recv.options[len];
 end;
 
+function TDhcpState.ReserveSend(len: PtrUInt): PAnsiChar;
+var
+  pos, limit: PtrUInt;
+begin
+  result := nil;
+  pos := PtrUInt(SendEnd);
+  limit := PtrUInt(@Send) + SizeOf(Send) - 1; // reserve END byte
+  if (pos < PtrUInt(@Send.options)) or
+     (pos > limit) or
+     (len > limit - pos) then
+  begin
+    SendEnd := PAnsiChar(@Send) + SizeOf(Send); // sticky overflow marker
+    exit;
+  end;
+  result := SendEnd;
+  inc(SendEnd, len);
+end;
+
 procedure TDhcpState.AddOptionOnce32(const opt: TDhcpOption; be: cardinal);
 var
   d: PAnsiChar;
@@ -4107,10 +4182,9 @@ begin
      (opt in SendOptions) then
     exit;
   include(SendOptions, opt);
-  d := pointer(SendEnd);
-  SendEnd := d + 6;
-  if d >= @Send.options[high(Send.options) - 6] then
-    exit; // move output pointer, but avoid buffer overflow
+  d := ReserveSend(6);
+  if d = nil then
+    exit;
   d[0] := AnsiChar(DHCP_OPTION_NUM[opt]);
   d[1] := #4;
   PCardinal(d + 2)^ := be;
@@ -4120,13 +4194,18 @@ procedure TDhcpState.AddOptionSafe(const op: byte; b: pointer; len: PtrUInt);
 var
   d: PByteArray;
 begin
-  d := pointer(SendEnd);
-  SendEnd := @d[len + 2];
-  if SendEnd >= @Send.options[high(Send.options)] then
-    exit; // move output pointer, but avoid buffer overflow
+  if len > high(byte) then
+  begin
+    SendEnd := PAnsiChar(@Send) + SizeOf(Send);
+    exit; // the TLV length is only one byte
+  end;
+  d := pointer(ReserveSend(len + 2));
+  if d = nil then
+    exit;
   d[0] := op;
   d[1] := len;
-  MoveFast(b^, d[2], len);
+  if len <> 0 then
+    MoveFast(b^, d[2], len);
 end;
 
 procedure TDhcpState.AddOptionFromRule(p: PRuleValue);
@@ -4137,7 +4216,8 @@ begin
   if v = nil then
     exit;
   // actually append the value and mark it in SendOptions
-  include(SendOptions, TDhcpOption(p^.mac[0]));
+  if p^.kind = pvkOpt then
+    include(SendOptions, TDhcpOption(p^.mac[0]));
   AddOptionSafe(p^.num, v, PStrLen(v - _STRLEN)^);
 end;
 
@@ -4173,10 +4253,9 @@ begin
     inc(Scope^.Metrics.Current[dsm]);
   // copy whole "DHCP_OPTION_NUM + len + data" binary block
   src := @Recv.options[len];
-  d := SendEnd;
   len := ord(src^) + 2;
-  SendEnd := d + len;
-  if SendEnd < @Send.options[high(Send.options)] then // safe: no overflow
+  d := ReserveSend(len);
+  if d <> nil then
     MoveFast(src[-1], d^, len);
 end;
 
@@ -4185,6 +4264,7 @@ var
   p: PRuleValue;
   len, n: PtrUInt;
   requested: PByteArray;
+  d: PAnsiChar;
 begin
   p := pointer(RecvRule^.send);
   if p = nil then
@@ -4195,9 +4275,12 @@ begin
   if p^.kind = pvkAlways then
   begin
     SendOptions := SendOptions + RecvRule^.always;
-    len := PStrLen(PAnsiChar(pointer(p^.value)) - _STRLEN)^;
-    MoveFast(pointer(p^.value)^, SendEnd^, len); // as a pre-computed blob
-    inc(SendEnd, len);
+    len := length(p^.value);
+    d := ReserveSend(len);
+    if d = nil then
+      exit;
+    if len <> 0 then
+      MoveFast(pointer(p^.value)^, d^, len); // pre-computed blob
     inc(p);
     dec(n);
     if n = 0 then
@@ -4241,7 +4324,12 @@ begin
 optlen: option := @Recv.options[len];          // option[0] = len in Recv[]
         // compare the one^.value with the option located in Recv[]
 optval: value := pointer(one^.value);
-        len := PStrLen(value - _STRLEN)^;      // we know value<>nil and len>0
+        if value = nil then
+        begin
+          result := option[0] = #0;
+          exit;
+        end;
+        len := PStrLen(value - _STRLEN)^;
         if len <> ord(option[0]) then
           exit;                                // length mismatch
         inc(option);
@@ -4262,14 +4350,9 @@ optval: value := pointer(one^.value);
       result := RecvBoot = TDhcpClientBoot(one^.num);
     pvkRaw:
       begin
-        option := @Recv.options;               // inlined DhcpFindOption()
-        repeat
-          if option[0] = AnsiChar(one^.num) then
-            break;                             // found this TLV num
-          option := @option[ord(option[1]) + 2];
-          if option[0] = #255 then             // reached end of list
-            exit;                              // no such option
-        until false;
+        option := DhcpFindOption(@Recv, one^.num);
+        if option = nil then
+          exit;
         inc(option);                           // option[0] = len in Recv[]
         goto optval;
       end;
@@ -4397,11 +4480,13 @@ begin
   // send back Option 82 if any - should be the very last option by RFC 3046
   AddOptionCopy(doRelayAgentInformation, dsmOption82Hits);
   // append #255 trailer in the Send frame and returns its final size in bytes
-  result := SendEnd - PAnsiChar(@Send) + 1;
-  if result >= high(Send.options) then
+  if ReserveSend(0) = nil then
     result := 0 // too many options: do not send anything
   else
+  begin
+    result := SendEnd - PAnsiChar(@Send) + 1;
     SendEnd^ := #255; // end this valid frame
+  end;
   SendLen := result;
 end;
 
@@ -4413,17 +4498,19 @@ begin
   p := @Recv.options[RecvLens[doRelayAgentInformation]]; // <> 0 by caller
   len := ord(p[0]);            // whole Option 82 length
   inc(p);
-  repeat
-    dec(len, ord(p[1]) + 2)  ; // O(1) decode sub-option binary as TLV
-    if len < 0 then            // avoid buffer overdloas
+  while len > 0 do
+  begin
+    if (len < 2) or
+       (ord(p[1]) + 2 > len) then
     begin
       FillZero(THash128(RecvLensRai)); // ignore previously decoded sub-options
       exit;
     end;
     if ord(p[0]) <= high(RAI_OPTION_INV) then // O(1) fast inverse lookup
       RecvLensRai[RAI_OPTION_INV[ord(p[0])]] := (p + 1) - PAnsiChar(@Recv.options);
+    dec(len, ord(p[1]) + 2);
     p := @p[ord(p[1]) + 2];
-  until len = 0;
+  end;
 end;
 
 function TDhcpState.FakeLease(found: TNetIP4): PDhcpLease;
@@ -4772,8 +4859,12 @@ begin
 end;
 
 procedure TDhcpPoolSettings.PreparePool(var Scope: TDhcpScope; var Pool: TDhcpPool);
-var
-  i, n: PtrInt;
+begin
+  PreparePoolRange(Scope, Pool);
+  PreparePoolContent(Scope, Pool);
+end;
+
+procedure TDhcpPoolSettings.PreparePoolRange(var Scope: TDhcpScope; var Pool: TDhcpPool);
 begin
   // define main fields from settings
   Pool.Scope        := @Scope;
@@ -4784,9 +4875,40 @@ begin
   Pool.StaticMac    := nil;
   Pool.StaticUuid   := nil;
   TrimU(fName, Pool.Name);
+end;
+
+procedure TDhcpPoolSettings.PreparePoolContent(var Scope: TDhcpScope; var Pool: TDhcpPool);
+var
+  i, n: PtrInt;
+  l, r: RawUtf8;
+
+  function AddOne(const txt: RawUtf8): boolean;
+  var
+    nfo: TMacIP;
+  begin
+    result := false;
+    if not ParseMacIP(nfo, txt) or
+       not Pool.Match(nfo.ip) then
+      exit;
+    if @Pool = @Scope.Main then
+      result := Scope.AddStatic(nfo) // route addresses belonging to subpools
+    else
+      result := Pool.AddStatic(nfo);
+  end;
+
+begin
   for i := 0 to high(fStatic) do
-    if not Pool.AddStatic(fStatic[i]) then // add sorted, from 'ip' 'mac/hex=ip'
+  begin
+    l := fStatic[i];
+    while TrimSplit(l, l, r, ',') do
+    begin
+      if not AddOne(l) then
+        EDhcp.RaiseUtf8('PrepareScope: invalid static=%', [fStatic[i]]);
+      l := r;
+    end;
+    if not AddOne(l) then
       EDhcp.RaiseUtf8('PrepareScope: invalid static=%', [fStatic[i]]);
+  end;
   // convert "rule" into ready-to-be-processed objects
   n := length(fRule);
   Pool.Rules := nil;
@@ -4921,12 +5043,17 @@ begin
   n := length(fPool);
   SetLength(Scope.PoolRules, n);
   SetLength(Scope.Pools, n);
+  // initialize every range and clear all old reservations before any rule
+  // can call Scope.AddStatic() and select another pool
+  fMain.PreparePoolRange(Scope, Scope.Main);
   for i := 0 to n - 1 do
   begin
     fPool[i].PrepareRule(Scope.PoolRules[i]);
-    fPool[i].PreparePool(Scope, Scope.Pools[i]);
+    fPool[i].PreparePoolRange(Scope, Scope.Pools[i]);
   end;
-  fMain.PreparePool(Scope, Scope.Main);
+  for i := 0 to n - 1 do
+    fPool[i].PreparePoolContent(Scope, Scope.Pools[i]);
+  fMain.PreparePoolContent(Scope, Scope.Main);
   // validate all settings values from the actual subnet
   Scope.AfterFill(Sender.Log.Add); // may raise an EDhcp exception
   // trigger SaveToFile() in next OnIdle()
@@ -5922,6 +6049,7 @@ begin
      (Lease^.IP4 <> State.Ip4) then
     if (not State.Scope^.SubNet.Match(State.Ip4)) or
        (not State.Pool^.Match(State.Ip4)) or
+       (State.Scope^.FindPool(State.Ip4) <> State.Pool) or
        State.Scope^.Exists(State.Ip4) then
     begin
       // this IP seems already used by another MAC, or in another subnet/pool
@@ -5979,10 +6107,11 @@ begin
   // from StaticUuid[] reservations
   if State.RecvLens[doClientIdentifier] <> 0 then  // computer MAC/UUID
     result := State.ClientUuid(doClientIdentifier)
-  else if State.RecvLens[doUuidClientIdentifier] <> 0 then  // IPXE/VM
-    result := State.ClientUuid(doUuidClientIdentifier)
   else
     result := nil;
+  if (result = nil) and
+     (State.RecvLens[doUuidClientIdentifier] <> 0) then
+    result := State.ClientUuid(doUuidClientIdentifier);
   // from Entry[] dynamic list and StaticMac[] reservations in all pools
   if result = nil then
     result := State.Scope^.FindMac(State.Mac64, State.Pool);
@@ -6006,10 +6135,10 @@ var
 begin
   b := dcbDefault;
   // parse RFC 4578 PXE option 93 as uint16 (00:00)
-  o := @State.RecvLens[doClientArchitecture];
-  if o[0] <> 0 then
+  a := State.RecvLens[doClientArchitecture];
+  if a <> 0 then
   begin
-    o := @State.Recv.options[o[0]];
+    o := @State.Recv.options[a];
     if (o[0] = 2) and
        (o[1] = 0) and // stored as BigEndian
        (o[2] <= high(ARCH_DCB)) then
@@ -6171,8 +6300,6 @@ end;
 
 function TDhcpProcess.Flush(var State: TDhcpState): PtrInt;
 begin
-  // recognize State.RecvBoot from options 60/77/93
-  SetRecvBoot(State);
   integer(State.SendOptions) := 0;
   // RFC 2131 Table 3: a DHCPNAK excludes the lease time, the network settings
   // and the boot options - the 61/82 copies below are RFC 6842/3046
@@ -6186,6 +6313,12 @@ begin
       AddBootOptions(State);
     // append regular DHCP 1,3,6,15,28,42 [+ 51,58,59] options
     State.AddRegularOptions;
+  end;
+  // never pass an already overflowing response to a callback
+  if State.ReserveSend(0) = nil then
+  begin
+    result := DoError(State, dsmDroppedTooManyOptions);
+    exit;
   end;
   // optional callback support
   if Assigned(fOnComputeResponse) and
@@ -6210,6 +6343,8 @@ var
   p: PDhcpLease;
   ip: TNetIP4;
 begin
+  // boot conditions are needed during pool and policy rule selection
+  SetRecvBoot(State);
   // find any existing dynamic lease - or StaticMac[] StaticUuid[] fake lease
   p := FindLease(State);
   // identify the IP range pool within this scope (if not known from the lease)
