@@ -3440,12 +3440,16 @@ begin
 end;
 
 procedure TAsyncConnections.ProcessRelayWork(run: boolean);
+const
+  MAX_BATCH = 32;
 var
+  processed: integer;
   relay: TAsyncConnectionRelay;
   work: TAsyncRelayWork;
 begin
   if not (acoRelayWork in fOptions) then
     exit;
+  processed := 0;
   repeat
     fRelayWorkSafe.Lock;
     relay := fRelayWorkHead;
@@ -3477,7 +3481,19 @@ begin
     finally
       relay.Release;
     end;
-  until false;
+    inc(processed);
+  until run and (processed = MAX_BATCH);
+  // return to the writer loop so it can service socket events: producers only
+  // wake on an empty-to-nonempty transition, so signal any remaining work here
+  fRelayWorkSafe.Lock;
+  try
+    if (fRelayWorkHead <> nil) and
+       not fRelayWorkClosed and
+       not Terminated then
+      WakeupRelayWork;
+  finally
+    fRelayWorkSafe.UnLock;
+  end;
 end;
 
 procedure TAsyncConnections.StopRelayWork;
