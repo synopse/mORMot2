@@ -1080,22 +1080,23 @@ begin
     result := false;
     tolerance := fVerifyTimeToleranceSeconds;
     nowunix := UnixTimeUtc; // validate against actual timestamp
+    // ToCardinal(..., {tolerant=}true) since RFC 7519 allows fractional dates
     if jrcExpirationTime in Jwt.claims then
-      if not ToCardinal(Jwt.reg[jrcExpirationTime], unix) or
+      if not ToCardinal(Jwt.reg[jrcExpirationTime], unix, 0, true) or
          (nowunix > {%H-}unix + tolerance) then
       begin
         Jwt.result := jwtExpired;
         exit;
       end;
     if jrcNotBefore in Jwt.claims then
-      if not ToCardinal(Jwt.reg[jrcNotBefore], unix) or
+      if not ToCardinal(Jwt.reg[jrcNotBefore], unix, 0, true) or
          (nowunix + tolerance < unix) then
       begin
         Jwt.result := jwtNotBeforeFailed;
         exit;
       end;
     if jrcIssuedAt in Jwt.claims then
-      if not ToCardinal(Jwt.reg[jrcIssuedAt], unix) or
+      if not ToCardinal(Jwt.reg[jrcIssuedAt], unix, 0, true) or
          (nowunix + tolerance < unix)then
       begin
         Jwt.result := jwtInvalidIssuedAt;
