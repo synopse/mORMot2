@@ -6656,6 +6656,21 @@ begin
   HasFP80 := SizeOf(TSynExtended) <> SizeOf(double); // FP80 has full precision
   i := 0;
   // validate ToInteger / ToCardinal exact 32-bit conversion
+  Check(ToInteger('+123', i) and (i = 123));
+  Check(ToInteger('-123', i) and (i = -123));
+  Check(ToInteger('- 123', i) and (i = -123));
+  Check(ToInteger('  +123', i) and (i = 123));
+  Check(ToInteger('-0', i) and (i = 0));
+  Check(not ToInteger('', i));
+  Check(not ToInteger(' ', i));
+  Check(not ToInteger('-', i));
+  Check(not ToInteger('+', i));
+  Check(not ToInteger('12a', i));
+  Check(not ToInteger('-12a', i));
+  Check(ToInteger('12a', i, true) and (i = 12));
+  Check(ToInteger('-12a', i, true) and (i = -12));
+  Check(not ToInteger('2147483648a', i, true));
+  Check(not ToInteger('-2147483649a', i, true));
   Check(ToInteger('2147483647', i));
   CheckEqual(i, high(integer));
   Check(ToInteger('-2147483648', i));
