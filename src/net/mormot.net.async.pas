@@ -144,6 +144,10 @@ type
     /// read one flag from the atomic state word, using CAS when necessary
     function HasFlag(const aFlag: TPollAsyncConnectionFlag): boolean;
       {$ifdef HASINLINE} inline; {$endif}
+    /// check if any of the supplied flags is set in one state snapshot
+    // - follows HasFlag() ordering for flags that need a CAS on ARM
+    function HasAnyFlag(const aFlags: TPollAsyncConnectionFlags): boolean;
+      {$ifdef HASINLINE} inline; {$endif}
     /// fast read one flag from the atomic state word (optimistic no CAS on ARM)
     function HasFlagFast(const aFlag: TPollAsyncConnectionFlag): boolean;
       {$ifdef HASINLINE} inline; {$endif}
@@ -1435,15 +1439,36 @@ implementation
 
 { TPollAsyncConnection }
 
+{$ifndef CPUINTEL}
+const
+  ASYNC_CAS_FLAGS = [fRegistered, fInGC, fWriteWait, fClosed
+    {$ifndef USE_WINIOCP} , fSubRead, fSubWrite {$endif USE_WINIOCP}];
+{$endif CPUINTEL}
+
 function TPollAsyncConnection.HasFlag(const aFlag: TPollAsyncConnectionFlag): boolean;
 begin
   {$ifndef CPUINTEL} // CAS only when HasFlagFast() is not enough
-  if aFlag in [fRegistered, fInGC, fWriteWait, fClosed
-     {$ifndef USE_WINIOCP} , fSubRead, fSubWrite {$endif USE_WINIOCP}] then
+  if aFlag in ASYNC_CAS_FLAGS then
     result := LockedHas32(fFlags, cardinal(1) shl ord(aFlag)) // need atomic CAS
   else
   {$endif CPUINTEL}
     result := (fFlags and (cardinal(1) shl ord(aFlag))) <> 0; // = HasFlagFast()
+end;
+
+function TPollAsyncConnection.HasAnyFlag(
+  const aFlags: TPollAsyncConnectionFlags): boolean;
+var
+  snapshot: cardinal;
+  flags: TPollAsyncConnectionFlags absolute snapshot;
+begin
+  {$ifndef CPUINTEL}
+  if aFlags * ASYNC_CAS_FLAGS <> [] then
+    snapshot := LockedSet32(fFlags, 0, 0) // atomic snapshot without changing bits
+  else
+  {$endif CPUINTEL}
+    snapshot := fFlags;
+  // A Delphi set can be smaller than a cardinal. Test it as a set.
+  result := flags * aFlags <> [];
 end;
 
 function TPollAsyncConnection.HasFlagFast(const aFlag: TPollAsyncConnectionFlag): boolean;
@@ -3232,12 +3257,11 @@ begin
     fOwner.fRelayWorkSafe.Lock;
     try
       if fOwner.Terminated or fOwner.fRelayWorkClosed or
-         IsClosed or aPeer.IsClosed or
          (fSocket = nil) or (aPeer.fSocket = nil) or
          (fHandle <= 0) or (aPeer.fHandle <= 0) or
          not HasFlag(fRegistered) or not aPeer.HasFlag(fRegistered) or
-         HasFlag(fWriteWait) or aPeer.HasFlag(fWriteWait) or
-         HasFlagFast(fSeparateWLock) or aPeer.HasFlagFast(fSeparateWLock) or
+         HasAnyFlag([fClosed, fWriteWait, fSeparateWLock]) or
+         aPeer.HasAnyFlag([fClosed, fWriteWait, fSeparateWLock]) or
          (fSecure <> nil) or (aPeer.fSecure <> nil) or
          (fWr.Len <> 0) or (aPeer.fWr.Len <> 0) or
          (fRelay <> nil) or (aPeer.fRelay <> nil) then
@@ -3269,9 +3293,8 @@ begin
      {$ifdef USE_WINIOCP}
      (fIocpSub <> nil) or (aPeer.fIocpSub <> nil) or
      {$else}
-     HasFlag(fSubRead) or aPeer.HasFlag(fSubRead) or
-     HasFlag(fSubWrite) or aPeer.HasFlag(fSubWrite) or
-     HasFlagFast(fReadPending) or aPeer.HasFlagFast(fReadPending) or
+     HasAnyFlag([fSubRead, fSubWrite, fReadPending]) or
+     aPeer.HasAnyFlag([fSubRead, fSubWrite, fReadPending]) or
      {$endif USE_WINIOCP}
      not AttachRelay(aPeer) then
     exit;
