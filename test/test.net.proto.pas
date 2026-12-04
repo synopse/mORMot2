@@ -9898,14 +9898,15 @@ var
     end;
   end;
 
-  procedure CheckFlow;
+  procedure CheckFlow(dial: boolean);
   var
     server: TAsyncRelayTestServer;
     listener: TCrtSocket;
-    client, origin, front, back, same, udp, unconnected: TNetSocket;
+    client, origin, front, back, same, udp, unconnected, refused: TNetSocket;
     addr: TNetAddr;
     payload, received: RawByteString;
     deadline: Int64;
+    status: TNetResult;
 
     function Connect(var outer, inner: TNetSocket): boolean;
     begin
@@ -9936,36 +9937,54 @@ var
     back := nil;
     udp := nil;
     unconnected := nil;
+    refused := nil;
     server := nil;
     listener := TCrtSocket.Bind('127.0.0.1:0');
     try
       server := TAsyncRelayTestServer.Create('0', nil, nil, TAsyncRelayTestConnection,
         'relay-flow', TSynLog, [acoRelayWork], 2);
       server.WaitStarted(5);
-      if not Connect(client, front) or not Connect(origin, back) then
+      if not Connect(client, front) then
         exit;
-      same := front;
-      Check(server.StartTcpRelay(front, same) = nrInvalidParameter,
-        'reject pairing a socket with itself');
-      if not Check((front <> nil) and (front = same), 'reject keeps ownership') or
-         not Check(addr.SetFrom('127.0.0.1', listener.Port, nlTcp) = nrOk) then
-        exit;
-      udp := addr.NewSocket(nlUdp);
-      unconnected := addr.NewSocket(nlTcp);
-      if not Check((udp <> nil) and (unconnected <> nil), 'preflight sockets') or
-         not Check(addr.SocketConnect(udp, 5000) = nrOk, 'UDP connected') or
-         not Check(udp.GetPeer(addr) = nrOk, 'UDP has a peer address') or
-         not Check(server.StartTcpRelay(front, udp) = nrInvalidParameter,
-           'reject connected UDP') or
-         not Check((front = same) and (udp <> nil), 'UDP rejection keeps ownership') or
-         not Check(server.StartTcpRelay(front, unconnected) <> nrOk,
-           'reject unconnected TCP') or
-         not Check((front = same) and (unconnected <> nil),
-           'unconnected rejection keeps ownership') or
-         not CheckEqual(server.ConnectionCount, 0, 'no registration on rejection') or
-         not Check(server.StartTcpRelay(front, back) = nrOk, 'start TCP relay') or
-         not Check((front = nil) and (back = nil), 'relay took both sockets') then
-        exit;
+      if dial then
+      begin
+        if not Check(addr.SetFrom('127.0.0.1', listener.Port, nlTcp) = nrOk,
+             'resolved relay upstream') or
+           not Check(server.DialTcpRelay(front, addr) = nrOk, 'dial TCP relay') or
+           not Check(front = nil, 'dial owns frontend') or
+           not Check(neRead in listener.Sock.WaitFor(5000, [neRead]),
+             'dial arrived at origin') or
+           not Check(listener.Sock.Accept(origin, addr, false) = nrOk,
+             'accept relay dial') then
+          exit;
+      end
+      else
+      begin
+        if not Connect(origin, back) then
+          exit;
+        same := front;
+        Check(server.StartTcpRelay(front, same) = nrInvalidParameter,
+          'reject pairing a socket with itself');
+        if not Check((front <> nil) and (front = same), 'reject keeps ownership') or
+           not Check(addr.SetFrom('127.0.0.1', listener.Port, nlTcp) = nrOk) then
+          exit;
+        udp := addr.NewSocket(nlUdp);
+        unconnected := addr.NewSocket(nlTcp);
+        if not Check((udp <> nil) and (unconnected <> nil), 'preflight sockets') or
+           not Check(addr.SocketConnect(udp, 5000) = nrOk, 'UDP connected') or
+           not Check(udp.GetPeer(addr) = nrOk, 'UDP has a peer address') or
+           not Check(server.StartTcpRelay(front, udp) = nrInvalidParameter,
+             'reject connected UDP') or
+           not Check((front = same) and (udp <> nil), 'UDP rejection keeps ownership') or
+           not Check(server.StartTcpRelay(front, unconnected) <> nrOk,
+             'reject unconnected TCP') or
+           not Check((front = same) and (unconnected <> nil),
+             'unconnected rejection keeps ownership') or
+           not CheckEqual(server.ConnectionCount, 0, 'no registration on rejection') or
+           not Check(server.StartTcpRelay(front, back) = nrOk, 'start TCP relay') or
+           not Check((front = nil) and (back = nil), 'relay took both sockets') then
+          exit;
+      end;
       payload := RandomWinAnsi(2 * ASYNC_RELAY_SLOT_SIZE + 17) + #0;
       if not ForwardAndFinish(client, origin) then
         exit;
@@ -9976,6 +9995,28 @@ var
       while (server.ConnectionCount <> 0) and (GetTickCount64 < deadline) do
         SleepHiRes(1);
       CheckEqual(server.ConnectionCount, 0, 'relay endpoints retired');
+      if dial then
+      begin
+        // Reserve a local port without listening, so no other test can take it.
+        client.Close;
+        client := nil;
+        if not Connect(client, front) or
+           not Check(addr.SetFrom('127.0.0.1', '0', nlTcp) = nrOk) then
+          exit;
+        refused := addr.NewSocket(nlTcp);
+        if not Check(refused <> nil, 'create refused upstream') or
+           not Check(addr.SocketBind(refused) = nrOk, 'bind without listening') or
+           not Check(refused.GetName(addr) = nrOk, 'get refused upstream address') then
+          exit;
+        status := server.DialTcpRelay(front, addr);
+        Check(status in [nrOk, nrRefused], 'dial posted or refused immediately');
+        Check(front = nil, 'failed upstream dial consumed the frontend');
+        Check(client.RecvWait(5000, received) = nrClosed, 'refusal closed frontend');
+        deadline := GetTickCount64 + 5000;
+        while (server.ConnectionCount <> 0) and (GetTickCount64 < deadline) do
+          SleepHiRes(1);
+        CheckEqual(server.ConnectionCount, 0, 'refused endpoint retired');
+      end;
     finally
       server.Free;
       listener.Free;
@@ -9985,11 +10026,13 @@ var
       back.Close;
       udp.Close;
       unconnected.Close;
+      refused.Close;
     end;
   end;
 
 begin
-  CheckFlow;
+  CheckFlow(false);
+  CheckFlow(true);
   CheckWake;
   CheckActiveWait;
   // raw writer must wake even before its first accepted connection

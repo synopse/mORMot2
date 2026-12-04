@@ -6036,8 +6036,8 @@ begin
   {$else}
   if fWakeRead <> nil then
   begin
-    // A single group sleeps in the OS. Multiple groups need a bounded
-    // rescan; all groups include the same private read descriptor.
+    // a single group sleeps in the OS. Multiple groups need a bounded
+    // rescan; all groups include the same private read descriptor
     endtix := mormot.core.os.GetTickCount64 + timeoutMS;
     fWakeReceived := false;
     LockedInc32(@fGettingOne);

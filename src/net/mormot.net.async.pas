@@ -336,10 +336,10 @@ type
     {$ifndef USE_WINIOCP}
     procedure ClosePendingRead;
     {$endif USE_WINIOCP}
-    // Change read interest without removing the connection or its socket.
-    // Relay callers serialize with Stop and consume any outstanding readiness
-    // before changing mode. IOCP grants one zero-byte receive per post:
-    // pausing means leaving the completed receive unposted.
+    // change read interest without removing the connection or its socket
+    // - relay callers serialize with Stop and consume any outstanding readiness
+    // before changing mode; IOCP grants one zero-byte receive per post:
+    // pausing means leaving the completed receive unposted
     function SetReadInterest(const caller: ShortString;
       connection: TPollAsyncConnection; mode: TPollSocketsSubscribeMode): boolean;
     function SubscribeConnection(const caller: ShortString;
@@ -611,7 +611,9 @@ type
     // start a relay on two connected sockets registered with ConnectionNew
     // but not yet passed to Start or otherwise published to the socket polls
     // - caller holds both endpoint locks and owns initial socket setup
-    function StartRelay(aPeer: TAsyncConnection): boolean;
+    // - aPeerDialed permits the connect subscription from FinishConnect
+    function StartRelay(aPeer: TAsyncConnection;
+      aPeerDialed: boolean = false): boolean;
     function QueueRelayRead(events: TPollSocketEvents): boolean;
     function QueueRelayClose: boolean;
     // caller releases the returned reference after using it
@@ -856,9 +858,9 @@ type
     // caller owns a relay reference; queued work acquires its own reference
     function QueueRelayWork(relay: TAsyncConnectionRelay;
       work: TAsyncRelayWork): boolean;
-    // Resolve a live endpoint and try its execution lock once.
-    // nil with deferred=true means its unlock will publish work again.
-    // A non-nil result must be released with UnLock(false).
+    // resolve a live endpoint and try its execution lock once
+    // - nil with deferred=true means its unlock will publish work again
+    // - non-nil result must be released with UnLock(false)
     function TryLockRelayEndpoint(relay: TAsyncConnectionRelay;
       endpoint: TAsyncRelayDirection; work: TAsyncRelayWork;
       out deferred: boolean): TAsyncConnection;
@@ -942,12 +944,19 @@ type
     // - could be executed e.g. from a TAsyncConnection.OnRead method
     function WriteString(connection: TAsyncConnection; const data: RawByteString;
       timeout: integer = 5000): boolean;
-    // start a relay from two connected plain TCP sockets owned by the caller
+    /// start a relay from two connected plain TCP sockets owned by the caller
     // - sockets must not be registered with any poller
     // - validation failures leave them with the caller; once accepted both
     // arguments are nil and this method owns cleanup, including on failure
     // - use on a running relay-enabled owner, serialized with owner shutdown
     function StartTcpRelay(var aFront, aBack: TNetSocket): TNetResult;
+    /// dial a resolved TCP address, then relay it to an unregistered frontend
+    // - nrOk means the non-blocking dial was initiated
+    // - validation failures leave aFront with the caller; once accepted
+    // aFront is nil, and the owner closes it if dialing or attachment fails
+    // - use on a running relay-enabled owner, serialized with owner shutdown
+    function DialTcpRelay(var aFront: TNetSocket;
+      const aUpstream: TNetAddr): TNetResult;
     /// low-level method to connect a client to this server
     // - is called e.g. from fThreadClients
     function ThreadClientsConnect: TAsyncConnection;
@@ -2734,8 +2743,8 @@ var
 begin
   inherited Create;
   fRefCount := 1; // initial creator reference
-  // TRawByteStringBuffer.Reserve allocates exact capacity and resets Len.
-  // Both slots are regular managed class fields, not TLockedList raw memory.
+  // TRawByteStringBuffer.Reserve allocates exact capacity and resets Len
+  // - both slots are regular managed class fields, not TLockedList raw memory
   for d := low(TAsyncRelayDirection) to high(TAsyncRelayDirection) do
     fSlot[d].Data.Reserve(ASYNC_RELAY_SLOT_SIZE);
 end;
@@ -2868,8 +2877,8 @@ begin
     endpoint := aOwner.TryLockRelayEndpoint(self, direction, [arwClose], deferred);
     if endpoint <> nil then
       try
-        // This thread already owns the endpoint's single execution lock.
-        connection := endpoint;
+      // this thread already owns the endpoint's single execution lock
+      connection := endpoint;
         aOwner.fSockets.CloseConnection(connection, 'relay');
       finally
         endpoint.UnLock(false);
@@ -2904,7 +2913,7 @@ begin
       Abort;
       exit;
     end;
-    // The existing writer resumes this send on short writes or IOCP completion.
+    // the existing writer resumes this send on short writes or IOCP completion
     if endpoint.HasFlagFast(fRelayWriting) then
       exit;
     if endpoint.fWr.Len <> 0 then
@@ -2954,7 +2963,7 @@ var
   direction: TAsyncRelayDirection;
   count: integer;
 begin
-  // The destination is the opposite endpoint of this slot's byte flow.
+  // the destination is the opposite endpoint of this slot's byte flow
   direction := ardForward;
   if aConnection.Handle = fEndpoint[ardForward] then
     direction := ardReverse;
@@ -3289,17 +3298,20 @@ begin
   end;
 end;
 
-function TAsyncConnection.StartRelay(aPeer: TAsyncConnection): boolean;
+function TAsyncConnection.StartRelay(aPeer: TAsyncConnection;
+  aPeerDialed: boolean): boolean;
 var
   relay: TAsyncConnectionRelay;
 begin
   result := false;
   if (aPeer = nil) or
+     (aPeerDialed and not aPeer.HasFlagFast(fFirstRead)) or
      {$ifdef USE_WINIOCP}
-     (fIocpSub <> nil) or (aPeer.fIocpSub <> nil) or
+     (fIocpSub <> nil) or ((aPeer.fIocpSub <> nil) and not aPeerDialed) or
      {$else}
      HasAnyFlag([fSubRead, fSubWrite, fReadPending]) or
-     aPeer.HasAnyFlag([fSubRead, fSubWrite, fReadPending]) or
+     aPeer.HasAnyFlag([fSubRead, fReadPending]) or
+     (not aPeerDialed and aPeer.HasFlag(fSubWrite)) or
      {$endif USE_WINIOCP}
      not AttachRelay(aPeer) then
     exit;
@@ -4080,7 +4092,7 @@ begin
     end;
     if wake and not WakeupRelayWork then
     begin
-      // The writer cannot pop while the queue lock is held.
+      // the writer cannot pop while the queue lock is held
       fRelayWorkHead := nil;
       fRelayWorkTail := nil;
       relay.fSafe.Lock;
@@ -4112,7 +4124,7 @@ begin
     if conn = nil then
       exit;
     // Unlock takes this same lock before releasing the endpoint, so it
-    // cannot miss a waiter installed after a failed TryLock.
+    // cannot miss a waiter installed after a failed TryLock
     fRelayWorkSafe.Lock;
     try
       if fRelayWorkClosed or (conn.fRelay <> relay) then
@@ -4453,7 +4465,7 @@ var
     out conn: TAsyncConnection): boolean;
   begin
     conn := fConnectionClass.Create(self, addr);
-    // Transfer ownership even if ConnectionNew fails before publication.
+    // transfer ownership even if ConnectionNew fails before publication
     conn.fSocket := sock;
     sock := nil;
     result := ConnectionNew(conn.fSocket, conn);
@@ -4514,6 +4526,113 @@ begin
         backSocket.Close;
       if frontSocket <> nil then
         frontSocket.Close;
+    end;
+  end;
+end;
+
+type
+  // the pending dial owns the frontend until connect completion: it is never
+  // recycled as a native connection by the owner's connection class pool
+  TAsyncRelayDialConnection = class(TAsyncConnection)
+  protected
+    fFrontSocket: TNetSocket;
+    fFrontAddr: TNetAddr;
+    function OnRead: TPollAsyncSocketOnReadWrite; override;
+    function AfterWrite: TPollAsyncSocketOnReadWrite; override;
+    procedure OnClose; override;
+  end;
+
+function TAsyncRelayDialConnection.OnRead: TPollAsyncSocketOnReadWrite;
+begin
+  result := soClose; // reads are enabled only by the relay
+end;
+
+procedure TAsyncRelayDialConnection.OnClose;
+begin
+  inherited OnClose;
+  if fFrontSocket <> nil then
+  begin
+    fFrontSocket.Close;
+    fFrontSocket := nil;
+  end;
+end;
+
+function TAsyncRelayDialConnection.AfterWrite: TPollAsyncSocketOnReadWrite;
+var
+  front: TAsyncConnection;
+begin
+  result := soClose;
+  if not fOwner.fSockets.FinishConnect(self) then
+    exit;
+  front := fOwner.fConnectionClass.Create(fOwner, fFrontAddr);
+  try
+    front.fSocket := fFrontSocket;
+    fFrontSocket := nil;
+    if not fOwner.ConnectionNew(front.fSocket, front) or not front.TryLock(false) then
+      exit;
+    try
+      // POSIX: ProcessWrite retires the connect write subscription as it returns
+      // IOCP: existing association is reused for recv/send
+      if front.StartRelay(self, {aPeerDialed=}true) then
+        result := soContinue;
+    finally
+      front.UnLock(false);
+    end;
+  finally
+    if result = soClose then
+      fOwner.ConnectionAbortAndNil(front);
+  end;
+end;
+
+function TAsyncConnections.DialTcpRelay(var aFront: TNetSocket;
+  const aUpstream: TNetAddr): TNetResult;
+var
+  dial: TAsyncRelayDialConnection;
+  frontAddr, upstream: TNetAddr;
+  sock: TNetSocket;
+begin
+  result := nrNotImplemented;
+  if not (acoRelayWork in fOptions) or (acoNoConnectionTrack in fOptions) then
+    exit;
+  result := nrNoSocket;
+  if Terminated then
+    exit;
+  result := nrInvalidParameter;
+  if not (aUpstream.Family in [nfIP4, nfIP6]) or (aUpstream.Port = 0) then
+    exit;
+  result := aFront.GetTcpPeer(frontAddr);
+  if result <> nrOk then
+    exit;
+  upstream := aUpstream;
+  sock := upstream.NewSocket(nlTcp);
+  result := nrNoSocket;
+  if sock = nil then
+    exit;
+  dial := nil;
+  try
+    dial := TAsyncRelayDialConnection.Create(self, upstream);
+    dial.fSocket := sock;
+    sock := nil;
+    dial.fFrontAddr := frontAddr;
+    dial.fFrontSocket := aFront;
+    aFront := nil;
+    result := dial.fFrontSocket.MakeAsync;
+    if result <> nrOk then
+      exit;
+    result := dial.fSocket.MakeAsync;
+    if result <> nrOk then
+      exit;
+    result := nrNoSocket;
+    if not ConnectionNew(dial.fSocket, dial) then
+      exit;
+    // completion may run immediately: all state is published before posting
+    result := fSockets.StartConnect(dial, upstream);
+  finally
+    if result <> nrOk then
+    begin
+      ConnectionAbortAndNil(TAsyncConnection(dial));
+      if sock <> nil then
+        sock.Close;
     end;
   end;
 end;
@@ -4809,7 +4928,7 @@ begin
     try
       if conn.HasFlagFast(fRelayActive) then
       begin
-        // Closing on the relay owner keeps pending socket I/O serialized.
+        // closing on the relay owner keeps pending socket I/O serialized
         result := conn.QueueRelayClose;
         exit;
       end;
