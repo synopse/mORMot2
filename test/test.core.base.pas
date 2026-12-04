@@ -9154,6 +9154,19 @@ begin
   U1 := 'ab' + copy(U, 1, 2);
   Check(Utf8TruncateToUnicodeLength(U1, 3), 'Incomplete sequence at end of string');
   CheckEqual(U1, 'ab');
+  // zero UTF-16 limit
+  U1 := '';
+  Check(not Utf8TruncateToUnicodeLength(U1, 0));
+  CheckEqual(U1, '');
+  U1 := 'abc';
+  Check(Utf8TruncateToUnicodeLength(U1, 0));
+  CheckEqual(U1, '');
+  U1 := 'abc' + U;
+  Check(Utf8TruncateToUnicodeLength(U1, 0));
+  CheckEqual(U1, '');
+  U1 := U;
+  Check(Utf8TruncateToUnicodeLength(U1, 0));
+  CheckEqual(U1, '');
   // byte truncation must preserve any complete UTF-8 codepoint (#848)
   CheckByteTruncate('', '', 0);
   CheckByteTruncate('', '', 1);

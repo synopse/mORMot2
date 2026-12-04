@@ -3833,43 +3833,49 @@ begin
   utf8 := @UTF8_TABLE;
   {$endif CPUX86NOTPIC}
   source := pointer(text);
-  if (source <> nil) and
-     (cardinal(maxUtf16) < cardinal(Length(text))) then
-    repeat
-      c := utf8.Lookup[byte(source^)];
-      inc(source);
-      if c = UTF8_ASCII then
-      begin
-        dec(maxUtf16);
-        if maxUtf16 <> 0 then
-          continue;     // fast path
-ok:     if TStrLen(source - pointer(text)) >=
-             PStrLen(PAnsiChar(pointer(Text)) - _STRLEN)^ then
-          break;
-        SetLength(text, source - pointer(text));
-        result := true;
-        exit;
-      end
-      else if c > UTF8_MAX then
-        break; // UTF8_ZERO or outside of RFC 3629 / Unicode range
-      start := source - 1;
-      dec(maxUtf16, 1 + ord(c = UTF8_NEED_UTF16_SURROGATES));
-      if maxUtf16 < 0 then
-      begin
-trunc:  SetLength(text, start - pointer(text)); // truncated codepoint
-        result := true; // not enough place for this UTF-8 codepoint
-        exit;
-      end;
-      // check valid UTF-8 content
+  if source <> nil then
+    if maxUtf16 <= 0 then
+    begin
+      FastAssignNew(text);
+      result := true;
+      exit;
+    end
+    else if maxUtf16 < Length(text) then
       repeat
-        if byte(source^) and $c0 <> $80 then
-          goto trunc;
+        c := utf8.Lookup[byte(source^)];
         inc(source);
-        dec(c);
-      until c = 0;
-      if maxUtf16 = 0 then
-        goto ok; // reached end of requested UTF-16 input size
-    until false;
+        if c = UTF8_ASCII then
+        begin
+          dec(maxUtf16);
+          if maxUtf16 <> 0 then
+            continue;     // fast path
+  ok:     if TStrLen(source - pointer(text)) >=
+               PStrLen(PAnsiChar(pointer(Text)) - _STRLEN)^ then
+            break;
+          SetLength(text, source - pointer(text));
+          result := true;
+          exit;
+        end
+        else if c > UTF8_MAX then
+          break; // UTF8_ZERO or outside of RFC 3629 / Unicode range
+        start := source - 1;
+        dec(maxUtf16, 1 + ord(c = UTF8_NEED_UTF16_SURROGATES));
+        if maxUtf16 < 0 then
+        begin
+  trunc:  SetLength(text, start - pointer(text)); // truncated codepoint
+          result := true; // not enough place for this UTF-8 codepoint
+          exit;
+        end;
+        // check valid UTF-8 content
+        repeat
+          if byte(source^) and $c0 <> $80 then
+            goto trunc;
+          inc(source);
+          dec(c);
+        until c = 0;
+        if maxUtf16 = 0 then
+          goto ok; // reached end of requested UTF-16 input size
+      until false;
   result := false;
 end;
 
