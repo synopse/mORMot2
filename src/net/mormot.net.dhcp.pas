@@ -1532,6 +1532,7 @@ type
     fScopeSafe: TRWLightLock; // multi-read reentrant lock to protect Scope[]
     fOptions: TDhcpServerOptions;
     fState: (sNone, sSetup, sSetupFailed, sShutdown);
+    fFileNamePending: boolean;
     fScope: TDhcpScopes;
     fFileFlushSeconds, fMetricsCsvSeconds, fDnsScriptThreads: cardinal;
     fIdleTix, fFileFlushTix, fMetricsCsvTix, fModifSequence, fModifSaved: cardinal;
@@ -1610,6 +1611,7 @@ type
     // - will also compact in-place the internal leases storage, if needed
     function SaveToText(SavedCount: PInteger = nil): RawUtf8;
     /// restore the internal entry list using SaveToText() format
+    // - conflicts return false and leave the previous leases unchanged
     function LoadFromText(const Text: RawUtf8): boolean;
     /// persist the internal entry list using SaveToText() format
     // - returns the number of entries stored in the file, or -1 on write error
@@ -1617,7 +1619,7 @@ type
     // - will maintain a .bak atomic copy unless dsoNoFileBak option is set
     function SaveToFile(const FileName: TFileName): integer;
     /// restore the internal entry list using SaveToText() format
-    // - should be done before Setup() to validate the settings network mask
+    // - call after Setup() has defined the network ranges
     function LoadFromFile(const FileName: TFileName): boolean;
     /// aggregate all per-scope Total metrics into a single counter
     procedure ComputeMetrics(var global: TDhcpMetrics); overload;
@@ -1667,7 +1669,7 @@ type
       read GetCount;
     /// if set, OnIdle will persist the internal list into this file when needed
     // - trigger LoadFromFile() when you set a file name
-    // - at startup, you should set the file name before calling Setup()
+    // - if set before Setup(), loading is deferred until ranges are defined
     // - file on disk would be in SaveToText() regular dnsmasq-compatible format
     // - it is easier and cleaner to use TDhcpServerSettings.FileName instead
     property FileName: TFileName
@@ -5384,6 +5386,8 @@ begin
     fScope := new; // replace
     // support FileName/MetricsFolder background persistence
     name := aSettings.FileName;
+    if name = '' then
+      name := fFileName; // also load a FileName assigned before Setup()
     fFileFlushSeconds := aSettings.FileFlushSeconds;
     fDnsScriptThreads := aSettings.DnsScriptThreads;
     fMetricsCsvSeconds := aSettings.MetricsCsvMinutes * SecsPerMin;
@@ -5470,10 +5474,13 @@ begin
 end;
 
 procedure TDhcpProcess.Shutdown;
+var
+  save: boolean;
 begin
   // disable ComputeResponse()
   if fState in [sNone, sShutdown] then
     exit; // no valid Setup(), or called twice
+  save := (fState = sSetup) and not fFileNamePending;
   fState := sShutdown;  // abort any ComputeResponse() ASAP
   fScopeSafe.WriteLock; // wait for any pending process
   try
@@ -5481,8 +5488,8 @@ begin
   finally
     fScopeSafe.WriteUnLock;
   end;
-  // persist FileName and Metrics for clean shutdown
-  if (fFileName <> '') and
+  // never overwrite an unvalidated lease file after a failed Setup()
+  if save and (fFileName <> '') and
      (fModifSaved <> fModifSequence) then
     SaveToFile(fFileName); // make fScopeSafe.ReadLock/ReadUnLock
   if fMetricsFolder <> '' then
@@ -5614,110 +5621,210 @@ begin
     SavedCount^ := saved;
 end;
 
+type
+  TDhcpLoadPool = record
+    Entry: TLeaseDynArray;
+    Count: integer;
+  end;
+  PDhcpLoadPool = ^TDhcpLoadPool;
+  TDhcpLoadScope = record
+    Main: TDhcpLoadPool;
+    Pools: array of TDhcpLoadPool;
+    Ips: TIntegerDynArray;
+    Macs: TInt64DynArray;
+    IpCount, MacCount: integer;
+    IpHash, MacHash: TDynArrayHashed;
+  end;
+  PDhcpLoadScope = ^TDhcpLoadScope;
+
 function TDhcpProcess.LoadFromText(const Text: RawUtf8): boolean;
 var
   tix32, entries: cardinal;
-  ip4, ip4le: TNetIP4;
+  ip4: TNetIP4;
   boot, expiry: TUnixTime;
   mac64: Int64;
-  u, b: PUtf8Char;
-  new: PDhcpLease;
+  u, b, line: PUtf8Char;
   s, lasts: PDhcpScope;
-  p, lastp: PDhcpPool;
+  i, j: PtrInt;
+  staged: array of TDhcpLoadScope;
+
+  function LoadOne: boolean;
+  var
+    p, q: PDhcpPool;
+    lease: PDhcpLease;
+    ds: PDhcpLoadScope;
+    dp: PDhcpLoadPool;
+    k, ndx: PtrInt;
+    added, active, same: boolean;
+  begin
+    result := true;
+    s := lasts;
+    if (s = nil) or
+       not s^.Subnet.Match(ip4) then
+      s := GetScope(ip4);
+    lasts := s;
+    if s = nil then
+      exit;
+    // Main covers subpools: always resolve the actual owning range
+    p := s^.FindPool(ip4);
+    if not p^.Match(ip4) then
+      exit;
+    active := expiry >= boot + tix32;
+    same := false;
+    // check the configured MAC reservations over the whole scope
+    for k := -1 to high(s^.Pools) do
+    begin
+      if k < 0 then
+        q := @s^.Main
+      else
+        q := @s^.Pools[k];
+      if q^.StaticMac = nil then
+        continue;
+      lease := DoFindMac(pointer(q^.StaticMac), mac64, length(q^.StaticMac));
+      if lease <> nil then
+      begin
+        if lease^.IP4 <> ip4 then
+        begin
+          result := not active;
+          exit;
+        end;
+        same := true;
+      end;
+    end;
+    // an expired conflicting lease can be dropped, an active one cannot
+    if p^.IsStaticIP(ip4) and not same then
+    begin
+      result := not active;
+      exit;
+    end;
+    ds := @staged[(PtrUInt(s) - PtrUInt(pointer(fScope))) div SizeOf(s^)];
+    // reject duplicate identities/addresses in the import, in O(n) overall
+    ndx := ds^.IpHash.FindHashedForAdding(ip4, added);
+    if not added then
+    begin
+      result := false;
+      exit;
+    end;
+    ds^.Ips[ndx] := integer(ip4);
+    ndx := ds^.MacHash.FindHashedForAdding(mac64, added);
+    if not added then
+    begin
+      result := false;
+      exit;
+    end;
+    ds^.Macs[ndx] := mac64;
+    if same then // matching MAC/IP is already reserved: no dynamic duplicate
+      exit;
+    if p = @s^.Main then
+      dp := @ds^.Main
+    else
+      dp := @ds^.Pools[(PtrUInt(p) - PtrUInt(pointer(s^.Pools))) div SizeOf(p^)];
+    if dp^.Count = length(dp^.Entry) then
+      SetLength(dp^.Entry, NextGrow(dp^.Count));
+    lease := @dp^.Entry[dp^.Count];
+    inc(dp^.Count);
+    PInt64(lease)^ := mac64 shl 16;
+    lease^.IP4 := ip4;
+    lease^.Expired := expiry - boot;
+    if active then
+      lease^.State := lsAck
+    else
+      lease^.State := lsOutdated;
+    inc(entries);
+  end;
+
+  procedure Install(pool: PDhcpPool; var data: TDhcpLoadPool);
+  begin
+    pool^.Entry := data.Entry;
+    pool^.Count := data.Count;
+    pool^.FreeListCount := 0;
+    pool^.LastDiscover := -1;
+    pool^.LastIpLE := 0;
+  end;
+
 begin
   result := false;
   tix32 := GetUptimeSec;          // not GetTickSec to include sleep time
   boot := UnixTimeUtc - tix32;    // = UnixTimeUtc at computer boot
-  if boot < UNIXTIME_MINIMAL then // we should have booted after 08 Dec 2016
+  if boot < UNIXTIME_MINIMAL then
     exit;
-  mac64 := 0;
   entries := 0;
   lasts := nil;
-  lastp := nil;
-  ClearLeases({keepWriteLock=}true); // easier than complex s^.Lock/UnLock
+  // stage all input under the write lock; a failed import keeps live leases
+  fScopeSafe.WriteLock;
   try
+    if fScope = nil then
+      exit;
+    SetLength(staged, length(fScope));
+    for i := 0 to high(staged) do
+    begin
+      SetLength(staged[i].Pools, length(fScope[i].Pools));
+      staged[i].IpHash.Init(TypeInfo(TIntegerDynArray), staged[i].Ips,
+        nil, nil, nil, @staged[i].IpCount);
+      staged[i].MacHash.Init(TypeInfo(TInt64DynArray), staged[i].Macs,
+        nil, nil, nil, @staged[i].MacCount);
+    end;
     u := pointer(Text);
-    if (u <> nil) and
-       (fScope <> nil) then
-    repeat
-      // line format is "<expiry> <mac> <ip4>" as for dnsmasq leases
-      u := GotoNextNotSpace(u);
-      if u^ in ['0' .. '9'] then // parse <expiry> but ignore e.g. '# 1.2.3.4/24'
+    while (u <> nil) and (u^ <> #0) do
+    begin
+      line := GotoNextNotSpace(u);
+      if (line = nil) or (line^ = #0) then
+        break;
+      if line^ in ['0' .. '9'] then // ignore comments
       begin
-        b := u;
+        b := line;
         expiry := GetNextItemQWord(b, ' ');
-        if (expiry >= boot - SecsPerMonth) and  // not too old
-           (expiry < TUnixTime(UNIXTIME_MINIMAL) * 2) then // range in seconds
+        // expired before boot: cannot be represented by an uptime timestamp
+        if (expiry >= boot) and
+           (expiry < TUnixTime(UNIXTIME_MINIMAL) * 2) then
         begin
           u := GotoNextSpace(b);
+          mac64 := 0;
           if (u - b = 17) and
              (u^ = ' ') and
              TextToMac(b, @mac64) and
              (mac64 <> 0) and
              NetIsIP4(u + 1, @ip4) and
              (ip4 <> 0) then
-          begin
-            // we parsed a valid lease into expiry/mac/ip4: locate its range
-            ip4le := bswap32(ip4);
-            p := lastp;
-            if (p = nil) or
-               (ip4le < p^.IpMinLE) or
-               (ip4le > p^.IpMaxLE) then
+            if not LoadOne then
             begin
-              p := nil;
-              s := lasts;
-              if (s = nil) or
-                 not s^.Subnet.Match(ip4) then
-                s := GetScope(ip4); // called once per sub-net or incorrect IP
-              if s <> nil then
-              begin
-                // inlined p := s^.FindPool
-                p := pointer(s^.Pools);
-                if p <> nil then
-                  p := DoFindPool(ip4le, p);
-                if p = nil then
-                  p := @s^.Main; // fallback
-                lasts := s; // is likely not to change for the next line
-                lastp := p;
-              end;
+              fLog.Add.Log(sllWarning, 'LoadFromText: conflicting lease % %',
+                [MacToShort(@mac64), IP4ToShort(@ip4)], self);
+              exit;
             end;
-            if p <> nil then
-            begin
-              // add this lease to the corresponding IP range list of this scope
-              if p^.Count = length(p^.Entry) then
-                SetLength(p^.Entry, NextGrow(p^.Count));
-              new := @p^.Entry[p^.Count];
-              inc(p^.Count);
-              PInt64(new)^ := mac64 shl 16; // also set State+RateLimit
-              new^.IP4 := ip4;
-              new^.Expired := expiry - boot;
-              if new^.Expired < tix32 then // see s^.CheckOutdated()
-                new^.State := lsOutdated
-              else
-                new^.State := lsAck;
-              inc(entries);
-            end;
-            inc(u, 8); // minimal '1.2.3.4' text length after (u + 1) = <ip4>
-          end;
         end;
       end;
-      // invalid lines are just skipped
-      u := GotoNextLine(u);
-    until (u = nil) or
-          (u^ = #0);
+      u := GotoNextLine(line); // invalid lines are skipped, as previously
+    end;
+    // only publish after all entries have been validated
+    for i := 0 to high(staged) do
+    begin
+      Install(@fScope[i].Main, staged[i].Main);
+      for j := 0 to high(staged[i].Pools) do
+        Install(@fScope[i].Pools[j], staged[i].Pools[j]);
+    end;
+    inc(fModifSequence);
+    result := true;
   finally
     fScopeSafe.WriteUnLock;
   end;
   fLog.Add.Log(sllDebug, 'LoadFromText: leases=%', [entries], self);
-  result := true;
 end;
 
 procedure TDhcpProcess.SetFileName(const name: TFileName);
 begin
-  if fFileName = name then
+  if fScope = nil then
+  begin
+    fFileName := name;
+    fFileNamePending := name <> ''; // defer until Setup() knows the ranges
     exit;
-  LoadFromFile(name); // make fScopeSafe.WriteLock/WriteUnlock
+  end;
+  if (fFileName = name) and not fFileNamePending then
+    exit;
+  if (name <> '') and FileExists(name) and not LoadFromFile(name) then
+    EDhcp.RaiseUtf8('LoadFromFile: invalid or conflicting leases in %', [name]);
   fFileName := name;
+  fFileNamePending := false;
 end;
 
 procedure TDhcpProcess.ComputeMetrics(var global: TDhcpAllMetrics);
@@ -5959,7 +6066,7 @@ var
 begin
   result := false;
   txt := StringFromFile(FileName);
-  if txt <> '' then
+  if (txt <> '') or (mormot.core.os.FileSize(FileName) = 0) then
     result := LoadFromText(txt); // make fScopeSafe.WriteLock/WriteUnlock
 end;
 

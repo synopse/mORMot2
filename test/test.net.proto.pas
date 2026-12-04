@@ -276,6 +276,7 @@ type
     procedure DoDHCPParserAndBounds;
     procedure DoDHCPSubPools;
     procedure DoDHCPStaticLeaseConsistency;
+    procedure DoDHCPLeaseImport;
   published
     {$ifdef USEWININET}
     {$ifdef USEHTTPSYS}
@@ -3667,6 +3668,80 @@ begin
   end;
 end;
 
+procedure TNetworkProtocols.DoDHCPLeaseImport;
+const
+  MAIN_IP = '192.168.1.10';
+  SUB_IP = '192.168.1.20';
+  STATIC_IP = '192.168.1.21';
+  MAC1: TNetMac = ($02, 0, 0, 0, 0, 1);
+  MAC2: TNetMac = ($02, 0, 0, 0, 0, 2);
+  MAC3: TNetMac = ($02, 0, 0, 0, 0, 3);
+var
+  server: TDhcpProcess;
+  settings: TDhcpServerSettings;
+  scope: TDhcpScopeSettings;
+  sub: TDhcpPoolSettings;
+  s: PDhcpScope;
+  future, past, good: RawUtf8;
+  fn: TFileName;
+begin
+  server := TDhcpProcess.Create;
+  settings := TDhcpServerSettings.Create;
+  fn := WorkDir + 'dhcp-import-test.leases';
+  try
+    scope := settings.AddScope(TDhcpScopeSettings.Create);
+    scope.Main.Min := MAIN_IP;
+    scope.Main.Max := '192.168.1.30';
+    sub := scope.AddPool;
+    sub.Min := SUB_IP;
+    sub.Max := '192.168.1.25';
+    scope.Main.Static := CsvToRawUtf8DynArray(MacToText(@MAC3) + '=' + STATIC_IP);
+    future := Int64ToUtf8(UnixTimeUtc + 3600) + ' ';
+    past := Int64ToUtf8(UnixTimeUtc - 1) + ' ';
+    good := future + MacToText(@MAC1) + ' ' + MAIN_IP + #10 +
+            future + MacToText(@MAC2) + ' ' + SUB_IP + #10;
+    // FileName can be set before Setup(): Main then subpool in the file
+    Check(FileFromString(good, fn));
+    server.FileName := fn;
+    server.Setup(settings);
+    s := server.GetScope(MAIN_IP);
+    CheckEqual(server.Count, 2);
+    Check(s^.Main.FindIp4(ToIP4(MAIN_IP)) <> nil, 'main imported');
+    Check(s^.Main.FindIp4(ToIP4(SUB_IP)) = nil, 'no subpool lease in main');
+    Check(s^.FindPool(ToIP4(SUB_IP))^.FindIp4(ToIP4(SUB_IP)) <> nil);
+    Check(not server.LoadFromText(good + future + MacToText(@MAC2) + ' ' +
+      STATIC_IP + #10), 'reject active lease on static IP');
+    CheckEqual(server.Count, 2, 'failed load keeps leases');
+    Check(not server.LoadFromText(future + MacToText(@MAC3) + ' ' + MAIN_IP),
+      'reject active MAC at different reserved IP');
+    Check(not server.LoadFromText(good + future + MacToText(@MAC1) + ' ' +
+      SUB_IP + #10), 'reject duplicate IP');
+    Check(not server.LoadFromText(good + future + MacToText(@MAC1) +
+      ' 192.168.1.11'#10), 'reject duplicate MAC');
+    CheckEqual(server.Count, 2);
+    Check(s^.Main.FindIp4(ToIP4(MAIN_IP)) <> nil);
+    Check(s^.FindPool(ToIP4(SUB_IP))^.FindIp4(ToIP4(SUB_IP)) <> nil);
+    Check(server.LoadFromText(good + past + MacToText(@MAC1) + ' ' +
+      STATIC_IP + #10 + future + MacToText(@MAC3) + ' ' + STATIC_IP + #10),
+      'skip expired conflict and convert matching static');
+    CheckEqual(server.Count, 2);
+    Check(s^.FindPool(ToIP4(STATIC_IP))^.FindIp4(ToIP4(STATIC_IP)) = nil);
+    // a conflicting startup file must not enable the server
+    FreeAndNil(server);
+    server := TDhcpProcess.Create;
+    good := future + MacToText(@MAC2) + ' ' + STATIC_IP + #10;
+    Check(FileFromString(good, fn));
+    server.FileName := fn;
+    Check(DhcpSetupError(server, settings) <> '', 'reject startup conflict');
+    FreeAndNil(server);
+    CheckEqual(StringFromFile(fn), good, 'failed setup must not overwrite leases');
+  finally
+    server.Free;
+    settings.Free;
+    DeleteFile(fn);
+  end;
+end;
+
 const
   FND_RESP = [doSubnetMask, doLeaseTime, doMessageType,
     doServerIdentifier, doRenewalTime, doRebindingTime];
@@ -3804,6 +3879,7 @@ begin
   DoDHCPParserAndBounds;
   DoDHCPSubPools;
   DoDHCPStaticLeaseConsistency;
+  DoDHCPLeaseImport;
   Run(DoDhcpServerShutdown, self, 'DHCPShutdown', true, false);
   rnd := ThreadRandom; // use the TLecuyer of this thread
   // validate some DHCP protocol definitions
