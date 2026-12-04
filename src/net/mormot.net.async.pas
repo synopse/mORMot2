@@ -538,6 +538,12 @@ type
     // claim a send-side shutdown after all payload was accepted
     function FinBegin(aDirection: TAsyncRelayDirection): boolean;
     procedure FinEnd(aDirection: TAsyncRelayDirection; aResult: TNetResult);
+    // copy a prefix of bytes already read by the protocol into one slot
+    // - caller owns the source span and advances it by the returned byte count
+    // - zero means nothing was consumed; drain the slot before retrying
+    // - hand off all buffered input before enabling further socket reads
+    function ReadBuffered(aDirection: TAsyncRelayDirection; aData: pointer;
+      aCount: PtrInt): integer;
     // perform one non-blocking plain TCP operation using the slot
     // - caller keeps the socket and relay alive and holds the endpoint lock
     // - false means no operation claimed; aResult is then nrRetry
@@ -2747,6 +2753,24 @@ begin
   finally
     fSafe.UnLock;
   end;
+end;
+
+function TAsyncConnectionRelay.ReadBuffered(aDirection: TAsyncRelayDirection;
+  aData: pointer; aCount: PtrInt): integer;
+var
+  data: pointer;
+begin
+  result := 0;
+  if (aData = nil) or
+     (aCount <= 0) then
+    exit;
+  result := ReadBegin(aDirection, data);
+  if result = 0 then
+    exit;
+  if aCount < result then
+    result := aCount;
+  MoveFast(aData^, data^, result);
+  ReadEnd(aDirection, nrOk, result);
 end;
 
 function TAsyncConnectionRelay.ReadSocket(aDirection: TAsyncRelayDirection;

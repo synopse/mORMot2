@@ -9780,12 +9780,13 @@ end;
 procedure TNetworkProtocols.DoTcpRelaySlots(Sender: TObject);
 const
   REVERSE_DATA: RawByteString = 'reverse'#0#13#10'payload';
+  BUFFERED_PREFIX = 17;
 var
   relay: TAsyncRelaySlotTest;
   listener: TCrtSocket;
   client, front, origin, back: TNetSocket;
   addr: TNetAddr;
-  sent, received, reversed, eof: RawByteString;
+  sent, received, reversed, eof, buffered: RawByteString;
   i, total, revtotal, n: integer;
   p, q: pointer;
   res: TNetResult;
@@ -9948,11 +9949,16 @@ begin
     client.SendBufferSize := 128 shl 10;
     front.RecvBufferSize := 128 shl 10;
     {$endif OSPOSIX}
+    // Simulate the protocol having consumed a prefix before relay takeover.
+    SetLength(buffered, BUFFERED_PREFIX);
     if not Check(client.SendAll(pointer(sent), length(sent)) = nrOk, 'forward data') or
        not Check(client.ShutdownSend = nrOk, 'forward EOF') or
-       not ReceiveSlot(ardForward, front, res) or
-       not Check(res = nrOk, 'data before EOF') then
+       not Check(front.RecvAll(5000, pointer(buffered), length(buffered)) = nrOk,
+         'protocol read ahead') or
+       not CheckEqual(relay.ReadBuffered(ardForward, pointer(buffered),
+         length(buffered)), BUFFERED_PREFIX, 'hand off protocol bytes') then
       exit;
+    buffered := ''; // the slot owns its copy
     CheckEqual(relay.ReadBegin(ardForward, p), 0, 'stalled forward credit');
     Check(not relay.FinBegin(ardForward), 'FIN cannot overtake data');
     if not Check(origin.SendAll(pointer(REVERSE_DATA), length(REVERSE_DATA)) = nrOk,
