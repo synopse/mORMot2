@@ -3631,6 +3631,20 @@ begin
   TestGetJsonCodePoint('"\uDBFF\uDFFF",x', $10ffff);
   // preserve existing reversed surrogate pair support
   TestGetJsonCodePoint('"\ude00\ud83d",x', $1f600);
+  // unpaired UTF-16 surrogates - regression for #861
+  TestGetJsonField('"\ud800x",x', '?x', true, false, ',', 'x');
+  TestGetJsonField('"\udc00x",x', '?x', true, false, ',', 'x');
+  TestGetJsonField('"\ud800",x', '?', true, false, ',', 'x');
+  TestGetJsonField('"\udc00",x', '?', true, false, ',', 'x');
+  TestGetJsonField('"\ud800"}', '?', true, false, '}', #0);
+  TestGetJsonField('"\ud800\n",x', '?'#10, true, false, ',', 'x');
+  TestGetJsonField('"\ud800\"x",x', '?"x', true, false, ',', 'x');
+  // invalid surrogate pairs should be decoded independently
+  TestGetJsonField('"\ud800\u0041",x', '?A', true, false, ',', 'x');
+  TestGetJsonField('"\udc00\u0041",x', '?A', true, false, ',', 'x');
+  TestGetJsonField('"\ud800\ud800x",x', '??x', true, false, ',', 'x');
+  TestGetJsonField('"\udc00\udc00",x', '??', true, false, ',', 'x');
+  TestGetJsonField('"\ud800\u0000",x', '??', true, false, ',', 'x');
   // resume normal parsing after an escape
   TestGetJsonField('"a\u0042c\u0044e",x', 'aBcDe', true, false, ',', 'x');
   // invalid or truncated UTF-16 escape sequences
@@ -11728,6 +11742,12 @@ var
     OneCsv('"\x41"', '__rowid,value'#10'1,x41'#10);
     OneCsv('"\u0000"', '__rowid,value'#10'1,?'#10);
     OneCsv('{"":1,"a":2}', '__rowid,a'#10'1,2'#10);
+    // unpaired UTF-16 surrogates follow native decoding (#861)
+    OneCsv('"\ud800"', '__rowid,value'#10'1,?'#10);
+    OneCsv('"\udc00"', '__rowid,value'#10'1,?'#10);
+    OneCsv('"\ud800x"', '__rowid,value'#10'1,?x'#10);
+    OneCsv('"\udc00x"', '__rowid,value'#10'1,?x'#10);
+    OneCsv('{"a":"\ud800","b":1}', '__rowid,a,b'#10'1,?,1'#10);
     // repeated names follow the first occurrence used by native field lookup
     OneCsv('{"a":1,"a":2}', '__rowid,a'#10'1,1'#10);
     OneCsv('{"a":1,"\u0061":2}', '__rowid,a'#10'1,1'#10);
@@ -11812,10 +11832,12 @@ var
     FailJson('NaN');
     FailJson('Infinity');
     FailJson('"\u12"');
-    FailJson('"\ud800"');
-    FailJson('"\udc00"');
     FailJson('"'#0'"');
     FailJson('{}'#0);
+    FailJson('"\ud800');
+    FailJson('"\udc00');
+    FailJson('"\ud800\u12"');
+    FailJson('"\ud800\udc0g"');
     FailJson('"' + RawBytes([$c0, $af]) + '"'); // overlong UTF-8
     FailJson('"' + RawBytes([$ed, $a0, $80]) + '"'); // encoded surrogate
     FailJson('"' + RawBytes([$f4, $90, $80, $80]) + '"'); // beyond U+10FFFF

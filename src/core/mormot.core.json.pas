@@ -3997,15 +3997,17 @@ begin // see http://www.ietf.org/rfc/rfc4627.txt - with extensions
               if c3 > 15 then
                 exit;
               c2 := c2 or c3;
-              if c1 <= UTF16_HISURROGATE_MAX then // inlined Utf16SurrogateToUtf8()
-                c1 := ((c1 - UTF16_SURROGATE_OFFSET) shl 10) or
-                      (c2 xor UTF16_LOSURROGATE_MIN)
-              else
-                c1 := ((c2 - UTF16_SURROGATE_OFFSET) shl 10) or
-                      (c1 xor UTF16_LOSURROGATE_MIN);
-              if (c1 >= UTF16_SURROGATE_MIN) and
-                 (c1 <= UTF16_SURROGATE_MAX) then // in U+10000 to U+10FFFF range
+              if (c2 >= UTF16_HISURROGATE_MIN) and
+                 (c2 <= UTF16_LOSURROGATE_MAX) and
+                 ((c1 <= UTF16_HISURROGATE_MAX) <>
+                  (c2 <= UTF16_HISURROGATE_MAX)) then
               begin
+                if c1 <= UTF16_HISURROGATE_MAX then
+                  c1 := ((c1 - UTF16_SURROGATE_OFFSET) shl 10) or
+                        (c2 xor UTF16_LOSURROGATE_MIN)
+                else
+                  c1 := ((c2 - UTF16_SURROGATE_OFFSET) shl 10) or
+                        (c1 xor UTF16_LOSURROGATE_MIN);
                 PCardinal(D)^ := (c1 shr 18) or (((c1 shr 12) and $3f) shl 8) or
                   (((c1 shr 6) and $3f) shl 16) or ((c1 and $3f) shl 24) or UTF8_10FF;
                 inc(D, 4);
@@ -4013,8 +4015,7 @@ begin // see http://www.ietf.org/rfc/rfc4627.txt - with extensions
                 continue;
               end;
             end;
-            inc(P);
-            D^ := '?'; // unexpected surrogate without its pair or invalid range
+            D^ := '?'; // unpaired surrogate: do not consume the next char
             inc(D);
           end;
         until false;
