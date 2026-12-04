@@ -6654,22 +6654,78 @@ var
   Timer: TPrecisionTimer;
 begin
   HasFP80 := SizeOf(TSynExtended) <> SizeOf(double); // FP80 has full precision
-  Check(ToInteger('2147483647', i) and (i = high(integer)));
-  Check(ToInteger('-2147483648', i) and (i = low(integer)));
+  i := 0;
+  // validate ToInteger / ToCardinal exact 32-bit conversion
+  Check(ToInteger('2147483647', i));
+  CheckEqual(i, high(integer));
+  Check(ToInteger('-2147483648', i));
+  CheckEqual(i, low(integer));
   Check(not ToInteger('2147483648', i));
   Check(not ToInteger('-2147483649', i));
   Check(not ToInteger('4294967297', i));
-  Check(ToCardinal('0', juint) and (juint = 0));
-  Check(ToCardinal('12a', juint) and (juint = 12)); // by design
+  juint := 10;
+  Check(ToCardinal('0', juint));
+  CheckEqual(juint, 0);
+  Check(not ToCardinal('12a', juint));
+  CheckEqual(juint, 0); // not tolerant by default
+  Check(not ToCardinal('12.5', juint));
+  CheckEqual(juint, 0);
+  Check(ToCardinal('12a', juint, 0, {tolerant=}true));
+  CheckEqual(juint, 12); // tolerant by opt-in
+  Check(ToCardinal('1.2', juint, 0, {tolerant=}true));
+  CheckEqual(juint, 1);
   Check(not ToCardinal('abc', juint));
   Check(not ToCardinal('99', juint, 100));
-  Check(ToCardinal('100', juint, 100) and (juint = 100));
-  Check(ToCardinal('4294967294', juint) and (juint = high(cardinal) - 1));
-  {$ifdef CPU64}
-  Check(ToCardinal('4294967295', juint) and (juint = high(cardinal)));
+  juint := 0;
+  Check(ToCardinal('100', juint, 100));
+  CheckEqual(juint, 100);
+  Check(ToCardinal('4294967294', juint));
+  CheckEqual(juint, high(cardinal) - 1);
+  Check(ToCardinal('4294967295', juint));
+  CheckEqual(juint, high(cardinal));
   Check(not ToCardinal('4294967296', juint));
   Check(not ToCardinal('4294967297', juint));
+  // regular GetCardinalDef PtrUInt conversion - use 42 as universal marker
+  Check(GetCardinalDef('0', 42) = 0);
+  Check(GetCardinalDef('123', 42) = 123);
+  Check(GetCardinalDef('000123', 42) = 123);
+  Check(GetCardinalDef(' 123', 42) = 123);
+  Check(GetCardinalDef(#9#13#10'123', 42) = 123);
+  // tolerant parsing by design
+  Check(GetCardinalDef('12a', 42) = 12);
+  Check(GetCardinalDef('123 ', 42) = 123);
+  Check(GetCardinalDef('123.456', 42) = 123);
+  Check(GetCardinalDef('123ms', 42) = 123);
+  Check(GetCardinalDef('1e3', 42) = 1);
+  Check(GetCardinalDef('0abc', 42) = 0);
+  // default value on invalid input
+  Check(GetCardinalDef(nil, 42) = 42);
+  Check(GetCardinalDef('', 42) = 42);
+  Check(GetCardinalDef(' ', 42) = 42);
+  Check(GetCardinalDef('abc', 42) = 42);
+  Check(GetCardinalDef('-1', 42) = 42);
+  Check(GetCardinalDef('+1', 42) = 42);
+  // native unsigned boundaries
+  Check(GetCardinalDef('2147483648', 42) = $80000000);
+  Check(GetCardinalDef('4294967295', 42) = $ffffffff);
+  Check(GetCardinalDef('4294967295abc', 42) = $ffffffff);
+  {$ifdef CPU64}
+  Check(GetCardinalDef('4294967296', 42) = PtrUInt($100000000));
+  Check(GetCardinalDef('9223372036854775808', 42) = PtrUInt($8000000000000000));
+  Check(GetCardinalDef('18446744073709551615', 42) = high(PtrUInt));
+  Check(GetCardinalDef('18446744073709551615abc', 42) = high(PtrUInt));
   {$endif CPU64}
+  // native arithmetic overflow at high(PtrUInt)
+  {$ifdef CPU64}
+  Check(GetCardinalDef('18446744073709551616', 42) = 42);
+  Check(GetCardinalDef('18446744073709551617', 42) = 42);
+  Check(GetCardinalDef('18446744073709551616abc', 42) = 42);
+  {$else}
+  Check(GetCardinalDef('4294967296', 42) = 42);
+  Check(GetCardinalDef('4294967297', 42) = 42);
+  Check(GetCardinalDef('4294967296abc', 42) = 42);
+  {$endif CPU64}
+  Check(GetCardinalDef('999999999999999999999999999', 42) = 42);
   a := '';
   AppendShortCardinal(0, a);
   check(a = '0');

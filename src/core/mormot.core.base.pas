@@ -1474,6 +1474,7 @@ function GetCardinal(P: PUtf8Char): PtrUInt; overload;
 function GetCardinal(P, PEnd: PUtf8Char): PtrUInt; overload;
 
 /// get the unsigned 32-bit integer value stored in P^
+// - stops parsing at the first non-digit character
 // - if P if nil or not start with a valid numerical value, returns Default
 function GetCardinalDef(P: PUtf8Char; Default: PtrUInt): PtrUInt;
 
@@ -1559,14 +1560,13 @@ function Utf8ToInteger(const value: RawUtf8; min, max: PtrInt;
 
 /// get the signed 32-bit integer value stored in a RawUtf8 string
 // - returns TRUE if the supplied text was successfully converted into an integer
-function ToInteger(const text: RawUtf8; out value: integer): boolean;
-  {$ifdef HASINLINE}inline;{$endif}
+function ToInteger(const text: RawUtf8; out value: integer;
+  tolerant: boolean = false): boolean;
 
 /// get the unsigned 32-bit cardinal value stored in a RawUtf8 string
 // - returns TRUE if the supplied text was successfully converted into a cardinal
 function ToCardinal(const text: RawUtf8; out value: cardinal;
-  minimal: cardinal = 0): boolean;
-  {$ifdef HASINLINE}inline;{$endif}
+  minimal: cardinal = 0; tolerant: boolean = false): boolean;
 
 /// get the signed 64-bit integer value stored in a RawUtf8 string
 // - returns TRUE if the supplied text was successfully converted into an Int64
@@ -6576,33 +6576,52 @@ begin
     result := false;
 end;
 
-function GetCardinalDef(P: PUtf8Char; Default: PtrUInt): PtrUInt;
+function GetCardinalValue(P: PByte; var value: PtrUInt; max10, maxdigit: PtrUInt;
+  const tolerant: boolean): boolean; {$ifdef HASINLINE}inline;{$endif}
 var
-  c: byte;
+  c, v: PtrUInt;
 begin
-  result := Default;
+  result := false;
   if P = nil then
     exit;
-  c := byte(P^);
+  c := P^;
   repeat
     if c = 0 then
       exit;
     if c > ord(' ') then
       break;
     inc(P);
-    c := byte(P^);
+    c := P^;
   until false;
   dec(c, 48);
   if c > 9 then
-    exit;
-  result := c;
+    exit; // need at least one digit
+  v := c;
   repeat
     inc(P);
-    c := byte(P^) - 48;
-    if c > 9 then
+    c := P^;
+    if c = 0 then
       break;
-    result := result * 10 + PtrUInt(c);
+    dec(c, 48);
+    if c > 9 then
+      if tolerant then
+        break // accept '12a' as 12
+      else
+        exit;
+    if (v > max10) or
+       ((v = max10) and (c > maxdigit)) then
+      exit;
+    v := v * 10 + PtrUInt(c);
   until false;
+  value := v;
+  result := true;
+end;
+
+function GetCardinalDef(P: PUtf8Char; Default: PtrUInt): PtrUInt;
+begin
+  if not GetCardinalValue(pointer(P), result,
+           high(PtrUInt) div 10, high(PtrUInt) mod 10, {tolerant=}true) then
+    result := Default;
 end;
 
 function GetCardinal(P: PUtf8Char): PtrUInt;
@@ -7203,25 +7222,47 @@ begin
   value^ := v;
 end;
 
-function ToInteger(const text: RawUtf8; out value: integer): boolean;
+function ToInteger(const text: RawUtf8; out value: integer; tolerant: boolean): boolean;
 var
-  v: PtrInt;
-  err: integer;
+  P: PUtf8Char;
+  v, min: PtrUInt;
 begin
-  v := GetInteger(pointer(text), err);
-  result := (err = 0)
-    {$ifdef CPU64} and (v >= Low(integer)) and (v <= High(integer)) {$endif CPU64};
-  if result then
-    value := v;
+  result := false;
+  P := pointer(text);
+  if P = nil then
+    exit;
+  while P^ in [#1 .. ' '] do
+    inc(P);
+  min := 0;
+  if P^ = '-' then
+  begin
+    inc(min);
+    inc(P);
+  end else if P^ = '+' then
+    inc(P);
+  if not GetCardinalValue(pointer(P), v,
+           high(integer) div 10, high(integer) mod 10 + min, tolerant) then
+     exit;
+  if min <> 0 then
+  {$ifdef CPU32}
+    if v = PtrUInt(high(integer)) + 1 then
+      value := low(integer)
+    else
+  {$endif CPU32}
+      value := -PtrInt(v)
+  else
+    value := PtrInt(v);
+  result := true;
 end;
 
-function ToCardinal(const text: RawUtf8; out value: cardinal; minimal: cardinal): boolean;
+function ToCardinal(const text: RawUtf8; out value: cardinal; minimal: cardinal;
+  tolerant: boolean): boolean;
 var
   v: PtrUInt;
 begin
-  v := GetCardinalDef(pointer(text), PtrUInt(-1));
-  result := (v >= minimal) and
-    {$ifdef CPU64} (v <= High(value)) {$else} (v <> PtrUInt(-1)) {$endif CPU64};
+  result := GetCardinalValue(pointer(text), v,
+              high(cardinal) div 10, high(cardinal) mod 10, tolerant) and
+            (v >= minimal);
   if result then
     value := v;
 end;
