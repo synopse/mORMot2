@@ -796,6 +796,8 @@ type
     procedure ClearLeases;
     /// register a static IP address to the internal pool
     // - can be associated with a fixed MAC address or option 61 UUID
+    // - rejects conflicts with in-use leases and duplicate scope reservations
+    // - caller should hold Scope^.Safe when modifying a live pool
     function AddStatic(var nfo: TMacIP): boolean; overload;
     /// register another static IP address to the internal pool
     // - value is expected to be supplied as 'ip', 'mac=ip' or 'uuid=ip' text
@@ -3457,31 +3459,103 @@ begin
   FreeListCount := 0;
 end;
 
+function StaticLeaseConflict(pool: PDhcpPool; ip: TNetIP4; mac: Int64;
+  tix32: cardinal; pending: boolean): boolean;
+var
+  p: PDhcpLease;
+  i: integer;
+begin
+  result := true;
+  p := pointer(pool^.Entry);
+  for i := 1 to pool^.Count do
+  begin
+    if (p^.IP4 <> 0) and
+       (p^.Expired >= tix32) then
+      if p^.IP4 = ip then
+      begin
+        // an active quarantine cannot be overridden, even by the same MAC
+        if p^.State = lsUnavailable then
+          exit;
+        if (p^.State in [lsAck, lsAckDdns]) or
+           (pending and (p^.State = lsReserved)) then
+          if (mac = 0) or
+             (PInt64(p)^ shr 16 <> mac) then
+            exit; // can't prove this is the same client (e.g. a UUID)
+      end
+      else if (p^.State in [lsAck, lsAckDdns]) and
+              (mac <> 0) and
+              (PInt64(p)^ shr 16 = mac) then
+        exit; // don't shadow an acknowledged lease at a different IP
+    inc(p);
+  end;
+  result := false;
+end;
+
+function StaticRegistrationConflict(pool: PDhcpPool; const nfo: TMacIP;
+  mac: Int64; tix32: cardinal): boolean;
+begin
+  result := pool^.IsStaticIP(nfo.ip) or
+    ((mac <> 0) and
+     (DoFindMac(pointer(pool^.StaticMac), mac, length(pool^.StaticMac)) <> nil)) or
+    ((nfo.uuid <> '') and
+     (DoFindUuid(pointer(pool^.StaticUuid), pointer(nfo.uuid), length(nfo.uuid)) <> 0)) or
+    StaticLeaseConflict(pool, nfo.ip, mac, tix32, {pending=}true);
+end;
+
+procedure RetireStaticLease(pool: PDhcpPool; ip: TNetIP4; tix32: cardinal);
+var
+  p: PDhcpLease;
+begin
+  // after successful registration: drop outdated entries or a converted lease
+  // also clean up any duplicate legacy entries at this IP
+  repeat
+    p := DoFindIp(pointer(pool^.Entry), ip, pool^.Count);
+    if p = nil then
+      exit;
+    if (p^.State = lsAckDdns) and
+       (p^.Expired < tix32) and
+       (pool^.Scope <> nil) then
+      pool^.Scope^.ExecuteDnsScript(p^.IP4, @p^.Mac, nil);
+    pool^.ReuseLease(p);
+  until false;
+end;
+
 function TDhcpPool.AddStatic(var nfo: TMacIP): boolean;
 var
-  n: PtrInt;
+  i, n: PtrInt;
   p: PDhcpLease;
+  mac: Int64;
+  tix32: cardinal;
 begin
   result := false;
   if (@self = nil) or
+     (nfo.ip = 0) or
      not Match(nfo.ip) then
     exit;
-  // duplicated static MAC or UUID (check first) - but allow leases override
-  if not IsZero(nfo.mac) then
-    if (nfo.uuid <> '') or
-       (DoFindMac(pointer(StaticMac), PInt64(@nfo.mac)^ and MAC_MASK,
-          length(StaticMac)) <> nil) then
-      exit;
+  mac := PInt64(@nfo.mac)^ and MAC_MASK;
   n := length(nfo.uuid);
-  if n <> 0 then
-    if (n < MIN_UUID_BYTES) or
-       (DoFindUuid(pointer(StaticUuid), pointer(nfo.uuid), n) <> 0) then
+  if (n <> 0) and
+     ((mac <> 0) or (n < MIN_UUID_BYTES)) then
+    exit;
+  tix32 := GetUptimeSec;
+  // validate the whole scope before modifying any lease or reservation
+  if StaticRegistrationConflict(@self, nfo, mac, tix32) then
+    exit;
+  if Scope <> nil then
+  begin
+    if (@Scope^.Main <> @self) and
+       StaticRegistrationConflict(@Scope^.Main, nfo, mac, tix32) then
       exit;
+    for i := 0 to high(Scope^.Pools) do
+      if (@Scope^.Pools[i] <> @self) and
+         StaticRegistrationConflict(@Scope^.Pools[i], nfo, mac, tix32) then
+        exit;
+  end;
   // register IP, properly sorted, and rejecting any duplicate
   if AddSortedInteger(TIntegerDynArray(StaticIP), nfo.ip) < 0 then
     exit;
   // register the MAC or UUID value
-  if not IsZero(nfo.mac) then
+  if mac <> 0 then
   begin
     n := length(StaticMac);
     SetLength(StaticMac, n + 1);
@@ -3493,6 +3567,15 @@ begin
   begin
     Append(nfo.uuid, @nfo.ip, 4); // stored as raw BIN+IP
     AddRawUtf8(TRawUtf8DynArray(StaticUuid), nfo.uuid);
+  end;
+  RetireStaticLease(@self, nfo.ip, tix32);
+  if Scope <> nil then
+  begin
+    if @Scope^.Main <> @self then
+      RetireStaticLease(@Scope^.Main, nfo.ip, tix32);
+    for i := 0 to high(Scope^.Pools) do
+      if @Scope^.Pools[i] <> @self then
+        RetireStaticLease(@Scope^.Pools[i], nfo.ip, tix32);
   end;
   result := true;
 end;
@@ -5195,6 +5278,81 @@ begin
      result := nil;
 end;
 
+procedure RestoreScopeLeases(var scope: TDhcpScope; old: PDhcpScope);
+var
+  i: PtrInt;
+  tix32: cardinal;
+
+  procedure CheckReservations(pool: PDhcpPool);
+  var
+    i, j: PtrInt;
+    ip: TNetIP4;
+    mac: Int64;
+    p: PDhcpLease;
+  begin
+    for i := 0 to high(pool^.StaticIP) do
+    begin
+      ip := pool^.StaticIP[i];
+      p := DoFindIp(pointer(pool^.StaticMac), ip, length(pool^.StaticMac));
+      if p = nil then
+        mac := 0
+      else
+        mac := PInt64(p)^ shr 16;
+      // reload may cancel unacknowledged OFFERs, but not active leases
+      if StaticLeaseConflict(@old^.Main, ip, mac, tix32, {pending=}false) then
+        EDhcp.RaiseUtf8('PrepareScope: static=% conflicts with an active lease',
+          [IP4ToShort(@ip)]);
+      for j := 0 to high(old^.Pools) do
+        if StaticLeaseConflict(@old^.Pools[j], ip, mac, tix32, {pending=}false) then
+          EDhcp.RaiseUtf8('PrepareScope: static=% conflicts with an active lease',
+            [IP4ToShort(@ip)]);
+    end;
+  end;
+
+  procedure CopyLeases(source: PDhcpPool);
+  var
+    i: integer;
+    p: PDhcpLease;
+    dest: PDhcpPool;
+  begin
+    p := pointer(source^.Entry);
+    for i := 1 to source^.Count do
+    begin
+      if (p^.IP4 <> 0) and
+         scope.Subnet.Match(p^.IP4) then
+      begin
+        // new pools are already sorted: never associate leases by old index
+        dest := scope.FindPool(p^.IP4);
+        if dest^.Match(p^.IP4) and
+           not dest^.IsStaticIP(p^.IP4) then
+        begin
+          if dest^.Count = length(dest^.Entry) then
+            SetLength(dest^.Entry, NextGrow(dest^.Count));
+          dest^.Entry[dest^.Count] := p^;
+          inc(dest^.Count);
+        end;
+      end;
+      inc(p);
+    end;
+  end;
+
+begin
+  tix32 := GetUptimeSec;
+  // check every new reservation against the old scope before importing leases
+  CheckReservations(@scope.Main);
+  for i := 0 to high(scope.Pools) do
+    CheckReservations(@scope.Pools[i]);
+  CopyLeases(@old^.Main);
+  for i := 0 to high(old^.Pools) do
+    CopyLeases(@old^.Pools[i]);
+  // preserve the runtime metrics and their persistence metadata
+  scope.Metrics := old^.Metrics;
+  scope.MetricsCsvFileMonth := old^.MetricsCsvFileMonth;
+  scope.MetricsFileSubnet := old^.MetricsFileSubnet;
+  scope.MetricsJsonFileName := old^.MetricsJsonFileName;
+  scope.MetricsCsvFileName := old^.MetricsCsvFileName;
+end;
+
 procedure TDhcpProcess.Setup(aSettings: TDhcpServerSettings);
 var
   owned: boolean;
@@ -5220,10 +5378,8 @@ begin
     begin
       aSettings.Scope[i].PrepareScope(self, new[i]); // compute Subnet
       s := GetScope(new[i].Subnet.ip);
-      if s = nil then
-        continue;   // brand new subnet was just prepared
-      new[i] := s^; // reuse/update existing
-      aSettings.Scope[i].PrepareScope(self, new[i]); // adjust existing leases
+      if s <> nil then
+        RestoreScopeLeases(new[i], s); // import without mutating the old scope
     end;
     fScope := new; // replace
     // support FileName/MetricsFolder background persistence
@@ -5256,6 +5412,8 @@ begin
   fScopeSafe.ReadLock;
   try
     result := GetScope(nfo.ip)^.AddStatic(nfo);
+    if result then
+      inc(fModifSequence); // a converted/outdated lease may have been retired
   finally
     fScopeSafe.ReadUnLock;
   end;

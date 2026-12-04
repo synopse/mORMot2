@@ -275,6 +275,7 @@ type
     procedure DoDHCPSetupStaticUuid;
     procedure DoDHCPParserAndBounds;
     procedure DoDHCPSubPools;
+    procedure DoDHCPStaticLeaseConsistency;
   published
     {$ifdef USEWININET}
     {$ifdef USEHTTPSYS}
@@ -3515,6 +3516,157 @@ begin
   end;
 end;
 
+procedure TNetworkProtocols.DoDHCPStaticLeaseConsistency;
+const
+  OTHER_MAC: TNetMac = ($02, 0, 0, 0, 0, 2);
+  THIRD_MAC: TNetMac = ($02, 0, 0, 0, 0, 3);
+  FOURTH_MAC: TNetMac = ($02, 0, 0, 0, 0, 4);
+  UUID_HEX = '00112233445566778899aabbccddeeff';
+  IP1 = '192.168.1.10';
+  IP2 = '192.168.1.11';
+  IP3 = '192.168.1.12';
+  SUBIP = '192.168.1.20';
+  SUBFREE = '192.168.1.21';
+var
+  server: TDhcpProcess;
+  settings: TDhcpServerSettings;
+  scope: TDhcpScopeSettings;
+  sub: TDhcpPoolSettings;
+  s: PDhcpScope;
+  p: PDhcpLease;
+  d: TDhcpState;
+  f: PAnsiChar;
+  total: integer;
+  mac, other, third: RawUtf8;
+
+  procedure Discover(const m: TNetMac; const ip: RawUtf8);
+  begin
+    f := d.ClientNew(dmtDiscover, m);
+    DhcpAddOption32(f, doRequestedAddress, ToIP4(ip));
+    d.ClientFlush(f);
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtOffer);
+    CheckEqual(d.Send.yiaddr, ToIP4(ip));
+  end;
+
+  procedure Request(const m: TNetMac; const ip: RawUtf8; renew: boolean);
+  begin
+    f := d.ClientNew(dmtRequest, m);
+    if renew then
+      d.Recv.ciaddr := ToIP4(ip)
+    else
+      DhcpAddOption32(f, doRequestedAddress, ToIP4(ip));
+    d.ClientFlush(f);
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtAck);
+    CheckEqual(d.Send.yiaddr, ToIP4(ip));
+  end;
+
+begin
+  server := TDhcpProcess.Create;
+  settings := TDhcpServerSettings.Create;
+  try
+    scope := settings.AddScope(TDhcpScopeSettings.Create);
+    scope.Main.Min := IP1;
+    scope.Main.Max := '192.168.1.30';
+    sub := scope.AddPool;
+    sub.Min := SUBIP;
+    sub.Max := '192.168.1.30';
+    sub.Mac := MacToText(@THIRD_MAC);
+    // intentionally unsorted subpools, also check lease retention on reload
+    sub := scope.AddPool;
+    sub.Min := '192.168.1.15';
+    sub.Max := '192.168.1.19';
+    sub.Mac := MacToText(@FOURTH_MAC);
+    server.Setup(settings);
+    FillCharFast(d, SizeOf(d), 0);
+    d.BootTix32 := GetUptimeSec;
+    mac := MacToText(@DHCP_SETUP_MAC);
+    other := MacToText(@OTHER_MAC);
+    third := MacToText(@THIRD_MAC);
+    Discover(DHCP_SETUP_MAC, IP1);
+    Check(not server.AddStatic(other + '=' + IP1), 'pending OFFER conflict');
+    Request(DHCP_SETUP_MAC, IP1, false);
+    Discover(THIRD_MAC, SUBIP);
+    Request(THIRD_MAC, SUBIP, false);
+    Check(not server.AddStatic(other + '=' + IP1), 'active MAC conflict');
+    Check(not server.AddStatic(UUID_HEX + '=' + IP1), 'active UUID conflict');
+    Check(not server.AddStatic(IP1), 'active bare IP conflict');
+    Check(not server.AddStatic(mac + '=' + SUBFREE), 'active MAC moved to subpool');
+    CheckEqual(server.Count, 2);
+    s := server.GetScope(IP1);
+    Check(not s^.Main.IsStaticIP(ToIP4(IP1)), 'no partial static registration');
+    // a rejected settings reload must not destroy the live lease database
+    scope.Main.Static := CsvToRawUtf8DynArray(other + '=' + IP1);
+    Check(DhcpSetupError(server, settings) <> '', 'reload IP conflict');
+    CheckEqual(server.Count, 2);
+    scope.Main.Static := CsvToRawUtf8DynArray(mac + '=' + SUBFREE);
+    Check(DhcpSetupError(server, settings) <> '', 'reload MAC move conflict');
+    CheckEqual(server.Count, 2);
+    scope.Main.Static := nil;
+    server.Setup(settings);
+    Request(DHCP_SETUP_MAC, IP1, true);
+    Request(THIRD_MAC, SUBIP, true);
+    s := server.GetScope(SUBIP);
+    Check(s^.FindPool(ToIP4(SUBIP))^.FindIp4(ToIP4(SUBIP)) <> nil,
+      'active subpool lease retained after reload');
+    // same MAC and same IP: convert, no duplicate persisted dynamic entry
+    Check(server.AddStatic(mac + '=' + IP1), 'convert active lease to static');
+    CheckEqual(server.Count, 1);
+    Check(not server.AddStatic(mac + '=' + SUBFREE), 'duplicate MAC across pools');
+    Check(server.AddStatic(UUID_HEX + '=192.168.1.22'));
+    Check(not server.AddStatic(UUID_HEX + '=192.168.1.14'), 'duplicate UUID across pools');
+    CheckEqual(DhcpDiscoverOffer(server, DHCP_SETUP_MAC), IP1);
+    CheckEqual(PosEx(' ' + IP1, server.SaveToText), 0);
+    // same-MAC conversion through settings reload, including a subpool
+    scope.Main.Static := CsvToRawUtf8DynArray(third + '=' + SUBIP);
+    server.Setup(settings);
+    CheckEqual(server.Count, 0, 'reload converts matching lease');
+    CheckEqual(DhcpDiscoverOffer(server, THIRD_MAC), SUBIP);
+    scope.Main.Static := nil;
+    server.Setup(settings);
+    // expired dynamic entry may be reclaimed by another client
+    Discover(OTHER_MAC, IP2);
+    Request(OTHER_MAC, IP2, false);
+    s := server.GetScope(IP2);
+    p := s^.Main.FindIp4(ToIP4(IP2));
+    if CheckFailed(p <> nil, 'lease before expiry') then
+      exit;
+    total := 0;
+    s^.CheckOutdated(p^.Expired + 1, total);
+    Check(p^.State = lsOutdated);
+    Check(server.AddStatic(third + '=' + IP2), 'recycle outdated lease');
+    Check(s^.Main.FindIp4(ToIP4(IP2)) = nil);
+    CheckEqual(DhcpDiscoverOffer(server, THIRD_MAC), IP2);
+    // a live DECLINE quarantine is not a recyclable lease
+    Discover(OTHER_MAC, IP3);
+    f := d.ClientNew(dmtDecline, OTHER_MAC);
+    DhcpAddOption32(f, doRequestedAddress, ToIP4(IP3));
+    d.ClientFlush(f);
+    CheckEqual(server.ComputeResponse(d), 0);
+    p := s^.Main.FindIp4(ToIP4(IP3));
+    if CheckFailed(p <> nil, 'quarantined lease') then
+      exit;
+    Check(p^.State = lsUnavailable);
+    Check(not server.AddStatic(IP3), 'reject active quarantine');
+    scope.Main.Static := CsvToRawUtf8DynArray(IP3);
+    Check(DhcpSetupError(server, settings) <> '', 'reject reload quarantine');
+    // rejection leaves the previous database intact
+    s := server.GetScope(IP3);
+    p := s^.Main.FindIp4(ToIP4(IP3));
+    if CheckFailed(p <> nil, 'quarantine preserved') then
+      exit;
+    total := 0;
+    s^.CheckOutdated(p^.Expired + 1, total);
+    scope.Main.Static := nil;
+    server.Setup(settings);
+    Check(server.AddStatic(IP3), 'reserve after quarantine expiration');
+  finally
+    server.Free;
+    settings.Free;
+  end;
+end;
+
 const
   FND_RESP = [doSubnetMask, doLeaseTime, doMessageType,
     doServerIdentifier, doRenewalTime, doRebindingTime];
@@ -3651,6 +3803,7 @@ begin
   DoDHCPSetupStaticUuid;
   DoDHCPParserAndBounds;
   DoDHCPSubPools;
+  DoDHCPStaticLeaseConsistency;
   Run(DoDhcpServerShutdown, self, 'DHCPShutdown', true, false);
   rnd := ThreadRandom; // use the TLecuyer of this thread
   // validate some DHCP protocol definitions
@@ -4505,6 +4658,7 @@ begin
       'subnet-mask:"255.252.0.0",lease-time:120,renewal-time:' +
       '60,rebinding-time:105}');
     // "rule" with "mac" and "ip" should go to static list
+    ips[8] := d.Send.yiaddr; // current ACK, not the pre-ClearLeases address
     Check(not pool.IsStaticIP(ips[8]), 'none8');
     mac := MacToText(@macs[8]);
     ip := IP4ToText(@ips[8]);
