@@ -49,9 +49,11 @@ uses
   {$ifdef USEWININET}
   mormot.lib.winhttp,
   {$endif USEWININET}
+  {$ifdef USE_OPENSSL}
+  mormot.lib.openssl11,
+  {$endif USE_OPENSSL}
   {$ifdef SCHANNEL_VERIFY}
   mormot.lib.sspi,
-  mormot.lib.openssl11,
   mormot.crypt.openssl,
   mormot.crypt.win,
   {$endif SCHANNEL_VERIFY}
@@ -211,6 +213,10 @@ type
     {$endif USE_WINIOCP}
     /// regressions #743 and #750: early async replies and failed sends
     procedure DoHttpAsyncResponses(Sender: TObject);
+    {$ifdef USE_OPENSSL}
+    /// validate TNetTlsContext.Groups and the negotiated group over OpenSSL
+    procedure DoTlsGroups(Sender: TObject);
+    {$endif USE_OPENSSL}
     /// validate that hsoHeadersUnfiltered applies to kept-alive requests
     procedure DoHttpKeepAliveOptions(Sender: TObject);
     function DoKeepAliveOptionsRequest(Ctxt: THttpServerRequestAbstract): cardinal;
@@ -713,6 +719,9 @@ begin
   Run(DoHttpAsyncShutdown, self, 'HttpAsyncShutdown', true, false);
   Run(DoHttpAsyncResponses, self, 'HttpAsyncResponses', true, false);
   Run(DoHttpKeepAliveOptions, self, 'HttpKeepAliveOptions', true, false);
+  {$ifdef USE_OPENSSL}
+  Run(DoTlsGroups, self, 'TlsGroups', true, false);
+  {$endif USE_OPENSSL}
   Run(DoHttpClientRetry, self, 'HttpClientRetry', true, false);
   Run(DoHttpClientWire, self, 'HttpClientWire', true, false);
   Run(DoHttpErrors, self, 'HttpErrors', true, false);
@@ -8999,6 +9008,91 @@ begin
     '', [hcoNoAuthRetry], HTTP_PROXYAUTHREQUIRED);
   CheckEqual(authcalls, 0, 'disabled proxy authentication callback');
 end;
+
+{$ifdef USE_OPENSSL}
+
+procedure TNetworkProtocols.DoTlsGroups(Sender: TObject);
+var
+  srv: THttpServerSocketGeneric;
+  tls: TNetTlsContext;
+  ossl3: boolean;
+
+  // return the negotiated group, '?' if unknown, or '' if the handshake failed
+  function Negotiated(const groups: RawUtf8): RawUtf8;
+  var
+    clt: THttpClientSocket;
+    ctx: TNetTlsContext;
+    i: PtrInt;
+  begin
+    result := '';
+    InitNetTlsContext(ctx);
+    ctx.IgnoreCertificateErrors := true; // the server is self-signed
+    ctx.Groups := groups;
+    try
+      clt := THttpClientSocket.Open(
+        '127.0.0.1', srv.SockPort, nlTcp, 5000, {tls=}true, @ctx);
+      try
+        i := PosEx(' Group=', clt.TLS.CipherName);
+        CheckUtf8((i <> 0) = ossl3, 'group in %', [clt.TLS.CipherName]);
+        if i = 0 then
+          result := '?' // OpenSSL 1.1 does not return the negotiated group
+        else
+          result := copy(clt.TLS.CipherName, i + 7, 100);
+      finally
+        clt.Free;
+      end;
+    except
+      result := ''; // e.g. no shared group
+    end;
+  end;
+
+  procedure CheckGroup(const groups, expected: RawUtf8);
+  var
+    grp: RawUtf8;
+  begin
+    grp := Negotiated(groups);
+    if ossl3 then
+      CheckUtf8(PropNameEquals(grp, expected), '%=%', [groups, grp])
+    else
+      CheckEqual(grp, '?', groups);
+  end;
+
+begin
+  if not OpenSslIsAvailable or
+     (@NewNetTls <> @NewOpenSslNetTls) then
+    exit; // TNetTlsContext.Groups is not used on SChannel
+  ossl3 := OpenSslVersion >= OPENSSL3_VERNUM;
+  // server with the default OpenSSL groups
+  InitNetTlsContextSelfSignedServer(tls);
+  srv := THttpServer.Create('8912', nil, nil, 'tlsgrp', 2, 30000, [hsoEnableTls]);
+  try
+    srv.WaitStarted(10, @tls);
+    Check(Negotiated('') <> '', 'default groups');
+    CheckGroup('secp384r1', 'secp384r1');
+    CheckGroup('X25519:secp384r1', 'x25519');
+    if OpenSslVersion >= $30500000 then // hybrid ML-KEM appeared in OpenSSL 3.5
+    begin
+      CheckGroup('X25519MLKEM768', 'X25519MLKEM768');
+      CheckGroup('X25519MLKEM768:X25519', 'X25519MLKEM768');
+    end;
+  finally
+    srv.Free;
+  end;
+  // server restricted to a single group
+  InitNetTlsContextSelfSignedServer(tls);
+  tls.Groups := 'secp384r1';
+  srv := THttpServer.Create('8913', nil, nil, 'tlsgrp', 2, 30000, [hsoEnableTls]);
+  try
+    srv.WaitStarted(10, @tls);
+    CheckGroup('', 'secp384r1');
+    CheckGroup('X25519:secp384r1', 'secp384r1');
+    CheckEqual(Negotiated('X25519'), '', 'no shared group');
+  finally
+    srv.Free;
+  end;
+end;
+
+{$endif USE_OPENSSL}
 
 type
   EHttpErrorTest = class(Exception);
