@@ -1327,7 +1327,8 @@ type
     /// just a wrapper around ExtractFilePath(FileName);
     function FolderName: TFileName;
     /// persist the settings as a JSON file, named from LoadFromFile() parameter
-    // - will use the INI format if it was used at loading, or fsoWriteIni is set
+    // - will use the INI format if it was used at loading, or fsoWriteIni is
+    // set (warning: rewrites the whole file, not just the supplied INI section)
     // - will use the YAML format if it was used at loading, or fsoWriteYaml is set
     // - return TRUE if file has been modified, FALSE if was not needed or failed
     function SaveIfNeeded: boolean; virtual;
@@ -7828,16 +7829,23 @@ function TSynJsonFileSettings.LoadFromFile(const aFileName: TFileName;
   const aSectionName: RawUtf8): boolean;
 var
   text: RawUtf8;
+  ext: integer;
 begin
   fCurrentContent := ''; // ignore file neither valid JSON nor INI/YAML
   fCurrentHash := 0;
   fFileName := aFileName;
+  ext := SameExt(aFileName,
+    ['yaml', 'yml', 'ini', 'json', 'jsonc', 'json5', 'hjson'], true);
+  if ext = 2 then
+  begin
+    fSectionName := aSectionName;
+    include(fSettingsOptions, fsoWriteIni);
+  end;
   text := RawUtf8FromFile(aFileName); // may detect BOM
   if text = '' then
     result := false
   else
-    case SameExt(aFileName,
-        ['yaml', 'yml', 'ini', 'json', 'jsonc', 'json5', 'hjson'], true) of
+    case ext of
       0, 1:
         result := LoadFromYamlText(text);
       2:
