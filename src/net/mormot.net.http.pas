@@ -220,6 +220,9 @@ function IsDelete(const method: RawUtf8): boolean;
 function IsOptions(const method: RawUtf8): boolean;
   {$ifdef HASINLINE} inline; {$endif}
 
+/// RFC 9110 9.2.2: only known idempotent methods are safe to replay by default
+function IsIdempotent(const method: RawUtf8): boolean;
+
 /// could be used e.g. in OnBeforeBody() callback to allow a GET /favicon.ico
 function IsUrlFavIcon(P: PUtf8Char): boolean;
   {$ifdef HASINLINE} inline; {$endif}
@@ -2723,6 +2726,24 @@ end;
 function IsHead(const method: RawUtf8): boolean;
 begin
   result := PCardinal(method)^ = HEAD_32;
+end;
+
+function IsIdempotent(const method: RawUtf8): boolean;
+begin
+  if length(method) >= 3 then
+    case PCardinal(method)^ of // case-sensitive check of the first 3-4 chars
+      GET_24,
+      PUT_24,
+      HEAD_32,
+      DELE_32,
+      OPTI_32,
+      TRAC_32:
+        result := true;
+    else
+      result := false;
+    end
+  else
+    result := false;
 end;
 
 function IsUrlFavIcon(P: PUtf8Char): boolean;

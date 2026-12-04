@@ -379,6 +379,22 @@ type
   // - default [] keeps an unrestricted behavior for backward compatibility
   THttpRedirectOptions = set of THttpRedirectOption;
 
+  /// optional behaviors of the HTTP client request execution
+  // - hcoNoRetry disables automatic transport retries, even before sending
+  // - hcoNoRetryAfterSend keeps retries before sending, but not after the
+  // request may have been transmitted to the server
+  // - hcoNoRetryNonIdempotent applies the latter restriction only to methods
+  // other than GET, HEAD, PUT, DELETE, OPTIONS and TRACE (RFC 9110 9.2.2)
+  // - authentication challenges and HTTP redirections are not transport retries
+  THttpClientOption = (
+    hcoNoRetry,
+    hcoNoRetryAfterSend,
+    hcoNoRetryNonIdempotent);
+
+  /// optional HTTP client request behaviors
+  // - default [] preserves the legacy automatic retry on transport errors
+  THttpClientOptions = set of THttpClientOption;
+
   /// a record to set some extended options for HTTP clients
   // - allow easy propagation e.g. from a TRestHttpClient* wrapper class to
   // the actual mormot.net.http's THttpRequest implementation class
@@ -416,6 +432,9 @@ type
     // - currently implemented by THttpClientSocket
     // - defaults to [] to preserve existing non-restricted/unsafe behavior
     RedirectOptions: THttpRedirectOptions;
+    /// optional request execution policies - currently THttpClientSocket only
+    // - default [] preserves the legacy behavior
+    RequestOptions: THttpClientOptions;
     /// force THttpClientSocket to close and reopen its socket on idle connection
     RecreateConnectionAfterSecs: cardinal;
     /// allow to customize the User-Agent header
@@ -849,7 +868,8 @@ type
   // or recreate a new one if the former is outdated or reset by server
   // (will retry only once); this is faster, uses less resources (especialy
   // under Windows), and is the recommended way to implement a HTTP/1.1 server
-  // - on any error (timeout, connection closed) will retry once to get the value
+  // - on transport errors (timeout, connection closed) will retry once by default
+  // - use RequestOptions to restrict retries, e.g. for non-idempotent methods
   // - note that this client is not thread-safe: either use a critical section
   // (as we do in TRestClientUri), or create one instance per thread
   // - don't forget to use the Free method when you are finished, or consider
@@ -931,6 +951,8 @@ type
     // status error otherwise
     // - AsRetry is to be kept as false, because this method already retries by
     // itself - but could be recursively recalled as true on very specific cases
+    // - RequestOptions may restrict automatic transport retries; after sending,
+    // a transport error does not imply the request was not applied by the server
     // - use either Data or InStream for sending its body request (with its MIME
     // content type as DataMimeType e.g. JSON_CONTENT_TYPE)
     // - response body will be either in Content or in OutStream
@@ -1047,6 +1069,10 @@ type
     // - default is 0 - i.e. no redirection
     property RedirectMax: integer
       read fExtendedOptions.RedirectMax write fExtendedOptions.RedirectMax;
+    /// optional behaviors of the automatic transport retry
+    // - can be changed between requests, without reconnecting
+    property RequestOptions: THttpClientOptions
+      read fExtendedOptions.RequestOptions write fExtendedOptions.RequestOptions;
     /// the effective 'Location:' URI after 3xx redirection(s) of Request()
     property Redirected: RawUtf8
       read fRedirected;
@@ -4099,6 +4125,7 @@ begin
             aUri.Same(Server, Port, ServerTls) and
             SameNetTlsContext(TLS, aOptions.TLS) and
             fExtendedOptions.SameAuth(@aOptions) and
+            (fExtendedOptions.RequestOptions = aOptions.RequestOptions) and
             SameTunnelForUri(aUri, @aOptions);
 end;
 
@@ -4156,7 +4183,7 @@ end;
 procedure THttpClientSocket.RequestInternal(var ctxt: THttpClientRequest);
 
   procedure DoRetry(const Fmt: RawUtf8; const Args: array of const;
-    FatalErrorCode: integer = HTTP_CLIENTERROR);
+    FatalErrorCode: integer = HTTP_CLIENTERROR; BeforeSend: boolean = false);
   var
     msg: ShortString;
   begin
@@ -4173,6 +4200,17 @@ procedure THttpClientSocket.RequestInternal(var ctxt: THttpClientRequest);
     begin
       // partial response already written: retry would corrupt the stream
       Close;
+      ctxt.Status := FatalErrorCode;
+    end
+    else if (hcoNoRetry in fExtendedOptions.RequestOptions) or
+            (not BeforeSend and
+             ((hcoNoRetryAfterSend in fExtendedOptions.RequestOptions) or
+              ((hcoNoRetryNonIdempotent in fExtendedOptions.RequestOptions) and
+               not IsIdempotent(ctxt.Method)))) then
+    begin
+      // the server may already have applied this request
+      AppendLine(fRequestContext, ['Retry suppressed by RequestOptions']);
+      Close; // never reuse a socket with an outstanding/partial response
       ctxt.Status := FatalErrorCode;
     end
     else if rMain in ctxt.Retry then
@@ -4226,14 +4264,15 @@ begin
     ctxt.Status := HTTP_CLIENTERROR
   else if (hfConnectionClose in Http.HeaderFlags) or
           not SockIsDefined then
-    DoRetry('connection closed', [])
+    DoRetry('connection closed', [], HTTP_CLIENTERROR, {BeforeSend=}true)
   else if (idle <> 0) and
           (idle > fExtendedOptions.RecreateConnectionAfterSecs) then
-    DoRetry('connection %s idle', [idle])
+    DoRetry('connection %s idle', [idle], HTTP_CLIENTERROR, {BeforeSend=}true)
   else if not fSock.Available(@loerr, {nowait=}false) then // from TCP keepalive
-    DoRetry('connection broken (socketerror=%)', [NetErrorText(loerr)])
+    DoRetry('connection broken (socketerror=%)', [NetErrorText(loerr)],
+      HTTP_CLIENTERROR, {BeforeSend=}true)
   else if not SockConnected then
-    DoRetry('getpeername() failed', []) // paranoid
+    DoRetry('getpeername() failed', [], HTTP_CLIENTERROR, {BeforeSend=}true)
   else
   try
     // send request - we use SockSend because writeln() is calling flush()
@@ -4303,7 +4342,7 @@ begin
           begin
             include(Http.HeaderFlags, hfConnectionClose);
             DoRetry('NoData waiting %ms for headers with peer=%',
-              [ReceiveTimeout, SockConnected]); // always retry
+              [ReceiveTimeout, SockConnected]); // retry if permitted
             exit;
           end;
       else // cspSocketError, cspSocketClosed

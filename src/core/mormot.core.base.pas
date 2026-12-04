@@ -853,6 +853,7 @@ const
   POST_32    = ord('P') + ord('O') shl 8 + ord('S') shl 16 + ord('T') shl 24;
   DELE_32    = ord('D') + ord('E') shl 8 + ord('L') shl 16 + ord('E') shl 24;
   OPTI_32    = ord('O') + ord('P') shl 8 + ord('T') shl 16 + ord('I') shl 24;
+  TRAC_32    = ord('T') + ord('R') shl 8 + ord('A') shl 16 + ord('C') shl 24;
   NONE_32    = ord('N') + ord('O') shl 8 + ord('N') shl 16 + ord('E') shl 24;
   NOT_32     = ord('N') + ord('O') shl 8 + ord('T') shl 16 + ord(' ') shl 24;
   TEXT32     = ord('t') + ord('e') shl 8 + ord('x') shl 16 + ord('t') shl 24;

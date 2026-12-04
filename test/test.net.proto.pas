@@ -124,6 +124,8 @@ type
     // for AsyncShutdown
     shutdownsrv: THttpAsyncServer;
     shutdownslow, shutdownrequests: integer;
+    // for HttpClientRetry
+    retryrequests: integer;
     // for AcceptPending (not on IOCP)
     acceptblocked, acceptreleased: integer;
     // for WinIocpUnsubscribe
@@ -212,6 +214,9 @@ type
     /// validate that hsoHeadersUnfiltered applies to kept-alive requests
     procedure DoHttpKeepAliveOptions(Sender: TObject);
     function DoKeepAliveOptionsRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+    /// regression #859: retry policies for already transmitted requests
+    procedure DoHttpClientRetry(Sender: TObject);
+    function DoHttpRetryRequest(Ctxt: THttpServerRequestAbstract): cardinal;
     /// validate hsoTextError and hsoDebugError on both socket server families
     procedure DoHttpErrors(Sender: TObject);
     function DoHttpErrorRequest(Ctxt: THttpServerRequestAbstract): cardinal;
@@ -706,6 +711,7 @@ begin
   Run(DoHttpAsyncShutdown, self, 'HttpAsyncShutdown', true, false);
   Run(DoHttpAsyncResponses, self, 'HttpAsyncResponses', true, false);
   Run(DoHttpKeepAliveOptions, self, 'HttpKeepAliveOptions', true, false);
+  Run(DoHttpClientRetry, self, 'HttpClientRetry', true, false);
   Run(DoHttpErrors, self, 'HttpErrors', true, false);
   Run(DoHttpLongLine, self, 'HttpLongLine', true, false);
   Run(DoHttpReadMaxBytes, self, 'HttpReadMaxBytes', true, false);
@@ -8628,6 +8634,111 @@ begin
     finally
       srv.Free;
     end;
+  end;
+end;
+
+function TNetworkProtocols.DoHttpRetryRequest(
+  Ctxt: THttpServerRequestAbstract): cardinal;
+begin
+  if (InterlockedIncrement(retryrequests) = 1) and
+     (Ctxt.Url = '/retry') then
+    // the first request was processed but its response never arrives:
+    // keep the connection waiting until the client times out and closes it
+    result := HTTP_ASYNCRESPONSE
+  else
+  begin
+    Ctxt.OutContent := 'ok';
+    Ctxt.OutContentType := TEXT_CONTENT_TYPE;
+    result := HTTP_SUCCESS;
+  end;
+end;
+
+procedure TNetworkProtocols.DoHttpClientRetry(Sender: TObject);
+var
+  srv: THttpAsyncServer;
+
+  procedure TestRetry(const method: RawUtf8; options: THttpClientOptions;
+    expected, count: integer);
+  var
+    clt: THttpClientSocket;
+    data: RawByteString;
+  begin
+    retryrequests := 0;
+    clt := THttpClientSocket.Open('127.0.0.1', srv.SockPort, nlTcp, 1000);
+    try
+      Check(clt.RequestOptions = [], 'default retry options');
+      clt.RequestOptions := options;
+      data := '';
+      if method <> 'GET' then
+        data := 'body';
+      CheckEqual(clt.Request('/retry', method, 10000, '', data, TEXT_CONTENT_TYPE),
+        expected, method);
+      CheckEqual(retryrequests, count, 'number of requests processed');
+      if expected = HTTP_CLIENTERROR then
+        Check(not clt.SockIsDefined, 'failed connection was closed');
+      // no stale response should be returned by a later request
+      if not (hcoNoRetry in options) then
+      begin
+        CheckEqual(clt.Get('/ready'), HTTP_SUCCESS, 'next request');
+        CheckEqual(clt.Content, 'ok');
+        CheckEqual(retryrequests, count + 1);
+      end;
+    finally
+      clt.Free;
+    end;
+  end;
+
+  procedure TestClosed(options: THttpClientOptions; expected, count: integer;
+    asretry: boolean);
+  var
+    clt: THttpClientSocket;
+    uri: TUri;
+    opt: THttpRequestExtendedOptions;
+  begin
+    retryrequests := 0;
+    if not Check(uri.From(Make(['http://127.0.0.1:', srv.SockPort]))) then
+      exit;
+    opt.Init;
+    opt.Proxy := 'none';
+    opt.CreateTimeoutMS := 1000;
+    opt.RequestOptions := options;
+    clt := THttpClientSocket.OpenOptions(uri, opt);
+    try
+      Check(clt.RequestOptions = options, 'OpenOptions');
+      Check(clt.SameOpenOptions(uri, opt));
+      opt.RequestOptions := [hcoNoRetry, hcoNoRetryAfterSend,
+        hcoNoRetryNonIdempotent];
+      Check(not clt.SameOpenOptions(uri, opt), 'changed request options');
+      clt.Close; // deterministically exercise the pre-send retry path
+      CheckEqual(clt.Request('/ready', 'POST', 10000, '', 'body',
+        TEXT_CONTENT_TYPE, asretry), expected, 'closed connection');
+      CheckEqual(retryrequests, count);
+    finally
+      clt.Free;
+    end;
+  end;
+
+begin
+  srv := THttpAsyncServer.Create('0', nil, nil, 'clientretry', 2);
+  try
+    srv.OnRequest := DoHttpRetryRequest;
+    srv.WaitStarted(10);
+    // legacy behavior, and RFC 9110 9.2.2 opt-in
+    TestRetry('POST', [], HTTP_SUCCESS, 2);
+    TestRetry('POST', [hcoNoRetryNonIdempotent], HTTP_CLIENTERROR, 1);
+    TestRetry('PATCH', [hcoNoRetryNonIdempotent], HTTP_CLIENTERROR, 1);
+    TestRetry('GET', [hcoNoRetryNonIdempotent], HTTP_SUCCESS, 2);
+    TestRetry('PUT', [hcoNoRetryNonIdempotent], HTTP_SUCCESS, 2);
+    TestRetry('GET', [hcoNoRetryAfterSend], HTTP_CLIENTERROR, 1);
+    TestRetry('POST', [hcoNoRetry], HTTP_CLIENTERROR, 1);
+    // safe reconnection is still allowed, except with hcoNoRetry or AsRetry
+    TestClosed([], HTTP_SUCCESS, 1, false);
+    TestClosed([hcoNoRetryNonIdempotent], HTTP_SUCCESS, 1, false);
+    TestClosed([hcoNoRetryAfterSend], HTTP_SUCCESS, 1, false);
+    TestClosed([hcoNoRetry], HTTP_CLIENTERROR, 0, false);
+    TestClosed([hcoNoRetryNonIdempotent], HTTP_CLIENTERROR, 0, true);
+  finally
+    srv.Free;
   end;
 end;
 
