@@ -388,12 +388,15 @@ type
   // - hcoExpect100Continue sends Expect: 100-continue for non-empty bodies
   // and waits briefly before sending them (RFC 9110 10.1.1); a 417 is returned
   // to the caller, not automatically replayed
+  // - hcoNoAuthRetry returns 401/407 instead of invoking challenge callbacks
+  // (preemptive Basic/Bearer credentials are still sent if configured)
   // - authentication challenges and HTTP redirections are not transport retries
   THttpClientOption = (
     hcoNoRetry,
     hcoNoRetryAfterSend,
     hcoNoRetryNonIdempotent,
-    hcoExpect100Continue);
+    hcoExpect100Continue,
+    hcoNoAuthRetry);
 
   /// optional HTTP client request behaviors
   // - default [] preserves the legacy automatic retry on transport errors
@@ -4714,6 +4717,7 @@ begin
         break;
       // handle optional (proxy) authentication callbacks
       if (ctxt.Status = HTTP_UNAUTHORIZED) and
+          not (hcoNoAuthRetry in fExtendedOptions.RequestOptions) and
           Assigned(fOnAuthorize) and
           not (apAuthorization in fAuthPurge) then
       begin
@@ -4727,6 +4731,7 @@ begin
           continue;
       end
       else if (ctxt.Status = HTTP_PROXYAUTHREQUIRED) and
+          not (hcoNoAuthRetry in fExtendedOptions.RequestOptions) and
           Assigned(fOnProxyAuthorize) then
       begin
         if Assigned(OnLog) then

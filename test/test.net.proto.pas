@@ -8752,9 +8752,19 @@ type
     Reply, NextReply, Interim, ReceivedBody: RawByteString;
     Error: RawUtf8;
     CheckExpect, RejectBody, LateContinue: boolean;
+    AuthCalls: integer;
+    function Authorize(Sender: THttpClientSocket; var Context: THttpClientRequest;
+      const Authenticate: RawUtf8): boolean;
     procedure Serve(Sender: TObject);
     procedure ReadRequest(Peer: TCrtSocket);
   end;
+
+function THttpClientWirePeer.Authorize(Sender: THttpClientSocket;
+  var Context: THttpClientRequest; const Authenticate: RawUtf8): boolean;
+begin
+  inc(AuthCalls);
+  result := false; // do not actually resubmit: count challenge callback calls
+end;
 
 procedure THttpClientWirePeer.ReadRequest(Peer: TCrtSocket);
 var
@@ -8828,6 +8838,7 @@ const
   OK = 'HTTP/1.1 200 OK'#13#10'Content-Length: 2'#13#10#13#10'ok';
 var
   content, headers, upload, interim: RawByteString;
+  authcalls: integer;
   http10, expectheader, rejectbody, streambody, explicitexpect, latecontinue: boolean;
 
   procedure Exchange(const reply, next: RawByteString;
@@ -8855,6 +8866,8 @@ var
         wire.Serve, {suspended=}false, {ManualWaitForAndFree=}true);
       clt := THttpClientSocket.Open('127.0.0.1', wire.Listener.Port, nlTcp, 3000);
       clt.RequestOptions := options + [hcoNoRetry];
+      clt.OnAuthorize := wire.Authorize;
+      clt.OnProxyAuthorize := wire.Authorize;
       clt.ExpectContinueTimeoutMS := 250;
       head := '';
       if explicitexpect then
@@ -8872,6 +8885,7 @@ var
           BINARY_CONTENT_TYPE), expected);
       content := clt.Content;
       headers := clt.Headers;
+      authcalls := wire.AuthCalls;
       http10 := rfHttp10 in clt.Http.ResponseFlags;
       if next <> '' then
       begin
@@ -8959,6 +8973,21 @@ begin
   expectheader := false;
   streambody := false;
   latecontinue := false;
+  Exchange('HTTP/1.1 401 Unauthorized'#13#10'Content-Length: 0'#13#10 +
+    'WWW-Authenticate: Basic realm="test"'#13#10#13#10, '', [], HTTP_UNAUTHORIZED);
+  CheckEqual(authcalls, 1, 'normal authentication callback');
+  Exchange('HTTP/1.1 401 Unauthorized'#13#10'Content-Length: 0'#13#10 +
+    'WWW-Authenticate: Basic realm="test"'#13#10#13#10,
+    '', [hcoNoAuthRetry], HTTP_UNAUTHORIZED);
+  CheckEqual(authcalls, 0, 'disabled authentication callback');
+  Exchange('HTTP/1.1 407 Proxy Authentication Required'#13#10'Content-Length: 0'#13#10 +
+    'Proxy-Authenticate: Basic realm="test"'#13#10#13#10,
+    '', [], HTTP_PROXYAUTHREQUIRED);
+  CheckEqual(authcalls, 1, 'normal proxy authentication callback');
+  Exchange('HTTP/1.1 407 Proxy Authentication Required'#13#10'Content-Length: 0'#13#10 +
+    'Proxy-Authenticate: Basic realm="test"'#13#10#13#10,
+    '', [hcoNoAuthRetry], HTTP_PROXYAUTHREQUIRED);
+  CheckEqual(authcalls, 0, 'disabled proxy authentication callback');
 end;
 
 type
