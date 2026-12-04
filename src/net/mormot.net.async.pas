@@ -508,6 +508,8 @@ type
     fSafe: TLightLock;
     fRefCount: integer; // creator, queued work and attached endpoints own refs
     fSlot: array[TAsyncRelayDirection] of TAsyncRelaySlot;
+    // immutable after attachment; resolve through the owner's registry
+    fEndpoint: array[TAsyncRelayDirection] of TConnectionAsyncHandle;
     fWorkOwner: TAsyncConnections;    // identity only, not a retained owner
     fWorkNext: TAsyncConnectionRelay; // linked list of pending relay actions
     fWork: TAsyncRelayWork;           // 8-bit
@@ -576,6 +578,14 @@ type
     fRemoteIP4: cardinal; // may contain cLocalhost32 = 127.0.0.1
     fRemoteIP: RawUtf8;   // follow RemoteIPLocalHostAsVoidInServers
     fOwner: TAsyncConnections;
+    fRelay: TAsyncConnectionRelay; // retained, guarded by fOwner.fRelayWorkSafe
+    // called during owner-controlled setup with both endpoint locks held
+    // - both endpoints must be live, tracked plain TCP connections
+    // - this only binds lifetime; dispatch must be installed before takeover
+    function AttachRelay(aPeer: TAsyncConnection): boolean;
+    // caller releases the returned reference after using it
+    function AcquireRelay: TAsyncConnectionRelay;
+    procedure DetachRelay;
     // called after TAsyncConnections.GetLastOperationIdleSeconds of no activity
     // - Sender.Write() could be used to send e.g. a hearbeat frame
     // - should finish quickly and be non-blocking
@@ -585,6 +595,8 @@ type
     /// initialize this instance
     constructor Create(aOwner: TAsyncConnections;
       const aRemoteIP: TNetAddr); reintroduce; virtual;
+    /// finalize this instance
+    destructor Destroy; override;
     /// reuse this instance for a new incoming connection
     procedure Recycle(const aRemoteIP: TNetAddr); virtual;
     /// read-only access to the associated connections list
@@ -616,6 +628,9 @@ type
       events: TPollSocketEvents): boolean; override;
     procedure OnClosed(connection: TPollAsyncConnection); override;
   public
+    /// overriden method to call DetachRelay when needed
+    function Stop(connection: TPollAsyncConnection;
+      const caller: ShortString): boolean; override;
     /// add some data to the asynchronous output buffer of a given connection
     // - this overriden method will also log the write operation if needed
     // - can be executed from an TAsyncConnection.OnRead method
@@ -2874,8 +2889,90 @@ begin
   aRemoteIP.IP(fRemoteIP, RemoteIPLocalHostAsVoidInServers);
 end;
 
+destructor TAsyncConnection.Destroy;
+begin
+  DetachRelay;
+  inherited Destroy;
+end;
+
+function TAsyncConnection.AttachRelay(aPeer: TAsyncConnection): boolean;
+var
+  relay: TAsyncConnectionRelay;
+begin
+  result := false;
+  if (aPeer = nil) or
+     (aPeer = self) or
+     (fOwner = nil) or
+     (aPeer.fOwner <> fOwner) or
+     not (acoRelayWork in fOwner.fOptions) or
+     (acoNoConnectionTrack in fOwner.fOptions) then
+    exit;
+  relay := TAsyncConnectionRelay.Create;
+  try
+    fOwner.fRelayWorkSafe.Lock;
+    try
+      if fOwner.Terminated or fOwner.fRelayWorkClosed or
+         IsClosed or aPeer.IsClosed or
+         (fSocket = nil) or (aPeer.fSocket = nil) or
+         (fHandle <= 0) or (aPeer.fHandle <= 0) or
+         not HasFlag(fRegistered) or not aPeer.HasFlag(fRegistered) or
+         HasFlag(fWriteWait) or aPeer.HasFlag(fWriteWait) or
+         HasFlag(fSeparateWLock) or aPeer.HasFlag(fSeparateWLock) or
+         (fSecure <> nil) or (aPeer.fSecure <> nil) or
+         (fWr.Len <> 0) or (aPeer.fWr.Len <> 0) or
+         (fRelay <> nil) or (aPeer.fRelay <> nil) then
+        exit;
+      relay.fEndpoint[ardForward] := fHandle;
+      relay.fEndpoint[ardReverse] := aPeer.fHandle;
+      relay.fWorkOwner := fOwner;
+      relay.Retain;
+      relay.Retain;
+      fRelay := relay;
+      aPeer.fRelay := relay;
+      result := true;
+    finally
+      fOwner.fRelayWorkSafe.UnLock;
+    end;
+  finally
+    relay.Release; // hand off the creator reference
+  end;
+end;
+
+function TAsyncConnection.AcquireRelay: TAsyncConnectionRelay;
+begin
+  result := nil;
+  if (fOwner = nil) or
+     not (acoRelayWork in fOwner.fOptions) then
+    exit;
+  fOwner.fRelayWorkSafe.Lock;
+  result := fRelay;
+  if result <> nil then
+    result.Retain;
+  fOwner.fRelayWorkSafe.UnLock;
+end;
+
+procedure TAsyncConnection.DetachRelay;
+var
+  relay: TAsyncConnectionRelay;
+begin
+  if (fOwner = nil) or
+     not (acoRelayWork in fOwner.fOptions) then
+    exit;
+  fOwner.fRelayWorkSafe.Lock;
+  relay := fRelay;
+  if relay <> nil then
+  begin
+    relay.Abort;
+    fRelay := nil;
+  end;
+  fOwner.fRelayWorkSafe.UnLock;
+  if relay <> nil then
+    relay.Release;
+end;
+
 procedure TAsyncConnection.Recycle(const aRemoteIP: TNetAddr);
 begin
+  DetachRelay;
   fFlags := (cardinal(1) shl ord(fWasActive)) or
             (cardinal(1) shl ord(fFromGC));
   fRd.Reset;
@@ -2898,6 +2995,18 @@ end;
 
 
 { TAsyncConnectionsSockets }
+
+function TAsyncConnectionsSockets.Stop(connection: TPollAsyncConnection;
+  const caller: ShortString): boolean;
+begin
+  try
+    result := inherited Stop(connection, caller);
+  finally
+    if (connection <> nil) and
+       (connection.fSocket = nil) then
+      TAsyncConnection(connection).DetachRelay;
+  end;
+end;
 
 procedure TAsyncConnectionsSockets.OnClosed(connection: TPollAsyncConnection);
 begin
