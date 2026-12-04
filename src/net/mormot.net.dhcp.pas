@@ -1548,6 +1548,9 @@ type
     fBackgroundExecute: TSynBackgroundQueue;
     function GetCount: integer;
     procedure SetFileName(const name: TFileName);
+    procedure SetFileNameLocked(const name: TFileName);
+    function LoadFromTextInternal(const Text: RawUtf8; locked: boolean): boolean;
+    function LoadFromFileInternal(const FileName: TFileName; locked: boolean): boolean;
     procedure SetMetricsFolder(const folder: TFileName);
     function OnBackgroundExecute(const ctx: TOnDhcpBackgroundExecute): boolean;
     function OnBackgroundScript(Sender: TSynBackgroundQueue; Event: pointer): boolean;
@@ -1574,7 +1577,8 @@ type
     destructor Destroy; override;
     /// setup this DHCP process using the specified settings
     // - raise an EDhcp exception if the parameters are not correct - see
-    // TDhcpServerSettings.Verify() if you want to intercept such errors
+    // TDhcpServerSettings.Verify() for preliminary validation (without live leases)
+    // - a rejected live configuration or lease file keeps the previous running scope
     // - if aSettings = nil, will use TDhcpServerSettings default parameters
     procedure Setup(aSettings: TDhcpServerSettings = nil);
     /// register another static 'ip', 'mac=ip' or 'uuid=ip' to the pool
@@ -5671,10 +5675,11 @@ end;
 
 procedure TDhcpProcess.Setup(aSettings: TDhcpServerSettings);
 var
-  owned: boolean;
+  owned, applied: boolean;
   i: PtrInt;
   s: PDhcpScope;
-  new: TDhcpScopes;
+  new, previous: TDhcpScopes;
+  sequence: cardinal;
   name, folder: TFileName;
 begin
   owned := aSettings = nil;
@@ -5684,8 +5689,12 @@ begin
     aSettings.AddScope; // with a single default scope
   end;
   fScopeSafe.WriteLock;
+  previous := fScope; // keep the old scope array alive until commit
+  sequence := fModifSequence;
+  applied := false;
   try
-    fState := sSetupFailed; // keep on EDhcp exception
+    if (fState <> sSetup) or (previous = nil) then
+      fState := sSetupFailed; // fail closed only when starting an inactive server
     if fLogPrefix = '' then
       fLogPrefix := 'Compute Response: ';
     // assign aSettings.Scope[] subnet definitions
@@ -5697,26 +5706,34 @@ begin
       if s <> nil then
         RestoreScopeLeases(new[i], s); // import without mutating the old scope
     end;
-    fScope := new; // replace
-    // support FileName/MetricsFolder background persistence
+    // validate a new/pending lease file against the candidate scopes while
+    // still under the write lock: no request can see an unvalidated scope
     name := aSettings.FileName;
     if name = '' then
-      name := fFileName; // also load a FileName assigned before Setup()
+      name := fFileName;
+    folder := aSettings.MetricsFolder;
+    fScope := new;
+    if name <> '' then
+      SetFileNameLocked(name);
+    applied := true;
+    // support FileName/MetricsFolder background persistence
     fFileFlushSeconds := aSettings.FileFlushSeconds;
     fDnsScriptThreads := aSettings.DnsScriptThreads;
     fMetricsCsvSeconds := aSettings.MetricsCsvMinutes * SecsPerMin;
     fMetricsFolder := '';
-    folder := aSettings.MetricsFolder;
     fOptions := aSettings.Options;
   finally
+    if not applied then
+    begin
+      fScope := previous;
+      fModifSequence := sequence;
+    end;
     fScopeSafe.WriteUnLock;
     if owned then
       aSettings.Free; // avoid memory leak
   end;
   if folder <> '' then
     SetMetricsFolder(folder); // loading metrics takes the scope read lock
-  if name <> '' then
-    SetFileName(name);        // loading leases takes the scope write lock
   fState := sSetup;           // ready only after persistence initialization
 end;
 
@@ -5956,6 +5973,12 @@ type
   PDhcpLoadScope = ^TDhcpLoadScope;
 
 function TDhcpProcess.LoadFromText(const Text: RawUtf8): boolean;
+begin
+  result := LoadFromTextInternal(Text, {locked=}false);
+end;
+
+function TDhcpProcess.LoadFromTextInternal(const Text: RawUtf8;
+  locked: boolean): boolean;
 var
   tix32, entries: cardinal;
   ip4: TNetIP4;
@@ -6172,7 +6195,8 @@ begin
   entries := 0;
   lasts := nil;
   // stage all input under the write lock; a failed import keeps live leases
-  fScopeSafe.WriteLock;
+  if not locked then
+    fScopeSafe.WriteLock;
   try
     if fScope = nil then
       exit;
@@ -6289,13 +6313,24 @@ begin
     inc(fModifSequence);
     result := true;
   finally
-    fScopeSafe.WriteUnLock;
+    if not locked then
+      fScopeSafe.WriteUnLock;
   end;
   fLog.Add.Log(sllDebug, 'LoadFromText: leases=% in %',
     [entries, MicroSecFrom(start)], self);
 end;
 
 procedure TDhcpProcess.SetFileName(const name: TFileName);
+begin
+  fScopeSafe.WriteLock;
+  try
+    SetFileNameLocked(name);
+  finally
+    fScopeSafe.WriteUnLock;
+  end;
+end;
+
+procedure TDhcpProcess.SetFileNameLocked(const name: TFileName);
 begin
   if fScope = nil then
   begin
@@ -6308,7 +6343,7 @@ begin
     exit;
   if (name <> '') and
      FileExists(name) and
-     not LoadFromFile(name) then
+     not LoadFromFileInternal(name, {locked=}true) then
     EDhcp.RaiseUtf8('LoadFromFile: invalid or conflicting leases in %', [name]);
   fFileName := name;
   fFileNamePending := false;
@@ -6548,6 +6583,12 @@ begin // for 100K leases: SaveToText=4.21ms FileFromString=1.44ms (4.2MB)
 end;
 
 function TDhcpProcess.LoadFromFile(const FileName: TFileName): boolean;
+begin
+  result := LoadFromFileInternal(FileName, {locked=}false);
+end;
+
+function TDhcpProcess.LoadFromFileInternal(const FileName: TFileName;
+  locked: boolean): boolean;
 var
   txt: RawUtf8;
 begin
@@ -6555,7 +6596,7 @@ begin
   txt := StringFromFile(FileName);
   if (txt <> '') or
      (mormot.core.os.FileSize(FileName) = 0) then
-    result := LoadFromText(txt); // make fScopeSafe.WriteLock/WriteUnlock
+    result := LoadFromTextInternal(txt, locked);
 end;
 
 function TDhcpProcess.OnBackgroundScript(Sender: TSynBackgroundQueue;

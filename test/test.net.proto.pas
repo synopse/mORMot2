@@ -3543,6 +3543,7 @@ var
   d: TDhcpState;
   f: PAnsiChar;
   total: integer;
+  sequence: cardinal;
   mac, other, third: RawUtf8;
 
   procedure Discover(const m: TNetMac; const ip: RawUtf8);
@@ -3602,13 +3603,20 @@ begin
     CheckEqual(server.Count, 2);
     s := server.GetScope(IP1);
     Check(not s^.Main.IsStaticIP(ToIP4(IP1)), 'no partial static registration');
-    // a rejected settings reload must not destroy the live lease database
+    // a rejected reload must keep the live lease database and remain operational
     scope.Main.Static := CsvToRawUtf8DynArray(other + '=' + IP1);
+    Check(settings.Verify = '', 'valid configuration without live leases');
+    sequence := server.ModifSequence;
     Check(DhcpSetupError(server, settings) <> '', 'reload IP conflict');
+    CheckEqual(server.ModifSequence, sequence, 'failed reload not dirty');
     CheckEqual(server.Count, 2);
+    Request(DHCP_SETUP_MAC, IP1, true); // no successful Setup() in between
     scope.Main.Static := CsvToRawUtf8DynArray(mac + '=' + SUBFREE);
+    sequence := server.ModifSequence;
     Check(DhcpSetupError(server, settings) <> '', 'reload MAC move conflict');
+    CheckEqual(server.ModifSequence, sequence, 'failed reload not dirty');
     CheckEqual(server.Count, 2);
+    Request(THIRD_MAC, SUBIP, true);
     scope.Main.Static := nil;
     server.Setup(settings);
     Request(DHCP_SETUP_MAC, IP1, true);
@@ -3688,11 +3696,13 @@ var
   sub: TDhcpPoolSettings;
   s: PDhcpScope;
   future, past, good: RawUtf8;
-  fn: TFileName;
+  fn, badfn: TFileName;
+  sequence: cardinal;
 begin
   server := TDhcpProcess.Create;
   settings := TDhcpServerSettings.Create;
   fn := WorkDir + 'dhcp-import-test.leases';
+  badfn := WorkDir + 'dhcp-import-invalid.leases';
   try
     scope := settings.AddScope(TDhcpScopeSettings.Create);
     scope.Main.Min := MAIN_IP;
@@ -3726,6 +3736,18 @@ begin
     CheckEqual(server.Count, 2);
     Check(s^.Main.FindIp4(ToIP4(MAIN_IP)) <> nil);
     Check(s^.FindPool(ToIP4(SUB_IP))^.FindIp4(ToIP4(SUB_IP)) <> nil);
+    // a new lease file may fail even after the candidate scope was prepared
+    Check(FileFromString(future + MacToText(@MAC2) + ' ' + STATIC_IP + #10, badfn));
+    settings.FileName := badfn;
+    sequence := server.ModifSequence;
+    Check(DhcpSetupError(server, settings) <> '', 'reject conflicting live lease file');
+    Check(server.GetScope(MAIN_IP) = s, 'old scope retained');
+    Check(server.FileName = fn, 'old lease file retained');
+    CheckEqual(server.ModifSequence, sequence, 'failed file reload not dirty');
+    CheckEqual(server.Count, 2);
+    CheckEqual(DhcpDiscoverOffer(server, MAC1), MAIN_IP, 'still serving old binding');
+    settings.FileName := '';
+    s := server.GetScope(MAIN_IP);
     Check(server.LoadFromText(good + past + MacToText(@MAC1) + ' ' +
       STATIC_IP + #10 + future + MacToText(@MAC3) + ' ' + STATIC_IP + #10),
       'skip expired conflict and convert matching static');
@@ -3741,12 +3763,15 @@ begin
     Check(FileFromString(good, fn));
     server.FileName := fn;
     Check(DhcpSetupError(server, settings) <> '', 'reject startup conflict');
+    CheckEqual(DhcpDiscoverOffer(server, MAC1), '', 'failed startup does not serve');
+    server.Shutdown;
     FreeAndNil(server);
     CheckEqual(StringFromFile(fn), good, 'failed setup must not overwrite leases');
   finally
     server.Free;
     settings.Free;
     DeleteFile(fn);
+    DeleteFile(badfn);
   end;
 end;
 
