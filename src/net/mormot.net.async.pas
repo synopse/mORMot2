@@ -86,7 +86,8 @@ type
   // - fSeparateWLock enables independent receive/send locking (WebSockets)
   // - fProcessing owns one unit of the HTTP server's fCurrentProcess count
   // - fRelayUnlock route unlock through relay wake handling until recycle
-  // - fRelayWriting marks that destination fWr holds this relay slot 
+  // - fRelayWriting marks that destination fWr holds this relay slot
+  // - fRelayActive is set by TAsyncConnection.StartRelay 
   // - all flags share an aligned cardinal; keep the number of items <= 32
   TPollAsyncConnectionFlag = (
     fWasActive,
@@ -105,7 +106,8 @@ type
     fSeparateWLock,
     fProcessing,
     fRelayUnlock,
-    fRelayWriting); 
+    fRelayWriting,
+    fRelayActive);
   TPollAsyncConnectionFlags = set of TPollAsyncConnectionFlag;
 
   /// abstract parent to store information about one TPollAsyncSockets connection
@@ -535,6 +537,9 @@ type
     procedure SendPending(aOwner: TAsyncConnections;
       aDirection: TAsyncRelayDirection);
     function SendDrained(aConnection: TAsyncConnection): boolean;
+    procedure ReceivePending(aOwner: TAsyncConnections;
+      aDirection: TAsyncRelayDirection; aReadReady: boolean);
+    procedure CloseEndpoints(aOwner: TAsyncConnections);
     // reserve the empty slot before arming/performing a real receive
     // - result=0 means no credit; a nonzero result owns a writable span
     // - match every successful claim with ReadEnd, even after Abort
@@ -598,6 +603,12 @@ type
     // - both endpoints must be live, tracked plain TCP connections
     // - this only binds lifetime; dispatch must be installed before takeover
     function AttachRelay(aPeer: TAsyncConnection): boolean;
+    // start a relay on two connected sockets registered with ConnectionNew
+    // but not yet passed to Start or otherwise published to the socket polls
+    // - caller holds both endpoint locks and owns initial socket setup
+    function StartRelay(aPeer: TAsyncConnection): boolean;
+    function QueueRelayRead(events: TPollSocketEvents): boolean;
+    function QueueRelayClose: boolean;
     // caller releases the returned reference after using it
     function AcquireRelay: TAsyncConnectionRelay;
     procedure DetachRelay;
@@ -2287,6 +2298,12 @@ begin
   if (self = nil) or
      connection.IsClosed then
     exit;
+  if connection.HasFlagFast(fRelayActive) then
+  begin
+    if not fTerminated then
+      TAsyncConnection(connection).QueueRelayRead(ResToEvents(notif));
+    exit;
+  end;
   if fTerminated then // avoid paranoid leak
   begin
     CloseConnection(connection, 'ProcessRead terminated');
@@ -2461,10 +2478,15 @@ begin
   connection := TPollAsyncConnection(ResToTag(notif));
   if (self = nil) or
      fTerminated or
-     connection.IsClosed or
-     ((ResToEvents(notif) <> [pseWrite]) and   // e.g. pseError or pseClosed
-      not connection.HasFlag(fWriteWait)) then // failed connect()
+     connection.IsClosed then
     exit;
+  if (ResToEvents(notif) <> [pseWrite]) and
+     not connection.HasFlag(fWriteWait) then
+  begin
+    if connection.HasFlagFast(fRelayActive) then
+      TAsyncConnection(connection).QueueRelayClose;
+    exit;
+  end;
   // we are now sure that the socket is writable and safe
   //DoLog('ProcessWrite: fProcessingWrite=%', [fProcessingWrite]);
   LockedInc32(@fProcessingWrite);
@@ -2694,6 +2716,8 @@ begin
 end;
 
 const
+  RELAY_READ_WORK: array[TAsyncRelayDirection] of TAsyncRelayWork =
+    ([arwForwardRead], [arwReverseRead]);
   RELAY_WRITE_WORK: array[TAsyncRelayDirection] of TAsyncRelayWork =
     ([arwForwardWrite], [arwReverseWrite]);
   RELAY_ARM_WORK: array[TAsyncRelayDirection] of TAsyncRelayWork =
@@ -2702,10 +2726,119 @@ const
 procedure TAsyncConnectionRelay.ProcessWork(aOwner: TAsyncConnections;
   aWork: TAsyncRelayWork);
 begin
+  if arwClose in aWork then
+    Abort;
+  if arwForwardRead in aWork then
+    ReceivePending(aOwner, ardForward, true)
+  else if arwForwardArm in aWork then
+    ReceivePending(aOwner, ardForward, false);
+  if arwReverseRead in aWork then
+    ReceivePending(aOwner, ardReverse, true)
+  else if arwReverseArm in aWork then
+    ReceivePending(aOwner, ardReverse, false);
   if arwForwardWrite in aWork then
     SendPending(aOwner, ardForward);
   if arwReverseWrite in aWork then
     SendPending(aOwner, ardReverse);
+  if Aborted or CanRelease then
+    CloseEndpoints(aOwner);
+end;
+
+procedure TAsyncConnectionRelay.ReceivePending(aOwner: TAsyncConnections;
+  aDirection: TAsyncRelayDirection; aReadReady: boolean);
+var
+  source: TAsyncConnection;
+  sockets: TAsyncConnectionsSockets;
+  work: TAsyncRelayWork;
+  mode: TPollSocketsSubscribeMode;
+  deferred: boolean;
+  res: TNetResult;
+  count: integer;
+begin
+  if Aborted then
+    exit;
+  if aReadReady then
+    work := RELAY_READ_WORK[aDirection]
+  else
+    work := RELAY_ARM_WORK[aDirection];
+  source := aOwner.TryLockRelayEndpoint(self, aDirection, work, deferred);
+  if source = nil then
+  begin
+    if not deferred then
+      Abort;
+    exit;
+  end;
+  try
+    sockets := aOwner.fSockets;
+    if aReadReady then
+    begin
+      if not ReadSocket(aDirection, source.fSocket, res, count) then
+        exit; // credit is already held by a pending send
+      if count <> 0 then
+      begin
+        inc(source.fBytesRecv, count);
+        inc(sockets.fReadCount);
+        inc(sockets.fReadBytes, count);
+      end;
+      case res of
+        nrOk, nrClosed:
+          begin
+            if not Aborted and
+               not aOwner.QueueRelayWork(self, RELAY_WRITE_WORK[aDirection]) then
+              Abort;
+            exit;
+          end;
+        nrRetry:
+          ; // readiness consumed without copying bytes: arm again
+      else
+        Abort;
+        exit;
+      end;
+    end
+    else if source.fRd.Len <> 0 then
+    begin
+      count := ReadBuffered(aDirection, source.fRd.Buffer, source.fRd.Len);
+      if count <> 0 then
+      begin
+        source.fRd.Remove(count);
+        if not aOwner.QueueRelayWork(self, RELAY_WRITE_WORK[aDirection]) then
+          Abort;
+      end;
+      exit;
+    end;
+    mode := psmReadOnce;
+    {$ifdef USE_WINIOCP}
+    if source.fIocpSub <> nil then
+    {$else}
+    if source.HasFlagFast(fSubRead) then
+    {$endif USE_WINIOCP}
+      mode := psmReadRearm;
+    if not sockets.SetReadInterest('relay read', source, mode) then
+      Abort;
+  finally
+    source.UnLock(false);
+  end;
+end;
+
+procedure TAsyncConnectionRelay.CloseEndpoints(aOwner: TAsyncConnections);
+var
+  direction: TAsyncRelayDirection;
+  endpoint: TAsyncConnection;
+  connection: TPollAsyncConnection;
+  deferred: boolean;
+begin
+  for direction := low(direction) to high(direction) do
+  begin
+    endpoint := aOwner.TryLockRelayEndpoint(self, direction, [arwClose], deferred);
+    if endpoint <> nil then
+      try
+        // This thread already owns the endpoint's single execution lock.
+        connection := endpoint;
+        aOwner.fSockets.CloseConnection(connection, 'relay');
+      finally
+        endpoint.UnLock(false);
+      end;
+  end;
 end;
 
 procedure TAsyncConnectionRelay.SendPending(aOwner: TAsyncConnections;
@@ -3121,6 +3254,81 @@ begin
   end;
 end;
 
+function TAsyncConnection.StartRelay(aPeer: TAsyncConnection): boolean;
+var
+  relay: TAsyncConnectionRelay;
+begin
+  result := false;
+  if (aPeer = nil) or
+     {$ifdef USE_WINIOCP}
+     (fIocpSub <> nil) or (aPeer.fIocpSub <> nil) or
+     {$else}
+     HasFlag(fSubRead) or aPeer.HasFlag(fSubRead) or
+     HasFlag(fSubWrite) or aPeer.HasFlag(fSubWrite) or
+     HasFlag(fReadPending) or aPeer.HasFlag(fReadPending) or
+     {$endif USE_WINIOCP}
+     not AttachRelay(aPeer) then
+    exit;
+  SetFlag(fRelayActive);
+  aPeer.SetFlag(fRelayActive);
+  relay := AcquireRelay;
+  if relay <> nil then
+    try
+      result := fOwner.QueueRelayWork(relay, [arwForwardArm, arwReverseArm]);
+    finally
+      relay.Release;
+    end;
+  if not result then
+  begin
+    ClearFlag(fRelayActive);
+    aPeer.ClearFlag(fRelayActive);
+    DetachRelay;
+    aPeer.DetachRelay;
+    ClearFlag(fRelayUnlock);
+    aPeer.ClearFlag(fRelayUnlock);
+  end;
+end;
+
+function TAsyncConnection.QueueRelayRead(events: TPollSocketEvents): boolean;
+var
+  relay: TAsyncConnectionRelay;
+  direction: TAsyncRelayDirection;
+begin
+  if pseError in events then
+  begin
+    result := QueueRelayClose;
+    exit;
+  end;
+  result := false;
+  relay := AcquireRelay;
+  if relay <> nil then
+    try
+      direction := ardForward;
+      if fHandle = relay.fEndpoint[ardReverse] then
+        direction := ardReverse;
+      result := fOwner.QueueRelayWork(relay, RELAY_READ_WORK[direction]);
+      if not result then
+        relay.Abort;
+    finally
+      relay.Release;
+    end;
+end;
+
+function TAsyncConnection.QueueRelayClose: boolean;
+var
+  relay: TAsyncConnectionRelay;
+begin
+  result := false;
+  relay := AcquireRelay;
+  if relay <> nil then
+    try
+      relay.Abort;
+      result := fOwner.QueueRelayWork(relay, [arwClose]);
+    finally
+      relay.Release;
+    end;
+end;
+
 function TAsyncConnection.AcquireRelay: TAsyncConnectionRelay;
 begin
   result := nil;
@@ -3151,7 +3359,12 @@ begin
   end;
   fOwner.fRelayWorkSafe.UnLock;
   if relay <> nil then
-    relay.Release;
+    try
+      if ClearFlag(fRelayActive) then
+        fOwner.QueueRelayWork(relay, [arwClose]);
+    finally
+      relay.Release;
+    end;
 end;
 
 procedure TAsyncConnection.UnlockRelay;
@@ -3394,7 +3607,8 @@ begin
         case e of
           wieRecv:
             begin
-              if sub^.Tag <> 0 then // not needed outside IOCP
+              if (sub^.Tag <> 0) and
+                 not TPollAsyncConnection(sub^.Tag).HasFlagFast(fRelayActive) then
                 TPollAsyncConnection(sub^.Tag).BeforeProcessRead;
               SetRes(notif, sub^.Tag, [pseRead]);
               fOwner.fSockets.ProcessRead(self, notif);
@@ -4484,6 +4698,12 @@ begin
   conn := ConnectionFindAndLock(Handle, cWrite, @i);
   if conn <> nil then
     try
+      if conn.HasFlagFast(fRelayActive) then
+      begin
+        // Closing on the relay owner keeps pending socket I/O serialized.
+        result := conn.QueueRelayClose;
+        exit;
+      end;
       if not fSockets.Stop(conn, 'ConnectionRemove') then
         DoLog(sllDebug, 'ConnectionRemove: Stop=false for %', [conn], self);
       result := LockedConnectionDelete(conn, i);
