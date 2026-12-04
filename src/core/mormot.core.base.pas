@@ -7205,21 +7205,23 @@ end;
 
 function ToInteger(const text: RawUtf8; out value: integer): boolean;
 var
-  v, err: integer;
+  v: PtrInt;
+  err: integer;
 begin
   v := GetInteger(pointer(text), err);
-  result := err = 0;
+  result := (err = 0)
+    {$ifdef CPU64} and (v >= Low(integer)) and (v <= High(integer)) {$endif CPU64};
   if result then
     value := v;
 end;
 
 function ToCardinal(const text: RawUtf8; out value: cardinal; minimal: cardinal): boolean;
 var
-  v: cardinal;
+  v: PtrUInt;
 begin
-  v := GetCardinalDef(pointer(text), cardinal(-1));
-  result := (v <> cardinal(-1)) and
-            (v >= minimal);
+  v := GetCardinalDef(pointer(text), PtrUInt(-1));
+  result := (v >= minimal) and
+    {$ifdef CPU64} (v <= High(value)) {$else} (v <> PtrUInt(-1)) {$endif CPU64};
   if result then
     value := v;
 end;

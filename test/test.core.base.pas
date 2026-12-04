@@ -6654,6 +6654,22 @@ var
   Timer: TPrecisionTimer;
 begin
   HasFP80 := SizeOf(TSynExtended) <> SizeOf(double); // FP80 has full precision
+  Check(ToInteger('2147483647', i) and (i = high(integer)));
+  Check(ToInteger('-2147483648', i) and (i = low(integer)));
+  Check(not ToInteger('2147483648', i));
+  Check(not ToInteger('-2147483649', i));
+  Check(not ToInteger('4294967297', i));
+  Check(ToCardinal('0', juint) and (juint = 0));
+  Check(ToCardinal('12a', juint) and (juint = 12)); // by design
+  Check(not ToCardinal('abc', juint));
+  Check(not ToCardinal('99', juint, 100));
+  Check(ToCardinal('100', juint, 100) and (juint = 100));
+  Check(ToCardinal('4294967294', juint) and (juint = high(cardinal) - 1));
+  {$ifdef CPU64}
+  Check(ToCardinal('4294967295', juint) and (juint = high(cardinal)));
+  Check(not ToCardinal('4294967296', juint));
+  Check(not ToCardinal('4294967297', juint));
+  {$endif CPU64}
   a := '';
   AppendShortCardinal(0, a);
   check(a = '0');
@@ -13396,7 +13412,7 @@ begin
   Check(ValidHandle(THandle(1)));
   Check(ValidHandle(THandle(2)));
   Check(not ValidHandle(THandle(-1)));
-  {$if SizeOf(THandle) = 8}
+  {$if SizeOf(THandle) = 8} // Delphi POSIX is weird
   Check(not ValidHandle(THandle($00000000FFFFFFFF)));
   {$ifend}
   {$endif OSPOSIX}
