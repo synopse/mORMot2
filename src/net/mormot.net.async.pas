@@ -538,6 +538,15 @@ type
     // claim a send-side shutdown after all payload was accepted
     function FinBegin(aDirection: TAsyncRelayDirection): boolean;
     procedure FinEnd(aDirection: TAsyncRelayDirection; aResult: TNetResult);
+    // perform one non-blocking plain TCP operation using the slot
+    // - caller keeps the socket and relay alive and holds the endpoint lock
+    // - false means no operation claimed; aResult is then nrRetry
+    function ReadSocket(aDirection: TAsyncRelayDirection; aSocket: TNetSocket;
+      out aResult: TNetResult; out aRead: integer): boolean;
+    // aLimit caps one send; a positive aSent is actual accepted bytes
+    // - a drained EOF is forwarded by ShutdownSend, with aSent = 0
+    function WriteSocket(aDirection: TAsyncRelayDirection; aSocket: TNetSocket;
+      aLimit: integer; out aResult: TNetResult; out aSent: integer): boolean;
     // no new operation may be claimed, but outstanding borrows stay valid
     procedure Abort;
     function Aborted: boolean;
@@ -2737,6 +2746,66 @@ begin
       end;
   finally
     fSafe.UnLock;
+  end;
+end;
+
+function TAsyncConnectionRelay.ReadSocket(aDirection: TAsyncRelayDirection;
+  aSocket: TNetSocket; out aResult: TNetResult; out aRead: integer): boolean;
+var
+  data: pointer;
+  count: integer;
+begin
+  count := ReadBegin(aDirection, data);
+  result := count <> 0;
+  aRead := 0;
+  aResult := nrRetry;
+  if not result then
+    exit;
+  aResult := nrFatalError;
+  try
+    aResult := aSocket.Recv(data, count);
+    if aResult = nrOk then
+      aRead := count;
+  finally
+    ReadEnd(aDirection, aResult, count);
+  end;
+end;
+
+function TAsyncConnectionRelay.WriteSocket(aDirection: TAsyncRelayDirection;
+  aSocket: TNetSocket; aLimit: integer; out aResult: TNetResult;
+  out aSent: integer): boolean;
+var
+  data: pointer;
+  count: integer;
+begin
+  aSent := 0;
+  aResult := nrRetry;
+  result := false;
+  if aLimit <= 0 then
+    exit;
+  count := WriteBegin(aDirection, data);
+  if count <> 0 then
+  begin
+    result := true;
+    count := MinPtrInt(count, aLimit);
+    aResult := nrFatalError;
+    try
+      aResult := aSocket.Send(data, count);
+      if aResult = nrOk then
+        aSent := count;
+    finally
+      WriteEnd(aDirection, aResult, aSent);
+    end;
+  end
+  else if FinBegin(aDirection) then
+  begin
+    result := true;
+    aResult := nrFatalError;
+    try
+      aResult := aSocket.ShutdownSend;
+    finally
+      FinEnd(aDirection, aResult);
+    end;
   end;
 end;
 

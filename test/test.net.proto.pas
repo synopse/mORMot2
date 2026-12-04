@@ -9804,23 +9804,15 @@ var
   function ReceiveSlot(d: TAsyncRelayDirection; sock: TNetSocket;
     out r: TNetResult): boolean;
   var
-    buf: pointer;
     len: integer;
   begin
     result := false;
     r := nrFatalError;
-    len := relay.ReadBegin(d, buf);
-    if not CheckEqual(len, ASYNC_RELAY_SLOT_SIZE, 'receive credit') then
-      exit;
     if not Check(sock.WaitFor(5000, [neRead, neError]) *
         [neRead, neClosed] <> [], 'relay readable') then
-    begin
-      relay.ReadEnd(d, nrTimeout, 0);
       exit;
-    end;
-    r := sock.Recv(buf, len);
-    relay.ReadEnd(d, r, len);
-    result := Check(r in [nrOk, nrClosed], 'relay receive') and
+    result := Check(relay.ReadSocket(d, sock, r, len), 'receive credit') and
+              Check(r in [nrOk, nrClosed], 'relay receive') and
               Check(not relay.Aborted, 'valid receive completion');
   end;
 
@@ -9843,18 +9835,11 @@ var
     end;
     while avail <> 0 do
     begin
-      // deliberately send less than one slot: acknowledge only real bytes
-      len := MinPtrInt(avail, 997);
-      if not Check(neWrite in dest.WaitFor(5000, [neWrite]), 'relay writable') then
-      begin
-        relay.WriteEnd(d, nrTimeout, 0);
-        exit;
-      end;
-      r := dest.Send(buf, len);
-      if r = nrRetry then
-        len := 0; // the socket API reports -1, not accepted bytes
-      relay.WriteEnd(d, r, len);
-      if not Check((r = nrOk) and (len > 0) and (len <= avail), 'relay send') or
+      // Release the inspection borrow before the production send claims it.
+      relay.WriteEnd(d, nrRetry, 0);
+      if not Check(neWrite in dest.WaitFor(5000, [neWrite]), 'relay writable') or
+         not Check(relay.WriteSocket(d, dest, 997, r, len), 'send claim') or
+         not Check((r = nrOk) and (len > 0) and (len <= avail), 'relay send') or
          not Check(len <= length(output) - written, 'output bounds') then
         exit;
       if not Check(sink.RecvAll(5000, @PByteArray(output)[written], len) = nrOk,
@@ -9883,16 +9868,15 @@ var
   function FinishDirection(d: TAsyncRelayDirection; dest, sink: TNetSocket): boolean;
   var
     r: TNetResult;
+    len: integer;
   begin
-    result := false;
-    if not Check(relay.FinBegin(d), 'FIN after drained payload') then
-      exit;
-    Check(not relay.FinBegin(d), 'one FIN claim');
-    r := dest.ShutdownSend;
-    relay.FinEnd(d, r);
-    result := Check(r = nrOk, 'forward FIN') and
+    result := Check(relay.WriteSocket(d, dest, ASYNC_RELAY_SLOT_SIZE, r, len),
+                'FIN after drained payload') and
+              Check(r = nrOk, 'forward FIN') and
+              CheckEqual(len, 0, 'FIN carries no payload') and
               Check(sink.RecvWait(5000, eof) = nrClosed, 'relayed EOF') and
-              Check(not relay.FinBegin(d), 'no repeated FIN');
+              Check(not relay.WriteSocket(d, dest, ASYNC_RELAY_SLOT_SIZE, r, len),
+                'no repeated FIN');
   end;
 
 begin
