@@ -1328,7 +1328,8 @@ type
     function FolderName: TFileName;
     /// persist the settings as a JSON file, named from LoadFromFile() parameter
     // - will use the INI format if it was used at loading, or fsoWriteIni is
-    // set (warning: rewrites the whole file, not just the supplied INI section)
+    // set; with a non-empty section name, only serialized sections are updated
+    // - standalone comments and unknown keys are kept in simple INI sections
     // - will use the YAML format if it was used at loading, or fsoWriteYaml is set
     // - return TRUE if file has been modified, FALSE if was not needed or failed
     function SaveIfNeeded: boolean; virtual;
@@ -6953,12 +6954,13 @@ begin
       source := p;
       if sourceend <> nil then
       begin
-        repeat
+        while not (p^ in [#0, '[']) do
+        begin
           while tcNot01013 in charset[p^] do
             inc(p);
           while tc1013 in charset[p^] do
             inc(p);
-        until p^ in [#0, '['];
+        end;
         sourceend^ := p;
       end;
       exit;
@@ -7053,7 +7055,7 @@ begin // expects UpperName as 'NAME=' and P^ at the beginning of section content
             begin
               if u^ <> '=' then
                 break;
-              if PBeg^ <> ' ' then
+              if not (PBeg^ in [#9, ' ']) then
                 if PBeg^ = ':' then // allow ':' within INI (as WinAPI)
                   goto fnd
                 else
@@ -7339,37 +7341,58 @@ end;
 
 procedure UpdateIniEntry(var Content: RawUtf8; const Section, Name, Value: RawUtf8);
 var
-  P: PUtf8Char;
+  P, PEnd, old: PUtf8Char;
   SectionFound: boolean;
   i, len: PtrInt;
   V: RawUtf8;
   up: TByteToAnsiChar;
 begin
-  Join([Value, EOL], V);
   P := pointer(Content);
+  PEnd := nil;
   // 1. find Section, and try update within it
   if Section = '' then
     SectionFound := true // find the Name= entry before any [Section]
   else
   begin
     PWord(UpperCopy255(@up, Section))^ := ord(']');
-    SectionFound := FindSectionFirstLine(P, @up);
+    SectionFound := FindSectionFirstLine(P, @up, @PEnd);
   end;
-  len := length(Name);
-  PWord(UpperCopy255Buf(@up, pointer(Name), len))^ := ord('=');
-  inc(len);
-  if SectionFound and
-     UpdateNameValueInternal(Content, Value, V, P, @up, len) then
+  PWord(UpperCopy255(@up, Name))^ := ord('=');
+  if SectionFound then
+  begin
+    len := FindIniNameValueP(P, nil, @up, old);
+    if old <> nil then
+    begin
+      FastSetString(V, old, len);
+      if V <> Trim(Value) then
+      begin
+        i := old - pointer(Content) + 1;
+        delete(Content, i, len);
+        insert(Value, Content, i); // keep existing separator and line ending
+      end;
       exit;
+    end;
+    if Section <> '' then
+      P := PEnd
+    else
+      while (P <> nil) and
+            (P^ <> '[') do
+        P := GotoNextLine(P);
+  end;
   // 2. section or Name= entry not found: add Name=Value
-  V := Join([Name, '=', V]);
+  V := Join([Name, '=', Value, EOL]);
   if not SectionFound then
     // create not existing [Section]
     V := Join(['[', Section, (']' + EOL), V]);
   // insert Name=Value at P^ (end of file or end of [Section])
-  if P = nil then
-    // insert at end of file
-    Append(Content, V)
+  if (P = nil) or
+     (P^ = #0) then
+  begin
+    if (Content <> '') and
+       not (Content[length(Content)] in [#10, #13]) then
+      Append(Content, #10);
+    Append(Content, V);
+  end
   else
   begin
     // insert at end of [Section]
@@ -7615,13 +7638,15 @@ begin
   U := TrimChar(U, [#13]); // normalize #13#10 into #10 as ObjectToIni()
 end;
 
-function ObjectToIni(const Instance: TObject; const SectionName: RawUtf8;
-  Options: TTextWriterWriteObjectOptions; Level: integer; Features: TIniFeatures): RawUtf8;
+function ObjectToIniInternal(const Instance: TObject; const SectionName: RawUtf8;
+  Options: TTextWriterWriteObjectOptions; Level: integer; Features: TIniFeatures;
+  MergeSections: PRawUtf8DynArray): RawUtf8;
 var
   W: TTextWriter;
   tmp: TTextWriterStackBuffer; // 8KB work buffer on stack
   nested: TRawUtf8DynArray;
   nestedcount, i: integer;
+  merge: boolean;
 
   procedure WriteClassInMainSection(obj: TObject; feat: TIniFeatures;
     const prefix: RawUtf8);
@@ -7665,7 +7690,9 @@ var
                     (prefix = '')) or
                    (ifClassSection in feat) then // priority over ifClassValue
                 begin
-                  s := ObjectToIni(o, FullSectionName, Options, Level + 1, feat);
+                  merge := false; // old inline fields may shadow the nested section
+                  s := ObjectToIniInternal(o, FullSectionName, Options, Level + 1,
+                    feat, MergeSections);
                   if s <> '' then
                     AddRawUtf8(nested, nestedcount, s);
                 end
@@ -7696,9 +7723,12 @@ var
             begin
               p^.Prop^.GetAsString(obj, s); // strings or array of RawUtf8
               if TrimAndIsMultiLine(s) then
+              begin
+                merge := false; // remove any old inline value
                 // store multi-line text values in their own section
                 AddRawUtf8(nested, nestedcount,
-                  FormatUtf8('[%]'#10'%'#10#10, [FullSectionName, s]))
+                  FormatUtf8('[%]'#10'%'#10#10, [FullSectionName, s]));
+              end
               else
               begin
                 WriteNameEqual;
@@ -7710,6 +7740,7 @@ var
                     (ifArraySection in feat) and
                     (p^.OffsetGet >= 0) then
             begin
+              merge := false; // remove any old inline array value
               arr := PPointer(PAnsiChar(obj) + p^.OffsetGet)^;
               if arr <> nil then
                 for a := 0 to PDALen(PAnsiChar(arr) - _DALEN)^ + (_DAOFF - 1) do
@@ -7717,9 +7748,9 @@ var
                   s := SectionName;  // e.g. [section.propnam#0]
                   if s <> '' then
                     Append(s, '.');
-                  s := ObjectToIni(arr^, Make([s, p.Name, '#', a]),
+                  s := ObjectToIniInternal(arr^, Make([s, p.Name, '#', a]),
                     Options - [woHumanReadableEnumSetAsComment],
-                    Level + 1, feat - [ifClassSection] + [ifClassValue]);
+                    Level + 1, feat - [ifClassSection] + [ifClassValue], MergeSections);
                   if s <> '' then
                     AddRawUtf8(nested, nestedcount, s);
                   inc(arr);
@@ -7743,12 +7774,17 @@ begin
   if Instance = nil then
     exit;
   nestedcount := 0;
+  merge := true;
   W := DefaultJsonWriter.CreateOwnedStream(tmp);
   try
     W.CustomOptions := [twoTrimLeftEnumSets];
     if SectionName <> '' then
       W.Add('[%]'#10, [SectionName]);
     WriteClassInMainSection(Instance, Features, '');
+    if merge and
+       (MergeSections <> nil) and
+       (SectionName <> '') then
+      AddRawUtf8(MergeSections^, SectionName);
     W.Add(#10);
     for i := 0 to nestedcount - 1 do
       W.AddString(nested[i]); // eventually write other sections
@@ -7756,6 +7792,12 @@ begin
   finally
     W.Free;
   end;
+end;
+
+function ObjectToIni(const Instance: TObject; const SectionName: RawUtf8;
+  Options: TTextWriterWriteObjectOptions; Level: integer; Features: TIniFeatures): RawUtf8;
+begin
+  result := ObjectToIniInternal(Instance, SectionName, Options, Level, Features, nil);
 end;
 
 
@@ -7865,9 +7907,29 @@ begin
     result := ExtractFilePath(fFileName);
 end;
 
+// Values is a section body generated by ObjectToIni(), without its [header]
+procedure MergeIniEntries(var Content: RawUtf8; const Section, Values: RawUtf8);
+var
+  p: PUtf8Char;
+  line: RawUtf8;
+  i: PtrInt;
+begin
+  p := pointer(Values);
+  while p <> nil do
+  begin // slow naive code, but updating INI settings is not performance sensitive
+    line := GetNextLine(p, p);
+    i := PosExChar('=', line);
+    if i > 1 then
+      UpdateIniEntry(Content, Section, copy(line, 1, i - 1),
+        copy(line, i + 1, MaxInt));
+  end;
+end;
+
 function TSynJsonFileSettings.SaveIfNeeded: boolean;
 var
-  saved: RawUtf8;
+  saved, current, merged, line, section, values: RawUtf8;
+  mergeSections: TRawUtf8DynArray;
+  p: PUtf8Char;
   opt: TTextWriterWriteObjectOptions;
 begin
   result := false;
@@ -7879,7 +7941,7 @@ begin
   if fSettingsOptions * [fsoNoEnumsComment, fsoWriteYaml, fsoWriteIni] <> [] then
     exclude(opt, woHumanReadableEnumSetAsComment);
   if fsoWriteIni in fSettingsOptions then
-    saved := ObjectToIni(self, fSectionName, opt, 0, fIniOptions)
+    saved := ObjectToIniInternal(self, fSectionName, opt, 0, fIniOptions, @mergeSections)
   else
   begin
     saved := ObjectToJson(self, opt);
@@ -7888,7 +7950,43 @@ begin
     else if fsoWriteHjson in fSettingsOptions then
       saved := JsonReformat(saved, jsonH); // very human friendly
   end;
-  if saved = fCurrentContent then
+  if (fsoWriteIni in fSettingsOptions) and
+     (fSectionName <> '') then
+  begin
+    current := RawUtf8FromFile(fFileName);
+    if current <> '' then
+    begin
+      merged := current;
+      p := pointer(saved);
+      while p <> nil do
+      begin
+        line := GetNextLine(p, p);
+        if (length(line) > 2) and
+           (line[1] = '[') and
+           (line[length(line)] = ']') then
+        begin
+          section := copy(line, 2, length(line) - 2);
+          values := GetSectionContent(saved, section);
+          if (FindRawUtf8(mergeSections, section, {CaseSensitive=}false) >= 0) and
+             (GetSectionContent(merged, section) <> '') then
+            MergeIniEntries(merged, section, values)
+          else
+          begin
+            if (merged <> '') and
+               not (merged[length(merged)] in [#10, #13]) then
+              Append(merged, #10);
+            ReplaceSection(merged, section, values);
+          end;
+        end;
+      end;
+      saved := merged;
+    end
+    else if FileSize(fFileName) > 0 then
+      exit; // do not overwrite a non-empty file on read error
+    if saved = current then
+      exit;
+  end
+  else if saved = fCurrentContent then
     exit; // don't rewrite the same content on disk
   result := FileFromString(saved, fFileName);
   if not result then
