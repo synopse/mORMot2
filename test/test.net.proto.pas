@@ -10100,11 +10100,25 @@ var
   var
     poll: TPollWakeTest;
     waiter: TPollWakeWaiter;
+    started: TSynEvent;
     first, second: TNetSocket;
     addr: TNetAddr;
     start: Int64;
     token: byte;
     i: integer;
+
+    function Subscribe(socket: TNetSocket; tag: TPollSocketTag): boolean;
+    var
+      notif: TPollSocketResult;
+    begin
+      result := Check(poll.Subscribe(socket, [pseRead], tag), 'subscribe wake test');
+      if result and not poll.PollClass.FollowEpoll then
+        // poll/select queues a control wake for each subscription
+        result := Check(not poll.GetOne(1000, 'relay-wait-setup', notif),
+                    'no socket event during subscription') and
+                  Check(poll.fWakeReceived, 'subscription wake consumed');
+    end;
+
   begin
     first := nil;
     second := nil;
@@ -10118,9 +10132,9 @@ var
         exit;
       if not PollSocketClass.FollowEpoll then
         TPollWakeGroup(poll.fPoll[0]).fMaxSockets := 2; // control + first
-      Check(poll.Subscribe(first, [pseRead], 11));
-      Check(poll.Subscribe(second, [pseRead], 22));
-      poll.PollForPendingEvents(0); // install both, consume subscription wakes
+      if not Subscribe(first, 11) or
+         not Subscribe(second, 22) then
+        exit;
       if not PollSocketClass.FollowEpoll then
       begin
         CheckEqual(length(poll.fPoll), 2);
@@ -10129,26 +10143,29 @@ var
       token := 1;
       for i := 0 to 1 do
       begin
-        waiter := TPollWakeWaiter.Create(true);
+        waiter := nil;
+        started := TSynEvent.Create;
         try
+          waiter := TPollWakeWaiter.Create(true);
           waiter.Poll := poll;
-          waiter.Started := TSynEvent.Create;
+          waiter.Started := started;
           waiter.Start;
           start := GetTickCount64;
-          Check(waiter.Started.WaitFor(1000), 'waiter started');
+          Check(started.WaitFor(1000), 'waiter started');
           if i = 0 then
             Check(poll.WakeUp, 'interrupt active wait')
           else
             Check(first.SendTo(@token, 1, addr) = nrOk, 'genuine socket readiness');
           waiter.WaitFor;
           Check(GetTickCount64 - start < 1000, 'returned before timeout');
-          Check(waiter.Received = (i = 1));
-          if waiter.Received then
-            CheckEqual(ResToTag(waiter.Notification), 22);
+          if i = 0 then
+            Check(not waiter.Received, 'control wake returned no socket event')
+          else if Check(waiter.Received, 'UDP readiness returned a socket event') then
+            CheckEqual(ResToTag(waiter.Notification), 22, 'UDP readiness tag');
           CheckEqual(poll.Pending, 0);
         finally
           waiter.Free;
-          waiter.Started.Free;
+          started.Free;
         end;
       end;
     finally
