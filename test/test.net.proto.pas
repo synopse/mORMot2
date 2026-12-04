@@ -285,6 +285,8 @@ type
     procedure DNSAndLDAP;
     /// validate our DHCP process
     procedure DHCP;
+    procedure DHCPSetupStaticMac;
+    procedure DHCPSetupStaticUuid;
     /// validate THttpPeerCache process
     procedure _THttpPeerCache;
     /// some HTTP shared/low-level process
@@ -3211,6 +3213,132 @@ begin
       Check(PortCanBind, 'UDP port reusable after Free');
     end;
   finally
+    settings.Free;
+  end;
+end;
+
+function DhcpSetupError(server: TDhcpProcess; settings: TDhcpServerSettings): string;
+begin
+  result := '';
+  try
+    server.Setup(settings);
+  except
+    on E: Exception do
+      result := E.ClassName + ': ' + E.Message;
+  end;
+end;
+
+const
+  DHCP_SETUP_MAC: TNetMac = ($02, 0, 0, 0, 0, 1);
+  DHCP_SETUP_IP = '192.168.1.200';
+
+function DhcpDiscoverOffer(server: TDhcpProcess; const mac: TNetMac;
+  const uuid: RawByteString = ''): RawUtf8;
+var
+  d: TDhcpState;
+  f: PAnsiChar;
+begin
+  FillCharFast(d, SizeOf(d), 0);
+  d.BootTix32 := GetUptimeSec;
+  f := d.ClientNew(dmtDiscover, mac);
+  if uuid <> '' then
+    DhcpAddOptionBuf(f, doClientIdentifier, pointer(uuid), length(uuid));
+  d.ClientFlush(f);
+  result := '';
+  if (server.ComputeResponse(d) > 0) and
+     (d.SendType = dmtOffer) and
+     (d.Send.yiaddr <> 0) then
+    result := IP4ToText(@d.Send.yiaddr);
+end;
+
+procedure TNetworkProtocols.DHCPSetupStaticMac;
+const
+  DYNAMIC_MAC: TNetMac = ($02, 0, 0, 0, 0, 2);
+  RULE_MAC: TNetMac = ($02, 0, 0, 0, 0, 3);
+  RUNTIME_MAC: TNetMac = ($02, 0, 0, 0, 0, 4);
+  RUNTIME_IP = '192.168.1.201';
+var
+  scope: TDhcpScopeSettings;
+  rule: TDhcpRuleSettings;
+  ip: RawUtf8;
+  server: TDhcpProcess;
+  settings: TDhcpServerSettings;
+  err: string;
+begin
+  settings := TDhcpServerSettings.Create;
+  server := TDhcpProcess.Create;
+  try
+    scope := settings.AddScope(TDhcpScopeSettings.Create);
+    scope.Main.Static :=
+      CsvToRawUtf8DynArray(MacToText(@DHCP_SETUP_MAC) + '=' + DHCP_SETUP_IP);
+    err := DhcpSetupError(server, settings);
+    if CheckFailed(err = '', err) then
+      exit;
+    CheckEqual(DhcpDiscoverOffer(server, DHCP_SETUP_MAC), DHCP_SETUP_IP,
+      'configured MAC offer');
+    ip := DhcpDiscoverOffer(server, DYNAMIC_MAC);
+    if CheckFailed(ip <> '', 'expected a dynamic offer') then
+      exit;
+    rule := scope.Main.AddRule;
+    rule.Mac := MacToText(@RULE_MAC);
+    rule.IP := ip;
+    Check(server.AddStatic(MacToText(@RUNTIME_MAC) + '=' + RUNTIME_IP));
+    CheckEqual(DhcpDiscoverOffer(server, RUNTIME_MAC), RUNTIME_IP);
+    server.Setup(settings);
+    CheckEqual(server.Count, 0, 'drop lease now reserved by rule');
+    CheckEqual(DhcpDiscoverOffer(server, RULE_MAC), ip, 'static MAC rule');
+    ip := DhcpDiscoverOffer(server, RUNTIME_MAC);
+    if Check(ip <> '', 'expected an offer after reload') then
+      CheckNotEqual(ip, RUNTIME_IP, 'drop runtime MAC reservation');
+  finally
+    server.Free;
+    settings.Free;
+  end;
+end;
+
+procedure TNetworkProtocols.DHCPSetupStaticUuid;
+const
+  UUID_HEX = '00112233445566778899aabbccddeeff';
+  RESERVATION = UUID_HEX + '=' + DHCP_SETUP_IP;
+  OTHER_MAC: TNetMac = ($02, 0, 0, 0, 0, 2);
+var
+  server: TDhcpProcess;
+  settings: TDhcpServerSettings;
+  scope: TDhcpScopeSettings;
+  uuid: RawByteString;
+  offer: RawUtf8;
+  err: string;
+begin
+  settings := TDhcpServerSettings.Create;
+  server := TDhcpProcess.Create;
+  try
+    scope := settings.AddScope(TDhcpScopeSettings.Create);
+    scope.Main.Static := CsvToRawUtf8DynArray(RESERVATION);
+    err := DhcpSetupError(server, settings);
+    scope.Main.Static := nil;
+    uuid := HexToBin(UUID_HEX);
+    if CheckFailed(err = '', err) then
+    begin
+      // complete the sequence even if the first setup failed
+      server.Setup(settings);
+      offer := DhcpDiscoverOffer(server, DHCP_SETUP_MAC, uuid);
+      if Check(offer <> '', 'expected an OFFER with the empty settings') then
+        CheckNotEqual(offer, DHCP_SETUP_IP, 'UUID from rejected settings');
+      AddConsole(FormatString('OFFER after removing rejected UUID setting: %', [offer]));
+      // seed the old pool to exercise reload independently
+      if CheckFailed(server.AddStatic(RESERVATION), 'seed UUID after Setup') then
+        exit;
+    end;
+    if not CheckEqual(DhcpDiscoverOffer(server, DHCP_SETUP_MAC, uuid),
+               DHCP_SETUP_IP, 'UUID offer before reload') then
+      exit;
+    server.Setup(settings);
+    // a different chaddr rules out reusing a dynamic offer by MAC
+    offer := DhcpDiscoverOffer(server, OTHER_MAC, uuid);
+    if Check(offer <> '', 'expected an OFFER after reload') then
+      CheckNotEqual(offer, DHCP_SETUP_IP, 'removed UUID still reserved after Setup');
+  finally
+    server.Free;
     settings.Free;
   end;
 end;

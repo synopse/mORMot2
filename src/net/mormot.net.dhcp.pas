@@ -825,6 +825,7 @@ type
     FreeList: TIntegerDynArray;
     // on TDhcpScope.Main, redirect to IpMinLE-ordered pointer(TDhcpScope.Pools)
     SubPools: PDhcpPool;
+    procedure PrepareRange;
     procedure EntryPreallocate;
   end;
   /// store all IP range pools of a given TDhcpScope scope/subnet
@@ -3551,12 +3552,27 @@ begin
   end;
 end;
 
+procedure TDhcpPool.PrepareRange;
+begin
+  if @self = @Scope^.Main then
+  begin
+    if IpMin = 0 then
+      IpMin := Scope^.Subnet.ip + $0a000000;
+    if IpMax = 0 then
+      IpMax := bswap32(bswap32(Scope^.Subnet.ip) +
+                       pred(not bswap32(Scope^.Subnet.mask)));
+  end;
+  IpMinLE := bswap32(IpMin);
+  IpMaxLE := bswap32(IpMax);
+end;
+
 procedure TDhcpPool.AfterFill(log: TSynLog);
 var
   i, n: PtrInt;
   p: PDhcpLease;
 begin
   // validate IpMin/IpMax values from the actual owner scope subnet
+  PrepareRange;
   Scope^.CheckSubnet('min', IpMin);
   Scope^.CheckSubnet('max', IpMax);
   if bswap32(IpMax) <= bswap32(IpMin) then
@@ -3567,8 +3583,6 @@ begin
   for i := 0 to high(StaticMac) do
     Scope^.CheckSubnet('static', StaticMac[i].IP4);
   // store internal values in the more efficient endianess for direct usage
-  IpMinLE := bswap32(IpMin);
-  IpMaxLE := bswap32(IpMax);
   IpMaxLEPlusOne := IpMaxLE + 1; // for branchless SkipSubPools()
   LastIpLE := 0;
   // prepare the leases in-memory database
@@ -3730,11 +3744,6 @@ begin
     CheckSubNet('broadcast-address', Broadcast);
   AddStatic(IP4ToText(@ServerIdentifier));
   // validate IP range pools settings
-  if Main.IpMin = 0 then
-    Main.IpMin := Subnet.ip + $0a000000; // e.g. 192.168.0.10
-  if Main.IpMax = 0 then
-    // e.g. 192.168.0.0 + pred(not(255.255.255.0)) = 192.168.0.254
-    Main.IpMax := bswap32(bswap32(Subnet.ip) + pred(not(bswap32(Subnet.mask))));
   Main.SubPools := pointer(Pools); // for NextIp4
   Main.AfterFill(log);
   n := length(Pools);
@@ -4762,8 +4771,10 @@ begin
   Pool.Scope        := @Scope;
   Pool.IpMin        := ToIP4(fMin);
   Pool.IpMax        := ToIP4(fMax);
+  Pool.PrepareRange;
   Pool.StaticIP     := nil;
   Pool.StaticMac    := nil;
+  Pool.StaticUuid   := nil;
   TrimU(fName, Pool.Name);
   for i := 0 to high(fStatic) do
     if not Pool.AddStatic(fStatic[i]) then // add sorted, from 'ip' 'mac/hex=ip'
@@ -4873,17 +4884,6 @@ begin
     Scope.DnsScriptLastTix32 := 0;
     Scope.OnBackgroundExecute := Sender.OnBackgroundExecute;
   end;
-  // prepare complex "boot" "pool" "main" sub-properties
-  fBoot.PrepareBoot(Scope.Boot, Scope.Options);
-  n := length(fPool);
-  SetLength(Scope.PoolRules, n);
-  SetLength(Scope.Pools, n);
-  for i := 0 to n - 1 do
-  begin
-    fPool[i].PrepareRule(Scope.PoolRules[i]);
-    fPool[i].PreparePool(Scope, Scope.Pools[i]);
-  end;
-  fMain.PreparePool(Scope, Scope.Main);
   // retrieve and adjust the subnet mask from settings
   if not Scope.Subnet.From(fSubnetMask) then
     EDhcp.RaiseUtf8(
@@ -4908,6 +4908,17 @@ begin
     if Scope.ServerIdentifier = 0 then
       // extract from exact subnet-mask text, since Subnet.ip = 192.168.0.0
       Scope.ServerIdentifier := ToIP4(SubnetMask);
+  // prepare complex "boot" "pool" "main" sub-properties
+  fBoot.PrepareBoot(Scope.Boot, Scope.Options);
+  n := length(fPool);
+  SetLength(Scope.PoolRules, n);
+  SetLength(Scope.Pools, n);
+  for i := 0 to n - 1 do
+  begin
+    fPool[i].PrepareRule(Scope.PoolRules[i]);
+    fPool[i].PreparePool(Scope, Scope.Pools[i]);
+  end;
+  fMain.PreparePool(Scope, Scope.Main);
   // validate all settings values from the actual subnet
   Scope.AfterFill(Sender.Log.Add); // may raise an EDhcp exception
   // trigger SaveToFile() in next OnIdle()
