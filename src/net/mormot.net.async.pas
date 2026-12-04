@@ -85,6 +85,8 @@ type
   // - fInGC prevents duplicate insertion into the delayed GC queue
   // - fSeparateWLock enables independent receive/send locking (WebSockets)
   // - fProcessing owns one unit of the HTTP server's fCurrentProcess count
+  // - fRelayUnlock route unlock through relay wake handling until recycle
+  // - fRelayWriting marks that destination fWr holds this relay slot 
   // - all flags share an aligned cardinal; keep the number of items <= 32
   TPollAsyncConnectionFlag = (
     fWasActive,
@@ -102,7 +104,8 @@ type
     fInGC,
     fSeparateWLock,
     fProcessing,
-    fRelayUnlock); // route unlock through relay wake handling until recycle
+    fRelayUnlock,
+    fRelayWriting); 
   TPollAsyncConnectionFlags = set of TPollAsyncConnectionFlag;
 
   /// abstract parent to store information about one TPollAsyncSockets connection
@@ -470,6 +473,7 @@ type
   /// exception associated with TAsyncConnection / TAsyncConnections process
   EAsyncConnections = class(ESynException);
 
+  TAsyncConnection = class;
   TAsyncConnections = class;
 
   /// 32-bit type used to store GetTickCount64 div 1000 values
@@ -528,6 +532,9 @@ type
     // - bounded and non-blocking; must not call owner.Shutdown()
     procedure ProcessWork(aOwner: TAsyncConnections;
       aWork: TAsyncRelayWork); virtual;
+    procedure SendPending(aOwner: TAsyncConnections;
+      aDirection: TAsyncRelayDirection);
+    function SendDrained(aConnection: TAsyncConnection): boolean;
     // reserve the empty slot before arming/performing a real receive
     // - result=0 means no credit; a nonzero result owns a writable span
     // - match every successful claim with ReadEnd, even after Abort
@@ -2005,10 +2012,17 @@ begin
      fTerminated or
      connection.IsClosed then
     exit;
+  if connection.HasFlagFast(fRelayUnlock) then
+    exit; // the relay owns this connection's output
   // try and wait for another ProcessWrite
   LockedInc32(@fProcessingWrite);
   if connection.WaitLock({writer=}true, timeout) then
   try
+    if connection.HasFlagFast(fRelayUnlock) then
+    begin
+      closeOnFailure := false; // ownership changed while acquiring the lock
+      exit;
+    end;
     // we acquired the write lock: immediate or delayed/buffered sending
     //DoLog('Write: WaitLock fProcessingWrite=%', [fProcessingWrite]);
     P := data;
@@ -2560,8 +2574,24 @@ end;
 
 function TPollAsyncSockets.DoAfterWrite(const caller: ShortString;
   connection: TPollAsyncConnection): TPollAsyncSocketOnReadWrite;
+var
+  relay: TAsyncConnectionRelay;
 begin
   try
+    if connection.HasFlagFast(fRelayWriting) and
+       connection.ClearFlag(fRelayWriting) then
+    begin
+      result := soClose;
+      relay := TAsyncConnection(connection).AcquireRelay;
+      if relay <> nil then
+        try
+          if relay.SendDrained(TAsyncConnection(connection)) then
+            result := soContinue;
+        finally
+          relay.Release;
+        end;
+      exit;
+    end;
     result := connection.AfterWrite;
     case result of
       soContinue,
@@ -2663,10 +2693,110 @@ begin
     Free;
 end;
 
+const
+  RELAY_WRITE_WORK: array[TAsyncRelayDirection] of TAsyncRelayWork =
+    ([arwForwardWrite], [arwReverseWrite]);
+  RELAY_ARM_WORK: array[TAsyncRelayDirection] of TAsyncRelayWork =
+    ([arwForwardArm], [arwReverseArm]);
+
 procedure TAsyncConnectionRelay.ProcessWork(aOwner: TAsyncConnections;
   aWork: TAsyncRelayWork);
 begin
-  EAsyncConnections.RaiseUtf8('%.ProcessWork: no attached endpoints', [self]);
+  if arwForwardWrite in aWork then
+    SendPending(aOwner, ardForward);
+  if arwReverseWrite in aWork then
+    SendPending(aOwner, ardReverse);
+end;
+
+procedure TAsyncConnectionRelay.SendPending(aOwner: TAsyncConnections;
+  aDirection: TAsyncRelayDirection);
+var
+  endpoint: TAsyncConnection;
+  sockets: TAsyncConnectionsSockets;
+  deferred, posted: boolean;
+  data: pointer;
+  count: integer;
+  res: TNetResult;
+begin
+  if Aborted then
+    exit;
+  endpoint := aOwner.TryLockRelayEndpoint(self,
+    TAsyncRelayDirection(1 - ord(aDirection)), RELAY_WRITE_WORK[aDirection],
+    deferred);
+  if endpoint = nil then
+  begin
+    if not deferred then
+      Abort;
+    exit;
+  end;
+  try
+    if endpoint.IsClosed then
+    begin
+      Abort;
+      exit;
+    end;
+    // The existing writer resumes this send on short writes or IOCP completion.
+    if endpoint.HasFlagFast(fRelayWriting) then
+      exit;
+    if endpoint.fWr.Len <> 0 then
+    begin
+      Abort;
+      exit;
+    end;
+    count := WriteBegin(aDirection, data);
+    if count <> 0 then
+    begin
+      posted := false;
+      try
+        if endpoint.fWr.Capacity <> ASYNC_RELAY_SLOT_SIZE then
+        begin
+          endpoint.fWr.Clear;
+          endpoint.fWr.Reserve(ASYNC_RELAY_SLOT_SIZE);
+        end;
+        endpoint.fWr.Append(data, count);
+        endpoint.SetFlag(fRelayWriting);
+        sockets := aOwner.fSockets;
+        posted := sockets.SubscribeConnection('relay write', endpoint, pseWrite);
+      finally
+        if not posted then
+        begin
+          endpoint.ClearFlag(fRelayWriting);
+          endpoint.fWr.Reset;
+          WriteEnd(aDirection, nrFatalError, 0);
+        end;
+      end;
+    end
+    else if FinBegin(aDirection) then
+    begin
+      res := nrFatalError;
+      try
+        res := endpoint.fSocket.ShutdownSend;
+      finally
+        FinEnd(aDirection, res);
+      end;
+    end;
+  finally
+    endpoint.UnLock(false);
+  end;
+end;
+
+function TAsyncConnectionRelay.SendDrained(aConnection: TAsyncConnection): boolean;
+var
+  direction: TAsyncRelayDirection;
+  count: integer;
+begin
+  // The destination is the opposite endpoint of this slot's byte flow.
+  direction := ardForward;
+  if aConnection.Handle = fEndpoint[ardForward] then
+    direction := ardReverse;
+  fSafe.Lock;
+  count := fSlot[direction].Data.Len - fSlot[direction].Offset;
+  fSafe.UnLock;
+  WriteEnd(direction, nrOk, count);
+  result := not Aborted and
+            aConnection.fOwner.QueueRelayWork(self, RELAY_ARM_WORK[direction]);
+  if not result then
+    Abort;
 end;
 
 function TAsyncConnectionRelay.ReadBegin(aDirection: TAsyncRelayDirection;
