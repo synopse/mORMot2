@@ -8970,6 +8970,10 @@ const
   GET_FORBIDDEN = 'GET /forbidden HTTP/1.1'#13#10'Host: localhost'#13#10;
   POST_AUTH = 'POST /auth HTTP/1.1'#13#10'Host: localhost'#13#10 +
               'Content-Length: 16'#13#10'Expect: 100-continue'#13#10;
+  POST_BODY = 'POST /auth HTTP/1.1'#13#10'Host: localhost'#13#10 +
+              'Content-Length: 16'#13#10;
+  POST_CHUNKED = 'POST /auth HTTP/1.1'#13#10'Host: localhost'#13#10 +
+                 'Transfer-Encoding: chunked'#13#10;
   VALID_AUTH = 'Authorization: Bearer valid'#13#10#13#10;
   INVALID_AUTH = 'Authorization: Bearer invalid'#13#10#13#10;
   BASIC_AUTH = 'Authorization: Basic dXNlcjpwd2Q='#13#10#13#10;
@@ -8979,10 +8983,11 @@ var
   fam: integer;
 
   procedure Exchange(sock: TCrtSocket; const req, challenge: RawUtf8;
-    status: integer; handshake: boolean);
+    status: integer; handshake: boolean; expectclose: boolean = false);
   var
     line, value: RawUtf8;
     count, clen: integer;
+    closed: boolean;
   begin
     sock.SndLow(req);
     sock.SockRecvLn(line);
@@ -8994,6 +8999,7 @@ var
         CheckEqual(copy(line, 1, 8), 'HTTP/1.0');
     count := 0;
     clen := -1;
+    closed := false;
     repeat
       sock.SockRecvLn(line);
       if IdemPChar(pointer(line), 'WWW-AUTHENTICATE:') then
@@ -9007,24 +9013,32 @@ var
       end
       else if IdemPChar(pointer(line), 'CONTENT-LENGTH:') then
         clen := Utf8ToInteger(TrimU(copy(line, 16, 20)), -1)
+      else if IdemPChar(pointer(line), 'CONNECTION: CLOSE') then
+        closed := true
       else if line <> '' then
         Check(not IdemPChar(pointer(line), 'X-INJECTED:'));
     until line = '';
     CheckEqual(count, ord(challenge <> ''), req);
     if Check(clen >= 0, 'Content-Length') and
-       (clen > 0) then
+       (clen > 0) and
+       not IdemPChar(pointer(req), 'HEAD ') then
       CheckEqual(length(sock.SockInRead(clen)), clen);
+    if expectclose then
+    begin
+      Check(closed, 'Connection: close');
+      Check(sock.SockInPending(2000) < 0, '401 must close the socket');
+    end;
   end;
 
   procedure Request(const req, challenge: RawUtf8; status: integer;
-    handshake: boolean);
+    handshake: boolean; expectclose: boolean = false);
   var
     sock: TCrtSocket;
   begin
     sock := TCrtSocket.Open('127.0.0.1', srv.SockPort, nlTcp, 5000);
     try
       sock.CreateSockIn;
-      Exchange(sock, req, challenge, status, handshake);
+      Exchange(sock, req, challenge, status, handshake, expectclose);
     finally
       sock.Free;
     end;
@@ -9068,6 +9082,29 @@ begin
           '', HTTP_SUCCESS, false);
       finally
         raw.Free;
+      end;
+      if fam = 0 then // blocking server must not wait for rejected bodies
+      begin
+        Request(POST_BODY + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true, true);
+        Request(POST_CHUNKED + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true, true);
+        Request(POST_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true, true);
+        Request(GET_AUTH + 'Connection: close'#13#10#13#10,
+          CHALLENGE, HTTP_UNAUTHORIZED, true, true);
+        raw := TCrtSocket.Open('127.0.0.1', srv.SockPort, nlTcp, 5000);
+        try
+          raw.CreateSockIn;
+          // a first, bodyless challenge is handled in the thread pool
+          Exchange(raw, GET_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true);
+          Exchange(raw, GET_AUTH + VALID_AUTH, '', HTTP_SUCCESS, false);
+          // HEAD on an established connection must not send any body
+          Exchange(raw, 'HEAD /auth HTTP/1.1'#13#10'Host: localhost'#13#10#13#10,
+            CHALLENGE, HTTP_UNAUTHORIZED, true);
+          Exchange(raw, GET_AUTH + VALID_AUTH, '', HTTP_SUCCESS, false);
+          // then reject a framed body on the dedicated keep-alive thread
+          Exchange(raw, POST_BODY + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true, true);
+        finally
+          raw.Free;
+        end;
       end;
       // configured Basic authentication as default
       srv.SetAuthorizeBasic(
