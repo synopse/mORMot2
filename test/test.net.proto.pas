@@ -9597,18 +9597,25 @@ end;
 
 function TNetworkProtocols.DoHttpRetryRequest(
   Ctxt: THttpServerRequestAbstract): cardinal;
+var
+  req: THttpServerRequest;
+  conn: TAsyncConnection;
 begin
   if (InterlockedIncrement(retryrequests) = 1) and
      (Ctxt.Url = '/retry') then
-    // the first request was processed but its response never arrives:
-    // keep the connection waiting until the client times out and closes it
-    result := HTTP_ASYNCRESPONSE
-  else
   begin
-    Ctxt.OutContent := 'ok';
-    Ctxt.OutContentType := TEXT_CONTENT_TYPE;
-    result := HTTP_SUCCESS;
+    // The full request was dispatched. Send EOF before any response headers
+    // so the client exercises the post-send retry path without timing out.
+    req := THttpServerRequest(Ctxt);
+    conn := THttpAsyncServer(req.Server).Async.ConnectionFind(req.AsyncHandle);
+    if (conn = nil) or
+       (conn.Socket.ShutdownSend <> nrOk) then
+      exit(HTTP_SERVERERROR);
+    exit(HTTP_ASYNCRESPONSE);
   end;
+  Ctxt.OutContent := 'ok';
+  Ctxt.OutContentType := TEXT_CONTENT_TYPE;
+  result := HTTP_SUCCESS;
 end;
 
 procedure TNetworkProtocols.DoHttpClientRetry(Sender: TObject);
@@ -9677,7 +9684,8 @@ var
   end;
 
 begin
-  srv := THttpAsyncServer.Create('0', nil, nil, 'clientretry', 2);
+  // One worker registers the connection before dispatching its first request.
+  srv := THttpAsyncServer.Create('0', nil, nil, 'clientretry', 1);
   try
     srv.OnRequest := DoHttpRetryRequest;
     srv.WaitStarted(10);
@@ -10569,7 +10577,9 @@ type
   protected
     Poll: TPollWakeTest;
     Started: TSynEvent;
+    WaitForSocket: boolean;
     Received: boolean;
+    EmptyReturns: integer;
     Notification: TPollSocketResult;
     procedure Execute; override;
   end;
@@ -10612,9 +10622,26 @@ begin
 end;
 
 procedure TPollWakeWaiter.Execute;
+var
+  deadline: Int64;
+  remaining: integer;
 begin
   Started.SetEvent;
-  Received := Poll.GetOne(5000, 'relay-wait', Notification);
+  if not WaitForSocket then
+  begin
+    Received := Poll.GetOne(5000, 'relay-wait-wake', Notification);
+    exit;
+  end;
+  // A control wake can end GetOne without returning a socket event.
+  remaining := 1000;
+  deadline := GetTickCount64 + remaining;
+  repeat
+    Received := Poll.GetOne(remaining, 'relay-wait-udp', Notification);
+    if Received then
+      exit;
+    inc(EmptyReturns);
+    remaining := deadline - GetTickCount64;
+  until remaining <= 0;
 end;
 
 procedure TAsyncRelayWorkTest.ProcessWork(aOwner: TAsyncConnections;
@@ -10738,7 +10765,8 @@ var
       if not PollSocketClass.FollowEpoll then
         TPollWakeGroup(poll.fPoll[0]).fMaxSockets := 2; // control + first
       if not Subscribe(first, 11) or
-         not Subscribe(second, 22) then
+         not Subscribe(second, 22) or
+         not CheckEqual(poll.Count, 2, 'both UDP sockets registered') then
         exit;
       if not PollSocketClass.FollowEpoll then
       begin
@@ -10754,6 +10782,7 @@ var
           waiter := TPollWakeWaiter.Create(true);
           waiter.Poll := poll;
           waiter.Started := started;
+          waiter.WaitForSocket := i = 1;
           waiter.Start;
           start := GetTickCount64;
           Check(started.WaitFor(1000), 'waiter started');
@@ -10762,11 +10791,20 @@ var
           else
             Check(first.SendTo(@token, 1, addr) = nrOk, 'genuine socket readiness');
           waiter.WaitFor;
-          Check(GetTickCount64 - start < 1000, 'returned before timeout');
           if i = 0 then
-            Check(not waiter.Received, 'control wake returned no socket event')
-          else if Check(waiter.Received, 'UDP readiness returned a socket event') then
+          begin
+            Check(GetTickCount64 - start < 1000, 'control wake returned promptly');
+            Check(not waiter.Received, 'control wake returned no socket event');
+          end
+          else if waiter.Received then
+          begin
             CheckEqual(ResToTag(waiter.Notification), 22, 'UDP readiness tag');
+            Check(pseRead in ResToEvents(waiter.Notification), 'UDP socket readable');
+          end
+          else
+            CheckUtf8(false, 'UDP readiness timeout port=% elapsed=%ms empty=% readable=%',
+              [addr.Port, GetTickCount64 - start, waiter.EmptyReturns,
+               neRead in second.WaitFor(0, [neRead])]);
           CheckEqual(poll.Pending, 0);
         finally
           waiter.Free;
