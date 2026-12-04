@@ -924,6 +924,7 @@ type
     /// reset back those per-scope Metrics[] to their initial 0 counter value
     procedure ResetMetrics;
     /// persist all leases with "<expiry> <MAC> <IP>" dnsmasq file pattern
+    // - also writes "# hold <expiry> <IP>" for active anonymous holds
     // - this method is thread safe and will call Safe.Lock/UnLock
     // - returns the number of entries/lines added to the text file
     // - will also compact in-place the internal leases storage, if needed
@@ -936,7 +937,9 @@ type
     LeaseTimeBE, RenewalTimeBE, RebindingBE: cardinal;
     MaxDeclinePerSec, DeclineTime, GraceFactor, OfferHolding: cardinal;
     DnsScriptSecs, DnsScriptLastTix32: cardinal;
-    StaticUntil: cardinal; // conservative upper bound for outstanding static leases
+    StaticUntil: cardinal;     // conservative upper bound for outstanding static leases
+    StaticHoldUntil: cardinal; // skip IP scans if no static quarantine is active
+    ModifSequence: PCardinal;  // optional owning process dirty counter
     ServerPort, ClientPort: word;
     OnBackgroundExecute: function(const ctxt: TOnDhcpBackgroundExecute): boolean of object;
     procedure CheckSubNet(ident: PUtf8Char; ip: TNetIP4);
@@ -3425,6 +3428,7 @@ begin
     SetLength(Entry, NextGrow(n));
   result := @Entry[n];
   PInt64(result)^ := mac64 shl 16; // also reset State+RateLimit
+  PInt64(@result^.IP4)^ := 0; // compaction may leave stale IP/expiry in this slot
   inc(Count);
 end;
 
@@ -3460,6 +3464,7 @@ begin
   EntryPreallocate;
   Count := 0;
   FreeListCount := 0;
+  LastDiscover := -1;
 end;
 
 function StaticLeaseConflict(pool: PDhcpPool; ip: TNetIP4; mac: Int64;
@@ -3476,11 +3481,16 @@ begin
        (p^.Expired >= tix32) then
       if p^.IP4 = ip then
       begin
-        // an active quarantine cannot be overridden, even by the same MAC
-        if p^.State = lsUnavailable then
+        // only reload may retain an already configured, quarantined static IP
+        // CopyLeases() will preserve its hold, and CopyStatic() checks ownership
+        if (p^.State = lsUnavailable) and
+           (pending or
+            not pool^.IsStaticIP(ip) or
+            (PInt64(p)^ shr 16 <> 0)) then
           exit;
         if (p^.State in [lsAck, lsAckDdns]) or
-           (pending and (p^.State = lsReserved)) then
+           (pending and
+            (p^.State = lsReserved)) then
           if (mac = 0) or
              (PInt64(p)^ shr 16 <> mac) then
             exit; // can't prove this is the same client (e.g. a UUID)
@@ -3544,7 +3554,8 @@ begin
   mac := PInt64(@nfo.mac)^ and MAC_MASK;
   n := length(nfo.uuid);
   if (n <> 0) and
-     ((mac <> 0) or (n < MIN_UUID_BYTES)) then
+     ((mac <> 0) or
+      (n < MIN_UUID_BYTES)) then
     exit;
   tix32 := GetUptimeSec;
   // validate the whole scope before modifying any lease or reservation
@@ -3612,7 +3623,8 @@ procedure HoldIp(pool: PDhcpPool; ip: TNetIP4; expiry, tix32: cardinal);
 var
   p: PDhcpLease;
 begin
-  if (expiry = 0) or (expiry < tix32) then
+  if (expiry = 0) or
+     (expiry < tix32) then
     exit;
   p := DoFindIp(pointer(pool^.Entry), ip, pool^.Count);
   if p = nil then
@@ -3634,6 +3646,13 @@ begin
   p^.IP4 := ip;
   p^.Expired := expiry;
   p^.State := lsUnavailable;
+  if pool^.Scope <> nil then
+  begin
+    if (pool^.Scope^.StaticHoldUntil < expiry) and pool^.IsStaticIP(ip) then
+      pool^.Scope^.StaticHoldUntil := expiry;
+    if pool^.Scope^.ModifSequence <> nil then
+      inc(pool^.Scope^.ModifSequence^); // also for direct pool/rule removal
+  end;
 end;
 
 procedure ClearPolicyIp(pool: PDhcpPool; ip: TNetIP4);
@@ -3733,11 +3752,22 @@ begin
 end;
 
 function TDhcpPool.DeleteRule(ndx: PtrInt): boolean;
+var
+  ip: TNetIP4;
 begin
   Scope^.Safe.Lock;
   try
+    result := false;
+    if (PtrUInt(ndx) >= PtrUInt(length(Rules))) or
+       (PtrUInt(ndx) >= PtrUInt(length(Policies))) then
+      exit;
+    ip := Policies[ndx].ip;
     result := DynArrayDelete(TypeInfo(TDhcpRules), Rules, ndx) and
               DynArrayDelete(TypeInfo(TDhcpPolicies), Policies, ndx);
+    if result and
+       (ip <> 0) then
+      // already under Safe.Lock: remove the reservation in its actual pool
+      Scope^.FindPool(ip)^.RemoveStatic(ip);
   finally
     Scope^.Safe.UnLock;
   end;
@@ -4036,6 +4066,7 @@ begin
   for i := 0 to length(Pools) - 1 do
     Pools[i].ClearLeases;
   Main.ClearLeases;
+  StaticHoldUntil := 0;
   Safe.UnLock;
 end;
 
@@ -4102,7 +4133,7 @@ begin // dedicated sub-function for better codegen
   repeat
     dec(ctx.remain);
     // OFFERed leases are temporary; the client hasn't accepted this IP
-    // DECLINE/INFORM IPs (with MAC = 0) are ephemeral internal-only markers
+    // anonymous active holds are saved as comment records (see below)
     if (PInt64(p)^ shr 16 <> 0) and  // Mac64 <> 0
        (p^.IP4 <> 0) and
        (((p^.State in [lsAck, lsAckDdns]) or
@@ -4136,6 +4167,29 @@ begin // dedicated sub-function for better codegen
     end
     else if p^.State in [lsReserved, lsUnavailable] then
     begin
+      if (p^.State = lsUnavailable) and
+         (p^.IP4 <> 0) and
+         (PInt64(p)^ shr 16 = 0) and
+         (p^.Expired >= ctx.tix32) then
+      begin
+        // extension ignored by older readers: '# hold <expiry> <IP>'
+        if ctx.subnet <> nil then
+        begin
+          ctx.W.AddShort(ctx.subnet^);
+          ctx.subnet := nil;
+        end;
+        ctx.W.AddShort('# hold '); // reserve 255 chars
+        if p^.Expired = high(cardinal) then
+          ctx.W.AddDirect('0')
+        else
+          ctx.W.AddQ(ctx.boot + Int64(p^.Expired));
+        d := PAnsiChar(ctx.W.B) + 1; // direct write
+        d^ := ' ';
+        e := IP4TextAppend(@p^.IP4, d + 1);
+        e^ := #10;
+        inc(ctx.W.B, e - d + 1);
+        inc(ctx.total);
+      end;
       if ctx.compacted <> nil then
       begin
         ctx.compacted^ := p^; // keep pending OFFER and DECLINE entries
@@ -4159,6 +4213,7 @@ begin
     exit;
   pool.Count := pool.LeaseIndex(ctx.compacted);
   pool.FreeListCount := 0;
+  pool.LastDiscover := -1; // indexes may have changed during compaction
 end;
 
 function TDhcpScope.TextWrite(W: TTextWriter; tix32: cardinal; time: TUnixTime): integer;
@@ -4166,6 +4221,7 @@ var
   n: integer;
   p: PDhcpPool;
   ctx: TDoWrite;
+  grace64: QWord;
   subtxt: TShort47;
 begin
   result := 0;
@@ -4184,7 +4240,11 @@ begin
     AppendShort(SubNet.ToShort, subtxt);
     AppendShort(' subnet'#10, subtxt);
     // persist (and compact) all leases of this subnet as text
-    ctx.grace := LeaseTimeLE * MaxPtrUInt(GraceFactor, 2); // not too deprecated
+    grace64 := QWord(LeaseTimeLE) * MaxPtrUInt(GraceFactor, 2);
+    if grace64 > high(cardinal) then
+      ctx.grace := high(cardinal)
+    else
+      ctx.grace := cardinal(grace64);
     p := pointer(Pools);
     if p <> nil then
     begin
@@ -5152,6 +5212,7 @@ var
   mask: TNetIP4;
   i, n: PtrInt;
 begin
+  Scope.ModifSequence := @Sender.fModifSequence;
   // convert the main settings into Scope.* fields - raise EDhcp on error
   Scope.Gateway           := ToIP4(fDefaultGateway);
   Scope.Broadcast         := ToIP4(fBroadCastAddress);
@@ -5363,9 +5424,10 @@ function SameStaticRule(a, b: PDhcpRule): boolean;
 
 begin
   result := (a = b) or
-    ((a <> nil) and (b <> nil) and
-     SameValues(a^.all, b^.all) and SameValues(a^.any, b^.any) and
-     SameValues(a^.notall, b^.notall) and SameValues(a^.notany, b^.notany));
+        ((a <> nil) and
+         (b <> nil) and
+         SameValues(a^.all, b^.all) and SameValues(a^.any, b^.any) and
+         SameValues(a^.notall, b^.notall) and SameValues(a^.notany, b^.notany));
 end;
 
 function SameAnonymousStatic(a, b: PDhcpPool; ip: TNetIP4): boolean;
@@ -5414,10 +5476,14 @@ var
 begin
   FindOwner(a, ua, ra, sa);
   FindOwner(b, ub, rb, sb);
-  if (ua <> nil) or (ub <> nil) then
-    result := (ua <> nil) and (ub <> nil) and (ua^ = ub^)
+  if (ua <> nil) or
+     (ub <> nil) then
+    result := (ua <> nil) and
+              (ub <> nil) and
+              (ua^ = ub^)
   else
-    result := SameStaticRule(ra, rb) and SameStaticRule(sa, sb);
+    result := SameStaticRule(ra, rb) and
+              SameStaticRule(sa, sb);
 end;
 
 procedure RestoreScopeLeases(var scope: TDhcpScope; old: PDhcpScope);
@@ -5467,8 +5533,11 @@ var
         dest := scope.FindPool(p^.IP4);
         if dest^.IsStaticIP(p^.IP4) then
         begin
+          if (p^.State = lsUnavailable) and
+             (PInt64(p)^ shr 16 = 0) then
+            HoldIp(dest, p^.IP4, p^.Expired, tix32)
           // same-MAC dynamic-to-static conversion must retain its old expiry
-          if p^.State in [lsReserved, lsAck, lsAckDdns] then
+          else if p^.State in [lsReserved, lsAck, lsAckDdns] then
           begin
             reserved := DoFindIp(pointer(dest^.StaticMac), p^.IP4,
               length(dest^.StaticMac));
@@ -5479,7 +5548,8 @@ var
           end;
         end
         else if dest^.Match(p^.IP4) or
-                ((p^.State = lsUnavailable) and (p^.Expired >= tix32)) then
+                ((p^.State = lsUnavailable) and
+                 (p^.Expired >= tix32)) then
         begin
           // also keep active holds outside a temporarily narrowed range
           if dest^.Count = length(dest^.Entry) then
@@ -5487,7 +5557,8 @@ var
           dest^.Entry[dest^.Count] := p^;
           inc(dest^.Count);
         end
-        else if (p^.State in [lsAck, lsAckDdns]) and (p^.Expired >= tix32) then
+        else if (p^.State in [lsAck, lsAckDdns]) and
+                (p^.Expired >= tix32) then
           // retired range: prevent reuse after another reload, but no renewal
           HoldIp(dest, p^.IP4, p^.Expired, tix32);
       end;
@@ -5506,7 +5577,9 @@ var
       q: PDhcpLease;
       dest: PDhcpPool;
     begin
-      if (expiry = 0) or (expiry < tix32) or not scope.Subnet.Match(ip) then
+      if (expiry = 0) or
+         (expiry < tix32) or
+         not scope.Subnet.Match(ip) then
         exit;
       dest := scope.FindPool(ip);
       if not dest^.IsStaticIP(ip) then
@@ -5516,7 +5589,8 @@ var
       end;
       // an outstanding lease cannot be reassigned to a new static owner
       q := DoFindIp(pointer(dest^.StaticMac), ip, length(dest^.StaticMac));
-      if (previous <> nil) and (q <> nil) then
+      if (previous <> nil) and
+         (q <> nil) then
       begin
         if PInt64(previous)^ shr 16 = PInt64(q)^ shr 16 then
         begin
@@ -5525,7 +5599,8 @@ var
           exit;
         end;
       end
-      else if (previous = nil) and (q = nil) and
+      else if (previous = nil) and
+              (q = nil) and
               SameAnonymousStatic(source, dest, ip) then
         exit;
       EDhcp.RaiseUtf8('PrepareScope: static=% still leased to previous owner',
@@ -5541,7 +5616,8 @@ var
       inc(p);
     end;
     // only consider anonymous exclusions when the scope watermark is active
-    if (old^.StaticUntil <> 0) and (old^.StaticUntil >= tix32) and
+    if (old^.StaticUntil <> 0) and
+       (old^.StaticUntil >= tix32) and
        (length(source^.StaticIP) > length(source^.StaticMac)) then
       for i := 0 to high(source^.StaticIP) do
       begin
@@ -5650,6 +5726,8 @@ begin
   fScopeSafe.ReadLock;
   try
     result := GetScope(ip4)^.RemoveStatic(ip4);
+    if result then
+      inc(fModifSequence); // a removed reservation may have created a hold
   finally
     fScopeSafe.ReadUnLock;
   end;
@@ -5697,7 +5775,8 @@ begin
   // disable ComputeResponse()
   if fState in [sNone, sShutdown] then
     exit; // no valid Setup(), or called twice
-  save := (fState = sSetup) and not fFileNamePending;
+  save := (fState = sSetup) and
+          not fFileNamePending;
   fState := sShutdown;  // abort any ComputeResponse() ASAP
   fScopeSafe.WriteLock; // wait for any pending process
   try
@@ -5706,7 +5785,8 @@ begin
     fScopeSafe.WriteUnLock;
   end;
   // never overwrite an unvalidated lease file after a failed Setup()
-  if save and (fFileName <> '') and
+  if save and
+     (fFileName <> '') and
      (fModifSaved <> fModifSequence) then
     SaveToFile(fFileName); // make fScopeSafe.ReadLock/ReadUnLock
   if fMetricsFolder <> '' then
@@ -5847,7 +5927,7 @@ type
   TDhcpLoadScope = record
     Main: TDhcpLoadPool;
     Pools: array of TDhcpLoadPool;
-    Ips: TIntegerDynArray;
+    Ips, IpIndexes: TIntegerDynArray; // hash index -> slot in owning staged pool
     Macs: TInt64DynArray;
     IpCount, MacCount: integer;
     IpHash, MacHash: TDynArrayHashed;
@@ -5859,10 +5939,12 @@ var
   tix32, entries: cardinal;
   ip4: TNetIP4;
   boot, expiry: TUnixTime;
-  mac64: Int64;
+  mac64, start: Int64;
   u, b, line: PUtf8Char;
   s, lasts: PDhcpScope;
+  st: PDhcpLoadScope;
   i, j: PtrInt;
+  hold: boolean;
   staged: array of TDhcpLoadScope;
 
   function LoadOne: boolean;
@@ -5884,35 +5966,42 @@ var
       exit;
     // Main covers subpools: always resolve the actual owning range
     p := s^.FindPool(ip4);
-    active := (expiry = 0) or (expiry >= boot + tix32);
-    if not active and not p^.Match(ip4) then
+    active := (expiry = 0) or
+              (expiry >= boot + tix32);
+    if not active and
+       ((mac64 = 0) or
+        not p^.Match(ip4)) then
       exit;
     same := false;
-    // check the configured MAC reservations over the whole scope
-    for k := -1 to high(s^.Pools) do
+    if mac64 <> 0 then
     begin
-      if k < 0 then
-        q := @s^.Main
-      else
-        q := @s^.Pools[k];
-      if q^.StaticMac = nil then
-        continue;
-      lease := DoFindMac(pointer(q^.StaticMac), mac64, length(q^.StaticMac));
-      if lease <> nil then
+      // check the configured MAC reservations over the whole scope
+      for k := -1 to high(s^.Pools) do
       begin
-        if lease^.IP4 <> ip4 then
+        if k < 0 then
+          q := @s^.Main
+        else
+          q := @s^.Pools[k];
+        if q^.StaticMac = nil then
+          continue;
+        lease := DoFindMac(pointer(q^.StaticMac), mac64, length(q^.StaticMac));
+        if lease <> nil then
         begin
-          result := not active;
-          exit;
+          if lease^.IP4 <> ip4 then
+          begin
+            result := not active;
+            exit;
+          end;
+          same := true;
         end;
-        same := true;
       end;
-    end;
-    // an expired conflicting lease can be dropped, an active one cannot
-    if p^.IsStaticIP(ip4) and not same then
-    begin
-      result := not active;
-      exit;
+      // an expired conflicting lease can be dropped, an active one cannot
+      if p^.IsStaticIP(ip4) and
+         not same then
+      begin
+        result := not active;
+        exit;
+      end;
     end;
     ds := @staged[(PtrUInt(s) - PtrUInt(pointer(fScope))) div SizeOf(s^)];
     // reject duplicate identities/addresses in the import, in O(n) overall
@@ -5923,14 +6012,22 @@ var
       exit;
     end;
     ds^.Ips[ndx] := integer(ip4);
-    ndx := ds^.MacHash.FindHashedForAdding(mac64, added);
-    if not added then
+    k := ndx; // retain the IP hash index through the MAC hash insertion
+    if length(ds^.IpIndexes) < length(ds^.Ips) then
+      SetLength(ds^.IpIndexes, length(ds^.Ips));
+    ds^.IpIndexes[k] := -1; // may skip an expired static conversion
+    if mac64 <> 0 then
     begin
-      result := false;
-      exit;
+      ndx := ds^.MacHash.FindHashedForAdding(mac64, added);
+      if not added then
+      begin
+        result := false;
+        exit;
+      end;
+      ds^.Macs[ndx] := mac64;
     end;
-    ds^.Macs[ndx] := mac64;
-    if same and not active then
+    if same and
+       not active then
       exit;
     if p = @s^.Main then
       dp := @ds^.Main
@@ -5938,6 +6035,7 @@ var
       dp := @ds^.Pools[(PtrUInt(p) - PtrUInt(pointer(s^.Pools))) div SizeOf(p^)];
     if dp^.Count = length(dp^.Entry) then
       SetLength(dp^.Entry, NextGrow(dp^.Count));
+    ds^.IpIndexes[k] := dp^.Count;
     lease := @dp^.Entry[dp^.Count];
     inc(dp^.Count);
     PInt64(lease)^ := mac64 shl 16;
@@ -5950,7 +6048,8 @@ var
       lease^.State := lsStatic
     else
     begin
-      if not p^.Match(ip4) then
+      if (mac64 = 0) or
+         not p^.Match(ip4) then
       begin
         // active lease outside the current range: retain as a nonrenewable hold
         PInt64(lease)^ := 0;
@@ -5967,22 +6066,40 @@ var
   function KeepHolds(pool: PDhcpPool; var data: TDhcpLoadPool;
     var ds: TDhcpLoadScope): boolean;
   var
-    i: integer;
-    p: PDhcpLease;
+    i, ndx, slot: PtrInt;
+    p, q: PDhcpLease;
   begin
     result := false;
     p := pointer(pool^.Entry);
     for i := 1 to pool^.Count do
     begin
-      if (p^.State = lsUnavailable) and (p^.IP4 <> 0) and
-         (PInt64(p)^ shr 16 = 0) and (p^.Expired >= tix32) then
+      if (p^.State = lsUnavailable) and
+         (p^.IP4 <> 0) and
+         (PInt64(p)^ shr 16 = 0) and
+         (p^.Expired >= tix32) then
       begin
-        if ds.IpHash.FindHashed(p^.IP4) >= 0 then
-          exit; // an imported lease must not shadow a live hold
-        if data.Count = length(data.Entry) then
-          SetLength(data.Entry, NextGrow(data.Count));
-        data.Entry[data.Count] := p^;
-        inc(data.Count);
+        ndx := ds.IpHash.FindHashed(p^.IP4);
+        if ndx >= 0 then
+        begin
+          // reloading our own saved hold is idempotent, but never shadow it
+          slot := ds.IpIndexes[ndx];
+          if PtrUInt(slot) >= PtrUInt(data.Count) then
+            exit;
+          q := @data.Entry[slot];
+          if (q^.IP4 <> p^.IP4) or
+             (q^.State <> lsUnavailable) or
+             (PInt64(q)^ shr 16 <> 0) then
+            exit;
+          if q^.Expired < p^.Expired then
+            q^.Expired := p^.Expired;
+        end
+        else
+        begin
+          if data.Count = length(data.Entry) then
+            SetLength(data.Entry, NextGrow(data.Count));
+          data.Entry[data.Count] := p^;
+          inc(data.Count);
+        end;
       end;
       inc(p);
     end;
@@ -6008,6 +6125,10 @@ var
       end
       else
       begin
+        if (p^.State = lsUnavailable) and
+           (pool^.Scope^.StaticHoldUntil < p^.Expired) and
+           pool^.IsStaticIP(p^.IP4) then
+          pool^.Scope^.StaticHoldUntil := p^.Expired;
         if n <> i then
           data.Entry[n] := p^;
         inc(n);
@@ -6021,6 +6142,7 @@ var
   end;
 
 begin
+  QueryPerformanceMicroSeconds(start);
   result := false;
   tix32 := GetUptimeSec;          // not GetTickSec to include sleep time
   boot := UnixTimeUtc - tix32;    // = UnixTimeUtc at computer boot
@@ -6034,68 +6156,122 @@ begin
     if fScope = nil then
       exit;
     SetLength(staged, length(fScope));
-    for i := 0 to high(staged) do
+    s := pointer(fScope);
+    st := pointer(staged);
+    for i := 0 to length(staged) - 1 do
     begin
-      SetLength(staged[i].Pools, length(fScope[i].Pools));
-      staged[i].IpHash.Init(TypeInfo(TIntegerDynArray), staged[i].Ips,
-        nil, nil, nil, @staged[i].IpCount);
-      staged[i].MacHash.Init(TypeInfo(TInt64DynArray), staged[i].Macs,
-        nil, nil, nil, @staged[i].MacCount);
+      SetLength(st^.Pools, length(s^.Pools));
+      st^.IpHash.Init(TypeInfo(TIntegerDynArray), st^.Ips,
+        nil, nil, nil, @st^.IpCount);
+      st^.MacHash.Init(TypeInfo(TInt64DynArray),  st^.Macs,
+        nil, nil, nil, @st^.MacCount);
+      inc(st);
+      inc(s);
     end;
     u := pointer(Text);
-    while (u <> nil) and (u^ <> #0) do
+    while (u <> nil) and
+          (u^ <> #0) do
     begin
       line := GotoNextNotSpace(u);
-      if (line = nil) or (line^ = #0) then
+      if (line = nil) or
+         (line^ = #0) then
         break;
-      if line^ in ['0' .. '9'] then // ignore comments
+      b := line;
+      // recognize # hold ... without changing standard lease records
+      hold := false;
+      if (PCardinal(b)^ =
+            ord('#') + ord(' ') shl 8 + ord('h') shl 16 + ord('o') shl 24) and
+         (PCardinal(b + 3)^ =
+            ord('o') + ord('l') shl 8 + ord('d') shl 16 + ord(' ') shl 24) then
       begin
-        b := line;
-        expiry := GetNextItemQWord(b, ' ');
-        // 0 = dnsmasq infinite lease; otherwise check the 32-bit uptime range
-        if ((expiry = 0) and (line[0] = '0') and (line[1] = ' ')) or
-           ((expiry >= boot) and (expiry - boot < high(cardinal))) then
-        begin
-          u := GotoNextSpace(b);
-          mac64 := 0;
-          if (u - b = 17) and
-             (u^ = ' ') and
-             TextToMac(b, @mac64) and
-             (mac64 <> 0) and
-             NetIsIP4(u + 1, @ip4) and
-             (ip4 <> 0) then
-            if not LoadOne then
-            begin
-              fLog.Add.Log(sllWarning, 'LoadFromText: conflicting lease % %',
-                [MacToShort(@mac64), IP4ToShort(@ip4)], self);
-              exit;
-            end;
-        end;
+        inc(b, 7);
+        u := b;
+        while u^ in ['0' .. '9'] do
+          inc(u);
+        if (u = b) or
+           (u^ <> ' ') or
+           (u - b > 19) then
+          exit; // do not scan through malformed lines to a later space
+        hold := true;
       end;
-      u := GotoNextLine(line); // invalid lines are skipped, as previously
+      if b^ in ['0' .. '9'] then
+      begin
+        u := b; // remember the actual start of the expiration field
+        expiry := GetNextItemQWord(b, ' ');
+        // 0 = infinite lease; otherwise check the 32-bit uptime range
+        if ((expiry = 0) and
+            (PWord(u)^ = ord('0') + ord(' ') shl 8)) or
+           ((expiry >= boot) and
+            (expiry - boot < high(cardinal))) then
+        begin
+          mac64 := 0;
+          if hold then
+          begin
+            if (b = nil) or
+               not NetIsIP4(b, @ip4) or
+               (ip4 = 0) then
+              exit; // a malformed hold must not silently release an address
+            if not LoadOne then
+              exit;
+          end
+          else
+          begin
+            u := GotoNextSpace(b);
+            if (u - b = 17) and
+               (u^ = ' ') and
+               TextToMac(b, @mac64) and
+               (mac64 <> 0) and
+               NetIsIP4(u + 1, @ip4) and
+               (ip4 <> 0) then
+              if not LoadOne then
+              begin
+                fLog.Add.Log(sllWarning, 'LoadFromText: conflicting lease % %',
+                  [MacToShort(@mac64), IP4ToShort(@ip4)], self);
+                exit;
+              end;
+          end;
+        end
+        else if hold and
+                ((expiry = 0) or
+                 (expiry >= boot)) then
+          exit; // invalid/nonrepresentable hold; expired before boot is harmless
+      end
+      else if hold then
+        exit;
+      u := GotoNextLine(line); // other invalid lines are skipped, as previously
     end;
     // an explicit live import must not release existing quarantined IPs
-    for i := 0 to high(staged) do
+    st := pointer(staged);
+    s := pointer(fScope);
+    for i := 0 to length(staged) - 1 do
     begin
-      if not KeepHolds(@fScope[i].Main, staged[i].Main, staged[i]) then
+      if not KeepHolds(@s^.Main, st^.Main, st^) then
         exit;
-      for j := 0 to high(staged[i].Pools) do
-        if not KeepHolds(@fScope[i].Pools[j], staged[i].Pools[j], staged[i]) then
+      for j := 0 to high(st^.Pools) do
+        if not KeepHolds(@s^.Pools[j], st^.Pools[j], st^) then
           exit;
+      inc(st);
+      inc(s);
     end;
     // only publish after all entries have been validated
-    for i := 0 to high(staged) do
+    st := pointer(staged);
+    s := pointer(fScope);
+    for i := 0 to length(staged) - 1 do
     begin
-      Install(@fScope[i].Main, staged[i].Main);
-      for j := 0 to high(staged[i].Pools) do
-        Install(@fScope[i].Pools[j], staged[i].Pools[j]);
+      s^.StaticHoldUntil := 0;
+      Install(@s^.Main, st^.Main);
+      for j := 0 to high(st^.Pools) do
+        Install(@s^.Pools[j], st^.Pools[j]);
+      inc(st);
+      inc(s);
     end;
     inc(fModifSequence);
     result := true;
   finally
     fScopeSafe.WriteUnLock;
   end;
-  fLog.Add.Log(sllDebug, 'LoadFromText: leases=%', [entries], self);
+  fLog.Add.Log(sllDebug, 'LoadFromText: leases=% in %',
+    [entries, MicroSecFrom(start)], self);
 end;
 
 procedure TDhcpProcess.SetFileName(const name: TFileName);
@@ -6106,9 +6282,12 @@ begin
     fFileNamePending := name <> ''; // defer until Setup() knows the ranges
     exit;
   end;
-  if (fFileName = name) and not fFileNamePending then
+  if (fFileName = name) and
+     not fFileNamePending then
     exit;
-  if (name <> '') and FileExists(name) and not LoadFromFile(name) then
+  if (name <> '') and
+     FileExists(name) and
+     not LoadFromFile(name) then
     EDhcp.RaiseUtf8('LoadFromFile: invalid or conflicting leases in %', [name]);
   fFileName := name;
   fFileNamePending := false;
@@ -6353,7 +6532,8 @@ var
 begin
   result := false;
   txt := StringFromFile(FileName);
-  if (txt <> '') or (mormot.core.os.FileSize(FileName) = 0) then
+  if (txt <> '') or
+     (mormot.core.os.FileSize(FileName) = 0) then
     result := LoadFromText(txt); // make fScopeSafe.WriteLock/WriteUnlock
 end;
 
@@ -6626,7 +6806,8 @@ begin
     if (not State.Scope^.SubNet.Match(State.Ip4)) or
        (not State.Pool^.Match(State.Ip4)) or
        (State.Scope^.FindPool(State.Ip4) <> State.Pool) or
-       State.Scope^.Exists(State.Ip4) then
+       State.Pool^.IsStaticIP(State.Ip4) or
+       (DoFindIp(pointer(State.Pool^.Entry), State.Ip4, State.Pool^.Count) <> nil) then
     begin
       // this IP seems already used by another MAC, or in another subnet/pool
       IP4Short(@State.Ip4, State.Ip);
@@ -6999,10 +7180,13 @@ begin
       State.Pool := @State.Scope^.Main; // default
   end;
   // an INFORM hold is not a binding: keep its IP protected but release its MAC
-  if (p <> nil) and (p^.State = lsUnavailable) and (p^.IP4 <> 0) and
+  if (p <> nil) and
+     (p^.State = lsUnavailable) and
+     (p^.IP4 <> 0) and
      (State.RecvType in [dmtDiscover, dmtRequest]) then
   begin
     FillZero(p^.Mac);
+    inc(fModifSequence); // now an anonymous, persistable hold
     p := nil;
   end;
   // identify any matching input from this pool "rule" definition
@@ -7054,7 +7238,6 @@ begin
           // keep existing/previous/static IP4
           State.Ip4 := p^.IP4;
         // respond with an OFFER
-        inc(State.Scope^.Metrics.Current[dsmOffer]);
         State.SendType := dmtOffer;
       end;
     dmtRequest:
@@ -7076,14 +7259,16 @@ begin
              (State.Scope^.GraceFactor > 1) and
              (State.Scope^.LeaseTimeLE < SecsPerHour) and // grace period
              (State.BootTix32 - p^.Expired <
-                State.Scope^.LeaseTimeLE * State.Scope^.GraceFactor))) then
+                QWord(State.Scope^.LeaseTimeLE) * State.Scope^.GraceFactor))) then
         begin
           // RFC 2131: lease is Reserved after OFFER = SELECTING
           //           lease is Ack/Static/Outdated = RENEWING/REBINDING
           // validate option 50 and ciaddr for both static and dynamic bindings
           // keep compatibility with PXE clients supplying neither address
-          if ((State.Ip4 <> 0) and (State.Ip4 <> p^.IP4)) or
-             ((State.Recv.ciaddr <> 0) and (State.Recv.ciaddr <> p^.IP4)) then
+          if ((State.Ip4 <> 0) and
+              (State.Ip4 <> p^.IP4)) or
+             ((State.Recv.ciaddr <> 0) and
+              (State.Recv.ciaddr <> p^.IP4)) then
           begin
             result := DoError(State, dsmNak);
             exit;
@@ -7113,7 +7298,6 @@ begin
           exit;
         end;
         // respond with an ACK on the known IP
-        inc(State.Scope^.Metrics.Current[dsmAck]);
         State.Ip4 := p^.IP4;
         State.SendType := dmtAck;
       end;
@@ -7121,14 +7305,27 @@ begin
       begin
         inc(State.Scope^.Metrics.Current[dsmDecline]);
         // RFC 2131 3.1/4.3.3: conflicts may be reported after OFFER or ACK
-        if (p = nil) or (p^.IP4 = 0) or (p^.Expired < State.BootTix32) or
-           not (p^.State in [lsReserved, lsAck, lsAckDdns]) then
+        if (p = nil) or
+           (p^.IP4 = 0) or
+           not (p^.State in [lsStatic, lsReserved, lsAck, lsAckDdns]) then
+        begin
+          result := DoError(State, dsmDroppedPackets);
+          exit;
+        end;
+        if p = @State.Temp then
+          ip := State.Scope^.StaticUntil // UUID/rule: conservative upper bound
+        else
+          ip := p^.Expired;
+        if (ip = 0) or
+           (ip < State.BootTix32) then
         begin
           result := DoError(State, dsmDroppedPackets);
           exit;
         end;
         ip := DhcpIP4(@State.Recv, State.RecvLens[doServerIdentifier]);
-        if (ip <> 0) and (ip <> State.Scope^.ServerIdentifier) then
+        if (ip <> State.Scope^.ServerIdentifier) and
+           ((ip <> 0) or
+            (p^.State = lsStatic)) then
         begin
           result := DoError(State, dsmDroppedOtherServer);
           exit;
@@ -7136,38 +7333,57 @@ begin
         State.Ip4 := DhcpIP4(@State.Recv, State.RecvLens[doRequestedAddress]);
         if State.Ip4 <> 0 then
           inc(State.Scope^.Metrics.Current[dsmOption50Hits])
-        else
+        else if p^.State <> lsStatic then
+        begin
           State.Ip4 := State.Recv.ciaddr;
-        if State.Ip4 = 0 then
-          State.Ip4 := p^.IP4; // compatibility with old clients
+          if State.Ip4 = 0 then
+            State.Ip4 := p^.IP4; // compatibility with old dynamic clients
+        end; // new static DECLINE handling requires explicit options 50 and 54
         if State.Ip4 <> p^.IP4 then
         begin
           // never quarantine another client's address or an unrelated pool
           result := DoError(State, dsmDroppedInvalidIP);
           exit;
         end;
-        if (State.Scope^.MaxDeclinePerSec <> 0) and // = 5 by default
-           (fIdleTix <> 0) then  // OnIdle() would reset RateLimit := 0
-          if p^.RateLimit < State.Scope^.MaxDeclinePerSec then
-            inc(p^.RateLimit)
-          else
+        ip := LeaseDeadline(State.BootTix32, State.Scope^.DeclineTime);
+        if p^.State = lsStatic then
+        begin
+          pool := State.Scope^.FindPool(State.Ip4); // rules can cross pools
+          q := DoFindIp(pointer(pool^.Entry), State.Ip4, pool^.Count);
+          if (q <> nil) and
+             (q^.State = lsUnavailable) and
+             (q^.Expired >= State.BootTix32) then
           begin
-            // malicious client poisons the pool by sending repeated DECLINE
-            result := DoError(State, dsmRateLimitHit);
-            exit;
+            result := DoError(State, dsmDroppedPackets);
+            exit; // retransmitted DECLINE must not extend a live quarantine
           end;
-        if p^.State = lsAckDdns then
-          State.Scope^.ExecuteDnsScript(p^.IP4, @p^.Mac, nil);
-        // keep the MAC/rate-limit slot, but quarantine the IP anonymously
-        p^.State := lsUnavailable;
-        p^.IP4 := 0;
-        p^.Expired := LeaseDeadline(State.BootTix32, State.Scope^.OfferHolding);
+          HoldIp(pool, State.Ip4, ip, State.BootTix32);
+          // keep the configured identity and its outstanding lease expiry
+        end
+        else
+        begin
+          if (State.Scope^.MaxDeclinePerSec <> 0) and // = 5 by default
+             (fIdleTix <> 0) then // OnIdle() would reset RateLimit := 0
+            if p^.RateLimit < State.Scope^.MaxDeclinePerSec then
+              inc(p^.RateLimit)
+            else
+            begin
+              result := DoError(State, dsmRateLimitHit);
+              exit;
+            end;
+          if p^.State = lsAckDdns then
+            State.Scope^.ExecuteDnsScript(p^.IP4, @p^.Mac, nil);
+          // keep the MAC/rate-limit slot, but quarantine the IP anonymously
+          p^.State := lsUnavailable;
+          p^.IP4 := 0;
+          p^.Expired := LeaseDeadline(State.BootTix32, State.Scope^.OfferHolding);
+          p := State.Pool^.NewLease(0);
+          p^.State := lsUnavailable;
+          p^.IP4 := State.Ip4;
+          p^.Expired := ip;
+        end;
         IP4Short(@State.Ip4, State.Ip);
         DoLog(sllTrace, 'as', State);
-        p := State.Pool^.NewLease(0);
-        p^.State := lsUnavailable;
-        p^.IP4 := State.Ip4;
-        p^.Expired := LeaseDeadline(State.BootTix32, State.Scope^.DeclineTime);
         inc(fModifSequence); // trigger SaveToFile() in next OnIdle()
         result := 0;         // no response, but not an error
         exit; // server MUST NOT respond to a DECLINE message
@@ -7176,7 +7392,8 @@ begin
       begin
         inc(State.Scope^.Metrics.Current[dsmRelease]);
         // client informs the DHCP server that it no longer needs the lease
-        if (p <> nil) and (p^.State = lsStatic) and
+        if (p <> nil) and
+           (p^.State = lsStatic) and
            (p^.IP4 = State.Recv.ciaddr) then
         begin
           if p <> @State.Temp then
@@ -7213,34 +7430,41 @@ begin
         begin
           if p <> nil then
             inc(State.Scope^.Metrics.Current[dsmDynamicHits]);
-          if (dsoInformRateLimit in State.Scope^.Options) and (fIdleTix <> 0) then
+          if (dsoInformRateLimit in State.Scope^.Options) and
+             (fIdleTix <> 0) then
           begin
-            if p <> nil then
+            if (p <> nil) and
+               (p^.RateLimit >= 3) then
             begin
-              if p^.RateLimit >= 2 then
-              begin
-                result := DoError(State, dsmInformRateLimitHit);
-                exit;
-              end;
-              inc(p^.RateLimit);
+              result := DoError(State, dsmInformRateLimitHit);
+              exit;
             end;
-            // optional INFORM tracking: only mark a free IP in its actual pool
-            // never shorten a binding, or create a duplicate address entry
+            // optional tracking: never overwrite or duplicate an occupied IP
             pool := State.Scope^.FindPool(State.Ip4);
-            if pool^.Match(State.Ip4) and not pool^.IsStaticIP(State.Ip4) then
+            if pool^.Match(State.Ip4) and
+               not pool^.IsStaticIP(State.Ip4) then
             begin
               q := pool^.FindIp4(State.Ip4);
               if q = nil then
               begin
                 if p = nil then
-                  q := pool^.NewLease(State.Mac64)
+                begin
+                  p := pool^.NewLease(State.Mac64);
+                  q := p;
+                end
                 else
+                begin
+                  // reallocating Entry[] may invalidate p, so count first
+                  inc(p^.RateLimit);
+                  p := nil;
                   q := pool^.NewLease(0);
+                end;
                 q^.IP4 := State.Ip4;
                 q^.State := lsUnavailable;
                 q^.Expired := 0;
               end
-              else if (q <> p) or (q^.State <> lsUnavailable) then
+              else if (q <> p) or
+                      (q^.State <> lsUnavailable) then
                 q := nil;
               if q <> nil then
               begin
@@ -7249,12 +7473,26 @@ begin
                   q^.Expired := ip;
                 inc(fModifSequence);
               end;
+            end
+            else
+              q := nil;
+            if (p = nil) and
+               (q = nil) then
+              // unknown MAC reporting an occupied/out-of-range IP: rate only
+              p := State.Pool^.NewLease(State.Mac64);
+            if p <> nil then
+            begin
+              inc(p^.RateLimit);
+              if p^.IP4 = 0 then
+              begin
+                p^.State := lsUnavailable;
+                p^.Expired := LeaseDeadline(State.BootTix32, State.Scope^.OfferHolding);
+              end;
             end;
           end;
         end;
         // INFORM only returns configuration: no lease to commit below
         p := nil;
-        inc(State.Scope^.Metrics.Current[dsmAck]);
         State.SendType := dmtAck;
       end;
   else
@@ -7266,9 +7504,29 @@ begin
   end;
   if p <> nil then
     if p^.State = lsStatic then
-      inc(State.Scope^.Metrics.Current[dsmStaticHits])
+    begin
+      // the watermark avoids any additional IP search in the usual case
+      if (State.Scope^.StaticHoldUntil <> 0) and
+         (State.Scope^.StaticHoldUntil >= State.BootTix32) then
+      begin
+        pool := State.Scope^.FindPool(p^.IP4);
+        q := DoFindIp(pointer(pool^.Entry), p^.IP4, pool^.Count);
+        if (q <> nil) and
+           (q^.State = lsUnavailable) and
+           (q^.Expired >= State.BootTix32) then
+        begin
+          result := DoError(State, dsmDroppedNoAvailableIP);
+          exit;
+        end;
+      end;
+      inc(State.Scope^.Metrics.Current[dsmStaticHits]);
+    end
     else
       inc(State.Scope^.Metrics.Current[dsmDynamicHits]);
+  if State.SendType = dmtOffer then
+    inc(State.Scope^.Metrics.Current[dsmOffer])
+  else
+    inc(State.Scope^.Metrics.Current[dsmAck]);
   // compute the dmtOffer/dmtAck response frame over the very same xid
   IP4Short(@State.Ip4, State.Ip);
   State.SendEnd := DhcpNew(State.Send, State.SendType, State.Recv.xid,
@@ -7282,7 +7540,8 @@ begin
       // one expiration/state postfix for static and dynamic OFFER/ACK
       if State.SendType = dmtOffer then
         ip := State.Scope^.OfferHolding
-      else if (State.RecvRule = nil) and not Assigned(fOnComputeResponse) then
+      else if (State.RecvRule = nil) and
+              not Assigned(fOnComputeResponse) then
         ip := State.Scope^.LeaseTimeLE
       else
         ip := ResponseLeaseTime(State);
@@ -7323,7 +7582,8 @@ begin
     end;
     DoLog(sllTrace, 'into', State);
   end
-  else if (p <> nil) and (p^.State = lsFree) then
+  else if (p <> nil) and
+          (p^.State = lsFree) then
     State.Pool^.ReuseLease(p); // aborted provisional allocation
 end;
 

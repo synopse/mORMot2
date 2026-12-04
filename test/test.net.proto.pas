@@ -279,6 +279,7 @@ type
     procedure DoDHCPLeaseImport;
     procedure DoDHCPStaticRemoval;
     procedure DoDHCPSharedLeaseLifecycle;
+    procedure DoDHCPPersistentHolds;
   published
     {$ifdef USEWININET}
     {$ifdef USEHTTPSYS}
@@ -3995,7 +3996,17 @@ begin
     Frame(dmtInform, MAC2, '');
     d.Recv.ciaddr := ToIP4(IP1);
     Check(server.ComputeResponse(d) > 0);
-    CheckEqual(server.Count, 1, 'INFORM cannot duplicate another binding');
+    CheckEqual(server.Count, 2, 'INFORM adds only a MAC rate-limit slot');
+    p := pool^.FindMac(d.Mac64);
+    if CheckFailed(p <> nil, 'INFORM rate slot') then
+      exit;
+    CheckEqual(p^.IP4, 0);
+    Check(server.ComputeResponse(d) > 0);
+    Check(server.ComputeResponse(d) > 0);
+    CheckEqual(server.ComputeResponse(d), 0, 'unknown MAC INFORM rate limited');
+    p := pool^.FindIp4(ToIP4(IP1)); // the rate-limit slot may reallocate Entry[]
+    if CheckFailed(p <> nil, 'binding after foreign INFORM') then
+      exit;
     Frame(dmtDecline, DHCP_SETUP_MAC, IP2);
     CheckEqual(server.ComputeResponse(d), 0);
     Check(p^.State = lsAck, 'mismatched DECLINE preserves lease');
@@ -4057,6 +4068,140 @@ begin
     Frame(dmtRequest, MAC3, IP3);
     Check(server.ComputeResponse(d) > 0);
     Check(d.SendType = dmtNak, 'INFORM hold not a reusable lease');
+  finally
+    server.Free;
+    settings.Free;
+  end;
+end;
+
+procedure TNetworkProtocols.DoDHCPPersistentHolds;
+const
+  IP1 = '192.168.1.10';
+  IP2 = '192.168.1.11';
+  MAC2: TNetMac = ($02, 0, 0, 0, 0, 2);
+var
+  server: TDhcpProcess;
+  settings: TDhcpServerSettings;
+  scope: TDhcpScopeSettings;
+  pool: PDhcpPool;
+  p: PDhcpLease;
+  d: TDhcpState;
+  f: PAnsiChar;
+  now, expiry: cardinal;
+  saved, mac: RawUtf8;
+  total: integer;
+begin
+  server := TDhcpProcess.Create;
+  settings := TDhcpServerSettings.Create;
+  try
+    scope := settings.AddScope(TDhcpScopeSettings.Create);
+    scope.Main.Min := IP1;
+    scope.Main.Max := IP2;
+    scope.LeaseTimeSeconds := 120;
+    scope.DeclineTimeSeconds := 300;
+    mac := MacToText(@DHCP_SETUP_MAC);
+    scope.Main.Static := CsvToRawUtf8DynArray(mac + '=' + IP1);
+    server.Setup(settings);
+    pool := @server.Scope[0].Main;
+    FillCharFast(d, SizeOf(d), 0);
+    now := GetUptimeSec;
+    d.BootTix32 := now;
+    d.ClientFlush(d.ClientNew(dmtDiscover, DHCP_SETUP_MAC));
+    Check(server.ComputeResponse(d) > 0);
+    CheckEqual(d.Send.yiaddr, ToIP4(IP1));
+    // DECLINE must match the configured/previously offered address
+    f := d.ClientNew(dmtDecline, DHCP_SETUP_MAC);
+    DhcpAddOption32(f, doRequestedAddress, ToIP4(IP2));
+    DhcpAddOption32(f, doServerIdentifier, ToIP4('192.168.1.1'));
+    d.ClientFlush(f);
+    CheckEqual(server.ComputeResponse(d), 0);
+    Check(pool^.FindIp4(ToIP4(IP2)) = nil);
+    f := d.ClientNew(dmtDecline, DHCP_SETUP_MAC);
+    DhcpAddOption32(f, doRequestedAddress, ToIP4(IP1));
+    DhcpAddOption32(f, doServerIdentifier, ToIP4('192.168.1.1'));
+    d.ClientFlush(f);
+    CheckEqual(server.ComputeResponse(d), 0);
+    p := pool^.FindIp4(ToIP4(IP1));
+    if CheckFailed(p <> nil, 'static DECLINE hold') then
+      exit;
+    Check(p^.State = lsUnavailable);
+    Check(IsZero(p^.Mac));
+    expiry := p^.Expired;
+    CheckEqual(expiry, now + 300);
+    d.BootTix32 := now + 1;
+    CheckEqual(server.ComputeResponse(d), 0, 'duplicate static DECLINE');
+    CheckEqual(p^.Expired, expiry, 'duplicate DECLINE did not extend hold');
+    d.ClientFlush(d.ClientNew(dmtDiscover, DHCP_SETUP_MAC));
+    CheckEqual(server.ComputeResponse(d), 0, 'static OFFER blocked');
+    d.ClientFlush(d.ClientNew(dmtRequest, DHCP_SETUP_MAC));
+    CheckEqual(server.ComputeResponse(d), 0, 'static ACK blocked');
+    saved := server.SaveToText;
+    Check(PosEx('# hold ', saved) <> 0);
+    Check(server.LoadFromText(saved), 'live reload of same hold');
+    CheckEqual(server.Count, 1, 'hold not duplicated');
+    server.Setup(settings); // unchanged reservation with an outstanding DECLINE
+    CheckEqual(server.ComputeResponse(d), 0, 'static hold survives Setup');
+    FreeAndNil(server);
+    server := TDhcpProcess.Create;
+    server.Setup(settings);
+    Check(server.LoadFromText(saved), 'restart restores static hold');
+    pool := @server.Scope[0].Main;
+    CheckEqual(server.ComputeResponse(d), 0, 'static hold survives restart');
+    p := pool^.FindIp4(ToIP4(IP1));
+    if CheckFailed(p <> nil, 'restored hold') then
+      exit;
+    total := 0;
+    d.BootTix32 := p^.Expired + 1;
+    pool^.Scope^.CheckOutdated(d.BootTix32, total);
+    Check(server.ComputeResponse(d) > 0, 'static reservation after expiry');
+    Check(d.SendType = dmtAck);
+    // infinite anonymous holds outside the range survive restart and expansion
+    scope.Main.Static := nil;
+    scope.Main.Min := '192.168.1.12';
+    scope.Main.Max := '192.168.1.13';
+    server.Setup(settings);
+    saved := '# hold 0 ' + IP2 + #10;
+    Check(server.LoadFromText(saved));
+    saved := server.SaveToText;
+    Check(PosEx('# hold 0 ' + IP2, saved) <> 0);
+    FreeAndNil(server);
+    server := TDhcpProcess.Create;
+    server.Setup(settings);
+    Check(server.LoadFromText(saved));
+    pool := @server.Scope[0].Main;
+    p := pool^.FindIp4(ToIP4(IP2));
+    if CheckFailed(p <> nil, 'infinite hold restored') then
+      exit;
+    CheckEqual(p^.Expired, high(cardinal));
+    scope.Main.Min := IP1;
+    scope.Main.Max := IP2;
+    server.Setup(settings);
+    pool := @server.Scope[0].Main;
+    Check(not server.AddStatic(MacToText(@MAC2) + '=' + IP2));
+    Check(not server.LoadFromText(saved + '0 ' + MacToText(@MAC2) + ' ' + IP2 + #10),
+      'lease cannot shadow hold');
+    // deletion of a rule's reservation must remove its IP exclusion too
+    server.ClearLeases;
+    pool^.AddRule(['{all:{"user-class":"hold"},ip:"', IP2,
+      '",always:{"domain-name":"test"}}']);
+    Check(pool^.IsStaticIP(ToIP4(IP2)));
+    Check(pool^.DeleteRule(0));
+    Check(not pool^.IsStaticIP(ToIP4(IP2)));
+    // compaction can leave a stale infinite expiry behind Count
+    p := pool^.NewLease(d.Mac64);
+    p^.IP4 := ToIP4(IP2);
+    p^.Expired := high(cardinal);
+    p^.State := lsOutdated;
+    p := pool^.NewLease(d.Mac64);
+    p^.IP4 := ToIP4(IP1);
+    p^.Expired := high(cardinal);
+    p^.State := lsAck;
+    // use an explicitly free first slot to force compaction
+    pool^.ReuseLease(@pool^.Entry[0]);
+    server.SaveToText;
+    p := pool^.NewLease(d.Mac64);
+    CheckEqual(p^.IP4, 0, 'new slot clears stale address');
+    CheckEqual(p^.Expired, 0, 'new slot clears stale expiry');
   finally
     server.Free;
     settings.Free;
@@ -4203,6 +4348,7 @@ begin
   DoDHCPLeaseImport;
   DoDHCPStaticRemoval;
   DoDHCPSharedLeaseLifecycle;
+  DoDHCPPersistentHolds;
   Run(DoDhcpServerShutdown, self, 'DHCPShutdown', true, false);
   rnd := ThreadRandom; // use the TLecuyer of this thread
   // validate some DHCP protocol definitions
@@ -4842,7 +4988,9 @@ begin
     CheckEqual(d.RecvToJson(true),
       '{op:"request",chaddr:"' + mac + '",message-type:' +
       '"DECLINE",parameter-request-list:[1,3,6,15,28]}');
-    CheckEqual(server.SaveToText, CRLF, 'declined not saved');
+    txt := server.SaveToText;
+    Check(PosEx('# hold ', txt) <> 0, 'declined IP persisted');
+    CheckEqual(PosEx(mac, txt), 0, 'declined client not persisted');
     // validate DISCOVER process after DECLINE
     d.ClientFlush(d.ClientNew(dmtDiscover, macs[0]));
     xid := d.Recv.xid;
@@ -4861,7 +5009,9 @@ begin
       '",message-type:"OFFER",server-identifier:"192.168.0.1",' +
       'subnet-mask:"255.252.0.0",lease-time:120,renewal-time:60,' +
       'rebinding-time:105}');
-    CheckEqual(server.SaveToText, CRLF, 'declined no offer');
+    txt := server.SaveToText;
+    Check(PosEx('# hold ', txt) <> 0, 'hold still saved');
+    CheckEqual(PosEx(mac, txt), 0, 'new OFFER not saved');
     server.ComputeMetrics(m2);
     CheckEqual(m2[dsmDecline], 1);
     CheckEqual(m2[dsmDiscover], 3);
