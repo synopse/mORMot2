@@ -1144,6 +1144,13 @@ type
     // - colon-separated names as accepted by SSL_CTX_set_ciphersuites()
     // - not used on SChannel
     CipherSuites: RawUtf8;
+    /// input: allowed key exchange Groups, in order of preference
+    // - colon-separated names as accepted by SSL_CTX_set1_groups_list(), e.g.
+    // 'X25519MLKEM768' to require an hybrid post-quantum key exchange (with
+    // OpenSSL 3.5+), or 'X25519MLKEM768:X25519' to only prefer it
+    // - default '' will use the OpenSSL library default groups
+    // - not used on SChannel
+    Groups: RawUtf8;
     /// input: a CSV list of host names to be validated by AfterConnection
     // - e.g. 'smtp.example.com,example.com'
     // - not used on SChannel
@@ -1151,6 +1158,8 @@ type
     /// output: the cipher description, as used for the current connection
     // - text format depends on the used TLS library e.g. on OpenSSL may be e.g.
     // 'ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2 Kx=ECDH Au=RSA Enc=AESGCM(128) Mac=AEAD'
+    // followed by the negotiated key exchange group on OpenSSL 3.0+, e.g. as
+    // 'TLS_AES_256_GCM_SHA384 TLSv1.3 Kx=any Au=any Enc=AESGCM(256) Mac=AEAD Group=X25519MLKEM768'
     // or 'TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256_P256 TLSv1.2' with SChannel
     // (or less complete 'ECDHE256-AES128-SHA256 TLSv1.2' information on XP)
     CipherName: RawUtf8;
@@ -5069,6 +5078,7 @@ begin
       (tls1.PrivateKeyRaw                 = tls2.PrivateKeyRaw) and
       (tls1.CipherList                    = tls2.CipherList) and
       (tls1.CipherSuites                  = tls2.CipherSuites) and
+      (tls1.Groups                        = tls2.Groups) and
       (tls1.HostNamesCsv                  = tls2.HostNamesCsv) and
       (tls1.WithPeerInfo                  = tls2.WithPeerInfo) and
       EventEquals(tls1.OnPeerValidate,      tls2.OnPeerValidate) and

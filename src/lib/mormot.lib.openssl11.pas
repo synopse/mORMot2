@@ -803,6 +803,8 @@ const
   DTLS_CTRL_HANDLE_TIMEOUT = 74;
   SSL_CTRL_SET_MIN_PROTO_VERSION = 123;
   SSL_CTRL_SET_MAX_PROTO_VERSION = 124;
+  SSL_CTRL_SET_GROUPS_LIST = 92;
+  SSL_CTRL_GET_NEGOTIATED_GROUP = 134; // OpenSSL 3.0+
 
   TLSEXT_NAMETYPE_host_name = 0;
   TLSEXT_STATUSTYPE_ocsp = 1;
@@ -1285,6 +1287,9 @@ type
   SSL = object
   public
     function CurrentCipher: PSSL_CIPHER;
+    /// the negotiated key exchange group, e.g. 'X25519MLKEM768' or 'x25519'
+    // - returns nil before OpenSSL 3.0, or with no (EC)DHE key exchange
+    function GroupName: PUtf8Char;
     function PeerChain: Pstack_st_X509;
     function PeerCertificate: PX509; // should eventually call result^.Free
     function PeerCertificates(acquire: boolean = false): PX509DynArray;
@@ -2221,6 +2226,7 @@ function SSL_set_fd(s: PSSL; fd: integer): integer; cdecl;
 function SSL_get_current_cipher(s: PSSL): PSSL_CIPHER; cdecl;
 function SSL_CIPHER_description(p1: PSSL_CIPHER;
    buf: PUtf8Char; size: integer): PUtf8Char; cdecl;
+function SSL_group_to_name(s: PSSL; id: integer): PUtf8Char; cdecl;
 function SSL_get_verify_result(ssl: PSSL): clong;
   {$ifdef OPENSSLSTATIC} cdecl; {$else} {$ifdef FPC} inline; {$endif} {$endif}
 procedure SSL_set_hostflags(s: PSSL; flags: cardinal); cdecl;
@@ -2704,6 +2710,10 @@ function SSL_CTX_set_min_proto_version(ctx: PSSL_CTX; version: integer): integer
   {$ifdef HASINLINE} inline; {$endif}
 function SSL_CTX_set_max_proto_version(ctx: PSSL_CTX; version: integer): integer;
   {$ifdef HASINLINE} inline; {$endif}
+function SSL_CTX_set1_groups_list(ctx: PSSL_CTX; list: PUtf8Char): integer;
+  {$ifdef HASINLINE} inline; {$endif}
+function SSL_get_negotiated_group(s: PSSL): integer;
+  {$ifdef HASINLINE} inline; {$endif}
 function SSL_set_tlsext_host_name(const s: PSSL; const name: RawUtf8): integer;
   {$ifdef HASINLINE} inline; {$endif}
 function SSL_CTX_set_tlsext_servername_callback(ctx: PSSL_CTX; cb: SSL_SNI_servername_cb): clong;
@@ -3128,6 +3138,7 @@ type
     SSL_set_fd: function(s: PSSL; fd: integer): integer; cdecl;
     SSL_get_current_cipher: function(s: PSSL): PSSL_CIPHER; cdecl;
     SSL_CIPHER_description: function(p1: PSSL_CIPHER; buf: PUtf8Char; size: integer): PUtf8Char; cdecl;
+    SSL_group_to_name: function(s: PSSL; id: integer): PUtf8Char; cdecl;
     SSL_get_verify_result: function(ssl: PSSL): clong; cdecl;
     SSL_set_hostflags: procedure(s: PSSL; flags: cardinal); cdecl;
     SSL_load_client_CA_file: function(_file: PUtf8Char): Pstack_st_X509_NAME; cdecl;
@@ -3139,7 +3150,7 @@ type
   end;
 
 const
-  LIBSSL_ENTRIES: array[0..62] of PAnsiChar = (
+  LIBSSL_ENTRIES: array[0..63] of PAnsiChar = (
     'SSL_CTX_new',
     'SSL_CTX_free',
     'SSL_CTX_set_timeout',
@@ -3195,6 +3206,7 @@ const
     'SSL_set_fd',
     'SSL_get_current_cipher',
     'SSL_CIPHER_description',
+    '?SSL_group_to_name',        // OpenSSL 3.0+
     'SSL_get_verify_result',
     'SSL_set_hostflags',
     'SSL_load_client_CA_file',
@@ -3499,6 +3511,14 @@ end;
 function SSL_CIPHER_description(p1: PSSL_CIPHER; buf: PUtf8Char; size: integer): PUtf8Char;
 begin
   result := libssl.SSL_CIPHER_description(p1, buf, size);
+end;
+
+function SSL_group_to_name(s: PSSL; id: integer): PUtf8Char;
+begin
+  if Assigned(libssl.SSL_group_to_name) then
+    result := libssl.SSL_group_to_name(s, id)
+  else
+    result := nil; // before OpenSSL 3.0
 end;
 
 function SSL_get_verify_result(ssl: PSSL): clong;
@@ -6636,6 +6656,11 @@ function SSL_get_current_cipher(s: PSSL): PSSL_CIPHER; cdecl;
 function SSL_CIPHER_description(p1: PSSL_CIPHER; buf: PUtf8Char; size: integer): PUtf8Char; cdecl;
   external LIB_SSL name _PU + 'SSL_CIPHER_description';
 
+function SSL_group_to_name(s: PSSL; id: integer): PUtf8Char; cdecl;
+begin
+  result := nil; // only OpenSSL 1.1 is supported yet as static linking
+end;
+
 function SSL_get_verify_result(ssl: PSSL): clong; cdecl;
   external LIB_SSL name _PU + 'SSL_get_verify_result';
 
@@ -7968,6 +7993,19 @@ begin
     result := nil
   else
     result := SSL_get_current_cipher(@self);
+end;
+
+function SSL.GroupName: PUtf8Char;
+var
+  id: integer;
+begin
+  result := nil;
+  if (@self = nil) or
+     (OpenSslVersion < OPENSSL3_VERNUM) then // unknown ctrl on OpenSSL 1.1
+    exit;
+  id := SSL_get_negotiated_group(@self);
+  if id <> 0 then // 0 = NID_undef e.g. for a TLS 1.2 RSA key exchange
+    result := SSL_group_to_name(@self, id);
 end;
 
 function SSL.PeerChain: Pstack_st_X509;
@@ -10909,6 +10947,16 @@ begin
   result := SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MAX_PROTO_VERSION, version, nil);
 end;
 
+function SSL_CTX_set1_groups_list(ctx: PSSL_CTX; list: PUtf8Char): integer;
+begin
+  result := SSL_CTX_ctrl(ctx, SSL_CTRL_SET_GROUPS_LIST, 0, list);
+end;
+
+function SSL_get_negotiated_group(s: PSSL): integer;
+begin
+  result := SSL_ctrl(s, SSL_CTRL_GET_NEGOTIATED_GROUP, 0, nil);
+end;
+
 function SSL_set_tlsext_host_name(const s: PSSL; const name: RawUtf8): integer;
 begin
   result := SSL_ctrl(s, SSL_CTRL_SET_TLSEXT_HOSTNAME,
@@ -11936,6 +11984,9 @@ begin
     CheckRes('SetupCtx set_ciphersuites',
       SSL_CTX_set_ciphersuites(fCtx, pointer(fContext^.CipherSuites)));
   end;
+  if fContext^.Groups <> '' then // keep the OpenSSL default groups otherwise
+    CheckRes('SetupCtx set1_groups_list',
+      SSL_CTX_set1_groups_list(fCtx, pointer(fContext^.Groups)));
   if not fClientSide then
   begin
     opt := SSL_OP_CIPHER_SERVER_PREFERENCE;
@@ -12091,9 +12142,19 @@ begin
 end;
 
 function TOpenSslNetTls.GetCipherName: RawUtf8;
+var
+  grp: PUtf8Char;
 begin
   if fCipherName = '' then
+  begin
     fCipherName := fSsl.CurrentCipher.Description;
+    grp := fSsl.GroupName; // e.g. ' Group=X25519MLKEM768' on OpenSSL 3.0+
+    if grp <> nil then
+    begin
+      AppendShortToUtf8(' Group=', fCipherName);
+      AppendBufferToUtf8(grp, StrLen(grp), fCipherName);
+    end;
+  end;
   result := fCipherName;
 end;
 
