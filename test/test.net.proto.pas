@@ -1781,6 +1781,11 @@ begin
         for i := first to high(client) do
         begin
           client[i] := TCrtSocket.Open('127.0.0.1', srv.SockPort, nlTcp, 5000);
+          {$ifdef OSPOSIX}
+          if i = 3 then
+            // Bound the receive window so /large needs the queued write path.
+            client[i].Sock.RecvBufferSize := 16 shl 10;
+          {$endif OSPOSIX}
           case i of
             1: client[i].SndLow('GET /headers HTTP/1.1'#13#10'Host:');
             2: client[i].SndLow('POST /body HTTP/1.1'#13#10 +
@@ -8788,7 +8793,9 @@ begin
   begin
     if expectcount <> 1 then
       raise Exception.Create('missing or duplicate Expect header');
-    if Peer.SockInPending(30) <> 0 then
+    // A timeout fallback may legally send the body before we are scheduled.
+    if (RejectBody or ((Interim <> '') and not LateContinue)) and
+       (Peer.SockInPending(30) > 0) then
       raise Exception.Create('body sent before Continue');
     if RejectBody then
       exit;
@@ -8868,7 +8875,10 @@ var
       clt.RequestOptions := options + [hcoNoRetry];
       clt.OnAuthorize := wire.Authorize;
       clt.OnProxyAuthorize := wire.Authorize;
-      clt.ExpectContinueTimeoutMS := 250;
+      if rejectbody or ((interim <> '') and not latecontinue) then
+        clt.ExpectContinueTimeoutMS := 3000 // allow for a delayed wire peer
+      else
+        clt.ExpectContinueTimeoutMS := 250; // exercise the timeout fallback
       head := '';
       if explicitexpect then
         head := 'Expect: 100-continue';
