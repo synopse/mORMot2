@@ -13886,12 +13886,16 @@ begin
 end;
 
 procedure TExternalProcess.SetFlag(f: TExternalProcessFlag; v: boolean);
+var
+  flags: set of TExternalProcessFlag;
 begin
   fSafe.Lock;
+  flags := fInternalFlags; // keep FPC bit operations off adjacent fields
   if v then
-    include(fInternalFlags, f)
+    include(flags, f)
   else
-    exclude(fInternalFlags, f);
+    exclude(flags, f);
+  fInternalFlags := flags;
   fSafe.UnLock;
 end;
 
