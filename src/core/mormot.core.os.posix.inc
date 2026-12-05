@@ -6062,7 +6062,7 @@ begin
       if r <> 0 then
       begin
         if r > 0 then
-          include(fInternalFlags, fZombie); // direct set within fSafe.Lock
+          SetFlag(fZombie);
         fState := epsExited; // r < 0 e.g. ECHILD if SIGCHLD = SIG_IGN
       end;
     end

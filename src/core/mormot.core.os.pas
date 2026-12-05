@@ -6605,14 +6605,14 @@ type
   // thread, but still uses RunCommandWin() on Windows
   TExternalProcess = class(TSynPersistent)
   protected
-    fSafe: TLightLock;                // protect fState/fExitCode/fInternalFlags
+    fSafe: TLightLock;                // protect fState/fExitCode
     fOutputSafe: TLightLock;          // protect fOutput/fError
-    fState: TExternalProcessState;               // 8-bit
-    fInternalFlags: set of TExternalProcessFlag; // 8-bit
-    fOptions: TRunOptions;                       // 16-bit
+    fState: TExternalProcessState;    // 8-bit
+    fOptions: TRunOptions;            // 16-bit
     fThreadDone: integer;             // set by the background thread when done
     fPid: cardinal;
     fExitCode: integer;
+    fInternalFlags: cardinal;         // 32-bit atomic bitmask
     // POSIX descriptors are signed, but THandle is unsigned on Delphi POSIX
     {$ifdef OSWINDOWS}
     fStdin, fStdout, fStderr, fWakeUpRead, fWakeUpWrite, fProcess, fJob: THandle;
@@ -6624,6 +6624,7 @@ type
     fStdinSafe: TOSLightLock;         // Write() may block: use an OS lock
     procedure SetFlag(f: TExternalProcessFlag; v: boolean = true);
     function IsSet(f: TExternalProcessFlag): boolean;
+      {$ifdef HASINLINE} inline; {$endif}
     // OS-specific methods
     function DoStart(const cmd: TRunArg; const args: array of TRunArg;
       const env: TRunArg; const wrkdir: TFileName; options: TRunOptions;
@@ -13887,23 +13888,18 @@ end;
 
 procedure TExternalProcess.SetFlag(f: TExternalProcessFlag; v: boolean);
 var
-  flags: set of TExternalProcessFlag;
+  mask: cardinal;
 begin
-  fSafe.Lock;
-  flags := fInternalFlags; // keep FPC bit operations off adjacent fields
+  mask := cardinal(1) shl ord(f);
   if v then
-    include(flags, f)
+    LockedSet32(fInternalFlags, mask, 0)
   else
-    exclude(flags, f);
-  fInternalFlags := flags;
-  fSafe.UnLock;
+    LockedSet32(fInternalFlags, 0, mask);
 end;
 
 function TExternalProcess.IsSet(f: TExternalProcessFlag): boolean;
 begin
-  fSafe.Lock;
-  result := f in fInternalFlags;
-  fSafe.UnLock;
+  result := LockedHas32(fInternalFlags, cardinal(1) shl ord(f));
 end;
 
 constructor TExternalProcess.Create;
