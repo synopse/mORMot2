@@ -4293,13 +4293,13 @@ begin
     else
     begin
       // regular name=value pair, to be decoded into Input[]
-      if n >= max then
+      if n >= MAX_INPUT * 2 then
+        EParsingException.RaiseUtf8(
+          'Security Policy: Accept up to % parameters for %.FillInput',
+          [MAX_INPUT, self]);
+      if n + 1 >= max then
       begin
-        if n >= MAX_INPUT * 2 then
-          EParsingException.RaiseUtf8(
-            'Security Policy: Accept up to % parameters for %.FillInput',
-            [MAX_INPUT, self]);
-        inc(max, NextGrow(max));
+        max := NextGrow(max);
         SetLength(fInput, max);
       end;
       P := UrlDecodeNextNameValue(P, fInput[n], fInput[n + 1]);
