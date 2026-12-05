@@ -1604,9 +1604,21 @@ begin
     known := IdemPPChar(p, @FCGI_CGIHEADER);
     case known of
       0: // STATUS:
-        Status := GetCardinal(v);
+        begin
+          if (p + len - v < 3) or
+             ((v + 3 < p + len) and not (v[3] in [' ', #9])) then
+            break;
+          Status := GetCardinal(v, v + 3);
+          if (Status < 200) or
+             (Status > 599) then
+            break;
+        end;
       1: // CONTENT-TYPE:
-        FastSetString(ContentType, v, p + len - v);
+        begin
+          if v^ = '!' then
+            break; // reserved for internal HTTP server responses
+          FastSetString(ContentType, v, p + len - v);
+        end;
       2: // CONTENT-LENGTH:
         ; // ignored: computed by the HTTP server from the actual body
     else
@@ -1624,9 +1636,7 @@ begin
       Status := HTTP_FOUND
     else
       Status := HTTP_SUCCESS;
-  if (body < 0) or
-     (Status < 100) or
-     (Status > 599) then
+  if body < 0 then
   begin
     h.Store.Done;
     exit;

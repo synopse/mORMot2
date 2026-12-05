@@ -12887,6 +12887,12 @@ begin
                     'X-Lf: yes'#10#10'lf body'
           else if script = '/app/redir.php' then
             text := 'Location: /other'#13#10#13#10
+          else if script = '/app/internal.php' then
+            text := 'Content-Type: ' + STATICFILE_CONTENT_TYPE + #10#10
+          else if script = '/app/status.php' then
+            text := 'Status: invalid'#10#10
+          else if script = '/app/info.php' then
+            text := 'Status: 103 Early Hints'#10#10
           else if script = '/app/nohead.php' then
             text := 'no header at all'
           else if script = '/app/eof.php' then
@@ -13088,6 +13094,18 @@ begin
   ParseOutput('Content-Type: text/plain'#13#10'body', false); // no void line
   ParseOutput('not a header'#10#10'body', false);
   ParseOutput(': no name'#10#10'body', false);
+  ParseOutput('Content-Type: ' + STATICFILE_CONTENT_TYPE + #10#10, false);
+  ParseOutput('Content-Type: ' + NORESPONSE_CONTENT_TYPE + #10#10, false);
+  ParseOutput('Content-Type: !other'#10#10, false);
+  ParseOutput('Status: '#10#10, false);
+  ParseOutput('Status: invalid'#10#10, false);
+  ParseOutput('Status: 0200'#10#10, false);
+  ParseOutput('Status: 200OK'#10#10, false);
+  ParseOutput('Status: 103 Early Hints'#10#10, false);
+  ParseOutput('Status: 599'#10#10, true);
+  CheckEqual(status, 599);
+  ParseOutput('Set-Cookie: a=1'#10'Set-Cookie: b=2'#10#10, true);
+  CheckEqual(headers, 'Set-Cookie: a=1'#13#10'Set-Cookie: b=2');
   ParseOutput('Status: 99'#10#10'body', false);
   ParseOutput('Status: 600'#10#10'body', false);
   // end-to-end: a FastCGI application behind a THttpProxyServer
@@ -13212,6 +13230,9 @@ begin
     CheckEqual(Field(0), 'GET', 'stderr');
     // invalid responses from the application
     Expect('GET', '/app/proto.php', HTTP_BADGATEWAY);
+    Expect('GET', '/app/internal.php', HTTP_BADGATEWAY);
+    Expect('GET', '/app/status.php', HTTP_BADGATEWAY);
+    Expect('GET', '/app/info.php', HTTP_BADGATEWAY);
     Expect('GET', '/app/nohead.php', HTTP_BADGATEWAY);
     Expect('GET', '/app/close.php', HTTP_BADGATEWAY);
     // new incoming connections, once the closed FastCGI connections reached
