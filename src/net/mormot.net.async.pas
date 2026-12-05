@@ -3761,7 +3761,9 @@ begin
               begin
                 include(fWakeUp, wuPossible); // set before WaitForEver
                 read.fPendingSafe.UnLock;
-                fEvent.WaitForEver;
+                // ResetEvent may have cleared the shutdown signal
+                if not Terminated then
+                  fEvent.WaitForEver;
               end
               else
                 read.fPendingSafe.UnLock;
