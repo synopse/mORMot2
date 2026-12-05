@@ -428,6 +428,7 @@ type
       const aWhenIdle: TThreadMethod): pointer;
     /// ensure any pending or future WaitPop() returns immediately as false
     // - can return on timeout with waiters still registered
+    // - lock acquisition can extend this wait beyond aTimeoutMS
     // - Destroy calls this method, then waits for all registered waiters to leave
     // - once called, the whole TSynQueue instance is not usable any more,
     // until you call WaitPopReset() to reactivate the queue
@@ -2208,10 +2209,10 @@ end;
 destructor TSynQueue.Destroy;
 begin
   WaitPopFinalize;
-  // waiters takes fSafe, so zero also means the last unregister has unlocked
+  // waiters takes fSafe, so zero means the last unregister has unlocked
   while Waiters <> 0 do
     SleepHiRes(1);
-  fValues.Clear;
+  Clear; // also take the write lock before freeing the queue storage
   inherited Destroy;
 end;
 
