@@ -4346,6 +4346,14 @@ function PosixFileNames(const Folder: TFileName; Recursive: boolean;
 // - Windows does not allow to change the process name at all
 function PosixSetProcessName(const Name: RawUtf8): boolean;
 
+/// change POSIX file permissions, e.g. $1ed for octal 0755
+function PosixFileSetMode(const FileName: TFileName;
+  Mode: cardinal): boolean;
+
+/// check if a POSIX process group with ID > 1 still exists
+// - an inaccessible group is considered to exist
+function PosixProcessGroupExists(GroupID: integer): boolean;
+
 {$ifdef OSLINUXANDROID}
 var
   /// the UID of the current POSIX User retrieved at startup from aux vectors

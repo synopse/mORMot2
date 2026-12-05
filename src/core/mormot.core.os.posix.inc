@@ -2031,6 +2031,21 @@ begin
   FileCreateDateTime^ := ctime;
 end;
 
+function PosixFileSetMode(const FileName: TFileName;
+  Mode: cardinal): boolean;
+begin
+  result := (FileName <> '') and
+            (PosixChmod(FileName, mode_t(Mode)) = 0);
+end;
+
+function PosixProcessGroupExists(GroupID: integer): boolean;
+begin
+  result := false;
+  if GroupID > 1 then
+    result := (fpkill(-GroupID, 0) = 0) or
+              (fpgeterrno <> ESysESRCH);
+end;
+
 function FileIsExecutable(const FileName: TFileName): boolean;
 var
   st: TStat;

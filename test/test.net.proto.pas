@@ -326,13 +326,6 @@ type
 implementation
 
 uses
-  {$ifdef OSPOSIX}
-  {$ifdef FPC}
-  baseunix,
-  {$else}
-  mormot.core.os.delphi,
-  {$endif FPC}
-  {$endif OSPOSIX}
   mormot.core.mvc;
 
 var
@@ -13568,7 +13561,7 @@ var
       {$ifdef OSPOSIX}
       if (name = 'leader') and (pid > 0) then
       begin
-        if (fpkill(-pid, 0) <> 0) and (fpgeterrno = ESysESRCH) then
+        if not PosixProcessGroupExists(pid) then
           break; // the whole CGI process group is gone
       end
       else
@@ -13646,7 +13639,7 @@ begin
     Expect('GET', '/cgi/other.txt', HTTP_NOTFOUND);
     Expect('GET', '/direct/test.py', HTTP_FORBIDDEN);
     {$ifdef OSPOSIX}
-    CheckEqual(fpchmod(pointer(StringToUtf8(scriptfile)), 493), 0, 'chmod');
+    Check(PosixFileSetMode(scriptfile, $1ed), 'chmod');
     Expect('GET', '/direct/test.py/status', HTTP_CREATED);
     {$endif OSPOSIX}
     tix := GetTickCount64;
