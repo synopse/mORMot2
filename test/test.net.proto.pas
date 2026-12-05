@@ -12903,6 +12903,12 @@ begin
             text := 'Status: 103 Early Hints'#10#10
           else if script = '/app/badheader.php' then
             text := 'X-Test: a'#13'b'#10#10
+          else if script = '/app/hop.php' then
+            text := 'Content-Type: text/plain'#10'X-Drop: hidden'#10 +
+                    'Connection: x-drop'#10'X-Keep: yes'#10 +
+                    'Keep-Alive: timeout=42'#10#10'ok'
+          else if script = '/app/transfer.php' then
+            text := 'Transfer-Encoding: chunked'#10#10'0'#13#10#13#10
           else if script = '/app/nohead.php' then
             text := 'no header at all'
           else if script = '/app/eof.php' then
@@ -13141,6 +13147,34 @@ begin
   ParseOutput('Location: /one'#10'Location: /two'#10#10, false);
   ParseOutput('Set-Cookie: a=1'#10'Set-Cookie: b=2'#10#10, true);
   CheckEqual(headers, 'Set-Cookie: a=1'#13#10'Set-Cookie: b=2');
+  // hop-by-hop response fields, including extension fields named by Connection
+  ParseOutput('X-Drop: first'#10'Connection: close, x-drop , '#9'X-Other'#10 +
+    'X-DROP: second'#10'connection: , X-Late, , X-Drop'#10 +
+    'x-other: hidden'#10'X-LATE: hidden'#10'X-Drop-Extra: kept'#10 +
+    'Set-Cookie: a=1'#10'Set-Cookie: b=2'#10#10'body', true);
+  CheckEqual(status, HTTP_SUCCESS);
+  CheckEqual(headers, 'X-Drop-Extra: kept'#13#10 +
+    'Set-Cookie: a=1'#13#10'Set-Cookie: b=2');
+  CheckEqual(body, 'body');
+  ParseOutput('Connection: keep-alive'#10'Keep-Alive: timeout=5'#10 +
+    'Proxy-Connection: keep-alive'#10'TE: trailers'#10'T trailer: bad'#10#10,
+    false); // even discarded fields must have valid syntax
+  ParseOutput('Connection: keep-alive'#10'Keep-Alive: timeout=5'#10 +
+    'Proxy-Connection: keep-alive'#10'TE: trailers'#10'Trailer: X-Sum'#10 +
+    'Upgrade: websocket'#10'Proxy-Authenticate: Basic realm="proxy"'#10 +
+    'Proxy-Authorization: Basic abc'#10#10'body', true);
+  CheckEqual(headers, '');
+  CheckEqual(body, 'body');
+  ParseOutput('Connection: bad name'#10#10, false);
+  ParseOutput('Connection: x/y'#10#10, false);
+  ParseOutput('Connection: Status'#10'Status: 200'#10#10, false);
+  ParseOutput('Connection: Content-Type'#10'Content-Type: text/plain'#10#10, false);
+  ParseOutput('Connection: Content-Length'#10'Content-Length: 1'#10#10'x', false);
+  ParseOutput('Location: /other'#10'Connection: Location'#10#10, false);
+  ParseOutput('Connection: Content-Encoding'#10'Content-Encoding: gzip'#10#10, false);
+  ParseOutput('Transfer-Encoding: chunked'#10#10'0'#13#10#13#10, false);
+  ParseOutput('Content-Encoding: gzip'#10#10'body', true);
+  CheckEqual(headers, 'Content-Encoding: gzip');
   ParseOutput('X-Test: ' + RawUtf8OfChar('x', (64 shl 10) - 10) + #10#10, true);
   ParseOutput('X-Test: ' + RawUtf8OfChar('x', (64 shl 10) - 9) + #10#10, false);
   ParseOutput('Content-Type: text/plain'#10#10 +
@@ -13266,7 +13300,12 @@ begin
     CheckEqual(Field(0), 'GET', 'exit code');
     Expect('GET', '/app/stderr.php', HTTP_SUCCESS);
     CheckEqual(Field(0), 'GET', 'stderr');
+    Expect('GET', '/app/hop.php', HTTP_SUCCESS);
+    CheckEqual(clt.Content, 'ok');
+    CheckEqual(clt.HeaderGetValue('X-DROP'), '');
+    CheckEqual(clt.HeaderGetValue('X-KEEP'), 'yes');
     // invalid responses from the application
+    Expect('GET', '/app/transfer.php', HTTP_BADGATEWAY);
     Expect('GET', '/app/proto.php', HTTP_BADGATEWAY);
     Expect('GET', '/app/internal.php', HTTP_BADGATEWAY);
     Expect('GET', '/app/status.php', HTTP_BADGATEWAY);
@@ -13544,6 +13583,11 @@ const
     '    out.write(b"Status: 103 Early Hints\n\n")'#10 +
     'elif mode == "/badheader":'#10 +
     '    out.write(b"X-Test: a\rb\n\n")'#10 +
+    'elif mode == "/hop":'#10 +
+    '    out.write(b"Content-Type: text/plain\nX-Drop: hidden\n"'#10 +
+    '              b"Connection: x-drop\nX-Keep: yes\nKeep-Alive: timeout=42\n\nok")'#10 +
+    'elif mode == "/transfer":'#10 +
+    '    out.write(b"Transfer-Encoding: chunked\n\n0\r\n\r\n")'#10 +
     'elif mode == "/duplex":'#10 +
     '    out.write(b"Content-Type: text/plain\n\n" + b"x" * 1048576)'#10 +
     '    out.flush()'#10 +
@@ -13698,6 +13742,11 @@ begin
     CheckEqual(clt.Content, 'ok', 'valid stdout even after a nonzero exit');
     Expect('GET', APP + '/redirect', HTTP_FOUND);
     CheckEqual(clt.HeaderGetValue('LOCATION'), 'https://example.org/next');
+    Expect('GET', APP + '/hop', HTTP_SUCCESS);
+    CheckEqual(clt.Content, 'ok');
+    CheckEqual(clt.HeaderGetValue('X-DROP'), '');
+    CheckEqual(clt.HeaderGetValue('X-KEEP'), 'yes');
+    Expect('GET', APP + '/transfer', HTTP_BADGATEWAY);
     Expect('GET', APP + '/bad', HTTP_BADGATEWAY);
     Expect('GET', APP + '/internal', HTTP_BADGATEWAY);
     Expect('GET', APP + '/badstatus', HTTP_BADGATEWAY);

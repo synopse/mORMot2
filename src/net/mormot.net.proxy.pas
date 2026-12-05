@@ -156,7 +156,8 @@ function FastCgiAppendParams(var Dest: TSynTempAdder;
 // and all other headers are returned CRLF separated as Headers
 // - on success, the headers are removed from Output, which becomes the body
 // - returns false if the headers are not terminated by a void line, or if
-// a header line is invalid
+// a header line is invalid or declares an unsupported transfer-coding
+// - hop-by-hop response fields and fields named by Connection are removed
 function FastCgiParseOutput(var Output: RawByteString; out Status: integer;
   var ContentType, Headers: RawUtf8): boolean;
 
@@ -1691,13 +1692,81 @@ begin
 end;
 
 const
-  // the CGI headers which are not sent back as such to the HTTP client
-  FCGI_CGIHEADER: array[0..4] of PAnsiChar = (
+  // special CGI and connection-specific HTTP response headers
+  FCGI_CGIHEADER: array[0..13] of PAnsiChar = (
     'STATUS:',
     'CONTENT-TYPE:',
     'CONTENT-LENGTH:',
     'LOCATION:',
+    'CONNECTION:',
+    'TRANSFER-ENCODING:',
+    'KEEP-ALIVE:',
+    'PROXY-CONNECTION:',
+    'TE:',
+    'TRAILER:',
+    'UPGRADE:',
+    'PROXY-AUTHENTICATE:',
+    'PROXY-AUTHORIZATION:',
     nil);
+
+// parse a bounded, comma-separated list from an already validated field value
+function CgiConnectionOptions(P: PUtf8Char; Len: PtrInt;
+  var Options: TRawUtf8List): boolean;
+var
+  item: PUtf8Char;
+  n: PtrInt;
+  name: RawUtf8;
+begin
+  result := false;
+  while (P <> nil) and (Len > 0) do
+  begin
+    n := GetNextItemBufferLen(P, Len, ',', item, {TrimValue=}true);
+    if n = 0 then
+      continue; // RFC 9110 list recipients ignore empty elements
+    if not HttpTokenValid(item, n) then
+      exit;
+    FastSetString(name, item, n);
+    // These are CGI metadata or necessary body metadata, never connection options.
+    // Reject instead of applying them first and silently dropping them later.
+    if IdemPropNameU(name, 'Status') or
+       IdemPropNameU(name, 'Content-Type') or
+       IdemPropNameU(name, 'Content-Length') or
+       IdemPropNameU(name, 'Location') or
+       IdemPropNameU(name, 'Content-Encoding') then
+      exit;
+    if Options = nil then
+      Options := TRawUtf8List.CreateEx([fNoDuplicate]); // case-insensitive hash
+    Options.Add(name);
+  end;
+  result := true;
+end;
+
+// all lines in H were validated and end in CRLF: compact in place only if needed
+procedure CgiRemoveConnectionHeaders(var H: TSynTempAdder; Options: TRawUtf8List);
+var
+  p, e, next, dest, colon: PUtf8Char;
+  name: RawUtf8;
+begin
+  if (Options = nil) or (H.Size = 0) then
+    exit;
+  p := H.Buffer;
+  e := p + H.Size;
+  dest := p;
+  while p < e do
+  begin
+    next := PosChar(p, e - p, #13) + 2; // each stored line ends in CRLF
+    colon := PosChar(p, next - p, ':'); // each stored name has a colon
+    FastSetString(name, p, colon - p);
+    if not Options.Exists(name) then
+    begin
+      if dest <> p then
+        MoveFast(p^, dest^, next - p);
+      inc(dest, next - p);
+    end;
+    p := next;
+  end;
+  H.Size := dest - PUtf8Char(H.Buffer);
+end;
 
 function FastCgiParseOutput(var Output: RawByteString; out Status: integer;
   var ContentType, Headers: RawUtf8): boolean;
@@ -1707,6 +1776,7 @@ var
   location: boolean;
   seen: set of 0..3;
   h: TSynTempAdder; // no heap allocation up to 4KB of headers
+  options: TRawUtf8List;
 begin
   result := false;
   Status := 0;
@@ -1717,109 +1787,121 @@ begin
   e := p + length(Output);
   // limit the headers including the void line, but not the body
   headerend := p + MinPtrInt(length(Output), 64 shl 10);
+  options := nil;
   h.Init;
-  repeat
-    if p >= headerend then
-      break;
-    // each line could end with LF or CRLF
-    next := PosChar(p, headerend - p, #10);
-    if next = nil then
-      break; // missing void line or headers exceed 64KB
-    len := next - p;
-    inc(next);
-    if (len <> 0) and
-       (p[len - 1] = #13) then
-      dec(len);
-    if len = 0 then
-    begin
-      body := next - PUtf8Char(pointer(Output)); // void line = end of headers
-      break;
-    end;
-    // parse this "Name: value" line
-    v := PosChar(p, len, ':');
-    // RFC 9110 field-name = token (no whitespace before the colon)
-    if (v = nil) or
-       not HttpTokenValid(p, v - p) then
-      break;
-    inc(v);
-    while (v < p + len) and
-          (v^ in [' ', #9]) do
-      inc(v);
-    // allow HTAB and obs-text, but not NUL, CR or other control characters
-    q := v;
-    while q < p + len do
-    begin
-      if ((q^ < ' ') and (q^ <> #9)) or
-         (q^ = #127) then
+  try
+    repeat
+      if p >= headerend then
         break;
-      inc(q);
-    end;
-    if q <> p + len then
-      break;
-    known := IdemPPChar(p, @FCGI_CGIHEADER);
-    if (known >= 0) and
-       (known <= 3) then
-    begin
-      if byte(known) in seen then
-        break; // duplicate singleton CGI header
-      include(seen, known);
-    end;
-    case known of
-      0: // STATUS:
-        begin
-          if (p + len - v < 3) or
-             ((v + 3 < p + len) and not (v[3] in [' ', #9])) then
-            break;
-          Status := GetCardinal(v, v + 3);
-          if (Status < 200) or
-             (Status > 599) then
-            break;
-        end;
-      1: // CONTENT-TYPE:
-        begin
-          if (v < p + len) and (v^ = '!') then
-            break; // reserved for internal HTTP server responses
-          FastSetString(ContentType, v, p + len - v);
-        end;
-      2: // CONTENT-LENGTH:
-        ; // ignored: computed by the HTTP server from the actual body
-    else
+      // each line could end with LF or CRLF
+      next := PosChar(p, headerend - p, #10);
+      if next = nil then
+        break; // missing void line or headers exceed 64KB
+      len := next - p;
+      inc(next);
+      if (len <> 0) and
+         (p[len - 1] = #13) then
+        dec(len);
+      if len = 0 then
       begin
-        if known = 3 then      // LOCATION:
-          location := true;    // but still sent back to the HTTP client
-        h.Add(p, len);         // whole header content
-        h.AddDirect(#13, #10); // HTTP headers require CRLF
+        body := next - PUtf8Char(pointer(Output)); // void line = end of headers
+        break;
+      end;
+      // parse this "Name: value" line
+      v := PosChar(p, len, ':');
+      // RFC 9110 field-name = token (no whitespace before the colon)
+      if (v = nil) or
+         not HttpTokenValid(p, v - p) then
+        break;
+      inc(v);
+      while (v < p + len) and
+            (v^ in [' ', #9]) do
+        inc(v);
+      // allow HTAB and obs-text, but not NUL, CR or other control characters
+      q := v;
+      while q < p + len do
+      begin
+        if ((q^ < ' ') and (q^ <> #9)) or
+           (q^ = #127) then
+          break;
+        inc(q);
+      end;
+      if q <> p + len then
+        break;
+      known := IdemPPChar(p, @FCGI_CGIHEADER);
+      if (known >= 0) and
+         (known <= 3) then
+      begin
+        if byte(known) in seen then
+          break; // duplicate singleton CGI header
+        include(seen, known);
+      end;
+      case known of
+        0: // STATUS:
+          begin
+            if (p + len - v < 3) or
+               ((v + 3 < p + len) and not (v[3] in [' ', #9])) then
+              break;
+            Status := GetCardinal(v, v + 3);
+            if (Status < 200) or
+               (Status > 599) then
+              break;
+          end;
+        1: // CONTENT-TYPE:
+          begin
+            if (v < p + len) and (v^ = '!') then
+              break; // reserved for internal HTTP server responses
+            FastSetString(ContentType, v, p + len - v);
+          end;
+        2: // CONTENT-LENGTH:
+          ; // ignored: computed by the HTTP server from the actual body
+        4: // CONNECTION:
+          if not CgiConnectionOptions(v, p + len - v, options) then
+            break;
+        5: // TRANSFER-ENCODING:
+          break; // CGI stdout is an entity body: we do not decode transfer-codings
+        6..12: // remaining hop-by-hop headers
+          ; // the front-end HTTP server owns these fields
+      else
+        begin
+          if known = 3 then      // LOCATION:
+            location := true;    // but still sent back to the HTTP client
+          h.Add(p, len);         // whole header content
+          h.AddDirect(#13, #10); // HTTP headers require CRLF
+        end;
+      end;
+      p := next;
+    until false;
+    if Status = 0 then
+      if location then
+        Status := HTTP_FOUND
+      else
+        Status := HTTP_SUCCESS;
+    if body < 0 then
+      exit;
+    // Connection can nominate a field before or after its own header line.
+    CgiRemoveConnectionHeaders(h, options);
+    if h.Store.added <> 0 then // = h.Size
+      dec(h.Store.added, 2);   // no CRLF after the last header
+    FastSetString(Headers, h.Buffer, h.Size);
+    if GetRefCount(Output) <> 1 then
+      delete(Output, 1, body) // should never happen - but safe
+    else
+    begin
+      body := e - next;
+      if body = 0 then
+        FastAssignNew(Output)
+      else
+      begin
+        MoveFast(next^, pointer(Output)^, body);
+        FakeLength(Output, body); // truncate in Output with no allocation
       end;
     end;
-    p := next;
-  until false;
-  if Status = 0 then
-    if location then
-      Status := HTTP_FOUND
-    else
-      Status := HTTP_SUCCESS;
-  if body < 0 then
-  begin
+    result := true;
+  finally
     h.Store.Done;
-    exit;
+    options.Free;
   end;
-  if h.Store.added <> 0 then // = h.Size
-    dec(h.Store.added, 2);   // no CRLF after the last header
-  h.Done(Headers);
-  if GetRefCount(Output) <> 1 then
-    delete(Output, 1, body) // should never happen - but safe
-  else
-  begin
-    body := e - next;
-    if body = 0 then
-      FastAssignNew(Output)
-    else
-    begin
-      MoveFast(next^, pointer(Output)^, body);
-      FakeLength(Output, body); // truncate in Output with no allocation
-    end;
-  end;
-  result := true;
 end;
 
 
