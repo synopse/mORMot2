@@ -1888,6 +1888,7 @@ begin
       delete(Output, 1, body) // should never happen - but safe
     else
     begin
+      next := PUtf8Char(pointer(Output)) + body; // Delphi W1036 false positive
       body := e - next;
       if body = 0 then
         FastAssignNew(Output)

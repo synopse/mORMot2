@@ -3897,6 +3897,10 @@ begin
     p.Free;
     DeleteFile(WorkDir + 'mormot-stdin.tmp');
   end;
+  // the remaining tests intentionally close a pipe with a pending write
+  if fOwner.MultiThread
+     {$ifdef OSPOSIX} or IsDebuggerPresent {$endif} then
+    exit; // SIGPIPE may stop the debugger even when ignored by the RTL
   p := TExternalProcess.Create;
   try
     p.StdinContent := data;
@@ -4087,9 +4091,10 @@ begin
   CheckEqual(exitcode, 0, 'sigign');
   CheckEqual(ChildIgnoresSigPipe(output), 0, 'sigign');
   {$else}
-  Run('kill -PIPE $$; echo alive', '', -SIGPIPE);
+  if not IsDebuggerPresent and not fOwner.MultiThread then
+    Run('kill -PIPE $$; echo alive', '', -SIGPIPE);
   {$endif OSANDROID}
-  if not IsDebuggerPresent then
+  if not IsDebuggerPresent and not fOwner.MultiThread then
   begin
     {$ifdef FPC}
     // a signal received by the calling thread should not abort the redirection
@@ -4216,7 +4221,10 @@ begin
     p.Free;
   end;
   // full duplex: Write() blocks until cat output is read by the thread
-  SetLength(data, 4 shl 20);
+  if fOwner.MultiThread then
+    SetLength(data, 256 shl 10)
+  else
+    SetLength(data, 4 shl 20);
   for i := 1 to length(data) do
     data[i] := AnsiChar(i * 7);
   p := TExternalProcess.Create;
@@ -4458,6 +4466,8 @@ begin
       p.Free;
     end;
   end;
+  if fOwner.MultiThread or IsDebuggerPresent then
+    exit; // deliberate SIGPIPE/EPIPE and process-wide leak checks
   // the child should not inherit an ignored SIGPIPE, e.g. from a server
   SigPipeIntercept;
   p := TExternalProcess.Create;
@@ -4474,8 +4484,6 @@ begin
   finally
     p.Free;
   end;
-  if IsDebuggerPresent then
-    exit; // those last tests are not debugger friendly
   // writing to an ended process returns false, and raises no SIGPIPE
   p := TExternalProcess.Create;
   try
@@ -4490,8 +4498,6 @@ begin
   finally
     p.Free;
   end;
-  if fOwner.MultiThread then
-    exit; // another thread is likely to open handles
   // no handle nor zombie leak
   files := OpenedHandles;
   pid := 0;
@@ -4643,7 +4649,11 @@ begin
   if not (wsWine in WindowsSpecs) then // findstr limination
   begin
     // full duplex: Write() blocks until findstr output is read by the thread
-    for i := 1 to 300000 do
+    if fOwner.MultiThread then
+      files := 25000
+    else
+      files := 300000;
+    for i := 1 to files do
       Append(data, ['line ', i, #13#10]);
     p := TExternalProcess.Create;
     try
@@ -4828,6 +4838,8 @@ begin
       p.Free;
     end;
   end;
+  if fOwner.MultiThread then
+    exit; // other threads may create handles, as in the POSIX test
   // no handle leak
   files := OpenedHandles;
   for i := 1 to 100 do

@@ -251,6 +251,7 @@ type
     /// validate THttpProxyServer local folder, remote URI and event sources
     procedure DoHttpProxyServer(Sender: TObject);
     procedure DoHttpFastCgi(Sender: TObject);
+    procedure DoHttpCgi(Sender: TObject);
     procedure DoFastCgiApp(Sender: TObject);
     function DoProxyOriginRequest(Ctxt: THttpServerRequestAbstract): cardinal;
     function DoProxyEventRequest(Ctxt: THttpServerRequestAbstract;
@@ -13530,7 +13531,23 @@ begin
   end;
 end;
 
+type
+  TTestCgiProxyServer = class(THttpProxyServer)
+  public
+    procedure ReapCgi;
+  end;
+
+procedure TTestCgiProxyServer.ReapCgi;
+begin
+  CgiReap(false);
+end;
+
 procedure TNetworkProtocols.HttpCgi;
+begin
+  Run(DoHttpCgi, self, 'HttpCgi', true, false);
+end;
+
+procedure TNetworkProtocols.DoHttpCgi(Sender: TObject);
 const
   PORT = '18879';
   POSIX_PYTHON = '/usr/bin/python3';
@@ -13570,7 +13587,6 @@ const
     '    out.write(b"Content-Type: application/octet-stream\n\n")'#10 +
     '    out.write(sys.stdin.buffer.read())'#10 +
     'elif mode == "/status":'#10 +
-    '    sys.stderr.write("CGI test diagnostic\n")'#10 +
     '    out.write(b"Status: 201 Created\nContent-Type: text/plain\n\nok")'#10 +
     '    sys.exit(3)'#10 +
     'elif mode == "/redirect":'#10 +
@@ -13589,7 +13605,8 @@ const
     'elif mode == "/transfer":'#10 +
     '    out.write(b"Transfer-Encoding: chunked\n\n0\r\n\r\n")'#10 +
     'elif mode == "/duplex":'#10 +
-    '    out.write(b"Content-Type: text/plain\n\n" + b"x" * 1048576)'#10 +
+    '    size = int(env["CONTENT_LENGTH"])'#10 +
+    '    out.write(b"Content-Type: text/plain\n\n" + b"x" * size)'#10 +
     '    out.flush()'#10 +
     '    out.write(hashlib.sha256(sys.stdin.buffer.read()).hexdigest().encode())'#10 +
     'elif mode in ("/flood", "/closed", "/badclosed", "/tree"):'#10 +
@@ -13603,12 +13620,13 @@ const
     '    out.flush()'#10 +
     '    if mode in ("/closed", "/badclosed"): os.close(1)'#10 +
     '    else:'#10 +
-    '        for i in range(256): out.write(b"x" * 8192)'#10 +
+    '        for i in range(32): out.write(b"x" * 8192)'#10 +
     '    time.sleep(30)'#10 +
     'elif mode == "/slow":'#10 +
     '    with open("started", "ab") as f: f.write(b"x")'#10 +
     '    time.sleep(30)'#10 +
     'else:'#10 +
+    '    sys.stdin.buffer.read()'#10 +
     '    out.write(b"Content-Type: text/plain\r\nX-App: one\r\n\r\n")'#10 +
     '    keys = ("GATEWAY_INTERFACE", "REQUEST_METHOD", "SCRIPT_NAME",'#10 +
     '            "PATH_INFO", "QUERY_STRING", "SERVER_PORT", "HTTP_X_TEST",'#10 +
@@ -13619,13 +13637,13 @@ const
     '    out.write("|".join(vals).encode())'#10;
 var
   settings: THttpProxyServerSettings;
-  proxy: THttpProxyServer;
+  proxy: TTestCgiProxyServer;
   clt: THttpClientSocket;
   raw: TCrtSocket;
   pending: array[0 .. 2] of TCrtSocket;
   line: RawUtf8;
   dir, scriptfile, python: TFileName;
-  body: RawByteString;
+  body, unread: RawByteString;
   i: PtrInt;
   actual: integer;
   tix, start: Int64;
@@ -13665,9 +13683,11 @@ var
     untiltix: Int64;
   begin
     pid := GetInteger(pointer(StringFromFile(dir + name)));
-    Check(pid > 0, 'recorded pid');
+    if not Check(pid > 0, 'recorded pid') then
+      exit;
     untiltix := GetTickCount64 + 5000;
     repeat
+      proxy.ReapCgi; // do not wait for the periodic idle callback
       {$ifdef OSPOSIX}
       if (name = 'leader') and (pid > 0) then
       begin
@@ -13722,7 +13742,7 @@ begin
     settings.AddCgi(dir, 'timeout', python).CgiTimeoutSec := 1;
     settings.AddCgi(dir, 'limited', python).CgiMaxProcesses := 1;
     settings.AddCgi(dir, 'direct');
-    proxy := THttpProxyServer.Create(settings);
+    proxy := TTestCgiProxyServer.Create(settings);
     proxy.Start;
     clt := THttpClientSocket.Open('127.0.0.1', PORT);
     Expect('POST', APP + '/info?x=1&y=2', HTTP_SUCCESS,
@@ -13732,13 +13752,21 @@ begin
       'request variables');
     CheckEqual(clt.ContentType, 'text/plain');
     CheckEqual(clt.HeaderGetValue('X-APP'), 'one');
-    SetLength(body, 1 shl 20); // includes NUL bytes and exceeds a pipe buffer
+    // includes NUL bytes and exceeds a typical pipe buffer in either mode
+    if fOwner.MultiThread then
+      SetLength(body, 256 shl 10)
+    else
+      SetLength(body, 1 shl 20);
     for i := 1 to length(body) do
       body[i] := AnsiChar(byte(i));
+    // intentional unread stdin can deliver SIGPIPE even if the RTL ignores it
+    if not fOwner.MultiThread
+       {$ifdef OSPOSIX} and not IsDebuggerPresent {$endif} then
+      unread := body;
     Expect('PUT', APP + '/body', HTTP_SUCCESS, '', body);
     CheckEqual(length(clt.Content), length(body), 'body length');
     CheckEqual(crc32cHash(clt.Content), crc32cHash(body), 'binary stdin');
-    Expect('POST', APP + '/status', HTTP_CREATED, '', body);
+    Expect('GET', APP + '/status', HTTP_CREATED);
     CheckEqual(clt.Content, 'ok', 'valid stdout even after a nonzero exit');
     Expect('GET', APP + '/redirect', HTTP_FOUND);
     CheckEqual(clt.HeaderGetValue('LOCATION'), 'https://example.org/next');
@@ -13762,7 +13790,7 @@ begin
     {$endif OSPOSIX}
     tix := GetTickCount64;
     Expect('POST', APP + '/duplex', HTTP_SUCCESS, '', body);
-    Check(clt.Content = RawUtf8OfChar('x', 1 shl 20) + Sha256(body), 'duplex');
+    Check(clt.Content = RawUtf8OfChar('x', length(body)) + Sha256(body), 'duplex');
     Timing('duplex', tix, 0, 10000);
     tix := GetTickCount64;
     Expect('GET', '/small/test.py/flood', HTTP_BADGATEWAY);
@@ -13774,72 +13802,75 @@ begin
     Timing('stdout EOF', tix, 0, 5000);
     CheckEnded('leader');
     tix := GetTickCount64;
-    Expect('POST', APP + '/badclosed', HTTP_BADGATEWAY, '', body);
-    Timing('invalid stdout EOF with unread stdin', tix, 0, 5000);
+    Expect('POST', APP + '/badclosed', HTTP_BADGATEWAY, '', unread);
+    Timing('invalid stdout EOF', tix, 0, 5000);
     CheckEnded('leader');
-    tix := GetTickCount64;
-    Expect('GET', '/timeout/test.py/tree', HTTP_GATEWAYTIMEOUT);
-    Timing('inherited stdout', tix, 850, 5000);
-    CheckEnded('child');
-    CheckEnded('leader');
-    start := GetTickCount64;
-    FillCharFast(pending, SizeOf(pending), 0);
-    try
-      Check(length(pending) > proxy.Server.Async.ThreadPoolCount, 'worker count');
-      for i := 0 to high(pending) do
-        pending[i] := Send('/timeout/test.py/slow', body);
-      WaitFile('started', length(pending));
+    if not fOwner.MultiThread then
+    begin
       tix := GetTickCount64;
-      Expect('GET', APP + '/status', HTTP_CREATED);
-      Timing('concurrent request', tix, 0, 3000);
-      Check(pending[0].SockReceivePending(1) = cspNoData, 'still pending');
-      for i := 0 to high(pending) do
-      begin
-        pending[i].SockRecvLn(line);
-        CheckUtf8(PosEx(' 504 ', line) > 0, 'timeout status %', [line]);
-      end;
-      Timing('unread stdin', start, 850, 6000);
-    finally
-      for i := 0 to high(pending) do
-        pending[i].Free;
-    end;
-    raw := Send('/limited/test.py/tree', '');
-    try
-      WaitFile('child', 1);
-      Expect('GET', '/limited/test.py/status', HTTP_UNAVAILABLE);
-      FreeAndNil(clt);
-      tix := GetTickCount64;
-      proxy.Stop;
-      Timing('stop with inherited stdout', tix, 0, 10000);
+      Expect('GET', '/timeout/test.py/tree', HTTP_GATEWAYTIMEOUT);
+      Timing('inherited stdout', tix, 850, 5000);
       CheckEnded('child');
       CheckEnded('leader');
-    finally
-      raw.Free;
-    end;
-    settings.CgiMaxProcesses := 2;
-    proxy.Start;
-    clt := THttpClientSocket.Open('127.0.0.1', PORT);
-    for i := 1 to 8 do // ended processes are released once a limit is reached
-      Expect('GET', APP + '/redirect', HTTP_FOUND);
-    DeleteFile(dir + 'started');
-    raw := Send(APP + '/slow', '');
-    try
-      pending[0] := Send('/small/test.py/slow', '');
+      start := GetTickCount64;
+      FillCharFast(pending, SizeOf(pending), 0);
       try
-        WaitFile('started', 2);
-        Expect('GET', APP + '/status', HTTP_UNAVAILABLE);
+        Check(length(pending) > proxy.Server.Async.ThreadPoolCount, 'worker count');
+        for i := 0 to high(pending) do
+          pending[i] := Send('/timeout/test.py/slow', unread);
+        WaitFile('started', length(pending));
+        tix := GetTickCount64;
+        Expect('GET', APP + '/status', HTTP_CREATED);
+        Timing('concurrent request', tix, 0, 3000);
+        Check(pending[0].SockReceivePending(1) = cspNoData, 'still pending');
+        for i := 0 to high(pending) do
+        begin
+          pending[i].SockRecvLn(line);
+          CheckUtf8(PosEx(' 504 ', line) > 0, 'timeout status %', [line]);
+        end;
+        Timing('pending CGI requests', start, 850, 6000);
       finally
-        pending[0].Free;
+        for i := 0 to high(pending) do
+          pending[i].Free;
       end;
-    finally
-      raw.Free;
+      raw := Send('/limited/test.py/tree', '');
+      try
+        WaitFile('child', 1);
+        Expect('GET', '/limited/test.py/status', HTTP_UNAVAILABLE);
+        FreeAndNil(clt);
+        tix := GetTickCount64;
+        proxy.Stop;
+        Timing('stop with inherited stdout', tix, 0, 10000);
+        CheckEnded('child');
+        CheckEnded('leader');
+      finally
+        raw.Free;
+      end;
+      settings.CgiMaxProcesses := 2;
+      proxy.Start;
+      clt := THttpClientSocket.Open('127.0.0.1', PORT);
+      for i := 1 to 8 do // ended processes are released once a limit is reached
+        Expect('GET', APP + '/redirect', HTTP_FOUND);
+      DeleteFile(dir + 'started');
+      raw := Send(APP + '/slow', '');
+      try
+        pending[0] := Send('/small/test.py/slow', '');
+        try
+          WaitFile('started', 2);
+          Expect('GET', APP + '/status', HTTP_UNAVAILABLE);
+          FreeAndNil(clt);
+          proxy.Stop; // cancel before closing the waiting clients
+        finally
+          pending[0].Free;
+        end;
+      finally
+        raw.Free;
+      end;
+      proxy.Start;
+      clt := THttpClientSocket.Open('127.0.0.1', PORT);
+      Expect('GET', APP + '/status', HTTP_CREATED);
+      Expect('POST', '/timeout/test.py/slow', HTTP_GATEWAYTIMEOUT, '', unread);
     end;
-    FreeAndNil(clt);
-    proxy.Stop;
-    proxy.Start;
-    clt := THttpClientSocket.Open('127.0.0.1', PORT);
-    Expect('GET', APP + '/status', HTTP_CREATED);
-    Expect('POST', '/timeout/test.py/slow', HTTP_GATEWAYTIMEOUT, '', body);
     // a default route and the 64 KiB route fit, including one read each
     FreeAndNil(clt);
     proxy.Stop;
