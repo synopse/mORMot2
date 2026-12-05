@@ -306,7 +306,10 @@ const
     xsaSha256RsaPss,  // caaPS256
     xsaSha384RsaPss,  // caaPS384
     xsaSha512RsaPss,  // caaPS512
-    xsaNone);         // caaEdDSA
+    xsaNone,          // caaEdDSA
+    xsaNone,          // caaMlDsa44
+    xsaNone,          // caaMlDsa65
+    xsaNone);         // caaMlDsa87
 
   /// internal lookup table from X.509 Signature Algorithm as text
   XSA_TXT: array[TXSignatureAlgorithm] of RawUtf8 = (
@@ -352,7 +355,10 @@ const
     xkaEcc384,    // ckaEcc384
     xkaEcc512,    // ckaEcc512
     xkaNone,      // ckaEcc256k
-    xkaEdDSA);    // ckaEdDSA
+    xkaEdDSA,     // ckaEdDSA
+    xkaNone,      // ckaMlDsa44
+    xkaNone,      // ckaMlDsa65
+    xkaNone);     // ckaMlDsa87
 
   /// internal lookup table from X.509 Public Key Algorithm to our key algorithm
   // - this unit does not support all key types yet

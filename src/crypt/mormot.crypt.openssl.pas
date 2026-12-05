@@ -394,23 +394,27 @@ type
 // - if Algorithm is '', EVP_sha256 will be used as message Digest
 // - if Algorithm is 'null', no Digest is done before signature - which is
 // mandatory e.g. for ed25519 which uses internally SHA-512
+// - a ckaMlDsa44/65/87 KeyAlgo ensures PrivateKey is of this parameter set
 // - returns 0 on error, or the result Signature size in bytes
 function OpenSslSign(const Algorithm: RawUtf8;
   Message, PrivateKey: pointer; MessageLen, PrivateKeyLen: integer;
-  out Signature: RawByteString; const PrivateKeyPassword: SpiUtf8 = ''): cardinal;
+  out Signature: RawByteString; const PrivateKeyPassword: SpiUtf8 = '';
+  KeyAlgo: TCryptKeyAlgo = ckaNone): cardinal;
 
 /// asymmetric digital verification of some Message using a given PublicKey
 // - if Algorithm is '', EVP_sha256 will be used as message Digest
 // - if Algorithm is 'null', no Digest is done before signature - which is
 // mandatory e.g. for ed25519 which uses internally SHA-512
+// - a ckaMlDsa44/65/87 KeyAlgo ensures PublicKey is of this parameter set
 // - returns false on error, or true if the Message has been authenticated
 function OpenSslVerify(const Algorithm: RawUtf8; const PublicKeyPassword: SpiUtf8;
   Message, PublicKey, Signature: pointer;
   MessageLen, PublicKeyLen, SignatureLen: integer;
-  const Engine: RawUtf8 = ''): boolean;
+  const Engine: RawUtf8 = ''; KeyAlgo: TCryptKeyAlgo = ckaNone): boolean;
 
 /// check if an OpenSSL given type of public/private pair of keys is supported
-// - some older OpenSSL versions do not support e.g. EVP_PKEY_ED25519
+// - some older OpenSSL versions do not support e.g. EVP_PKEY_ED25519, and
+// EVP_PKEY_ML_DSA_44/65/87 require OpenSSL 3.5+
 function OpenSslSupports(EvpType: integer): boolean; overload;
 
 /// check if a TCryptAsymAlgo of public/private pair of keys is supported
@@ -421,7 +425,7 @@ function OpenSslSupports(Algo: TCryptAsymAlgo): boolean; overload;
 // BitsOrCurve is the number of bits of the key
 // - if EvpType is EVP_PKEY_EC, BitsOrCurve is the curve NID (e.g.
 // NID_X9_62_prime256v1)
-// - if EvpType is EVP_PKEY_ED25519, BitsOrCurve is ignored
+// - if EvpType is EVP_PKEY_ED25519 or EVP_PKEY_ML_DSA_xx, BitsOrCurve is ignored
 // - caller should result.Free once done with the private key returned instance
 function OpenSslGenerateKeys(EvpType, BitsOrCurve: integer): PEVP_PKEY; overload;
 
@@ -430,7 +434,7 @@ function OpenSslGenerateKeys(EvpType, BitsOrCurve: integer): PEVP_PKEY; overload
 // BitsOrCurve is the number of bits of the key
 // - if EvpType is EVP_PKEY_EC, BitsOrCurve is the Elliptic curve NID (e.g.
 // NID_X9_62_prime256v1)
-// - if EvpType is EVP_PKEY_ED25519, BitsOrCurve is ignored
+// - if EvpType is EVP_PKEY_ED25519 or EVP_PKEY_ML_DSA_xx, BitsOrCurve is ignored
 procedure OpenSslGenerateKeys(EvpType, BitsOrCurve: integer;
   out PrivateKey, PublicKey: RawUtf8; const PrivateKeyPassWord: SpiUtf8 = ''); overload;
 
@@ -439,7 +443,7 @@ procedure OpenSslGenerateKeys(EvpType, BitsOrCurve: integer;
 // BitsOrCurve is the number of bits of the key
 // - if EvpType is EVP_PKEY_EC, BitsOrCurve is the Elliptic curve NID (e.g.
 // NID_X9_62_prime256v1)
-// - if EvpType is EVP_PKEY_ED25519, BitsOrCurve is ignored
+// - if EvpType is EVP_PKEY_ED25519 or EVP_PKEY_ML_DSA_xx, BitsOrCurve is ignored
 procedure OpenSslGenerateBinaryKeys(EvpType, BitsOrCurve: integer;
   out PrivateKey, PublicKey: RawByteString; const PrivateKeyPassWord: SpiUtf8 = '');
 
@@ -531,7 +535,10 @@ const
     EVP_PKEY_RSA_PSS,     // caaPS256
     EVP_PKEY_RSA_PSS,     // caaPS384
     EVP_PKEY_RSA_PSS,     // caaPS512
-    EVP_PKEY_ED25519);    // caaEdDSA
+    EVP_PKEY_ED25519,     // caaEdDSA
+    EVP_PKEY_ML_DSA_44,   // caaMlDsa44
+    EVP_PKEY_ML_DSA_65,   // caaMlDsa65
+    EVP_PKEY_ML_DSA_87);  // caaMlDsa87
 
 var
   /// the default parameters used for keys generation
@@ -547,7 +554,10 @@ var
     RSA_DEFAULT_GENERATION_BITS, // caaPS256
     RSA_DEFAULT_GENERATION_BITS, // caaPS384
     RSA_DEFAULT_GENERATION_BITS, // caaPS512
-    0);                          // caaEdDSA
+    0,                           // caaEdDSA
+    0,                           // caaMlDsa44
+    0,                           // caaMlDsa65
+    0);                          // caaMlDsa87
 
 
 { ************** JWT Implementation using any OpenSSL Algorithm }
@@ -1361,7 +1371,10 @@ const
     'SHA256', // caaPS256
     'SHA384', // caaPS384
     'SHA512', // caaPS512
-    'null');  // caaEdDSA Ed25519 includes its own SHA-512
+    'null',   // caaEdDSA Ed25519 includes its own SHA-512
+    'null',   // caaMlDsa44 ML-DSA includes its own SHAKE-256
+    'null',   // caaMlDsa65
+    'null');  // caaMlDsa87
 
 function OpenSslGetMd(Algorithm: THashAlgo): PEVP_MD;
 var
@@ -1389,16 +1402,30 @@ end;
 
 { ************** OpenSSL Asymmetric Cryptography }
 
+function EvpKeyIsA(pkey: PEVP_PKEY; cka: TCryptKeyAlgo): boolean;
+const
+  MLDSA_NAME: array[ckaMlDsa44 .. ckaMlDsa87] of PUtf8Char = (
+    'ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87');
+begin
+  // ML-DSA has no digest, so OpenSSL would just follow the actual key type,
+  // whatever parameter set was requested: ensure both do match
+  result := (pkey <> nil) and
+            (not (cka in CKA_MLDSA) or
+             (StrComp(EVP_PKEY_get0_type_name(pkey), MLDSA_NAME[cka]) = 0));
+end;
+
 function OpenSslSign(const Algorithm: RawUtf8;
   Message, PrivateKey: pointer; MessageLen, PrivateKeyLen: integer;
-  out Signature: RawByteString; const PrivateKeyPassword: SpiUtf8): cardinal;
+  out Signature: RawByteString; const PrivateKeyPassword: SpiUtf8;
+  KeyAlgo: TCryptKeyAlgo): cardinal;
 var
   pkey: PEVP_PKEY;
 begin
   pkey := LoadPrivateKey(PrivateKey, PrivateKeyLen, PrivateKeyPassword);
   try
-    Signature := pkey^.Sign(
-      OpenSslGetMdByName(Algorithm, 'OpenSslSign'), Message, MessageLen);
+    if EvpKeyIsA(pkey, KeyAlgo) then
+      Signature := pkey^.Sign(
+        OpenSslGetMdByName(Algorithm, 'OpenSslSign'), Message, MessageLen);
     result := length(Signature);
   finally
     if pkey <> nil then
@@ -1408,7 +1435,8 @@ end;
 
 function OpenSslVerify(const Algorithm: RawUtf8; const PublicKeyPassword: SpiUtf8;
   Message, PublicKey, Signature: pointer;
-  MessageLen, PublicKeyLen, SignatureLen: integer; const Engine: RawUtf8): boolean;
+  MessageLen, PublicKeyLen, SignatureLen: integer; const Engine: RawUtf8;
+  KeyAlgo: TCryptKeyAlgo): boolean;
 var
   md: PEVP_MD;
   pkey: PEVP_PKEY;
@@ -1420,7 +1448,8 @@ begin
     result := false
   else
     try
-      result := pkey^.Verify(md, Signature, Message, SignatureLen, MessageLen);
+      result := EvpKeyIsA(pkey, KeyAlgo) and
+        pkey^.Verify(md, Signature, Message, SignatureLen, MessageLen);
     finally
       pkey.Free;
     end;
@@ -1442,6 +1471,10 @@ begin
       (EvpType = EVP_PKEY_ED25519)) and
      (OpenSslVersion < OPENSSL11_VERNUM) then
     ctx := nil // those curves require at least OpenSSL 1.1.1
+  else if (EvpType >= EVP_PKEY_ML_DSA_44) and
+          (EvpType <= EVP_PKEY_ML_DSA_87) and
+          (OpenSslVersion < OPENSSL35_VERNUM) then
+    ctx := nil // post-quantum ML-DSA require at least OpenSSL 3.5
   else
     ctx := EVP_PKEY_CTX_new_id(EvpType, nil);
   if ctx = nil then
@@ -1503,7 +1536,8 @@ begin
         end;
       EVP_PKEY_RSA,
       EVP_PKEY_RSA_PSS,
-      EVP_PKEY_ED25519:
+      EVP_PKEY_ED25519,
+      EVP_PKEY_ML_DSA_44 .. EVP_PKEY_ML_DSA_87:
         begin
           EOpenSsl.Check(EVP_PKEY_keygen_init(ctx));
           case EvpType of
@@ -1636,7 +1670,10 @@ const
     EVP_PKEY_EC,        // ckaEcc384
     EVP_PKEY_EC,        // ckaEcc512
     EVP_PKEY_EC,        // ckaEcc256k
-    EVP_PKEY_ED25519);  // ckaEdDSA
+    EVP_PKEY_ED25519,    // ckaEdDSA
+    EVP_PKEY_ML_DSA_44,  // ckaMlDsa44
+    EVP_PKEY_ML_DSA_65,  // ckaMlDsa65
+    EVP_PKEY_ML_DSA_87); // ckaMlDsa87
 
   CKA_BITSORCURVE: array[TCryptKeyAlgo] of integer = (
     0,                            // ckaNone
@@ -1646,7 +1683,10 @@ const
     NID_secp384r1,                // ckaEcc384
     NID_secp521r1,                // ckaEcc512
     NID_secp256k1,                // ckaEcc256k
-    0);                           // ckaEdDSA
+    0,                            // ckaEdDSA
+    0,                            // ckaMlDsa44
+    0,                            // ckaMlDsa65
+    0);                           // ckaMlDsa87
 
   CKA_JWK: array[ckaEcc256 .. ckaEcc256k] of RawUtf8 = (
     'P-256',        // ckaEcc256
@@ -2206,14 +2246,14 @@ function TCryptAsymOsl.Sign(hasher: TCryptHasher; msg: pointer; msglen: PtrInt;
   const priv: RawByteString; out sig: RawByteString; const privpwd: RawUtf8): boolean;
 begin
   result := OpenSslSign(Algo(hasher),
-    msg, pointer(priv), msglen, length(priv), sig, privpwd) <> 0;
+    msg, pointer(priv), msglen, length(priv), sig, privpwd, CAA_CKA[fCaa]) <> 0;
 end;
 
 function TCryptAsymOsl.Verify(hasher: TCryptHasher; msg: pointer; msglen: PtrInt;
   const pub, sig: RawByteString): boolean;
 begin
-  result := OpenSslVerify(Algo(hasher),
-    '', msg, pointer(pub), pointer(sig), msglen, length(pub), length(sig));
+  result := OpenSslVerify(Algo(hasher), '', msg, pointer(pub), pointer(sig),
+    msglen, length(pub), length(sig), '', CAA_CKA[fCaa]);
 end;
 
 
@@ -2242,6 +2282,12 @@ begin
     fPubKey := OpenSslLoadPublicKeyFromJwk(PublicKeySaved, Algorithm); // JWK
   if fPubKey = nil then
     exit;
+  if not EvpKeyIsA(fPubKey, Algorithm) then
+  begin
+    fPubKey.Free; // e.g. a ML-DSA-44 key supplied as ckaMlDsa65
+    fPubKey := nil;
+    exit;
+  end;
   fKeyAlgo := Algorithm;
   result := true;
 end;
@@ -2250,7 +2296,9 @@ function TCryptPublicKeyOpenSsl.Verify(Algorithm: TCryptAsymAlgo;
   Data, Sig: pointer; DataLen, SigLen: integer): boolean;
 begin
   // we don't check "if fPubKey=nil" because may be called without EVP_PKEY
-  result := fPubKey.Verify(OpenSslGetMd(Algorithm), Sig, Data, SigLen, DataLen);
+  result := (not (Algorithm in CAA_MLDSA) or
+             (CAA_CKA[Algorithm] = fKeyAlgo)) and // no digest to tell them apart
+            fPubKey.Verify(OpenSslGetMd(Algorithm), Sig, Data, SigLen, DataLen);
 end;
 
 function TCryptPublicKeyOpenSsl.GetParams(out x, y: RawByteString): boolean;
@@ -2300,6 +2348,12 @@ begin
      (PrivateKeySaved = '') then
     exit;
   fPrivKey := LoadPrivateKey(PrivateKeySaved, Password);
+  if (fPrivKey <> nil) and
+     not EvpKeyIsA(fPrivKey, Algorithm) then
+  begin
+    fPrivKey.Free; // e.g. a ML-DSA-44 key supplied as ckaMlDsa65
+    fPrivKey := nil;
+  end;
   if fPrivKey <> nil then
     if Assigned(AssociatedKey) then
       if (PClass(AssociatedKey.Instance)^ = TCryptPublicKeyOpenSsl) and
@@ -3631,6 +3685,9 @@ begin
     x509-ps384 = 912 673 RSASSA-PSS SHA384 RSASSA-PSS 192
     x509-ps512 = 912 674 RSASSA-PSS SHA512 RSASSA-PSS 256
     x509-eddsa = 1087 0 ED25519 UNDEF ED25519 128
+    x509-ml-dsa-44 = 1457 0 id-ml-dsa-44 UNDEF id-ml-dsa-44 128
+    x509-ml-dsa-65 = 1458 0 id-ml-dsa-65 UNDEF id-ml-dsa-65 192
+    x509-ml-dsa-87 = 1459 0 id-ml-dsa-87 UNDEF id-ml-dsa-87 256
   }
   case X509_get_signature_nid(x) of
     NID_sha256WithRSAEncryption:
@@ -3659,6 +3716,12 @@ begin
         result := caaPS256; // is likely to be unsupported anyway
     NID_ED25519:
       result := caaEdDSA;
+    NID_ML_DSA_44:
+      result := caaMlDsa44;
+    NID_ML_DSA_65:
+      result := caaMlDsa65;
+    NID_ML_DSA_87:
+      result := caaMlDsa87;
   end;
   if result = caaES256K then
     raise EOpenSslCert.Create('Unexpected X509Algo()');

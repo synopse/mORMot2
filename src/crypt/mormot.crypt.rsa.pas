@@ -873,7 +873,10 @@ const
     nil,      // ckaEcc384
     nil,      // ckaEcc512
     nil,      // ckaEcc256k
-    nil);     // ckaEdDSA
+    nil,      // ckaEdDSA
+    nil,      // ckaMlDsa44
+    nil,      // ckaMlDsa65
+    nil);     // ckaMlDsa87
 
 var
   /// the RSA key size used by TCryptPrivateKeyRsa.Generate()

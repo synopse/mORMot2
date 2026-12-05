@@ -316,6 +316,8 @@ const
   OPENSSL3_VERNUM = $30000000;
   /// the minimal 32-bit OpenSslVersion value for Open SSL 3.1.0
   OPENSSL31_VERNUM = $30100000;
+  /// the minimal 32-bit OpenSslVersion value for Open SSL 3.5.0
+  OPENSSL35_VERNUM = $30500000;
   /// the minimal 32-bit OpenSslVersion value for Open SSL 4.0.0
   OPENSSL4_VERNUM = $40000000;
 
@@ -510,6 +512,9 @@ const
   NID_sect571r1 = 734;
   SN_ED25519 = 'ED25519';
   NID_ED25519 = 1087;
+  NID_ML_DSA_44 = 1457; // OpenSSL 3.5+
+  NID_ML_DSA_65 = 1458;
+  NID_ML_DSA_87 = 1459;
   SN_poly1305 = 'Poly1305';
   LN_poly1305 = 'poly1305';
   NID_poly1305 = 1061;
@@ -552,6 +557,9 @@ const
   EVP_PKEY_DH = NID_dhKeyAgreement;
   EVP_PKEY_EC = NID_X9_62_id_ecPublicKey;
   EVP_PKEY_ED25519 = NID_ED25519;
+  EVP_PKEY_ML_DSA_44 = NID_ML_DSA_44; // OpenSSL 3.5+
+  EVP_PKEY_ML_DSA_65 = NID_ML_DSA_65;
+  EVP_PKEY_ML_DSA_87 = NID_ML_DSA_87;
   EVP_PKEY_POLY1305 = NID_poly1305;
   EVP_PKEY_SCRYPT = NID_id_scrypt;
   EVP_PKEY_OP_PARAMGEN = 1 shl 1;
@@ -2254,6 +2262,7 @@ function EVP_PKEY_new(): PEVP_PKEY; cdecl;
 function EVP_PKEY_size(pkey: PEVP_PKEY): integer; cdecl;
 function EVP_PKEY_type(typ: integer): integer; cdecl;
 function EVP_PKEY_id(pkey: PEVP_PKEY): integer; cdecl;
+function EVP_PKEY_get0_type_name(pkey: PEVP_PKEY): PUtf8Char; cdecl;
 function EVP_PKEY_base_id(pkey: PEVP_PKEY): integer; cdecl;
 function EVP_PKEY_bits(pkey: PEVP_PKEY): integer; cdecl;
 procedure EVP_PKEY_free(pkey: PEVP_PKEY); cdecl;
@@ -3574,6 +3583,7 @@ type
     EVP_PKEY_size: function(pkey: PEVP_PKEY): integer; cdecl;
     EVP_PKEY_type: function(typ: integer): integer; cdecl;
     EVP_PKEY_id: function(pkey: PEVP_PKEY): integer; cdecl;
+    EVP_PKEY_get0_type_name: function(pkey: PEVP_PKEY): PUtf8Char; cdecl;
     EVP_PKEY_base_id: function(pkey: PEVP_PKEY): integer; cdecl;
     EVP_PKEY_bits: function(pkey: PEVP_PKEY): integer; cdecl;
     EVP_PKEY_free: procedure(pkey: PEVP_PKEY); cdecl;
@@ -3927,7 +3937,7 @@ type
   end;
 
 const
-  LIBCRYPTO_ENTRIES: array[0..359] of PAnsiChar = (
+  LIBCRYPTO_ENTRIES: array[0..360] of PAnsiChar = (
     'CRYPTO_malloc',
     'CRYPTO_set_mem_functions',
     'CRYPTO_free',
@@ -3940,6 +3950,7 @@ const
     'EVP_PKEY_get_size EVP_PKEY_size', // OpenSSL 3.0 / 1.1 alternate names
     'EVP_PKEY_type',
     'EVP_PKEY_get_id EVP_PKEY_id',
+    '?EVP_PKEY_get0_type_name', // OpenSSL 3.0+
     'EVP_PKEY_get_base_id EVP_PKEY_base_id',
     'EVP_PKEY_get_bits EVP_PKEY_bits',
     'EVP_PKEY_free',
@@ -4354,6 +4365,14 @@ end;
 function EVP_PKEY_id(pkey: PEVP_PKEY): integer;
 begin
   result := libcrypto.EVP_PKEY_id(pkey);
+end;
+
+function EVP_PKEY_get0_type_name(pkey: PEVP_PKEY): PUtf8Char;
+begin
+  if Assigned(libcrypto.EVP_PKEY_get0_type_name) then
+    result := libcrypto.EVP_PKEY_get0_type_name(pkey)
+  else
+    result := nil; // before OpenSSL 3.0
 end;
 
 function EVP_PKEY_base_id(pkey: PEVP_PKEY): integer;
@@ -6729,6 +6748,11 @@ function EVP_PKEY_type(typ: integer): integer; cdecl;
 
 function EVP_PKEY_id(pkey: PEVP_PKEY): integer; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_PKEY_id';
+
+function EVP_PKEY_get0_type_name(pkey: PEVP_PKEY): PUtf8Char; cdecl;
+begin
+  result := nil; // only OpenSSL 1.1 is supported yet as static linking
+end;
 
 function EVP_PKEY_base_id(pkey: PEVP_PKEY): integer; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_PKEY_base_id';
@@ -10477,11 +10501,17 @@ begin
 end;
 
 function EVP_PKEY.AlgoName: RawUtf8;
+var
+  id: integer;
 begin
-  if @self <> nil then
-    result := OBJ_nid2sn(EVP_PKEY_id(@self))
-  else
-    FastAssignNew(result);
+  FastAssignNew(result);
+  if @self = nil then
+    exit;
+  id := EVP_PKEY_id(@self);
+  if id >= 0 then
+    result := OBJ_nid2sn(id)
+  else // -1 = decoded key with no legacy NID, e.g. ML-DSA with OpenSSL 3.5+
+    result := EVP_PKEY_get0_type_name(@self);
 end;
 
 procedure EVP_PKEY.Free;

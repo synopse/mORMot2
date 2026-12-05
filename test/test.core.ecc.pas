@@ -874,6 +874,7 @@ begin
   end;
   Check(SetSignatureSecurityRaw(caaRS256, 'raw') = 'raw');
   Check(SetSignatureSecurityRaw(caaEdDSA, 'raw') = 'raw');
+  Check(SetSignatureSecurityRaw(caaMlDsa65, 'raw') = 'raw');
 end;
 
 
