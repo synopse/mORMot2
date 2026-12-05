@@ -6621,6 +6621,8 @@ type
     {$endif OSWINDOWS}
     fOnOutput, fOnError: TOnRedirect;
     fOutput, fError: RawUtf8;
+    fStdinContent: RawByteString;
+    fStdinPosition: PtrInt; // one-based while the pump owns stdin
     fStdinSafe: TOSLightLock;         // Write() may block: use an OS lock
     procedure SetFlag(f: TExternalProcessFlag; v: boolean = true);
     function IsSet(f: TExternalProcessFlag): boolean;
@@ -6635,7 +6637,11 @@ type
     procedure DoCloseStdin;
     procedure DoClose;
     procedure DoWakeUp;
+    function DoWriteSome(p: pointer; len: integer): integer;
     // cross-platform methods
+    procedure SetStdinContent(const data: RawByteString);
+    procedure EndStdinContent;
+    function PumpStdin: boolean;
     function StartThread: boolean;
     procedure DoOutput(p: pointer; len: PtrInt; iserror: boolean);
     function WaitExit(endtix: Int64): boolean;
@@ -6721,6 +6727,13 @@ type
     /// the options used by Start()
     property Options: TRunOptions
       read fOptions;
+    /// optional input to send while reading the process output
+    // - set before Start() with roStdinPipe, even for empty input, to close
+    // stdin after the last byte or when the output reaches EOF
+    // - the pump owns stdin until then: do not call Write(),
+    // WriteAndCloseStdin() or CloseStdin() with this property
+    property StdinContent: RawByteString
+      read fStdinContent write SetStdinContent;
     /// optional callback receiving the stdout content
     // - should be set before Start(), and is called from the background thread
     // - the content is not appended to the ReadAvailable buffer, and the
@@ -13970,6 +13983,34 @@ begin
             (high(args) >= 0) and
             DoStart('', args, env, wrkdir, options, {withthread=}true) and
             StartThread;
+end;
+
+procedure TExternalProcess.SetStdinContent(const data: RawByteString);
+begin
+  fStdinContent := data;
+  fStdinPosition := 1;
+end;
+
+procedure TExternalProcess.EndStdinContent;
+begin
+  DoCloseStdin;
+  fStdinContent := '';
+  fStdinPosition := 0;
+end;
+
+function TExternalProcess.PumpStdin: boolean;
+var
+  n: PtrInt;
+begin
+  n := length(fStdinContent) - fStdinPosition + 1;
+  if n > 0 then
+    n := DoWriteSome(@fStdinContent[fStdinPosition], MinPtrInt(n, 4096));
+  result := n > 0;
+  if result then
+    inc(fStdinPosition, n);
+  if (n < 0) or
+     (fStdinPosition > length(fStdinContent)) then
+    EndStdinContent;
 end;
 
 procedure TExternalProcess.Pump;

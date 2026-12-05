@@ -5253,7 +5253,13 @@ begin
   if not CreatePipe(outr, outw, nil, 0) then
     exit;
   if roStdinPipe in options then
-    CreatePipe(inr, inw, nil, 0)
+  begin
+    if fStdinPosition <> 0 then
+      n := 65536 // allow several nonblocking 4 KiB writes per poll
+    else
+      n := 0;
+    CreatePipe(inr, inw, nil, n);
+  end
   else if roStdinNull in options then
     inr := CreateFileW('NUL', GENERIC_READ, FILE_SHARE_READ or FILE_SHARE_WRITE,
       nil, OPEN_EXISTING, 0, 0)
@@ -5267,7 +5273,11 @@ begin
     errw := outw
   else
     errw := DuplicateStdHandle(STD_ERROR_HANDLE);
-  if ((roStdinPipe in options) and
+  flags := PIPE_NOWAIT;
+  if ((fStdinPosition <> 0) and
+      ((inw = 0) or
+       not SetNamedPipeHandleState(inw, flags, nil, nil))) or
+     ((roStdinPipe in options) and
       (inw = 0)) or
      ((roStderrPipe in options) and
       (errr = 0)) then
@@ -5430,6 +5440,7 @@ function TExternalProcess.DoPump(timeoutms: integer): integer;
 var
   endtix: Int64;
   ms: cardinal;
+  wrote: boolean;
   buf: TBuffer64K;
 
   // anonymous pipes can't be waited for: peek, and read what is available
@@ -5471,17 +5482,25 @@ begin
     if (fStdout = 0) and
        (fStderr = 0) then
     begin
+      if fStdinPosition <> 0 then
+        EndStdinContent;
       SetFlag(fOutputEof);
       if result = 0 then
         result := -1;
       exit;
     end;
+    wrote := (fStdinPosition <> 0) and PumpStdin;
     if (result > 0) or
        IsSet(fTerminated) or
        (timeoutms = 0) or
        ((endtix <> 0) and
         (GetTickCount64 >= endtix)) then
       exit;
+    if wrote then
+    begin
+      ms := 1;
+      continue;
+    end;
     if fWakeUpRead <> 0 then
       WaitForSingleObject(fWakeUpRead, ms) // DoWakeUp
     else
@@ -5489,6 +5508,16 @@ begin
     if ms < 16 then
       ms := ms shl 1; // poll up to every 16 ms when idle
   until false;
+end;
+
+function TExternalProcess.DoWriteSome(p: pointer; len: integer): integer;
+var
+  n: cardinal;
+begin
+  if WriteFile(fStdin, p^, len, n, nil) then
+    result := n
+  else
+    result := -1;
 end;
 
 function TExternalProcess.DoWrite(p: pointer; len: PtrInt): boolean;
