@@ -1691,23 +1691,29 @@ const
 function FastCgiParseOutput(var Output: RawByteString; out Status: integer;
   var ContentType, Headers: RawUtf8): boolean;
 var
-  p, e, next, v: PUtf8Char;
+  p, e, next, v, q, headerend: PUtf8Char;
   len, body, known: PtrInt;
   location: boolean;
+  seen: set of 0..3;
   h: TSynTempAdder; // no heap allocation up to 4KB of headers
 begin
   result := false;
   Status := 0;
   location := false;
+  seen := [];
   body := -1;
   p := pointer(Output);
   e := p + length(Output);
+  // limit the headers including the void line, but not the body
+  headerend := p + MinPtrInt(length(Output), 64 shl 10);
   h.Init;
   repeat
+    if p >= headerend then
+      break;
     // each line could end with LF or CRLF
-    next := PosChar(p, e - p, #10);
+    next := PosChar(p, headerend - p, #10);
     if next = nil then
-      break; // the headers are not ended by a void line
+      break; // missing void line or headers exceed 64KB
     len := next - p;
     inc(next);
     if (len <> 0) and
@@ -1723,15 +1729,54 @@ begin
     if (v = nil) or
        (v = p) then
       break;
-    repeat
+    // RFC 9110 field-name = token (no whitespace before the colon)
+    q := p;
+    while (q < v) and
+          (q^ in ['A' .. 'Z', 'a' .. 'z', '0' .. '9',
+                  '!', '#', '$', '%', '&', '''', '*', '+', '-', '.',
+                  '^', '_', '`', '|', '~']) do
+      inc(q);
+    if q <> v then
+      break;
+    inc(v);
+    while (v < p + len) and
+          (v^ in [' ', #9]) do
       inc(v);
-    until v^ <> ' ';
+    // allow HTAB and obs-text, but not NUL, CR or other control characters
+    q := v;
+    while q < p + len do
+    begin
+      if ((q^ < ' ') and (q^ <> #9)) or
+         (q^ = #127) then
+        break;
+      inc(q);
+    end;
+    if q <> p + len then
+      break;
     known := IdemPPChar(p, @FCGI_CGIHEADER);
+    if known in [0 .. 3] then
+    begin
+      if known in seen then
+        break; // duplicate singleton CGI header
+      include(seen, known);
+    end;
     case known of
       0: // STATUS:
-        Status := GetCardinal(v);
+        begin
+          if (p + len - v < 3) or
+             ((v + 3 < p + len) and not (v[3] in [' ', #9])) then
+            break;
+          Status := GetCardinal(v, v + 3);
+          if (Status < 200) or
+             (Status > 599) then
+            break;
+        end;
       1: // CONTENT-TYPE:
-        FastSetString(ContentType, v, p + len - v);
+        begin
+          if (v < p + len) and (v^ = '!') then
+            break; // reserved for internal HTTP server responses
+          FastSetString(ContentType, v, p + len - v);
+        end;
       2: // CONTENT-LENGTH:
         ; // ignored: computed by the HTTP server from the actual body
     else
@@ -1749,9 +1794,7 @@ begin
       Status := HTTP_FOUND
     else
       Status := HTTP_SUCCESS;
-  if (body < 0) or
-     (Status < 100) or
-     (Status > 599) then
+  if body < 0 then
   begin
     h.Store.Done;
     exit;

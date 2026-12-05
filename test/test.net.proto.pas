@@ -12889,6 +12889,14 @@ begin
                     'X-Lf: yes'#10#10'lf body'
           else if script = '/app/redir.php' then
             text := 'Location: /other'#13#10#13#10
+          else if script = '/app/internal.php' then
+            text := 'Content-Type: ' + STATICFILE_CONTENT_TYPE + #10#10'not-a-file'
+          else if script = '/app/status.php' then
+            text := 'Status: invalid'#10#10
+          else if script = '/app/info.php' then
+            text := 'Status: 103 Early Hints'#10#10
+          else if script = '/app/badheader.php' then
+            text := 'X-Test: a'#13'b'#10#10
           else if script = '/app/nohead.php' then
             text := 'no header at all'
           else if script = '/app/eof.php' then
@@ -13092,6 +13100,43 @@ begin
   ParseOutput(': no name'#10#10'body', false);
   ParseOutput('Status: 99'#10#10'body', false);
   ParseOutput('Status: 600'#10#10'body', false);
+  ParseOutput('Content-Type: ' + STATICFILE_CONTENT_TYPE + #10#10'not-a-file', false);
+  ParseOutput('Content-Type: ' + NORESPONSE_CONTENT_TYPE + #10#10, false);
+  ParseOutput('Content-Type: !other'#10#10, false);
+  ParseOutput('content-type:'#9 + STATICFILE_CONTENT_TYPE + #10#10, false);
+  ParseOutput('Status: '#10#10, false);
+  ParseOutput('Status: invalid'#10#10, false);
+  ParseOutput('Status: invalid'#10'Location: /other'#10#10, false);
+  ParseOutput('Status: 0200'#10#10, false);
+  ParseOutput('Status: 2000'#10#10, false);
+  ParseOutput('Status: 200OK'#10#10, false);
+  ParseOutput('Status: 2x0'#10#10, false);
+  ParseOutput('Status: 103 Early Hints'#10#10, false);
+  ParseOutput('Status: 199'#10#10, false);
+  ParseOutput('Status: 200'#10#10, true);
+  CheckEqual(status, HTTP_SUCCESS);
+  ParseOutput('Status:'#9'201 Created'#10#10, true);
+  CheckEqual(status, HTTP_CREATED);
+  ParseOutput('Status: 599'#10#10, true);
+  CheckEqual(status, 599);
+  ParseOutput('Bad Name: value'#10#10, false);
+  ParseOutput('X-Test : value'#10#10, false);
+  ParseOutput('X-Test: a'#0'b'#10#10, false);
+  ParseOutput('X-Test: a'#13'b'#10#10, false);
+  ParseOutput('X-Test: a'#127'b'#10#10, false);
+  ParseOutput('X-Test: a'#9'b'#10#10, true);
+  CheckEqual(headers, 'X-Test: a'#9'b');
+  ParseOutput('Status: 200'#10'status: 201'#10#10, false);
+  ParseOutput('Content-Type: text/plain'#10'content-type: text/html'#10#10, false);
+  ParseOutput('Content-Length: 1'#10'Content-Length: 1'#10#10'x', false);
+  ParseOutput('Location: /one'#10'Location: /two'#10#10, false);
+  ParseOutput('Set-Cookie: a=1'#10'Set-Cookie: b=2'#10#10, true);
+  CheckEqual(headers, 'Set-Cookie: a=1'#13#10'Set-Cookie: b=2');
+  ParseOutput('X-Test: ' + RawUtf8OfChar('x', (64 shl 10) - 10) + #10#10, true);
+  ParseOutput('X-Test: ' + RawUtf8OfChar('x', (64 shl 10) - 9) + #10#10, false);
+  ParseOutput('Content-Type: text/plain'#10#10 +
+    RawUtf8OfChar('x', 64 shl 10), true);
+  CheckEqual(length(body), 64 shl 10, 'header limit excludes body');
   // end-to-end: a FastCGI application behind a THttpProxyServer
   fcgibig := RandomWinAnsi(200 shl 10); // sent back as several records
   fcgirequests := 0;
@@ -13214,6 +13259,10 @@ begin
     CheckEqual(Field(0), 'GET', 'stderr');
     // invalid responses from the application
     Expect('GET', '/app/proto.php', HTTP_BADGATEWAY);
+    Expect('GET', '/app/internal.php', HTTP_BADGATEWAY);
+    Expect('GET', '/app/status.php', HTTP_BADGATEWAY);
+    Expect('GET', '/app/info.php', HTTP_BADGATEWAY);
+    Expect('GET', '/app/badheader.php', HTTP_BADGATEWAY);
     Expect('GET', '/app/nohead.php', HTTP_BADGATEWAY);
     Expect('GET', '/app/close.php', HTTP_BADGATEWAY);
     // new incoming connections, once the closed FastCGI connections reached
@@ -13480,6 +13529,12 @@ const
     '    out.write(b"Location: https://example.org/next\n\n")'#10 +
     'elif mode == "/bad":'#10 +
     '    out.write(b"invalid response")'#10 +
+    'elif mode == "/internal":'#10 +
+    '    out.write(b"Content-Type: !STATICFILE\n\nnot-a-file")'#10 +
+    'elif mode == "/badstatus":'#10 +
+    '    out.write(b"Status: 103 Early Hints\n\n")'#10 +
+    'elif mode == "/badheader":'#10 +
+    '    out.write(b"X-Test: a\rb\n\n")'#10 +
     'elif mode == "/duplex":'#10 +
     '    out.write(b"Content-Type: text/plain\n\n" + b"x" * 1048576)'#10 +
     '    out.flush()'#10 +
@@ -13633,6 +13688,9 @@ begin
     Expect('GET', APP + '/redirect', HTTP_FOUND);
     CheckEqual(clt.HeaderGetValue('LOCATION'), 'https://example.org/next');
     Expect('GET', APP + '/bad', HTTP_BADGATEWAY);
+    Expect('GET', APP + '/internal', HTTP_BADGATEWAY);
+    Expect('GET', APP + '/badstatus', HTTP_BADGATEWAY);
+    Expect('GET', APP + '/badheader', HTTP_BADGATEWAY);
     Expect('GET', '/cgi/missing.py', HTTP_NOTFOUND);
     Expect('GET', '/cgi/', HTTP_NOTFOUND);
     FileFromString(SCRIPT, dir + 'other.txt');
