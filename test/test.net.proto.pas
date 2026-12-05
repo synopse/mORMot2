@@ -7892,6 +7892,12 @@ begin
   Check(NoProxyMatch('localhost', 'example.com, localhost'));
   Check(NoProxyMatch('192.168.1.10', '192.168.1.10'));
   Check(not NoProxyMatch('192.168.1.10', '168.1.10'));
+  // validate bounded HTTP tokens (RFC 9110)
+  Check(HttpTokenValid('X-Test: value', 6));
+  Check(not HttpTokenValid('X-Test: value', 7));
+  Check(not HttpTokenValid('X-Test', 0));
+  Check(not HttpTokenValid('X-Test', -1));
+  Check(not HttpTokenValid(nil, 1));
   // validate outgoing cookie names (RFC 6265)
   Check(CookieNameValid('mORMot'));
   Check(CookieNameValid('my-app'));
@@ -13119,6 +13125,9 @@ begin
   CheckEqual(status, HTTP_CREATED);
   ParseOutput('Status: 599'#10#10, true);
   CheckEqual(status, 599);
+  ParseOutput('!#$%&''*+-.^_`|~0123456789ABCabc: yes'#10#10, true);
+  CheckEqual(headers, '!#$%&''*+-.^_`|~0123456789ABCabc: yes');
+  ParseOutput('Bad/Name: value'#10#10, false);
   ParseOutput('Bad Name: value'#10#10, false);
   ParseOutput('X-Test : value'#10#10, false);
   ParseOutput('X-Test: a'#0'b'#10#10, false);
@@ -13539,15 +13548,16 @@ const
     '    out.write(b"Content-Type: text/plain\n\n" + b"x" * 1048576)'#10 +
     '    out.flush()'#10 +
     '    out.write(hashlib.sha256(sys.stdin.buffer.read()).hexdigest().encode())'#10 +
-    'elif mode in ("/flood", "/closed", "/tree"):'#10 +
+    'elif mode in ("/flood", "/closed", "/badclosed", "/tree"):'#10 +
     '    with open("leader", "w") as f: f.write(str(os.getpid()))'#10 +
     '    if mode == "/tree":'#10 +
     '        subprocess.Popen([sys.executable, __file__, str(os.getpid())],'#10 +
     '                         stdout=out)'#10 +
     '        sys.exit()'#10 +
-    '    out.write(b"Content-Type: text/plain\n\nok")'#10 +
+    '    if mode == "/badclosed": out.write(b"invalid response")'#10 +
+    '    else: out.write(b"Content-Type: text/plain\n\nok")'#10 +
     '    out.flush()'#10 +
-    '    if mode == "/closed": os.close(1)'#10 +
+    '    if mode in ("/closed", "/badclosed"): os.close(1)'#10 +
     '    else:'#10 +
     '        for i in range(256): out.write(b"x" * 8192)'#10 +
     '    time.sleep(30)'#10 +
@@ -13712,6 +13722,10 @@ begin
     Expect('GET', APP + '/closed', HTTP_SUCCESS);
     CheckEqual(clt.Content, 'ok', 'stdout closed');
     Timing('stdout EOF', tix, 0, 5000);
+    CheckEnded('leader');
+    tix := GetTickCount64;
+    Expect('POST', APP + '/badclosed', HTTP_BADGATEWAY, '', body);
+    Timing('invalid stdout EOF with unread stdin', tix, 0, 5000);
     CheckEnded('leader');
     tix := GetTickCount64;
     Expect('GET', '/timeout/test.py/tree', HTTP_GATEWAYTIMEOUT);

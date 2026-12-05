@@ -2418,9 +2418,15 @@ type
   end;
   PHttpCookies = ^THttpCookies;
 
+/// returns TRUE if the buffer contains a non-empty HTTP token
+// - follows RFC 9110 section 5.6.2 token syntax, e.g. HTTP field names
+// - P need not be zero terminated: exactly Len bytes are checked
+function HttpTokenValid(P: PUtf8Char; Len: PtrInt): boolean;
+
 /// returns TRUE if the buffer contains a valid HTTP cookie name
-// - follows RFC 6265 section 4.1.1 token syntax
+// - RFC 6265 section 4.1.1 uses the same token syntax as HttpTokenValid()
 function CookieNameValid(P: PUtf8Char; Len: PtrInt): boolean; overload;
+  {$ifdef HASINLINE} inline; {$endif}
 
 /// returns TRUE if the supplied name is a valid HTTP cookie name
 function CookieNameValid(const Name: RawUtf8): boolean; overload;
@@ -10930,7 +10936,7 @@ begin
     FastAssignNew(DestValue);
 end;
 
-function CookieNameValid(P: PUtf8Char; Len: PtrInt): boolean;
+function HttpTokenValid(P: PUtf8Char; Len: PtrInt): boolean;
 begin
   result := false;
   if (P = nil) or
@@ -10946,9 +10952,14 @@ begin
   result := true;
 end;
 
+function CookieNameValid(P: PUtf8Char; Len: PtrInt): boolean;
+begin
+  result := HttpTokenValid(P, Len);
+end;
+
 function CookieNameValid(const Name: RawUtf8): boolean;
 begin
-  result := CookieNameValid(pointer(Name), length(Name));
+  result := HttpTokenValid(pointer(Name), length(Name));
 end;
 
 function CookieFromHeaders(Headers: PUtf8Char; const Name: RawUtf8;

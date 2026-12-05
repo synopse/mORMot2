@@ -1726,17 +1726,9 @@ begin
     end;
     // parse this "Name: value" line
     v := PosChar(p, len, ':');
-    if (v = nil) or
-       (v = p) then
-      break;
     // RFC 9110 field-name = token (no whitespace before the colon)
-    q := p;
-    while (q < v) and
-          (q^ in ['A' .. 'Z', 'a' .. 'z', '0' .. '9',
-                  '!', '#', '$', '%', '&', '''', '*', '+', '-', '.',
-                  '^', '_', '`', '|', '~']) do
-      inc(q);
-    if q <> v then
+    if (v = nil) or
+       not HttpTokenValid(p, v - p) then
       break;
     inc(v);
     while (v < p + len) and
@@ -1754,9 +1746,10 @@ begin
     if q <> p + len then
       break;
     known := IdemPPChar(p, @FCGI_CGIHEADER);
-    if known in [0 .. 3] then
+    if (known >= 0) and
+       (known <= 3) then
     begin
-      if known in seen then
+      if byte(known) in seen then
         break; // duplicate singleton CGI header
       include(seen, known);
     end;
@@ -2155,6 +2148,7 @@ var
   mime, headers: RawUtf8;
   error: PAnsiChar;
 begin
+  error := nil;
   try
     try
       repeat
@@ -2174,26 +2168,30 @@ begin
           break;
         end;
         if n < 0 then
-        begin
-          if not IsSet(fTerminated) then
-            if FastCgiParseOutput(RawByteString(fOutput), status, mime,
-                 headers) then
-              fRoute.fOwner.fServer.AsyncResponse(fHttpHandle, fOutput, mime,
-                status, headers)
-            else
-              fRoute.fOwner.fServer.AsyncResponseError(fHttpHandle,
-                'Invalid CGI response', HTTP_BADGATEWAY);
-          exit;
-        end;
+          break;
       until false;
     finally
-      // signal the owned group before reaping its leader, even after EOF
+      // signal the owned group before reaping its leader or sending a response
       DoSignal({hard=}true);
+      if fStdinPosition <> 0 then
+        EndStdinContent; // release any unsent request body on timeout/cancel
     end;
-    if not IsSet(fTerminated) then
+    if IsSet(fTerminated) then
+      exit;
+    if error <> nil then
     begin
+      fOutput := ''; // release the failed response before waiting on HTTP
       fRoute.fOwner.fLog.Add.Log(sllWarning, '% pid=%', [error, fPid], self);
       fRoute.fOwner.fServer.AsyncResponseError(fHttpHandle, error, status);
+    end
+    else if FastCgiParseOutput(RawByteString(fOutput), status, mime, headers) then
+      fRoute.fOwner.fServer.AsyncResponse(fHttpHandle, fOutput, mime,
+        status, headers)
+    else
+    begin
+      fOutput := '';
+      fRoute.fOwner.fServer.AsyncResponseError(fHttpHandle,
+        'Invalid CGI response', HTTP_BADGATEWAY);
     end;
   finally
     fOutput := '';
