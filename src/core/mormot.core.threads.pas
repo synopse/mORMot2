@@ -404,6 +404,8 @@ type
     // - this method is thread-safe, since it will read-lock the instance
     function PeekCompare(aAnother: pointer; aCompare: TDynArraySortCompare = nil): integer;
     /// wait and extract one item from the queue, as FIFO (First-In-First-Out)
+    // - an idle callback must return before Destroy can finish, so it must
+    // not destroy this queue or wait for its destruction
     // - returns true if aValue has been filled with a pending item within the
     // specified aTimeoutMS time
     // - returns false if nothing was pushed into the queue in time, or if
@@ -425,7 +427,8 @@ type
     function WaitPeekLocked(aTimeoutMS: integer;
       const aWhenIdle: TThreadMethod): pointer;
     /// ensure any pending or future WaitPop() returns immediately as false
-    // - is always called by Destroy destructor
+    // - can return on timeout with waiters still registered
+    // - Destroy calls this method, then waits for all registered waiters to leave
     // - once called, the whole TSynQueue instance is not usable any more,
     // until you call WaitPopReset() to reactivate the queue
     // - could be also called e.g. from an UI OnClose event to avoid any lock
@@ -2205,6 +2208,9 @@ end;
 destructor TSynQueue.Destroy;
 begin
   WaitPopFinalize;
+  // waiters takes fSafe, so zero also means the last unregister has unlocked
+  while Waiters <> 0 do
+    SleepHiRes(1);
   fValues.Clear;
   inherited Destroy;
 end;
@@ -2649,9 +2655,9 @@ begin
   starttix := mormot.core.os.GetTickCount64;
   endtix := starttix + aTimeoutMS;
   repeat
-    SleepStep(starttix); // ensure WaitPos() is actually finished
-  until (fWaitPopCounter = 0) or
-        (mormot.core.os.GetTickCount64 > endtix);
+    SleepStep(starttix);
+  until (mormot.core.os.GetTickCount64 > endtix) or
+        (Waiters = 0);
 end;
 
 function TSynQueue.WaitPopReset: boolean;
