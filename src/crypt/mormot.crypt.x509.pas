@@ -307,9 +307,9 @@ const
     xsaSha384RsaPss,  // caaPS384
     xsaSha512RsaPss,  // caaPS512
     xsaNone,          // caaEdDSA
-    xsaNone,          // caaMLDSA44
-    xsaNone,          // caaMLDSA65
-    xsaNone);         // caaMLDSA87
+    xsaNone,          // caaMlDsa44
+    xsaNone,          // caaMlDsa65
+    xsaNone);         // caaMlDsa87
 
   /// internal lookup table from X.509 Signature Algorithm as text
   XSA_TXT: array[TXSignatureAlgorithm] of RawUtf8 = (

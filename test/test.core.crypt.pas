@@ -4274,6 +4274,31 @@ begin
   CheckEqual(realm, 'AD.TRANQUIL.IT');
 end;
 
+type
+  // to validate the default TCryptPublicKey.Verify and TCryptPrivateKey.Sign
+  TCryptPublicKeyDigest = class(TCryptPublicKeyEcc)
+  protected
+    function VerifyDigest(Sig: pointer; Dig: THash512Rec;
+      SigLen, DigLen: integer; Hash: THashAlgo): boolean; override;
+  end;
+  TCryptPrivateKeyDigest = class(TCryptPrivateKeyEcc)
+  protected
+    function SignDigest(const Dig: THash512Rec; DigLen: integer;
+      DigAlgo: TCryptAsymAlgo): RawByteString; override;
+  end;
+
+function TCryptPublicKeyDigest.VerifyDigest(Sig: pointer; Dig: THash512Rec;
+  SigLen, DigLen: integer; Hash: THashAlgo): boolean;
+begin
+  result := true;
+end;
+
+function TCryptPrivateKeyDigest.SignDigest(const Dig: THash512Rec;
+  DigLen: integer; DigAlgo: TCryptAsymAlgo): RawByteString;
+begin
+  result := 'digest';
+end;
+
 procedure TTestCoreCrypto.CatalogRunAsym(Context: TObject);
 const
   // FIPS 204 public key and signature sizes in bytes, and security strength
@@ -4282,13 +4307,15 @@ const
   MLDSA_BITS: array[ckaMlDsa44 .. ckaMlDsa87] of integer = (128, 192, 256);
 var
   asy: TCryptAsym absolute Context;
+  asy2: TCryptAsym;
   pk: ICryptPublicKey;
-  sk: ICryptPrivateKey;
-  pub, pub2, priv, priv2: RawUtf8;
-  n, s, raw: RawByteString;
+  sk, sk2: ICryptPrivateKey;
+  pub, pub2, priv, priv2, pwd: RawUtf8;
+  n, s, t, raw: RawByteString;
   timer: TPrecisionTimer;
   cka, other: TCryptKeyAlgo;
-  caa: TCryptAsymAlgo;
+  caa, caa2: TCryptAsymAlgo;
+  pem: boolean;
 begin
   Check(mormot.crypt.factory.Asym(asy.AlgoName) = asy);
   if (asy.KeyAlgo in CKA_RSA) and
@@ -4324,17 +4351,35 @@ begin
     Check(not pk.Load(ckaEcc256, priv), 'private as public');
     sk := CryptPrivateKey[ckaEcc256].Create;
     Check(not sk.Load(ckaEcc256, nil, pub, ''), 'public as private');
+    // the default methods hash the message, but not for a pure signature
+    pk := TCryptPublicKeyDigest.Create;
+    Check(pk.Verify(caaES256, n, s), 'hashed');
+    Check(not pk.Verify(caaEdDSA, n, s), 'pure1');
+    Check(not pk.Verify(caaMlDsa65, n, s), 'pure2');
+    sk := TCryptPrivateKeyDigest.Create;
+    Check(sk.Sign(caaES256, n) = 'digest', 'hashed');
+    Check(sk.Sign(caaEdDSA, n) = '', 'pure3');
+    Check(sk.Sign(caaMlDsa65, n) = '', 'pure4');
   end;
   // post-quantum ML-DSA have fixed sizes and no ASN1_SEQ in their signatures
   cka := asy.KeyAlgo;
   if not (cka in CKA_MLDSA) then
     exit;
-  caa := TCryptAsymAlgo(ord(caaMLDSA44) + ord(cka) - ord(ckaMlDsa44));
+  caa := TCryptAsymAlgo(ord(caaMlDsa44) + ord(cka) - ord(ckaMlDsa44));
   Check(CAA_CKA[caa] = cka);
+  Check(caa in CAA_PURESIGNATURE);
   Check(OidToCka(CKA_OID[cka], '') = cka, 'oid');
+  CheckEqual(MLDSA_PUBSIZE[caa], MLDSA_PUB[cka]);
+  CheckEqual(MLDSA_SIGSIZE[caa], MLDSA_SIG[cka]);
+  CheckEqual(MLDSA_SECURITY[caa], MLDSA_BITS[cka]);
   CheckEqual(length(s), MLDSA_SIG[cka], 'sig');
   CheckEqual(GetSignatureSecurityBits(caa, length(s)), MLDSA_BITS[cka]);
+  CheckEqual(GetSignatureSecurityBits(caa, length(s) - 1), 0);
+  CheckEqual(GetSignatureSecurityBits(caa, 64), 0);
+  // never converted from/to the fixed-size ECC signatures of JWS
   CheckEqual(GetSignatureSecurityRaw(caa, s), BinToBase64uri(s), 'jws');
+  FastSetString(pub2, pointer(s), length(s));
+  Check(SetSignatureSecurityRaw(caa, pub2) = s, 'jws2');
   sk := CryptPrivateKey[cka].Create;
   Check(sk.Load(cka, nil, priv, ''), 'sk');
   raw := sk.ToSubjectPublicKey; // raw FIPS 204 encoding
@@ -4345,12 +4390,60 @@ begin
   Check(pk.Verify(caa, n, sk.Sign(caa, n)), 'sign');
   inc(n[1]);
   Check(not pk.Verify(caa, n, s), 'tampered');
+  dec(n[1]);
+  // truncated or oversized signatures
+  t := copy(s, 1, length(s) - 1);
+  Check(not pk.Verify(caa, n, t), 'truncated1');
+  Check(not asy.Verify(n, pub, t), 'truncated2');
+  t := s + #0;
+  Check(not pk.Verify(caa, n, t), 'oversized1');
+  Check(not asy.Verify(n, pub, t), 'oversized2');
+  // the private key containers, bigger than 4KB for ML-DSA-87
+  pwd := '';
+  repeat
+    for pem := false to true do
+    begin
+      t := sk.Save(pem, pwd);
+      Check(length(t) > 2500, 'save');
+      Check((cka <> ckaMlDsa87) or
+            (length(t) > 4096), 'big');
+      sk2 := CryptPrivateKey[cka].Create;
+      Check(sk2.Load(cka, pk, t, pwd), 'reload');
+      Check(pk.Verify(caa, n, sk2.Sign(caa, n)), 'resign');
+      Check(sk2.ToSubjectPublicKey = raw, 'repub');
+    end;
+    if pwd <> '' then
+      break;
+    pwd := 'password';
+  until false;
+  // a key of another parameter set is rejected, whatever its format is
   if cka = ckaMlDsa87 then
     other := ckaMlDsa44
   else
     other := succ(cka);
+  caa2 := TCryptAsymAlgo(ord(caaMlDsa44) + ord(other) - ord(ckaMlDsa44));
   pk := CryptPublicKey[other].Create;
-  Check(not pk.Load(other, raw), 'another parameter set');
+  Check(not pk.Load(other, raw), 'other raw');
+  Check(not pk.Load(other, pub), 'other pem');
+  Check(not pk.Load(other, PemToDer(pub)), 'other der');
+  Check(pk.KeyAlgo = ckaNone);
+  sk2 := CryptPrivateKey[other].Create;
+  Check(not sk2.Load(other, nil, priv, ''), 'other pem');
+  Check(not sk2.Load(other, nil, PemToDer(priv), ''), 'other der');
+  Check(sk2.KeyAlgo = ckaNone);
+  Check(sk2.Sign(caa2, n) = '');
+  asy2 := mormot.crypt.factory.Asym(CAA_JWT[caa2]);
+  if CheckFailed(asy2 <> nil, 'asy2') then
+    exit;
+  Check(not asy2.Sign(n, priv, t), 'other sign');
+  Check(t = '');
+  Check(not asy2.Verify(n, pub, s), 'other verify');
+  // a key can not be used as another parameter set
+  pk := CryptPublicKey[cka].Create;
+  Check(pk.Load(cka, pub), 'pem');
+  Check(pk.Verify(caa, n, s));
+  Check(not pk.Verify(caa2, n, s), 'verify as other');
+  Check(sk.Sign(caa2, n) = '', 'sign as other');
 end;
 
 procedure TTestCoreCrypto.CatalogRunCert(Context: TObject);

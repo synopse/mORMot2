@@ -348,7 +348,7 @@ type
   // - caaPS256, caaPS384 and caaPS512 match OpenSSL EVP_PKEY_RSA_PSS with
   // SHA-256, SHA-384 and SHA-512 digest method
   // - caaEdDSA match OpenSSL EVP_PKEY_ED25519 curve
-  // - caaMLDSA44, caaMLDSA65 and caaMLDSA87 match the FIPS 204 ML-DSA
+  // - caaMlDsa44, caaMlDsa65 and caaMlDsa87 match the FIPS 204 ML-DSA
   // post-quantum signatures of OpenSSL 3.5+ (128, 192 and 256-bit of security)
   // - mormot.crypt.ecc unit implements caaES256 with native pascal
   // - mormot.crypt.rsa unit implements all caaRS256 .. caaPS512 algorithms
@@ -368,9 +368,9 @@ type
     caaPS384,
     caaPS512,
     caaEdDSA,
-    caaMLDSA44,
-    caaMLDSA65,
-    caaMLDSA87);
+    caaMlDsa44,
+    caaMlDsa65,
+    caaMlDsa87);
 
   /// set of supported asymmetric algorithms
   TCryptAsymAlgos = set of TCryptAsymAlgo;
@@ -703,9 +703,9 @@ const
     'PS384',      // caaPS384
     'PS512',      // caaPS512
     'EdDSA',      // caaEdDSA
-    'ML-DSA-44',  // caaMLDSA44
-    'ML-DSA-65',  // caaMLDSA65
-    'ML-DSA-87'); // caaMLDSA87
+    'ML-DSA-44',  // caaMlDsa44
+    'ML-DSA-65',  // caaMlDsa65
+    'ML-DSA-87'); // caaMlDsa87
 
   /// the JWS ECC curve names according to our known asymmetric algorithms
   // - see https://www.iana.org/assignments/jose/jose.xhtml#web-key-elliptic-curve
@@ -721,9 +721,9 @@ const
     '',          // caaPS384
     '',          // caaPS512
     'Ed25519',   // caaEdDSA
-    '',          // caaMLDSA44
-    '',          // caaMLDSA65
-    '');         // caaMLDSA87
+    '',          // caaMlDsa44
+    '',          // caaMlDsa65
+    '');         // caaMlDsa87
 
   /// the THashAlgo according to our known asymmetric algorithms
   CAA_HF: array[TCryptAsymAlgo] of THashAlgo = (
@@ -738,9 +738,9 @@ const
     hfSHA384,     // caaPS384
     hfSHA512,     // caaPS512
     hfSHA512,     // caaEdDSA - SHA-512 is included in the algorithm
-    hfShake256,   // caaMLDSA44 - SHAKE-256 is included in the algorithm
-    hfShake256,   // caaMLDSA65
-    hfShake256);  // caaMLDSA87
+    hfShake256,   // caaMlDsa44 - SHAKE-256 is included in the algorithm
+    hfShake256,   // caaMlDsa65
+    hfShake256);  // caaMlDsa87
 
   /// the TCryptKeyAlgo according to our known asymmetric algorithms
   CAA_CKA: array[TCryptAsymAlgo] of TCryptKeyAlgo = (
@@ -755,9 +755,9 @@ const
     ckaRsaPss,    // caaPS384
     ckaRsaPss,    // caaPS512
     ckaEdDSA,     // caaEdDSA
-    ckaMlDsa44,   // caaMLDSA44
-    ckaMlDsa65,   // caaMLDSA65
-    ckaMlDsa87);  // caaMLDSA87
+    ckaMlDsa44,   // caaMlDsa44
+    ckaMlDsa65,   // caaMlDsa65
+    ckaMlDsa87);  // caaMlDsa87
 
   /// the known asymmetric algorithms which implement ECC cryptography
   CAA_ECC = [caaES256, caaES384, caaES512, caaES256K, caaEdDSA];
@@ -769,10 +769,28 @@ const
   CAA_PSS = [caaPS256 .. caaPS512];
 
   /// the known asymmetric algorithms which implement ML-DSA cryptography
-  CAA_MLDSA = [caaMLDSA44 .. caaMLDSA87];
+  CAA_MLDSA = [caaMlDsa44 .. caaMlDsa87];
+
+  /// the known asymmetric algorithms which sign the message itself, not its hash
+  // - CAA_HF[] is part of the algorithm, so the default TCryptPublicKey.Verify
+  // and TCryptPrivateKey.Sign won't call VerifyDigest/SignDigest for them
+  CAA_PURESIGNATURE = CAA_MLDSA + [caaEdDSA];
 
   /// the known asymmetric algorithms which expects no ASN1_SEQ in JWT/JWS
-  CAA_RAWSIGNATURE = CAA_RSA + CAA_MLDSA + [caaEdDSA];
+  CAA_RAWSIGNATURE = CAA_RSA + CAA_PURESIGNATURE;
+
+  /// the security strength in bits of each FIPS 204 ML-DSA parameter set
+  MLDSA_SECURITY: array[caaMlDsa44 .. caaMlDsa87] of word = (
+    128, 192, 256);
+
+  /// the size in bytes of each FIPS 204 ML-DSA raw public key
+  // - i.e. of the X.509 subjectPublicKey content, not of its DER/PEM container
+  MLDSA_PUBSIZE: array[caaMlDsa44 .. caaMlDsa87] of word = (
+    1312, 1952, 2592);
+
+  /// the size in bytes of each FIPS 204 ML-DSA signature
+  MLDSA_SIGSIZE: array[caaMlDsa44 .. caaMlDsa87] of word = (
+    2420, 3309, 4627);
 
   /// the known key algorithms which implement ECC cryptography
   CKA_ECC = [ckaEcc256, ckaEcc384, ckaEcc512, ckaEcc256k, ckaEdDSA];
@@ -1963,6 +1981,7 @@ function PrivateKeyToPkcs8(Algorithm: TCryptKeyAlgo;
 /// compute the number of security bits of a digital signature
 // - RSA security depends on the signature size, not the hash size
 // - ECC security size is half of its X,Y coordinates storage size
+// - ML-DSA security is MLDSA_SECURITY[] for a signature of MLDSA_SIGSIZE[]
 // - e.g. 112 for RSA-2048, 128 for ECC-256
 function GetSignatureSecurityBits(a: TCryptAsymAlgo; len: integer): integer;
 
@@ -3105,6 +3124,9 @@ var
   dig: THash512Rec;
   diglen: PtrInt;
 begin
+  result := false;
+  if Algorithm in CAA_PURESIGNATURE then
+    exit; // the message itself is to be verified by an overriden method
   diglen := hasher.Full(CAA_HF[Algorithm], Data, DataLen, dig);
   result := (diglen <> 0) and
             VerifyDigest(Sig, dig, SigLen, diglen, CAA_HF[Algorithm]);
@@ -3244,6 +3266,9 @@ var
   dig: THash512Rec;
   diglen: PtrInt;
 begin
+  FastAssignNew(result);
+  if Algorithm in CAA_PURESIGNATURE then
+    exit; // the message itself is to be signed by an overriden method
   diglen := hasher.Full(CAA_HF[Algorithm], Data, DataLen, dig);
   result := SignDigest(dig, diglen, Algorithm);
 end;
@@ -4783,19 +4808,25 @@ const
     0,   // caaPS384
     0,   // caaPS512
     32,  // caaEdDSA
-    32,  // caaMLDSA44 = NIST security category 2 (128-bit)
-    48,  // caaMLDSA65 = NIST security category 3 (192-bit)
-    64); // caaMLDSA87 = NIST security category 5 (256-bit)
+    0,   // caaMlDsa44
+    0,   // caaMlDsa65
+    0);  // caaMlDsa87
+
 function GetSignatureSecurityBits(a: TCryptAsymAlgo; len: integer): integer;
 begin
   result := 0;
+  if a in CAA_MLDSA then
+  begin
+    if len = MLDSA_SIGSIZE[a] then
+      result := MLDSA_SECURITY[a]; // of the parameter set, with a fixed size
+    exit;
+  end;
   len := len shl 3; // into bits
   if len < 128 then
     exit;
   result := CAA_SIZE[a];
   if result <> 0 then
-    // ECC security size is half of its X,Y coordinates storage size, and
-    // ML-DSA security does not depend on its signature size
+    // ECC security size is half of its X,Y coordinates storage size
     result := result shl 2
   else
     // RSA security depends on the signature size, not the hash size

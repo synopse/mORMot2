@@ -292,9 +292,9 @@ const
     CKM_RSA_PKCS_PSS, // caaPS384
     CKM_RSA_PKCS_PSS, // caaPS512
     CKM_EDDSA,        // caaEdDSA
-    CKM_none,         // caaMLDSA44 is not supported yet
-    CKM_none,         // caaMLDSA65
-    CKM_none);        // caaMLDSA87
+    CKM_none,         // caaMlDsa44 is not supported yet
+    CKM_none,         // caaMlDsa65
+    CKM_none);        // caaMlDsa87
 
   /// the DER encoding of an ANSI X9.62 OID to be supplied as CKA_EC_PARAMS
   // - see e.g. openssl ecparam -name prime256v1 -outform DER | hexdump -C
@@ -314,9 +314,9 @@ const
     '',                        // caaPS512
     RawByteString(#$13#$0c#$65#$64#$77#$61#$72#$64#$73#$32#$35#$35#$31#$39),
       // caaEdDSA '1.3.6.1.4.1.11591.15.1' - but optional
-    '',                        // caaMLDSA44
-    '',                        // caaMLDSA65
-    '');                       // caaMLDSA87
+    '',                        // caaMlDsa44
+    '',                        // caaMlDsa65
+    '');                       // caaMlDsa87
 
   /// the CK_KEY_TYPE for each high-level Framework algorithm
   CAA_TO_CKK: array[TCryptAsymAlgo] of CK_KEY_TYPE = (
@@ -331,9 +331,9 @@ const
     CKK_RSA,         // caaPS384
     CKK_RSA,         // caaPS512
     CKK_EC_EDWARDS,  // caaEdDSA
-    CKK_none,        // caaMLDSA44 is not supported yet
-    CKK_none,        // caaMLDSA65
-    CKK_none);       // caaMLDSA87
+    CKK_none,        // caaMlDsa44 is not supported yet
+    CKK_none,        // caaMlDsa65
+    CKK_none);       // caaMlDsa87
 
 procedure Pkcs11SetMechanism(Algo: TCryptAsymAlgo; out Mech: CK_MECHANISM);
 begin
