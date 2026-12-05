@@ -6463,8 +6463,20 @@ begin
      (tab[sp[len - 2]] >= 0) then
     if tab[sp[len - 1]] >= 0 then
       // no trim
-    else
+    else if sp[len - 1] = '=' then
       dec(len)
+    else
+    begin
+      result := false; // padding should be '='
+      exit;
+    end
+  else if (len > 0) and
+          ((sp[len - 2] <> '=') or
+           (sp[len - 1] <> '=')) then
+  begin
+    result := false; // padding should be '=='
+    exit;
+  end
   else
     dec(len, 2); // Base64AnyDecode() algorithm ignores the trailing '='
   {$ifdef ASMX64AVX1}
@@ -6800,10 +6812,21 @@ begin
   if tab[sp[result - 2]] >= 0 then
     if tab[sp[result - 1]] >= 0 then
       result := 0
-    else
+    else if sp[result - 1] = '=' then
       result := 1
+    else
+    begin
+      result := 0; // padding should be '='
+      exit;
+    end
+  else if (sp[result - 2] = '=') and
+          (sp[result - 1] = '=') then
+    result := 2
   else
-    result := 2;
+  begin
+    result := 0; // padding should be '=='
+    exit;
+  end;
   sp := pointer(result);
   result := (len shr 2) * 3 - result;
   dec(len, PtrInt(sp)); // adjust for Base64AnyDecode() algorithm
