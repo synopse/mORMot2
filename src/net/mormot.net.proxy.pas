@@ -1095,7 +1095,7 @@ type
     fDiskCache: THttpProxyDisk;
     fUrl: THttpProxyUrlSettingsObjArray;
     fUrlSettingsClass: THttpProxyUrlSettingsClass;
-    fCgiMaxProcesses: integer;
+    fCgiMaxProcesses, fCgiMaxBufferedKB: integer;
     // return a new non-nil URL settings instance, owned once added
     function CreateUrlSettings: THttpProxyUrlSettings; virtual;
   public
@@ -1134,6 +1134,15 @@ type
     // - the default is 64 and replaces nonpositive values at startup
     property CgiMaxProcesses: integer
       read fCgiMaxProcesses write fCgiMaxProcesses;
+    /// limit the reserved CGI buffer capacity across all routes, in KiB
+    // - the default is 262144 (256 MiB) and replaces nonpositive values at startup
+    // - each CGI reserves its CgiMaxOutputKB, the request body size and 64 KiB
+    // for the final pipe read; the reservation is released when it is reaped
+    // - requests exceeding the available capacity receive 503 before spawning
+    // - this is an admission budget, not a limit on process RSS, allocator
+    // overhead, temporary copies or responses already handed to the HTTP server
+    property CgiMaxBufferedKB: integer
+      read fCgiMaxBufferedKB write fCgiMaxBufferedKB;
     /// define the HTTP/HTTPS server configuration
     property Server: THttpProxyServerMainSettings
       read fServer write fServer;
@@ -1186,6 +1195,7 @@ type
     fRoute: THttpProxyUrl;
     fHttpHandle: TConnectionAsyncHandle;
     fDeadline: Int64;
+    fOutputLimit, fReservedBytes: Int64;
     procedure Pump; override;
     procedure Cancel;
     property ThreadDone: integer
@@ -1267,8 +1277,9 @@ type
     fHttpServerClass: THttpAsyncServerClass;
     fBackgroundCount: integer; // detached workers still referencing this proxy
     fCgi: TCgiProcessDynArray;
+    fCgiReservedBytes: Int64;
     fCgiStopping: boolean;
-    fCgiSafe: TOSLightLock; // guards registration, route counts and shutdown
+    fCgiSafe: TOSLightLock; // guards registration, counts, budget and shutdown
     procedure CgiReap(Stop: boolean);
     procedure BackgroundFinished(Sender: TObject);
     function SetupTls(var tls: TNetTlsContext): boolean; virtual;
@@ -2155,7 +2166,7 @@ begin
         if IsSet(fTerminated) then
           exit;
         n := DoPump(100);
-        if length(fOutput) > Int64(fRoute.Settings.CgiMaxOutputKB) shl 10 then
+        if length(fOutput) > fOutputLimit then
         begin
           error := 'CGI output limit exceeded';
           status := HTTP_BADGATEWAY;
@@ -2715,6 +2726,7 @@ begin
   inherited Create;
   // set default values in this main instance
   fCgiMaxProcesses := 64;
+  fCgiMaxBufferedKB := 256 shl 10;
   fDiskCache.Path := Executable.ProgramFilePath + 'proxycache';
   fDiskCache.TimeoutSec := 4 * SecsPerHour; // TTL on disk = 4 hours
   fMemCache.MaxSizeKB := 4;
@@ -2887,6 +2899,8 @@ begin
   fCgiStopping := false;
   if fSettings.CgiMaxProcesses <= 0 then
     fSettings.CgiMaxProcesses := 64;
+  if fSettings.CgiMaxBufferedKB <= 0 then
+    fSettings.CgiMaxBufferedKB := 256 shl 10;
   // compute THttpAsyncServer options from settings
   hso := [hsoNoXPoweredHeader,  // we better hide ourself
           hsoIncludeDateHeader, // as most proxies do
@@ -2973,7 +2987,10 @@ begin
           PtrArrayDelete(fCgi, i);
         end;
     for i := 0 to high(done) do
+    begin
       dec(done[i].fRoute.fCgiCount);
+      dec(fCgiReservedBytes, done[i].fReservedBytes);
+    end;
   finally
     fCgiSafe.UnLock;
   end;
@@ -3564,12 +3581,15 @@ var
   arg, interpreter, block: TRunArg;
   opt: TRunOptions;
   slot: PtrInt;
+  outputlimit, reserved: Int64;
   started: boolean;
 
   function AtLimit: boolean;
   begin
     result := (length(fCgi) >= fSettings.CgiMaxProcesses) or
-              (one.fCgiCount >= one.Settings.CgiMaxProcesses);
+              (one.fCgiCount >= one.Settings.CgiMaxProcesses) or
+              (fCgiReservedBytes + reserved >
+                Int64(fSettings.CgiMaxBufferedKB) shl 10);
   end;
 
 begin
@@ -3605,6 +3625,12 @@ begin
   opt := [roWinNoProcessDetach, roCloseChildren, roStdinNull];
   if Ctxt.InContent <> '' then
     opt := opt - [roStdinNull] + [roStdinPipe];
+  // snapshot the route limit for both the reservation and the output pump
+  outputlimit := Int64(one.Settings.CgiMaxOutputKB) shl 10;
+  if outputlimit <= 0 then
+    outputlimit := Int64(16384) shl 10;
+  // DoPump() can append one 64 KiB stdout read before checking fOutputLimit
+  reserved := outputlimit + SizeOf(TBuffer64K) + length(Ctxt.InContent);
   result := HTTP_BADGATEWAY;
   p := nil;
   fCgiSafe.Lock;
@@ -3619,13 +3645,15 @@ begin
       exit;
     if AtLimit then
     begin
-      fLog.Add.Log(sllWarning, 'OnCgi: process limit for %', [script], self);
+      fLog.Add.Log(sllWarning, 'OnCgi: process or buffer limit for %', [script], self);
       result := HTTP_UNAVAILABLE;
       exit;
     end;
     p := TCgiProcess.Create;
     p.fRoute := one;
     p.fHttpHandle := Ctxt.AsyncHandle;
+    p.fOutputLimit := outputlimit;
+    p.fReservedBytes := reserved;
     if one.Settings.CgiTimeoutSec > 0 then
       p.fDeadline := GetTickCount64 + Int64(one.Settings.CgiTimeoutSec) * 1000;
     if roStdinPipe in opt then
@@ -3642,7 +3670,8 @@ begin
         exit;
       end;
       inc(one.fCgiCount);
-      p := nil; // ownership passes to CgiReap
+      inc(fCgiReservedBytes, reserved);
+      p := nil; // ownership and reservation pass to CgiReap
       result := HTTP_ASYNCRESPONSE;
     finally
       if p <> nil then

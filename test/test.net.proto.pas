@@ -13583,6 +13583,7 @@ var
   dir, scriptfile, python: TFileName;
   body: RawByteString;
   i: PtrInt;
+  actual: integer;
   tix, start: Int64;
 
   procedure Expect(const method, uri: RawUtf8; expected: integer;
@@ -13790,6 +13791,46 @@ begin
     clt := THttpClientSocket.Open('127.0.0.1', PORT);
     Expect('GET', APP + '/status', HTTP_CREATED);
     Expect('POST', '/timeout/test.py/slow', HTTP_GATEWAYTIMEOUT, '', body);
+    // a default route and the 64 KiB route fit, including one read each
+    FreeAndNil(clt);
+    proxy.Stop;
+    settings.CgiMaxProcesses := 64;
+    settings.CgiMaxBufferedKB := 16384 + 64 + 2 * 64;
+    settings.AddCgi(dir, 'broken', dir + 'missing-interpreter');
+    proxy.Start;
+    clt := THttpClientSocket.Open('127.0.0.1', PORT);
+    DeleteFile(dir + 'started');
+    raw := Send(APP + '/slow', '');
+    try
+      WaitFile('started', 1);
+      Expect('GET', '/timeout/test.py/status', HTTP_UNAVAILABLE);
+      Expect('GET', '/small/test.py/status', HTTP_CREATED);
+      Expect('POST', '/small/test.py/status', HTTP_UNAVAILABLE, '', body);
+      // shutdown must also release reservations for cancelled scripts
+      FreeAndNil(clt);
+      proxy.Stop;
+    finally
+      raw.Free;
+    end;
+    proxy.Start;
+    clt := THttpClientSocket.Open('127.0.0.1', PORT);
+    // the body itself can make a single request exceed the budget
+    Expect('POST', APP + '/status', HTTP_UNAVAILABLE, '', body);
+    // failed startup must not consume a reservation
+    Expect('GET', '/broken/test.py/status', HTTP_BADGATEWAY);
+    Expect('GET', APP + '/closed', HTTP_SUCCESS);
+    CheckEnded('leader');
+    // finished processes release their reservation (also on Windows, where
+    // process exit may be observed before the background thread ends)
+    tix := GetTickCount64 + 5000;
+    repeat
+      actual := clt.Request(APP + '/status', 'GET', 10000, '', '',
+        'application/octet-stream');
+      if actual <> HTTP_UNAVAILABLE then
+        break;
+      SleepHiRes(10);
+    until GetTickCount64 >= tix;
+    CheckEqual(actual, HTTP_CREATED, 'CGI reservation released');
   finally
     clt.Free;
     proxy.Free;
