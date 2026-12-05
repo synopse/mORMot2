@@ -216,6 +216,7 @@ type
     /// test RunRedirect() function
     procedure DoRunRedirect(Dummy: TObject);
     /// test TExternalProcess class
+    procedure CheckStdinContent;
     procedure DoTExternalProcess(Sender: TObject);
   published
     /// test RecordCopy(), TRttiMap and TRttiFilter
@@ -3860,6 +3861,63 @@ begin
             (text <> '');
 end;
 
+procedure TTestCoreBase.CheckStdinContent;
+const
+  {$ifdef OSWINDOWS}
+  ECHO = 'cmd /d /c type mormot-stdin.tmp & findstr "^"';
+  QUIT = 'cmd /c exit';
+  SLEEP = 'ping -n 30 127.0.0.1';
+  {$else}
+  ECHO = 'cat mormot-stdin.tmp; cat';
+  QUIT = 'true';
+  SLEEP = 'sleep 30';
+  {$endif OSWINDOWS}
+var
+  p: TExternalProcess;
+  data: RawByteString;
+  i: integer;
+  tix: Int64;
+begin
+  SetLength(data, 1 shl 18); // above any pipe capacity
+  for i := 0 to length(data) - 1 do
+    case i and 63 of
+      62: data[i + 1] := #13;
+      63: data[i + 1] := #10;
+    else
+      data[i + 1] := AnsiChar(65 + i mod 26);
+    end;
+  FileFromString(data, WorkDir + 'mormot-stdin.tmp');
+  p := TExternalProcess.Create;
+  try
+    p.StdinContent := data;
+    Check(p.Start(ECHO, '', WorkDir, RUN_PROCESS + [roStdinPipe]), 'duplex');
+    CheckEqual(p.WaitFor(15000), 0, 'write before read');
+    Check(p.ReadAvailable = data + data, 'complete output and echoed input');
+  finally
+    p.Free;
+    DeleteFile(WorkDir + 'mormot-stdin.tmp');
+  end;
+  p := TExternalProcess.Create;
+  try
+    p.StdinContent := data;
+    Check(p.Start(QUIT, '', '', RUN_PROCESS + [roStdinPipe]), 'unread input');
+    CheckEqual(p.WaitFor(5000), 0, 'closed input');
+  finally
+    p.Free;
+  end;
+  tix := GetTickCount64;
+  p := TExternalProcess.Create;
+  try
+    p.StdinContent := data;
+    Check(p.Start(SLEEP, '', '', RUN_PROCESS + [roStdinPipe]), 'idle reader');
+    SleepHiRes(50); // allow the stdin pipe to fill
+    p.Terminate(0);
+  finally
+    p.Free;
+  end;
+  Check(GetTickCount64 - tix < 5000, 'cancel with pending input');
+end;
+
 {$ifdef OSPOSIX}
 
 {$ifdef FPC} // sigaction_t handler field name depends on the Delphi platform
@@ -4095,6 +4153,7 @@ var
   files, i: integer;
   ndx: PtrInt;
 begin
+  CheckStdinContent;
   // basic execution with stdout and exit code
   p := TExternalProcess.Create;
   try
@@ -4533,6 +4592,7 @@ var
   sec: TPipeSecurity;
   rd, wr: THandle;
 begin
+  CheckStdinContent;
   // basic execution with stdout and exit code - no shell on Windows
   p := TExternalProcess.Create;
   try

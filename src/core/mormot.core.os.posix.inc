@@ -5628,6 +5628,10 @@ const
   // same values on Linux, BSD and MacOS - not defined by the RTL on Linux
   FCNTL_DUPFD   = 0;
   FCNTL_CLOEXEC = 1;
+  {$ifdef DELPHIPOSIX}
+  F_SETFL = 4;
+  POLLOUT = 4;
+  {$endif DELPHIPOSIX}
 
 procedure CloseValid(var fd: cint);
 begin
@@ -5908,6 +5912,9 @@ begin
       (nul < 0)) or
      ((roStderrPipe in options) and
       not NewPipe(errp)) or
+     ((fStdinPosition <> 0) and
+      ((inp[1] < 0) or
+       (fpfcntl(inp[1], F_SETFL, O_NONBLOCK) < 0))) or
      not NewPipe(rep) or
      (withthread and
       not NewPipe(wake)) then
@@ -6109,16 +6116,16 @@ end;
 
 function TExternalProcess.DoPump(timeoutms: integer): integer;
 var
-  p: array[0 .. 2] of TPollFD;
+  p: array[0 .. 3] of TPollFD;
   n, i: PtrInt;
   r: ssize_t;
   fd: cint;
   buf: TBuffer64K;
 
-  procedure Add(h: cint);
+  procedure Add(h: cint; events: integer = POLLIN or POLLPRI);
   begin
     p[n].fd := h;
-    p[n].events := POLLIN or POLLPRI;
+    p[n].events := events;
     p[n].revents := 0;
     inc(n);
   end;
@@ -6136,6 +6143,8 @@ begin
   end;
   if fWakeUpRead >= 0 then
     Add(fWakeUpRead);
+  if fStdinPosition <> 0 then
+    Add(fStdin, POLLOUT);
   result := 0;
   if FpPoll(@p, n, timeoutms) <= 0 then
     exit; // timeout or EINTR
@@ -6143,7 +6152,9 @@ begin
     if p[i].revents <> 0 then
     begin
       fd := p[i].fd;
-      if fd = fWakeUpRead then
+      if (fStdinPosition <> 0) and (fd = fStdin) then
+        PumpStdin
+      else if fd = fWakeUpRead then
         fpread(fd, @buf, 16) // from DoWakeUp: the caller checks fTerminated
       else
       begin
@@ -6167,10 +6178,20 @@ begin
   if (fStdout < 0) and
      (fStderr < 0) then
   begin
+    if fStdinPosition <> 0 then
+      EndStdinContent;
     SetFlag(fOutputEof);
     if result = 0 then
       result := -1;
   end;
+end;
+
+function TExternalProcess.DoWriteSome(p: pointer; len: integer): integer;
+begin
+  result := fpwrite(fStdin, p, len);
+  if (result < 0) and
+     (fpgeterrno in [ESysEAGAIN, ESysEINTR]) then
+    result := 0;
 end;
 
 function TExternalProcess.DoWrite(p: pointer; len: PtrInt): boolean;
