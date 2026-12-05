@@ -13459,6 +13459,15 @@ const
     '        assert job and k.IsProcessInJob(c.c_void_p(-1), job, c.byref(member))'#10 +
     '        k.CloseHandle(job)'#10 +
     '        assert member.value'#10 +
+    '        try:'#10 +
+    '            flags = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)'#10 +
+    '            escaped = subprocess.Popen([sys.executable, "-c", "pass"],'#10 +
+    '                                       creationflags=flags)'#10 +
+    '        except OSError as exc:'#10 +
+    '            assert exc.winerror == 5'#10 +
+    '        else:'#10 +
+    '            escaped.wait()'#10 +
+    '            raise AssertionError("unexpected job breakaway")'#10 +
     '    else:'#10 +
     '        assert os.getpgrp() == parent'#10 +
     '    with open("child", "w") as f: f.write(str(os.getpid()))'#10 +

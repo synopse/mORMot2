@@ -6261,13 +6261,16 @@ function HandleCtrlC(const OnClose: TThreadMethod): boolean;
 /// define a Windows Job with the flags to close associated processes together
 // - warning: parent process should include the CREATE_BREAKAWAY_FROM_JOB flag
 // - will create a new Job with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE and
-// JOB_OBJECT_LIMIT_BREAKAWAY_OK
+// (by default) JOB_OBJECT_LIMIT_BREAKAWAY_OK
+// - allowBreakaway=false disables explicit CREATE_BREAKAWAY_FROM_JOB;
+// use both options=false for strict process-tree containment
 // - allowSilentBreakaway=true will set JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
 // to avoid any unexpected behavior in sensitive child process (which may not
 // include CREATE_BREAKAWAY_FROM_JOB themselves, e.g. ServiceUI.exe)
 // - you should later call CloseHandle() on the returned handle, if not 0 
 function CreateJobToClose(parentpid: cardinal; const ctxt: ShortString;
-  allowSilentBreakaway: boolean = false): THandle;
+  allowSilentBreakaway: boolean = false;
+  allowBreakaway: boolean = true): THandle;
 
 /// associate a process to a Windows Job created by CreateJobToClose()
 // - is called usually just after CreateJobToClose()
@@ -6601,6 +6604,8 @@ type
   // instance is released - and on Windows, when the current process ends:
   // on Linux, FreeBSD and MacOS, the ended process is then not reaped
   // before this instance is released, so that its process group is kept
+  // - on Windows, Start() fails if roCloseChildren cannot be enforced,
+  // and explicit/silent breakaway from its job is disabled
   // - RunRedirect() is implemented over this class on POSIX, from the calling
   // thread, but still uses RunCommandWin() on Windows
   TExternalProcess = class(TSynPersistent)

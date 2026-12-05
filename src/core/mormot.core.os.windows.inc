@@ -4703,7 +4703,7 @@ function GetExitCodeProcess(hProcess: THandle; out lpExitCode: cardinal): BOOL;
   stdcall; external kernel32;
 
 function CreateJobToClose(parentpid: cardinal; const ctxt: ShortString;
-   allowSilentBreakaway: boolean): THandle;
+   allowSilentBreakaway, allowBreakaway: boolean): THandle;
 var
   security: TSecurityAttributes;
   limits: TJobObjectExtendedLimitInformation;
@@ -4722,7 +4722,9 @@ begin
     exit;
   end;
   FillCharFast(limits, SizeOf(limits), 0);
-  flags := JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE or JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+  flags := JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if allowBreakaway then
+    flags := flags or JOB_OBJECT_LIMIT_BREAKAWAY_OK;
   if allowSilentBreakaway then // relaxed for children (e.g. ServiceUI.exe)
     flags := flags or JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
   limits.BasicLimitInformation.LimitFlags := flags;
@@ -5373,13 +5375,28 @@ begin
   // put the process in its own job, to terminate it with its children
   if roCloseChildren in options then
     fJob := CreateJobToClose(pi.dwProcessId, 'ExternalProcess',
-      {allowSilentBreakaway=}false) // false: children should stay in the job
+      {allowSilentBreakaway=}false, {allowBreakaway=}false)
   else
     fJob := CreateJobObjectA(nil, nil);
   if (fJob <> 0) and
-     not AssignProcessToJobObject(fJob, pi.hProcess) then
-    CloseValid(fJob); // e.g. before Windows 8 in a job with no breakaway
-  ResumeThread(pi.hThread);
+     not AssignJobToProcess(fJob, pi.hProcess, 'ExternalProcess') then
+    CloseValid(fJob);
+  // With roCloseChildren, never resume a child if containment failed.
+  created := not ((roCloseChildren in options) and (fJob = 0));
+  if created then
+    created := ResumeThread(pi.hThread) <> cardinal(-1);
+  if not created then
+  begin
+    TerminateProcess(pi.hProcess, 255);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseValid(fJob);
+    CloseValid(inw);
+    CloseValid(outr);
+    CloseValid(errr);
+    CloseValid(fWakeUpRead);
+    exit; // fState is still epsFailed
+  end;
   CloseHandle(pi.hThread);
   fProcess := pi.hProcess;
   fPid := pi.dwProcessId;
