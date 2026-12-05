@@ -289,6 +289,8 @@ type
     {$endif USEWININET}
     /// asynchronously start slow tests in background threads on /multithread
     procedure SlowTests;
+    /// exercise plain CGI requests and restart the proxy with a script running
+    procedure HttpCgi;
     /// Engine.IO and Socket.IO regression tests
     procedure _SocketIO;
     /// validate DNS and LDAP clients (and NTP/SNTP)
@@ -324,6 +326,13 @@ type
 implementation
 
 uses
+  {$ifdef OSPOSIX}
+  {$ifdef FPC}
+  baseunix,
+  {$else}
+  mormot.core.os.delphi,
+  {$endif FPC}
+  {$endif OSPOSIX}
   mormot.core.mvc;
 
 var
@@ -13428,6 +13437,290 @@ begin
       th.Free;
     end;
     app.Free;
+  end;
+end;
+
+procedure TNetworkProtocols.HttpCgi;
+const
+  PORT = '18879';
+  POSIX_PYTHON = '/usr/bin/python3';
+  APP = '/cgi/test.py';
+  SCRIPT =
+    '#!' + POSIX_PYTHON + #10 +
+    'import hashlib, os, subprocess, sys, time'#10 +
+    'if len(sys.argv) == 2:'#10 +
+    '    parent = int(sys.argv[1])'#10 +
+    '    if os.name == "nt":'#10 +
+    '        import ctypes as c'#10 +
+    '        k = c.windll.kernel32'#10 +
+    '        k.OpenJobObjectW.restype = c.c_void_p'#10 +
+    '        job = c.c_void_p(k.OpenJobObjectW(4, 0, "AutoCloseChild%d" % parent))'#10 +
+    '        member = c.c_int()'#10 +
+    '        assert job and k.IsProcessInJob(c.c_void_p(-1), job, c.byref(member))'#10 +
+    '        k.CloseHandle(job)'#10 +
+    '        assert member.value'#10 +
+    '    else:'#10 +
+    '        assert os.getpgrp() == parent'#10 +
+    '    with open("child", "w") as f: f.write(str(os.getpid()))'#10 +
+    '    time.sleep(30)'#10 +
+    '    sys.exit()'#10 +
+    'env = os.environ'#10 +
+    'mode = env.get("PATH_INFO", "")'#10 +
+    'out = sys.stdout.buffer'#10 +
+    'if mode == "/body":'#10 +
+    '    out.write(b"Content-Type: application/octet-stream\n\n")'#10 +
+    '    out.write(sys.stdin.buffer.read())'#10 +
+    'elif mode == "/status":'#10 +
+    '    sys.stderr.write("CGI test diagnostic\n")'#10 +
+    '    out.write(b"Status: 201 Created\nContent-Type: text/plain\n\nok")'#10 +
+    '    sys.exit(3)'#10 +
+    'elif mode == "/redirect":'#10 +
+    '    out.write(b"Location: https://example.org/next\n\n")'#10 +
+    'elif mode == "/bad":'#10 +
+    '    out.write(b"invalid response")'#10 +
+    'elif mode == "/duplex":'#10 +
+    '    out.write(b"Content-Type: text/plain\n\n" + b"x" * 1048576)'#10 +
+    '    out.flush()'#10 +
+    '    out.write(hashlib.sha256(sys.stdin.buffer.read()).hexdigest().encode())'#10 +
+    'elif mode in ("/flood", "/closed", "/tree"):'#10 +
+    '    with open("leader", "w") as f: f.write(str(os.getpid()))'#10 +
+    '    if mode == "/tree":'#10 +
+    '        subprocess.Popen([sys.executable, __file__, str(os.getpid())],'#10 +
+    '                         stdout=out)'#10 +
+    '        sys.exit()'#10 +
+    '    out.write(b"Content-Type: text/plain\n\nok")'#10 +
+    '    out.flush()'#10 +
+    '    if mode == "/closed": os.close(1)'#10 +
+    '    else:'#10 +
+    '        for i in range(256): out.write(b"x" * 8192)'#10 +
+    '    time.sleep(30)'#10 +
+    'elif mode == "/slow":'#10 +
+    '    with open("started", "ab") as f: f.write(b"x")'#10 +
+    '    time.sleep(30)'#10 +
+    'else:'#10 +
+    '    out.write(b"Content-Type: text/plain\r\nX-App: one\r\n\r\n")'#10 +
+    '    keys = ("GATEWAY_INTERFACE", "REQUEST_METHOD", "SCRIPT_NAME",'#10 +
+    '            "PATH_INFO", "QUERY_STRING", "SERVER_PORT", "HTTP_X_TEST",'#10 +
+    '            "CONTENT_LENGTH", "CONTENT_TYPE", "HTTP_PROXY")'#10 +
+    '    vals = [env.get(k, "") for k in keys]'#10 +
+    '    vals.append(str(os.path.samefile(env["SCRIPT_FILENAME"], __file__)))'#10 +
+    '    vals.append(str(os.path.samefile(".", os.path.dirname(__file__))))'#10 +
+    '    out.write("|".join(vals).encode())'#10;
+var
+  settings: THttpProxyServerSettings;
+  proxy: THttpProxyServer;
+  clt: THttpClientSocket;
+  raw: TCrtSocket;
+  pending: array[0 .. 2] of TCrtSocket;
+  line: RawUtf8;
+  dir, scriptfile, python: TFileName;
+  body: RawByteString;
+  i: PtrInt;
+  tix, start: Int64;
+
+  procedure Expect(const method, uri: RawUtf8; expected: integer;
+    const headers: RawUtf8 = ''; const data: RawByteString = '');
+  var
+    status: integer;
+  begin
+    status := clt.Request(uri, method, 10000, headers, data,
+      'application/octet-stream');
+    CheckUtf8(status = expected, '% % returned % (expected %)',
+      [method, uri, status, expected]);
+  end;
+
+  procedure Timing(const what: RawUtf8; since: Int64; lo, hi: integer);
+  var
+    ms: Int64;
+  begin
+    ms := GetTickCount64 - since;
+    CheckUtf8((ms >= lo) and (ms < hi), '% took % ms', [what, ms]);
+  end;
+
+  procedure WaitFile(const name: TFileName; size: integer);
+  var
+    untiltix: Int64;
+  begin
+    untiltix := GetTickCount64 + 5000;
+    while (FileSize(dir + name) < size) and (GetTickCount64 < untiltix) do
+      SleepHiRes(5);
+    Check(FileSize(dir + name) >= size, 'script ready');
+  end;
+
+  procedure CheckEnded(const name: TFileName);
+  var
+    pid: integer;
+    untiltix: Int64;
+  begin
+    pid := GetInteger(pointer(StringFromFile(dir + name)));
+    Check(pid > 0, 'recorded pid');
+    untiltix := GetTickCount64 + 5000;
+    repeat
+      {$ifdef OSPOSIX}
+      if (name = 'leader') and (pid > 0) then
+      begin
+        if (fpkill(-pid, 0) <> 0) and (fpgeterrno = ESysESRCH) then
+          break; // the whole CGI process group is gone
+      end
+      else
+      {$endif OSPOSIX}
+      if EnumProcessName(pid) = '' then
+        break;
+      SleepHiRes(10);
+    until GetTickCount64 >= untiltix;
+    Check(GetTickCount64 < untiltix, 'process ended');
+    DeleteFile(dir + name);
+  end;
+
+  function Send(const uri: RawUtf8; const data: RawByteString): TCrtSocket;
+  begin
+    result := TCrtSocket.Open('127.0.0.1', PORT, nlTcp, 10000);
+    result.CreateSockIn;
+    result.SockSend(['POST ', uri, ' HTTP/1.1']);
+    result.SockSend('Host: localhost');
+    result.SockSend(['Content-Length: ', length(data)]);
+    result.SockSendCRLF;
+    result.SockSendFlush(data);
+  end;
+
+begin
+  {$ifdef OSWINDOWS}
+  python := FileSearch('python.exe', GetSystemEnvString('PATH'));
+  if FileSize(python) = 0 then
+    python := ''; // e.g. the Microsoft Store alias stub in WindowsApps
+  {$else}
+  python := POSIX_PYTHON;
+  {$endif OSWINDOWS}
+  if not FileIsExecutable(python) then
+  begin
+    AddConsole('HttpCgi skipped: Python 3 interpreter not found');
+    exit;
+  end;
+  dir := EnsureDirectoryExists(TempDir + 'cgi scripts');
+  scriptfile := dir + 'test.py';
+  FileFromString(SCRIPT, scriptfile);
+  settings := THttpProxyServerSettings.Create;
+  proxy := nil;
+  clt := nil;
+  try
+    settings.Server.Port := PORT;
+    settings.Server.ThreadCount := 2;
+    settings.AddCgi(dir, 'cgi', python).CgiExtensions := 'cgi,py';
+    settings.AddCgi(dir, 'small', python).CgiMaxOutputKB := 64;
+    settings.AddCgi(dir, 'timeout', python).CgiTimeoutSec := 1;
+    settings.AddCgi(dir, 'limited', python).CgiMaxProcesses := 1;
+    settings.AddCgi(dir, 'direct');
+    proxy := THttpProxyServer.Create(settings);
+    proxy.Start;
+    clt := THttpClientSocket.Open('127.0.0.1', PORT);
+    Expect('POST', APP + '/info?x=1&y=2', HTTP_SUCCESS,
+      'X-Test: hello'#13#10'Proxy: ignored', 'abc');
+    CheckEqual(clt.Content, 'CGI/1.1|POST|' + APP +
+      '|/info|x=1&y=2|' + PORT + '|hello|3|application/octet-stream||True|True',
+      'request variables');
+    CheckEqual(clt.ContentType, 'text/plain');
+    CheckEqual(clt.HeaderGetValue('X-APP'), 'one');
+    SetLength(body, 1 shl 20); // includes NUL bytes and exceeds a pipe buffer
+    for i := 1 to length(body) do
+      body[i] := AnsiChar(byte(i));
+    Expect('PUT', APP + '/body', HTTP_SUCCESS, '', body);
+    CheckEqual(length(clt.Content), length(body), 'body length');
+    CheckEqual(crc32cHash(clt.Content), crc32cHash(body), 'binary stdin');
+    Expect('POST', APP + '/status', HTTP_CREATED, '', body);
+    CheckEqual(clt.Content, 'ok', 'valid stdout even after a nonzero exit');
+    Expect('GET', APP + '/redirect', HTTP_FOUND);
+    CheckEqual(clt.HeaderGetValue('LOCATION'), 'https://example.org/next');
+    Expect('GET', APP + '/bad', HTTP_BADGATEWAY);
+    Expect('GET', '/cgi/missing.py', HTTP_NOTFOUND);
+    Expect('GET', '/cgi/', HTTP_NOTFOUND);
+    FileFromString(SCRIPT, dir + 'other.txt');
+    Expect('GET', '/cgi/other.txt', HTTP_NOTFOUND);
+    Expect('GET', '/direct/test.py', HTTP_FORBIDDEN);
+    {$ifdef OSPOSIX}
+    CheckEqual(fpchmod(pointer(StringToUtf8(scriptfile)), 493), 0, 'chmod');
+    Expect('GET', '/direct/test.py/status', HTTP_CREATED);
+    {$endif OSPOSIX}
+    tix := GetTickCount64;
+    Expect('POST', APP + '/duplex', HTTP_SUCCESS, '', body);
+    Check(clt.Content = RawUtf8OfChar('x', 1 shl 20) + Sha256(body), 'duplex');
+    Timing('duplex', tix, 0, 10000);
+    tix := GetTickCount64;
+    Expect('GET', '/small/test.py/flood', HTTP_BADGATEWAY);
+    Timing('output limit', tix, 0, 5000);
+    CheckEnded('leader');
+    tix := GetTickCount64;
+    Expect('GET', APP + '/closed', HTTP_SUCCESS);
+    CheckEqual(clt.Content, 'ok', 'stdout closed');
+    Timing('stdout EOF', tix, 0, 5000);
+    CheckEnded('leader');
+    tix := GetTickCount64;
+    Expect('GET', '/timeout/test.py/tree', HTTP_GATEWAYTIMEOUT);
+    Timing('inherited stdout', tix, 850, 5000);
+    CheckEnded('child');
+    CheckEnded('leader');
+    start := GetTickCount64;
+    FillCharFast(pending, SizeOf(pending), 0);
+    try
+      Check(length(pending) > proxy.Server.Async.ThreadPoolCount, 'worker count');
+      for i := 0 to high(pending) do
+        pending[i] := Send('/timeout/test.py/slow', body);
+      WaitFile('started', length(pending));
+      tix := GetTickCount64;
+      Expect('GET', APP + '/status', HTTP_CREATED);
+      Timing('concurrent request', tix, 0, 3000);
+      Check(pending[0].SockReceivePending(1) = cspNoData, 'still pending');
+      for i := 0 to high(pending) do
+      begin
+        pending[i].SockRecvLn(line);
+        CheckUtf8(PosEx(' 504 ', line) > 0, 'timeout status %', [line]);
+      end;
+      Timing('unread stdin', start, 850, 6000);
+    finally
+      for i := 0 to high(pending) do
+        pending[i].Free;
+    end;
+    raw := Send('/limited/test.py/tree', '');
+    try
+      WaitFile('child', 1);
+      Expect('GET', '/limited/test.py/status', HTTP_UNAVAILABLE);
+      FreeAndNil(clt);
+      tix := GetTickCount64;
+      proxy.Stop;
+      Timing('stop with inherited stdout', tix, 0, 10000);
+      CheckEnded('child');
+      CheckEnded('leader');
+    finally
+      raw.Free;
+    end;
+    settings.CgiMaxProcesses := 2;
+    proxy.Start;
+    clt := THttpClientSocket.Open('127.0.0.1', PORT);
+    for i := 1 to 8 do // ended processes are released once a limit is reached
+      Expect('GET', APP + '/redirect', HTTP_FOUND);
+    DeleteFile(dir + 'started');
+    raw := Send(APP + '/slow', '');
+    try
+      pending[0] := Send('/small/test.py/slow', '');
+      try
+        WaitFile('started', 2);
+        Expect('GET', APP + '/status', HTTP_UNAVAILABLE);
+      finally
+        pending[0].Free;
+      end;
+    finally
+      raw.Free;
+    end;
+    FreeAndNil(clt);
+    proxy.Stop;
+    proxy.Start;
+    clt := THttpClientSocket.Open('127.0.0.1', PORT);
+    Expect('GET', APP + '/status', HTTP_CREATED);
+    Expect('POST', '/timeout/test.py/slow', HTTP_GATEWAYTIMEOUT, '', body);
+  finally
+    clt.Free;
+    proxy.Free;
+    settings.Free;
+    DirectoryDeleteAll(dir);
   end;
 end;
 

@@ -860,8 +860,10 @@ type
     fMethods: TUriRouterMethods;
     fCacheControlMaxAgeSec: integer;
     fHttpKeepAlive, fHttpHeadCacheSec, fHttpDirectGetKB, fHttpLimitPerSecond: integer;
-    fFastCgiTimeoutSec: integer;
+    fFastCgiTimeoutSec, fCgiTimeoutSec, fCgiMaxProcesses: integer;
     fFastCgiIndex: RawUtf8;
+    fCgiInterpreter, fCgiExtensions: TFileName;
+    fCgiMaxOutputKB: integer;
     fMemCache: THttpProxyMem; // owned as TSynAutoCreateFields
     fDiskCache: THttpProxyDisk;
     fRejectCsv: RawUtf8;
@@ -910,6 +912,10 @@ type
     // within the folder of the application host set after the address
     // - hpoFastCgiWsgi instead maps Url to WSGI SCRIPT_NAME, and the
     // remaining request path to PATH_INFO (no SCRIPT_FILENAME is sent)
+    // - a cgi:// source follows links and runs scripts as the HTTP server
+    // operating system user from a trusted executable folder
+    // - keep this folder and its parents writable only by trusted users
+    // and keep documents and uploads outside the executable folder
     property Source: RawUtf8
       read fSource write fSource;
     /// optional bandwidth limitation of Source http:// remote URIs download
@@ -935,6 +941,28 @@ type
     // disabled, unless THttpProxyServerMainSettings.FaviconFile is set
     property FastCgiIndex: RawUtf8
       read fFastCgiIndex write fFastCgiIndex;
+    /// this executable receives the script file name as its only argument
+    // - an empty value runs the script directly
+    property CgiInterpreter: TFileName
+      read fCgiInterpreter write fCgiInterpreter;
+    /// optional comma-separated script extensions, e.g. 'py,cgi'
+    // - an empty value accepts any extension and matching ignores case
+    property CgiExtensions: TFileName
+      read fCgiExtensions write fCgiExtensions;
+    /// how many seconds a cgi:// script may run before being killed with a 504
+    // - the default is 60 seconds and nonpositive values disable the timeout
+    // - stdout EOF completes the response and terminates the process group
+    // so scripts cannot continue background work after closing stdout
+    property CgiTimeoutSec: integer
+      read fCgiTimeoutSec write fCgiTimeoutSec;
+    /// how many cgi:// scripts may run at once, before answering 503
+    // - the default is 32 and replaces nonpositive values at startup
+    property CgiMaxProcesses: integer
+      read fCgiMaxProcesses write fCgiMaxProcesses;
+    /// limit the buffered CGI response, including its headers, in KiB
+    // - the default is 16384 and replaces nonpositive values at startup
+    property CgiMaxOutputKB: integer
+      read fCgiMaxOutputKB write fCgiMaxOutputKB;
     /// how many seconds HEAD requests could be cached in memory
     // - 0 would disable head caching
     // - default is 60, i.e. cache HEAD response for 1 minute
@@ -1067,6 +1095,7 @@ type
     fDiskCache: THttpProxyDisk;
     fUrl: THttpProxyUrlSettingsObjArray;
     fUrlSettingsClass: THttpProxyUrlSettingsClass;
+    fCgiMaxProcesses: integer;
     // return a new non-nil URL settings instance, owned once added
     function CreateUrlSettings: THttpProxyUrlSettings; virtual;
   public
@@ -1087,6 +1116,12 @@ type
     // - set hpoFastCgiWsgi for Flask/WSGI (no script path is needed)
     // - all methods are transmitted by default, not only GET and HEAD
     function AddFastCgi(const fcgiuri: RawUtf8; const localuri: RawUtf8 = ''): THttpProxyUrlSettings;
+    /// mount a trusted folder of CGI programs under the given URI
+    // - programs run as the HTTP server operating system user and follow
+    // symbolic links, so only trusted users may write the folder or its
+    // parents and it must be separate from document and upload folders
+    function AddCgi(const folder: TFileName; const localuri: RawUtf8 = '';
+      const interpreter: TFileName = ''): THttpProxyUrlSettings;
     /// create a THttpProxyUrlSettings definition for using a callback
     function AddEvent(const request: TOnHttpProxyServerRequest;
       const uri: RawUtf8 = ''): THttpProxyUrlSettings;
@@ -1095,6 +1130,10 @@ type
     function AddFromFiles(const settingsfolder: TFileName;
       const mask: TFileName = '*.json'): integer;
   published
+    /// limit the number of CGI processes across all routes
+    // - the default is 64 and replaces nonpositive values at startup
+    property CgiMaxProcesses: integer
+      read fCgiMaxProcesses write fCgiMaxProcesses;
     /// define the HTTP/HTTPS server configuration
     property Server: THttpProxyServerMainSettings
       read fServer write fServer;
@@ -1119,7 +1158,8 @@ type
     hpsLocalFolder,
     hpsRemoteUri,
     hpsEvent,
-    hpsFastCgi);
+    hpsFastCgi,
+    hpsCgi);
   THttpProxySources = set of THttpProxySource;
 
   /// internal HEAD request cache entry for a given resource (80-bytes on CPU64)
@@ -1140,6 +1180,19 @@ type
   end;
   THeadCaches = array of THeadCache;
 
+  /// one CGI process handles the request body and the asynchronous response
+  TCgiProcess = class(TExternalProcess)
+  protected
+    fRoute: THttpProxyUrl;
+    fHttpHandle: TConnectionAsyncHandle;
+    fDeadline: Int64;
+    procedure Pump; override;
+    procedure Cancel;
+    property ThreadDone: integer
+      read fThreadDone;
+  end;
+  TCgiProcessDynArray = array of TCgiProcess;
+
   /// process one remote content source for THttpProxyServer
   THttpProxyUrl = class(TSynPersistent)
   protected
@@ -1152,6 +1205,8 @@ type
     fFastCgiRoot, fFastCgiPrefix: RawUtf8;
     fFastCgiExt: RawUtf8;       // e.g. '.php' from Settings.FastCgiIndex
     fFastCgiFolder: TFileName;  // fFastCgiRoot as local folder for FastCgiIndex
+    fCgiCount: integer; // guarded by the proxy server CGI lock
+    fCgiEnv: RawUtf8;
     fHeadCache: TSynDictionary; // THash160 / THeadCache
     fMemCache: TSynDictionary;  // THash160 / Content:RawByteString
     fHashCache: TSynDictionary; // name:RawUtf8 / hash[fAlgos]:TRawUtf8DynArray
@@ -1211,6 +1266,10 @@ type
     fPartials: THttpPartials;
     fHttpServerClass: THttpAsyncServerClass;
     fBackgroundCount: integer; // detached workers still referencing this proxy
+    fCgi: TCgiProcessDynArray;
+    fCgiStopping: boolean;
+    fCgiSafe: TOSLightLock; // guards registration, route counts and shutdown
+    procedure CgiReap(Stop: boolean);
     procedure BackgroundFinished(Sender: TObject);
     function SetupTls(var tls: TNetTlsContext): boolean; virtual;
     procedure AfterServerStarted; virtual;
@@ -1221,6 +1280,7 @@ type
     function OnFastCgi(Ctxt: THttpServerRequest; const Uri: TUriMatchName): cardinal;
     function OnFastCgiIndex(Ctxt: THttpServerRequest; const Uri: TUriMatchName;
       One: THttpProxyUrl; var Path: TSynTempAdder): cardinal;
+    function OnCgi(Ctxt: THttpServerRequest; const Uri: TUriMatchName): cardinal;
     procedure OnBackgroundDeleteDeprecated(Sender: TObject);
     procedure SetServer(var aOptions: THttpServerOptions); virtual;
   public
@@ -1302,14 +1362,67 @@ begin
   Dest.Add(Value);
 end;
 
-procedure FastCgiAppendPath(var Dest: TSynTempAdder; const Name, Folder: RawUtf8;
-  Path: PUtf8Char; PathLen: PtrInt);
-begin // append Folder + '/' + Path as value, with no temporary string
-  FastCgiAppendName(Dest, pointer(Name), length(Name),
-    length(Folder) + 1 + PathLen);
-  Dest.Add(Folder);
-  Dest.AddDirect('/');
-  Dest.Add(Path, PathLen);
+type
+  TCgiParams = object
+    Dest: ^TSynTempAdder;
+    Env: boolean;
+    procedure AddName(Name: PUtf8Char; NameLen, ValueLen: PtrInt);
+    procedure Add(Name: PUtf8Char; NameLen: PtrInt; Value: PUtf8Char;
+      ValueLen: PtrInt); overload;
+    procedure Add(const Name, Value: RawUtf8); overload;
+    procedure AddPath(const Name, Folder: RawUtf8; Path: PUtf8Char;
+      PathLen: PtrInt; Script: PFileName = nil);
+    procedure AddHeaders(P, PEnd: PUtf8Char);
+  end;
+
+procedure TCgiParams.AddName(Name: PUtf8Char; NameLen, ValueLen: PtrInt);
+begin
+  if Env then
+  begin
+    Dest^.Add(Name, NameLen);
+    Dest^.AddDirect('=');
+  end
+  else
+    FastCgiAppendName(Dest^, Name, NameLen, ValueLen);
+end;
+
+procedure TCgiParams.Add(Name: PUtf8Char; NameLen: PtrInt; Value: PUtf8Char;
+  ValueLen: PtrInt);
+var
+  nul: PUtf8Char;
+begin
+  AddName(Name, NameLen, ValueLen);
+  if Env then
+  begin
+    nul := PosChar(Value, ValueLen, #0);
+    if nul <> nil then
+      ValueLen := nul - Value; // a value cannot start another environment entry
+  end;
+  Dest^.Add(Value, ValueLen);
+  if Env then
+    Dest^.Add(#0);
+end;
+
+procedure TCgiParams.Add(const Name, Value: RawUtf8);
+begin
+  Add(pointer(Name), length(Name), pointer(Value), length(Value));
+end;
+
+procedure TCgiParams.AddPath(const Name, Folder: RawUtf8; Path: PUtf8Char;
+  PathLen: PtrInt; Script: PFileName);
+var
+  start: PtrInt;
+begin
+  AddName(pointer(Name), length(Name), length(Folder) + 1 + PathLen);
+  start := Dest^.Size;
+  Dest^.Add(Folder);
+  Dest^.AddDirect('/');
+  Dest^.Add(Path, PathLen);
+  if Script <> nil then
+    Script^ := NormalizeFileName(Utf8DecodeToString(
+      PUtf8Char(Dest^.Buffer) + start, Dest^.Size - start));
+  if Env then
+    Dest^.Add(#0);
 end;
 
 procedure FastCgiAppendStream(var Dest: TSynTempAdder;
@@ -1356,7 +1469,7 @@ const
     'PROXY:',          // HTTP_PROXY is a setting for most applications (httpoxy)
     nil);
 
-procedure FastCgiAppendHeaders(var Dest: TSynTempAdder; P, PEnd: PUtf8Char);
+procedure TCgiParams.AddHeaders(P, PEnd: PUtf8Char);
 var
   len, n: PtrInt;
   c: AnsiChar;
@@ -1396,7 +1509,7 @@ begin // caller ensured P <> nil
         v := P + n + 1;
         while v^ = ' ' do
           inc(v);
-        FastCgiAppendParam(Dest, @name, n + 5, v, P + len - v);
+        Add(@name, n + 5, v, P + len - v);
       end;
     end;
     inc(P, len);
@@ -1449,14 +1562,16 @@ begin
     result := script;
 end;
 
-function FastCgiAppendParams(var Dest: TSynTempAdder;
+function CgiAppendParams(var Dest: TSynTempAdder;
   Ctxt: THttpServerRequestAbstract; const Root, UriPrefix, ServerPort: RawUtf8;
-  Path: PUtf8Char; PathLen: PtrInt; Wsgi: boolean; const ScriptExt: RawUtf8): boolean;
+  Path: PUtf8Char; PathLen: PtrInt; Wsgi: boolean; const ScriptExt: RawUtf8;
+  Script: PFileName): boolean;
 var
   name, p: PUtf8Char;
   namelen, scriptlen, i: PtrInt;
   tmp: TSynTempBuffer; // no heap allocation for a path up to 4KB
   num: TTemp24;
+  params: TCgiParams;
 begin
   result := false;
   if (PathLen < 0) or
@@ -1487,41 +1602,43 @@ begin
   if Wsgi or
      (scriptlen > 0) then
   begin
+    params.Dest := @Dest;
+    params.Env := Script <> nil;
     // the standard CGI/1.1 variables
-    FastCgiAppendParam(Dest, 'GATEWAY_INTERFACE', 'CGI/1.1');
-    FastCgiAppendParam(Dest, 'SERVER_SOFTWARE', 'mORMot2');
-    FastCgiAppendParam(Dest, 'SERVER_PROTOCOL', 'HTTP/1.1');
-    FastCgiAppendParam(Dest, 'REQUEST_METHOD', Ctxt.Method);
-    FastCgiAppendParam(Dest, 'REQUEST_URI', Ctxt.Url);
+    params.Add('GATEWAY_INTERFACE', 'CGI/1.1');
+    params.Add('SERVER_SOFTWARE', 'mORMot2');
+    params.Add('SERVER_PROTOCOL', 'HTTP/1.1');
+    params.Add('REQUEST_METHOD', Ctxt.Method);
+    params.Add('REQUEST_URI', Ctxt.Url);
     i := PosExChar('?', Ctxt.Url);
     if i = 0 then
       i := length(Ctxt.Url);
-    FastCgiAppendParam(Dest, 'QUERY_STRING', 12,
+    params.Add('QUERY_STRING', 12,
       PUtf8Char(pointer(Ctxt.Url)) + i, length(Ctxt.Url) - i);
     if Wsgi then
     begin
-      FastCgiAppendParam(Dest, 'SCRIPT_NAME', UriPrefix);
+      params.Add('SCRIPT_NAME', UriPrefix);
       if namelen <> 0 then
-        FastCgiAppendPath(Dest, 'PATH_INFO', '', name, namelen)
+        params.AddPath('PATH_INFO', '', name, namelen)
       else if (length(Ctxt.Url) > length(UriPrefix)) and
               (Ctxt.Url[length(UriPrefix) + 1] = '/') then
-        FastCgiAppendParam(Dest, 'PATH_INFO', '/')
+        params.Add('PATH_INFO', '/')
       else
-        FastCgiAppendParam(Dest, 'PATH_INFO', '');
+        params.Add('PATH_INFO', '');
     end
     else
     begin
-      FastCgiAppendPath(Dest, 'SCRIPT_NAME', UriPrefix, name, scriptlen);
-      FastCgiAppendPath(Dest, 'SCRIPT_FILENAME', Root, name, scriptlen);
-      FastCgiAppendParam(Dest, 'DOCUMENT_ROOT', Root);
+      params.AddPath('SCRIPT_NAME', UriPrefix, name, scriptlen);
+      params.AddPath('SCRIPT_FILENAME', Root, name, scriptlen, Script);
+      params.Add('DOCUMENT_ROOT', Root);
       if scriptlen < namelen then
-        FastCgiAppendParam(Dest, 'PATH_INFO', 9,
+        params.Add('PATH_INFO', 9,
           name + scriptlen, namelen - scriptlen);
     end;
     if Ctxt.RemoteIP = '' then // see RemoteIPLocalHostAsVoidInServers
-      FastCgiAppendParam(Dest, 'REMOTE_ADDR', '127.0.0.1')
+      params.Add('REMOTE_ADDR', '127.0.0.1')
     else
-      FastCgiAppendParam(Dest, 'REMOTE_ADDR', Ctxt.RemoteIP);
+      params.Add('REMOTE_ADDR', Ctxt.RemoteIP);
     i := length(Ctxt.Host);
     while (i > 0) and
           (Ctxt.Host[i] in ['0' .. '9']) do
@@ -1531,27 +1648,35 @@ begin
       dec(i) // trim any :port
     else
       i := length(Ctxt.Host);
-    FastCgiAppendParam(Dest, 'SERVER_NAME', 11, pointer(Ctxt.Host), i);
-    FastCgiAppendParam(Dest, 'SERVER_PORT', ServerPort);
+    params.Add('SERVER_NAME', 11, pointer(Ctxt.Host), i);
+    params.Add('SERVER_PORT', ServerPort);
     if hsrHttps in Ctxt.ConnectionFlags then
-      FastCgiAppendParam(Dest, 'HTTPS', 'on');
+      params.Add('HTTPS', 'on');
     if Ctxt.InContentType <> '' then
-      FastCgiAppendParam(Dest, 'CONTENT_TYPE', Ctxt.InContentType);
+      params.Add('CONTENT_TYPE', Ctxt.InContentType);
     if Ctxt.InContent <> '' then
     begin
       p := pointer(StrUInt32(@num[23], length(Ctxt.InContent)));
-      FastCgiAppendParam(Dest, 'CONTENT_LENGTH', 14, p, PUtf8Char(@num[23]) - p);
+      params.Add('CONTENT_LENGTH', 14, p, PUtf8Char(@num[23]) - p);
     end;
     if Ctxt.UserAgent <> '' then
-      FastCgiAppendParam(Dest, 'HTTP_USER_AGENT', Ctxt.UserAgent);
+      params.Add('HTTP_USER_AGENT', Ctxt.UserAgent);
     // each other request header as HTTP_NAME
     p := pointer(Ctxt.InHeaders);
     if p <> nil then
-      FastCgiAppendHeaders(Dest, p, p + length(Ctxt.InHeaders));
+      params.AddHeaders(p, p + length(Ctxt.InHeaders));
     result := true;
   end;
   if PathLen <> 0 then
     tmp.Done;
+end;
+
+function FastCgiAppendParams(var Dest: TSynTempAdder;
+  Ctxt: THttpServerRequestAbstract; const Root, UriPrefix, ServerPort: RawUtf8;
+  Path: PUtf8Char; PathLen: PtrInt; Wsgi: boolean; const ScriptExt: RawUtf8): boolean;
+begin
+  result := CgiAppendParams(Dest, Ctxt, Root, UriPrefix, ServerPort, Path,
+    PathLen, Wsgi, ScriptExt, nil);
 end;
 
 const
@@ -1979,6 +2104,67 @@ begin
 end;
 
 
+{ TCgiProcess }
+
+procedure TCgiProcess.Pump;
+var
+  n, status: integer;
+  mime, headers: RawUtf8;
+  error: PAnsiChar;
+begin
+  try
+    try
+      repeat
+        if IsSet(fTerminated) then
+          exit;
+        n := DoPump(100);
+        if length(fOutput) > Int64(fRoute.Settings.CgiMaxOutputKB) shl 10 then
+        begin
+          error := 'CGI output limit exceeded';
+          status := HTTP_BADGATEWAY;
+          break;
+        end;
+        if (fDeadline <> 0) and (GetTickCount64 >= fDeadline) then
+        begin
+          error := 'CGI script timed out';
+          status := HTTP_GATEWAYTIMEOUT;
+          break;
+        end;
+        if n < 0 then
+        begin
+          if not IsSet(fTerminated) then
+            if FastCgiParseOutput(RawByteString(fOutput), status, mime,
+                 headers) then
+              fRoute.fOwner.fServer.AsyncResponse(fHttpHandle, fOutput, mime,
+                status, headers)
+            else
+              fRoute.fOwner.fServer.AsyncResponseError(fHttpHandle,
+                'Invalid CGI response', HTTP_BADGATEWAY);
+          exit;
+        end;
+      until false;
+    finally
+      // signal the owned group before reaping its leader, even after EOF
+      DoSignal({hard=}true);
+    end;
+    if not IsSet(fTerminated) then
+    begin
+      fRoute.fOwner.fLog.Add.Log(sllWarning, '% pid=%', [error, fPid], self);
+      fRoute.fOwner.fServer.AsyncResponseError(fHttpHandle, error, status);
+    end;
+  finally
+    fOutput := '';
+  end;
+end;
+
+procedure TCgiProcess.Cancel;
+begin
+  SetFlag(fTerminated);
+  DoWakeUp;
+  DoSignal({hard=}true);
+end;
+
+
 { THttpProxyUrlSettings }
 
 constructor THttpProxyUrlSettings.Create;
@@ -1990,6 +2176,9 @@ begin
   fHttpHeadCacheSec := 60;   // 1 minute
   fHttpDirectGetKB := 16;    // 16 KB
   fFastCgiTimeoutSec := 60;  // 1 minute
+  fCgiTimeoutSec := 60;
+  fCgiMaxProcesses := 32;
+  fCgiMaxOutputKB := 16384;
 end;
 
 function THttpProxyUrlSettings.SetOptions(aOptions: THttpProxyUrlOptions): THttpProxyUrlSettings;
@@ -2484,6 +2673,7 @@ begin
   // redirect to AutoCreateFields(self);
   inherited Create;
   // set default values in this main instance
+  fCgiMaxProcesses := 64;
   fDiskCache.Path := Executable.ProgramFilePath + 'proxycache';
   fDiskCache.TimeoutSec := 4 * SecsPerHour; // TTL on disk = 4 hours
   fMemCache.MaxSizeKB := 4;
@@ -2550,6 +2740,18 @@ begin
   result := AddUrl(result);
 end;
 
+function THttpProxyServerSettings.AddCgi(const folder: TFileName;
+  const localuri: RawUtf8; const interpreter: TFileName): THttpProxyUrlSettings;
+begin
+  result := THttpProxyUrlSettings.Create;
+  result.Url := localuri;
+  FormatUtf8('cgi://%', [folder], result.fSource);
+  result.CgiInterpreter := interpreter;
+  result.Methods := [urmGet, urmHead, urmPost, urmPut, urmDelete,
+    urmOptions, urmPatch];
+  result := AddUrl(result);
+end;
+
 function THttpProxyServerSettings.AddEvent(
   const request: TOnHttpProxyServerRequest; const uri: RawUtf8): THttpProxyUrlSettings;
 begin
@@ -2592,6 +2794,7 @@ end;
 constructor THttpProxyServer.Create(aSettings: THttpProxyServerSettings);
 begin
   inherited Create; // call TSynAutoCreateFields
+  fCgiSafe.Init;
   fLog := TSynLog;
   if aSettings = nil then
   begin
@@ -2613,6 +2816,7 @@ begin
     fSettings.Free;
   fSettings := nil;
   ObjArrayClear(fGC);
+  fCgiSafe.Done;
   inherited Destroy;
 end;
 
@@ -2639,6 +2843,9 @@ begin
     include(fFlags, fHasLog);
   if fServer <> nil then
     EHttpProxyServer.RaiseUtf8('Duplicated %.Start', [self]);
+  fCgiStopping := false;
+  if fSettings.CgiMaxProcesses <= 0 then
+    fSettings.CgiMaxProcesses := 64;
   // compute THttpAsyncServer options from settings
   hso := [hsoNoXPoweredHeader,  // we better hide ourself
           hsoIncludeDateHeader, // as most proxies do
@@ -2704,6 +2911,37 @@ begin
   include(fFlags, fUrlSet); // now fUrl[] should remain stable
 end;
 
+procedure THttpProxyServer.CgiReap(Stop: boolean);
+var
+  i: PtrInt;
+  done: TCgiProcessDynArray;
+begin
+  fCgiSafe.Lock;
+  try
+    if Stop then
+    begin
+      fCgiStopping := true;
+      done := fCgi;
+      fCgi := nil;
+    end
+    else
+      for i := high(fCgi) downto 0 do
+        if fCgi[i].ThreadDone <> 0 then
+        begin
+          PtrArrayAdd(done, fCgi[i]);
+          PtrArrayDelete(fCgi, i);
+        end;
+    for i := 0 to high(done) do
+      dec(done[i].fRoute.fCgiCount);
+  finally
+    fCgiSafe.UnLock;
+  end;
+  if Stop then
+    for i := 0 to high(done) do
+      done[i].Cancel;
+  ObjArrayClear(done);
+end;
+
 procedure THttpProxyServer.Stop;
 var
   i: PtrInt;
@@ -2712,7 +2950,8 @@ begin
     with fLog.Enter('Stop %', [fServer], self) do
     begin
       fServer.Shutdown;
-      // FastCGI connections do answer via fServer.AsyncResponse
+      // Stop both kinds of responders before freeing their HTTP server.
+      CgiReap({stop=}true);
       for i := 0 to high(fUrl) do
         if fUrl[i].fFastCgi <> nil then
           fUrl[i].fFastCgi.Shutdown;
@@ -2793,6 +3032,25 @@ begin
             end;
           end;
         end
+        else if IdemPChar(pointer(s.Source), 'CGI://') then
+        begin
+          Utf8ToFileName(copy(s.Source, 7, maxInt), s.fLocalFolder);
+          if DirectoryExists(s.fLocalFolder) then
+          begin
+            hps := hpsCgi;
+            if s.CgiMaxProcesses <= 0 then
+              s.CgiMaxProcesses := 32;
+            if s.CgiMaxOutputKB <= 0 then
+              s.CgiMaxOutputKB := 16384;
+            s.fLocalFolder := ExpandFileName(s.fLocalFolder);
+            StringToUtf8(ExcludeTrailingPathDelimiter(s.fLocalFolder),
+              one.fFastCgiRoot);
+            one.fCgiEnv := 'PATH=' + GetSystemEnv('PATH') + #0;
+            {$ifdef OSWINDOWS}
+            Append(one.fCgiEnv, ['SystemRoot=', GetSystemEnv('SystemRoot'), #0]);
+            {$endif OSWINDOWS}
+          end;
+        end
         else if IsHttp(s.Source) then
         begin
           // detects also 'http://unix:/path/to/socket.sock:/url/path'
@@ -2819,7 +3077,7 @@ begin
       fUrlOptions := fUrlOptions + s.fOptions;
       // normalize cache settings
       nfo := '';
-      if not (hps in [hpsEvent, hpsFastCgi]) or
+      if not (hps in [hpsEvent, hpsFastCgi, hpsCgi]) or
          (one.fFastCgiFolder <> '') then // front controller static files
       begin
         if not (psoDisableMemCache in fSettings.Server.Options) then
@@ -2905,6 +3163,8 @@ begin
   mem := 0;
   hash := 0;
   head := 0;
+  if hpsCgi in fSources then
+    CgiReap({stop=}false);
   one := pointer(fUrl);
   for i := 1 to length(fUrl) do
   begin
@@ -3253,6 +3513,106 @@ begin
       [Ctxt.Method, Ctxt.Url, result, len, MicroSecFrom(start)], self);
 end;
 
+function THttpProxyServer.OnCgi(Ctxt: THttpServerRequest;
+  const Uri: TUriMatchName): cardinal;
+var
+  one: THttpProxyUrl;
+  p: TCgiProcess;
+  env: TSynTempAdder;
+  script: TFileName;
+  arg, interpreter, block: TRunArg;
+  opt: TRunOptions;
+  slot: PtrInt;
+  started: boolean;
+
+  function AtLimit: boolean;
+  begin
+    result := (length(fCgi) >= fSettings.CgiMaxProcesses) or
+              (one.fCgiCount >= one.Settings.CgiMaxProcesses);
+  end;
+
+begin
+  result := HTTP_NOTFOUND;
+  one := Ctxt.RouteOpaque;
+  env.Init;
+  try
+    if not CgiAppendParams(env, Ctxt, one.fFastCgiRoot, one.fFastCgiPrefix,
+         THttpAsyncServer(Ctxt.Server).SockPort, Uri.Path.Text, Uri.Path.Len,
+         false, '', @script) or
+       ((one.Settings.CgiExtensions <> '') and
+        (GetFileNameExtIndex(script, one.Settings.CgiExtensions) < 0)) or
+       not FileExists(script) then
+      exit;
+    if (one.Settings.CgiInterpreter = '') and not FileIsExecutable(script) then
+    begin
+      result := HTTP_FORBIDDEN;
+      exit;
+    end;
+    env.Add(one.fCgiEnv);
+    {$ifdef OSWINDOWS}
+    block := Utf8DecodeToString(env.Buffer, env.Size);
+    arg := script;
+    interpreter := one.Settings.CgiInterpreter;
+    {$else}
+    FastSetString(block, env.Buffer, env.Size);
+    StringToUtf8(script, arg);
+    StringToUtf8(one.Settings.CgiInterpreter, interpreter);
+    {$endif OSWINDOWS}
+  finally
+    env.Store.Done;
+  end;
+  opt := [roWinNoProcessDetach, roCloseChildren, roStdinNull];
+  if Ctxt.InContent <> '' then
+    opt := opt - [roStdinNull] + [roStdinPipe];
+  result := HTTP_BADGATEWAY;
+  p := nil;
+  fCgiSafe.Lock;
+  if AtLimit then
+  begin
+    fCgiSafe.UnLock;
+    CgiReap({stop=}false); // free completed slots before refusing a request
+    fCgiSafe.Lock;
+  end;
+  try
+    if fCgiStopping then
+      exit;
+    if AtLimit then
+    begin
+      fLog.Add.Log(sllWarning, 'OnCgi: process limit for %', [script], self);
+      result := HTTP_UNAVAILABLE;
+      exit;
+    end;
+    p := TCgiProcess.Create;
+    p.fRoute := one;
+    p.fHttpHandle := Ctxt.AsyncHandle;
+    if one.Settings.CgiTimeoutSec > 0 then
+      p.fDeadline := GetTickCount64 + Int64(one.Settings.CgiTimeoutSec) * 1000;
+    if roStdinPipe in opt then
+      p.StdinContent := Ctxt.InContent;
+    slot := PtrArrayAdd(fCgi, p);
+    try
+      if interpreter = '' then
+        started := p.Start([arg], block, ExtractFilePath(script), opt)
+      else
+        started := p.Start([interpreter, arg], block, ExtractFilePath(script), opt);
+      if not started then
+      begin
+        fLog.Add.Log(sllWarning, 'OnCgi: could not start %', [script], self);
+        exit;
+      end;
+      inc(one.fCgiCount);
+      p := nil; // ownership passes to CgiReap
+      result := HTTP_ASYNCRESPONSE;
+    finally
+      if p <> nil then
+        PtrArrayDelete(fCgi, slot);
+    end;
+  finally
+    fCgiSafe.UnLock;
+    p.Free;
+  end;
+end;
+
 function THttpProxyServer.OnExecute(Ctxt: THttpServerRequestAbstract): cardinal;
 var
   one: THttpProxyUrl;
@@ -3289,6 +3649,8 @@ begin
       // no cache nor method filtering for callback (by design)
     hpsFastCgi:
       result := OnFastCgi(THttpServerRequest(Ctxt), uri);
+    hpsCgi:
+      result := OnCgi(THttpServerRequest(Ctxt), uri);
   else
     case met of
       urmGet,
