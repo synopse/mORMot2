@@ -50,6 +50,8 @@ type
       out HA0: THash512Rec): TAuthServerResult;
     procedure CatalogRunAsym(Context: TObject);
     procedure CatalogRunCert(Context: TObject);
+    procedure CatalogRunCertMismatch(const Cert: ICryptCert;
+      Other: TCryptAsymAlgo);
     procedure CatalogRunStore(Context: TObject);
     procedure RsaSlow(Context: TObject);
     procedure CrcSlow(Context: TObject); // 32-bit, 64-bit and 128-bit hash
@@ -1497,6 +1499,10 @@ var
   tok, priv, pub: RawUtf8;
   a: TSignAlgo;
   caa: TCryptAsymAlgo;
+  {$ifdef USE_OPENSSL}
+  priv2, pub2, hp: RawUtf8;
+  sig: RawByteString;
+  {$endif USE_OPENSSL}
 begin
   test(TJwtNone.Create(
     [jrcIssuer, jrcExpirationTime], [], 60));
@@ -1609,6 +1615,58 @@ begin
       Benchmark(OSSL_JWT[i].Create(priv, pub, '', '',
         [jrcIssuer, jrcExpirationTime], [], 60), 'OpenSSL', 100);
     end;
+  // EdDSA and ML-DSA have no digest, so their keys should never be mixed
+  if TJwtEddsaOsl.IsAvailable and
+     TJwtCrypt.Supports(caaMlDsa44) then
+  begin
+    mormot.crypt.factory.Asym(CAA_JWT[caaMlDsa44]).GeneratePem(pub, priv, '');
+    TJwtEddsaOsl.GenerateKeys(priv2, pub2);
+    j := nil;
+    try
+      j := TJwtCrypt.Create(caaEdDSA, pub, [jrcIssuer], [], 60);
+      Check(false, 'ML-DSA as EdDSA');
+    except
+      on E: Exception do
+        Check(E.InheritsFrom(EJwtException));
+    end;
+    try
+      j := TJwtCrypt.Create(caaMlDsa44, pub2, [jrcIssuer], [], 60);
+      Check(false, 'EdDSA as ML-DSA');
+    except
+      on E: Exception do
+        Check(E.InheritsFrom(EJwtException));
+    end;
+    j := TJwtEddsaOsl.Create(priv2, pub2, '', '', [jrcIssuer], [], 60);
+    try
+      tok := j.Compute([], 'myself'); // genuine EdDSA token
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtValid);
+    finally
+      j.Free;
+    end;
+    // forge a token with an 'EdDSA' header and a ML-DSA signature
+    i := length(tok);
+    while (i > 0) and
+          (tok[i] <> '.') do
+      dec(i);
+    hp := copy(tok, 1, i - 1);
+    Check(mormot.crypt.factory.Asym(CAA_JWT[caaMlDsa44]).Sign(hp, priv, sig));
+    tok := Join([hp, '.', BinToBase64uri(sig)]);
+    j := TJwtEddsaOsl.Create(priv, pub, '', '', [jrcIssuer], [], 60);
+    try
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtInvalidSignature, 'forged');
+      try
+        tok := j.Compute([], 'myself');
+        Check(false, 'ML-DSA key in TJwtEddsaOsl');
+      except
+        on E: Exception do
+          Check(E.InheritsFrom(EJwtException));
+      end;
+    finally
+      j.Free;
+    end;
+  end;
   {$endif USE_OPENSSL}
   TestAudienceParsing;
 end;
@@ -4274,14 +4332,48 @@ begin
   CheckEqual(realm, 'AD.TRANQUIL.IT');
 end;
 
+type
+  // to validate the default TCryptPublicKey.Verify and TCryptPrivateKey.Sign
+  TCryptPublicKeyDigest = class(TCryptPublicKeyEcc)
+  protected
+    function VerifyDigest(Sig: pointer; Dig: THash512Rec;
+      SigLen, DigLen: integer; Hash: THashAlgo): boolean; override;
+  end;
+  TCryptPrivateKeyDigest = class(TCryptPrivateKeyEcc)
+  protected
+    function SignDigest(const Dig: THash512Rec; DigLen: integer;
+      DigAlgo: TCryptAsymAlgo): RawByteString; override;
+  end;
+
+function TCryptPublicKeyDigest.VerifyDigest(Sig: pointer; Dig: THash512Rec;
+  SigLen, DigLen: integer; Hash: THashAlgo): boolean;
+begin
+  result := true;
+end;
+
+function TCryptPrivateKeyDigest.SignDigest(const Dig: THash512Rec;
+  DigLen: integer; DigAlgo: TCryptAsymAlgo): RawByteString;
+begin
+  result := 'digest';
+end;
+
 procedure TTestCoreCrypto.CatalogRunAsym(Context: TObject);
+const
+  // FIPS 204 public key and signature sizes in bytes, and security strength
+  MLDSA_PUB:  array[ckaMlDsa44 .. ckaMlDsa87] of integer = (1312, 1952, 2592);
+  MLDSA_SIG:  array[ckaMlDsa44 .. ckaMlDsa87] of integer = (2420, 3309, 4627);
+  MLDSA_BITS: array[ckaMlDsa44 .. ckaMlDsa87] of integer = (128, 192, 256);
 var
   asy: TCryptAsym absolute Context;
+  asy2: TCryptAsym;
   pk: ICryptPublicKey;
-  sk: ICryptPrivateKey;
-  pub, pub2, priv, priv2: RawUtf8;
-  n, s: RawByteString;
+  sk, sk2: ICryptPrivateKey;
+  pub, pub2, priv, priv2, pwd: RawUtf8;
+  n, s, t, raw: RawByteString;
   timer: TPrecisionTimer;
+  cka, other: TCryptKeyAlgo;
+  caa, caa2: TCryptAsymAlgo;
+  pem: boolean;
 begin
   Check(mormot.crypt.factory.Asym(asy.AlgoName) = asy);
   if (asy.KeyAlgo in CKA_RSA) and
@@ -4317,7 +4409,191 @@ begin
     Check(not pk.Load(ckaEcc256, priv), 'private as public');
     sk := CryptPrivateKey[ckaEcc256].Create;
     Check(not sk.Load(ckaEcc256, nil, pub, ''), 'public as private');
+    // the default methods hash the message, but not for a pure signature
+    pk := TCryptPublicKeyDigest.Create;
+    Check(pk.Verify(caaES256, n, s), 'hashed');
+    Check(not pk.Verify(caaEdDSA, n, s), 'pure1');
+    Check(not pk.Verify(caaMlDsa65, n, s), 'pure2');
+    sk := TCryptPrivateKeyDigest.Create;
+    Check(sk.Sign(caaES256, n) = 'digest', 'hashed');
+    Check(sk.Sign(caaEdDSA, n) = '', 'pure3');
+    Check(sk.Sign(caaMlDsa65, n) = '', 'pure4');
   end;
+  // post-quantum ML-DSA have fixed sizes and no ASN1_SEQ in their signatures
+  cka := asy.KeyAlgo;
+  if not (cka in CKA_MLDSA) then
+    exit;
+  caa := TCryptAsymAlgo(ord(caaMlDsa44) + ord(cka) - ord(ckaMlDsa44));
+  Check(CAA_CKA[caa] = cka);
+  Check(caa in CAA_PURESIGNATURE);
+  Check(OidToCka(CKA_OID[cka], '') = cka, 'oid');
+  CheckEqual(MLDSA_PUBSIZE[caa], MLDSA_PUB[cka]);
+  CheckEqual(MLDSA_SIGSIZE[caa], MLDSA_SIG[cka]);
+  CheckEqual(MLDSA_SECURITY[caa], MLDSA_BITS[cka]);
+  CheckEqual(length(s), MLDSA_SIG[cka], 'sig');
+  CheckEqual(GetSignatureSecurityBits(caa, length(s)), MLDSA_BITS[cka]);
+  CheckEqual(GetSignatureSecurityBits(caa, length(s) - 1), 0);
+  CheckEqual(GetSignatureSecurityBits(caa, 64), 0);
+  // never converted from/to the fixed-size ECC signatures of JWS
+  CheckEqual(GetSignatureSecurityRaw(caa, s), BinToBase64uri(s), 'jws');
+  FastSetString(pub2, pointer(s), length(s));
+  Check(SetSignatureSecurityRaw(caa, pub2) = s, 'jws2');
+  sk := CryptPrivateKey[cka].Create;
+  Check(sk.Load(cka, nil, priv, ''), 'sk');
+  raw := sk.ToSubjectPublicKey; // raw FIPS 204 encoding
+  CheckEqual(length(raw), MLDSA_PUB[cka], 'pub');
+  pk := CryptPublicKey[cka].Create;
+  Check(pk.Load(cka, raw), 'pk');
+  Check(pk.Verify(caa, n, s), 'verify');
+  Check(pk.Verify(caa, n, sk.Sign(caa, n)), 'sign');
+  inc(n[1]);
+  Check(not pk.Verify(caa, n, s), 'tampered');
+  dec(n[1]);
+  // truncated or oversized signatures
+  t := copy(s, 1, length(s) - 1);
+  Check(not pk.Verify(caa, n, t), 'truncated1');
+  Check(not asy.Verify(n, pub, t), 'truncated2');
+  t := s + #0;
+  Check(not pk.Verify(caa, n, t), 'oversized1');
+  Check(not asy.Verify(n, pub, t), 'oversized2');
+  // the private key containers, bigger than 4KB for ML-DSA-87
+  pwd := '';
+  repeat
+    for pem := false to true do
+    begin
+      t := sk.Save(pem, pwd);
+      Check(length(t) > 2500, 'save');
+      Check((cka <> ckaMlDsa87) or
+            (length(t) > 4096), 'big');
+      sk2 := CryptPrivateKey[cka].Create;
+      Check(sk2.Load(cka, pk, t, pwd), 'reload');
+      Check(pk.Verify(caa, n, sk2.Sign(caa, n)), 'resign');
+      Check(sk2.ToSubjectPublicKey = raw, 'repub');
+    end;
+    if pwd <> '' then
+      break;
+    pwd := 'password';
+  until false;
+  // a key of another parameter set is rejected, whatever its format is
+  if cka = ckaMlDsa87 then
+    other := ckaMlDsa44
+  else
+    other := succ(cka);
+  caa2 := TCryptAsymAlgo(ord(caaMlDsa44) + ord(other) - ord(ckaMlDsa44));
+  pk := CryptPublicKey[other].Create;
+  Check(not pk.Load(other, raw), 'other raw');
+  Check(not pk.Load(other, pub), 'other pem');
+  Check(not pk.Load(other, PemToDer(pub)), 'other der');
+  Check(pk.KeyAlgo = ckaNone);
+  sk2 := CryptPrivateKey[other].Create;
+  Check(not sk2.Load(other, nil, priv, ''), 'other pem');
+  Check(not sk2.Load(other, nil, PemToDer(priv), ''), 'other der');
+  Check(sk2.KeyAlgo = ckaNone);
+  Check(sk2.Sign(caa2, n) = '');
+  asy2 := mormot.crypt.factory.Asym(CAA_JWT[caa2]);
+  if CheckFailed(asy2 <> nil, 'asy2') then
+    exit;
+  Check(not asy2.Sign(n, priv, t), 'other sign');
+  Check(t = '');
+  Check(not asy2.Verify(n, pub, s), 'other verify');
+  // a key can not be used as another parameter set
+  pk := CryptPublicKey[cka].Create;
+  Check(pk.Load(cka, pub), 'pem');
+  Check(pk.Verify(caa, n, s));
+  Check(not pk.Verify(caa2, n, s), 'verify as other');
+  Check(sk.Sign(caa2, n) = '', 'sign as other');
+  // EdDSA has no digest either, so is never mixed with ML-DSA
+  Check(not pk.Verify(caaEdDSA, n, s), 'verify as eddsa');
+  Check(sk.Sign(caaEdDSA, n) = '', 'sign as eddsa');
+  asy2 := mormot.crypt.factory.Asym(CAA_JWT[caaEdDSA]);
+  if CheckFailed(asy2 <> nil, 'eddsa') then
+    exit;
+  Check(not asy2.Sign(n, priv, t), 'eddsa sign');
+  Check(t = '');
+  Check(not asy2.Verify(n, pub, s), 'eddsa verify');
+  pk := CryptPublicKey[ckaEdDSA].Create;
+  Check(not pk.Load(ckaEdDSA, pub), 'eddsa pem');
+  Check(not pk.Load(ckaEdDSA, PemToDer(pub)), 'eddsa der');
+  sk2 := CryptPrivateKey[ckaEdDSA].Create;
+  Check(not sk2.Load(ckaEdDSA, nil, priv, ''), 'eddsa priv');
+  asy2.GeneratePem(pub2, priv2, '');
+  Check(asy2.Sign(n, priv2, t), 'ed25519');
+  Check(asy2.Verify(n, pub2, t));
+  Check(not asy.Verify(n, pub2, t), 'ed25519 verify');
+  Check(not asy.Sign(n, priv2, t), 'ed25519 sign');
+  Check(t = '');
+  pk := CryptPublicKey[cka].Create;
+  Check(not pk.Load(cka, pub2), 'ed25519 pem');
+  Check(not pk.Load(cka, PemToDer(pub2)), 'ed25519 der');
+  sk2 := CryptPrivateKey[cka].Create;
+  Check(not sk2.Load(cka, nil, priv2, ''), 'ed25519 priv');
+end;
+
+procedure TTestCoreCrypto.CatalogRunCertMismatch(const Cert: ICryptCert;
+  Other: TCryptAsymAlgo);
+var
+  crt, crt2: TCryptCertAlgo;
+  ca, c: ICryptCert;
+  fmt: TCryptCertFormat;
+  n, s: RawByteString;
+  cv: TCryptCertValidity;
+begin
+  crt := CryptCertOpenSsl[Cert.AsymAlgo];
+  crt2 := CryptCertOpenSsl[Other];
+  if (crt = nil) or
+     (crt2 = nil) or
+     (Cert.CertAlgo <> crt) then
+    exit;
+  // both factories refuse to load the keys of each other
+  ca := crt2.New;
+  ca.Generate([cuCA, cuDigitalSignature, cuKeyCertSign], 'ca.test', nil);
+  for fmt := ccfBinary to ccfPem do
+  begin
+    c := crt2.New;
+    Check(not c.Load(Cert.Save(cccCertOnly, '', fmt)), 'cert');
+    Check(c.IsVoid);
+    Check(not c.Load(Cert.Save(cccCertWithPrivateKey, 'pwd', fmt),
+      cccCertWithPrivateKey, 'pwd'), 'cert+priv');
+    Check(c.IsVoid);
+    Check(not c.Load(Cert.Save(cccPrivateKeyOnly, '', fmt),
+      cccPrivateKeyOnly, ''), 'priv');
+    Check(not c.HasPrivateSecret);
+    c := crt.New;
+    Check(not c.Load(ca.Save(cccCertOnly, '', fmt)), 'cert2');
+    Check(c.IsVoid);
+    Check(not c.Load(ca.Save(cccCertWithPrivateKey, 'pwd', fmt),
+      cccCertWithPrivateKey, 'pwd'), 'cert+priv2');
+    Check(c.IsVoid);
+    Check(not c.Load(ca.Save(cccPrivateKeyOnly, '', fmt),
+      cccPrivateKeyOnly, ''), 'priv2');
+    Check(not c.HasPrivateSecret);
+  end;
+  // a certificate signed by an authority of another algorithm
+  c := crt.New;
+  c.Generate([cuDigitalSignature], 'leaf.test', ca);
+  Check(c.Verify(ca) = cvValidSigned, 'chain');
+  n := RandomAnsi7(100);
+  s := c.Sign(n);
+  Check(s <> '');
+  Check(c.Verify(s, n) = cvValidSigned, 'leaf');
+  {$ifdef USE_OPENSSL}
+  // its factory may be resolved from its issuer, but never used as such
+  ca := OpenSslLoad(c.Save(cccCertOnly, '', ccfBinary));
+  if CheckFailed(ca <> nil, 'OpenSslLoad') then
+    exit;
+  Check(ca.SetPrivateKey(c.GetPrivateKey), 'setpriv');
+  cv := ca.Verify(s, n);
+  if ca.AsymAlgo = c.AsymAlgo then
+  begin
+    Check(cv = cvValidSigned, 'resolved');
+    Check(ca.Sign(n) <> '');
+  end
+  else
+  begin
+    Check(cv = cvInvalidSignature, 'as issuer');
+    Check(ca.Sign(n) = '', 'sign as issuer');
+  end;
+  {$endif USE_OPENSSL}
 end;
 
 procedure TTestCoreCrypto.CatalogRunCert(Context: TObject);
@@ -4336,6 +4612,7 @@ var
   fields: TCryptCertFields;
   cpe: TCryptCertPerUsage;
   eccpub: TEccPublicKey;
+  nfo: TX509Parsed;
 begin
   timer.Start;
   check(PosEx(UpperCase(CAA_JWT[crt.AsymAlgo]), UpperCase(crt.AlgoName)) > 0);
@@ -4378,6 +4655,19 @@ begin
   cv := c1.Verify(c1);
   CheckUtf8(cv = cvValidSelfSigned, 'cvValidSelfSigned2=%', [ToText(cv)^]);
   Check(c1.GetSignatureInfo <> '');
+  if caa in CAA_MLDSA then
+  begin
+    // e.g. '192 id-ml-dsa-65' and 'ML-DSA-65' from a key with no legacy NID
+    Check(PosEx(LowerCase(CAA_JWT[caa]), c1.GetSignatureInfo) > 0, 'siginfo');
+    Check(X509Parse(c1.Save(cccCertOnly, '', ccfBinary), nfo), 'parse');
+    CheckEqual(nfo.PubAlg, CAA_JWT[caa], 'pubalg');
+    // a factory rejects the keys of another algorithm with no digest
+    if caa = caaMlDsa87 then
+      CatalogRunCertMismatch(c1, caaMlDsa44)
+    else
+      CatalogRunCertMismatch(c1, succ(caa));
+    CatalogRunCertMismatch(c1, caaEdDSA);
+  end;
   Check(c1.HasPrivateSecret);
   jwt := c1.JwtCompute([], {iss=}'myself', {sub=}'me', '', 0, 10);
   check(jwt <> '');
