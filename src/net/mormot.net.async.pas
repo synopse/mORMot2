@@ -146,7 +146,6 @@ type
     {$endif USE_WINIOCP}
     /// read one flag from the atomic state word, using CAS when necessary
     function HasFlag(const aFlag: TPollAsyncConnectionFlag): boolean;
-      {$ifdef HASINLINE} inline; {$endif}
     /// check if any of the supplied flags is set in one state snapshot
     // - follows HasFlag() ordering for flags that need a CAS on ARM
     function HasAnyFlag(const aFlags: TPollAsyncConnectionFlags): boolean;
