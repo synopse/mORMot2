@@ -1374,6 +1374,7 @@ type
     function LockChunkConnection(Handle: TConnectionAsyncHandle;
       State: THttpRequestState; out Conn: THttpAsyncServerConnection): THttpAsyncChunkResult;
     procedure AppendHttpDate(var Dest: TRawByteStringBuffer); override;
+    procedure AsyncHandleRetrieved(Request: THttpServerRequest); override;
     // the main thread will Send output packets in the background
     procedure DoExecute; override;
     {$ifdef OSWINDOWS}
@@ -1388,6 +1389,9 @@ type
     /// finalize the HTTP Server
     destructor Destroy; override;
     /// send an asynchronous response to the client, e.g. after slow DB process
+    // - may be called before Request() returned HTTP_ASYNCRESPONSE (once
+    // Ctxt.AsyncHandle was retrieved): will wait for it, but raise an
+    // EHttpAsyncConnections after 5 seconds
     procedure AsyncResponse(Handle: TConnectionAsyncHandle;
       const Content, ContentType: RawUtf8; Status: cardinal = HTTP_SUCCESS;
       const CustomHeaders: RawUtf8 = ''); override;
@@ -1397,6 +1401,8 @@ type
     // - the connection is always closed at the end; no automatic compression
     // - acrBackpressure if busy or interim output is pending: retry later
     // - acrClosed if not waiting for a response or sending failed
+    // - acrBackpressure if called before Request() returned HTTP_ASYNCRESPONSE
+    // (once Ctxt.AsyncHandle was retrieved): retry later
     // - acrInvalid for an incompatible status, content type or CONNECT request
     function AsyncResponseStart(Handle: TConnectionAsyncHandle;
       Status: cardinal; const ContentType: RawUtf8;
@@ -6234,6 +6240,10 @@ begin
 end;
 
 
+type
+  // to access THttpServerRequest.fAsyncConnection
+  THttpServerRequestAccess = class(THttpServerRequest);
+
 { THttpAsyncServerConnection }
 
 procedure THttpAsyncServerConnection.HttpInit;
@@ -6835,8 +6845,11 @@ begin
   op := GetConnectionOpaque;
   if fRequest = nil then
     // created once, if not rejected by OnBeforeBody
+  begin
     fRequest := fServer.fRequestClass.Create(fServer,
-      fConnectionID, fReadThread, fHandle, fRequestFlags, op)
+      fConnectionID, fReadThread, fHandle, fRequestFlags, op);
+    THttpServerRequestAccess(fRequest).fAsyncConnection := self;
+  end
   else
     fRequest.Recycle(fConnectionID, fReadThread, fHandle, fRequestFlags, op);
   if not SetFlag(fProcessing) then // one outstanding request per connection
@@ -7207,6 +7220,21 @@ begin
   finally
     c.UnLock({LockWrite=}false); // unless CloseConnection set c := nil
   end;
+end;
+
+procedure THttpAsyncServer.AsyncHandleRetrieved(Request: THttpServerRequest);
+var
+  c: THttpAsyncServerConnection;
+begin
+  // AsyncResponse*() may be called from another thread before Request()
+  // returned HTTP_ASYNCRESPONSE, so the connection must be found by its Handle,
+  // but ProcessClientStart() delays its registration until the subscription
+  // after Request() (with several threads): register it now - other requests,
+  // e.g. HTTP/1.0 fast requests, are still not registered
+  c := THttpServerRequestAccess(Request).fAsyncConnection as THttpAsyncServerConnection;
+  if (c <> nil) and
+     not c.HasAnyFlag([fRegistered, fClosed, fInGC]) then // never a closed one
+    fAsync.ConnectionAdd(c);
 end;
 
 function THttpAsyncServer.LockChunkConnection(Handle: TConnectionAsyncHandle;
