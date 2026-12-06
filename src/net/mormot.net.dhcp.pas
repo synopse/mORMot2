@@ -3139,7 +3139,7 @@ end;
 
 function IsZero(const m: TDhcpMetrics): boolean;
 begin
-  result := IsZero(@m, length(m));
+  result := IsZero(@m, SizeOf(m));
 end;
 
 function IsEqual(const A, B: TDhcpMetrics): boolean;

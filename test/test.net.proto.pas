@@ -4907,6 +4907,9 @@ begin
     json := MetricsToJson(m1);
     FillZero(m2);
     Check(IsZero(m2));
+    m2[high(m2)] := 1;
+    Check(not IsZero(m2), 'last metric');
+    FillZero(m2);
     Check(not IsEqual(m1, m2));
     Check(MetricsFromJson(json, m2), 'MetricsFromJson0');
     Check(IsEqual(m1, m2), 'MetricsFromJson1');
