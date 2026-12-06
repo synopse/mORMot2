@@ -2755,13 +2755,9 @@ begin
 end;
 
 function TCryptCertOpenSsl.PubKeyIsA: boolean;
-var
-  key: PEVP_PKEY;
 begin
   // our factory should not use a key of another algorithm with no digest
-  key := fX509.GetPublicKey;
-  result := EvpKeyIsA(key, CAA_CKA[AsymAlgo]);
-  key.Free; // X509_get_pubkey() did increase its reference count
+  result := EvpKeyIsA(fX509.GetPublicKey, CAA_CKA[AsymAlgo]);
 end;
 
 function TCryptCertOpenSsl.Generate(Usages: TCryptCertUsages;
