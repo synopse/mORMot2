@@ -1275,6 +1275,7 @@ type
     function DecodeHeaders: integer; virtual; // e.g. hfConnectionUpgrade override
     function DoHeaders: TPollAsyncSocketOnReadWrite;
     function DoRequest: TPollAsyncSocketOnReadWrite;
+    procedure DoAsyncHandle(Request: THttpServerRequestAbstract);
     function DoResponse(res: TPollAsyncSocketOnReadWrite): TPollAsyncSocketOnReadWrite;
     function WriteChunk(Data: pointer; Len: integer): boolean;
     procedure DoAfterResponse;
@@ -1388,6 +1389,9 @@ type
     /// finalize the HTTP Server
     destructor Destroy; override;
     /// send an asynchronous response to the client, e.g. after slow DB process
+    // - may be called before Request() returned HTTP_ASYNCRESPONSE (once
+    // Ctxt.AsyncHandle was retrieved): will wait for it, but raise an
+    // EHttpAsyncConnections after 5 seconds
     procedure AsyncResponse(Handle: TConnectionAsyncHandle;
       const Content, ContentType: RawUtf8; Status: cardinal = HTTP_SUCCESS;
       const CustomHeaders: RawUtf8 = ''); override;
@@ -1397,6 +1401,8 @@ type
     // - the connection is always closed at the end; no automatic compression
     // - acrBackpressure if busy or interim output is pending: retry later
     // - acrClosed if not waiting for a response or sending failed
+    // - acrBackpressure if called before Request() returned HTTP_ASYNCRESPONSE
+    // (once Ctxt.AsyncHandle was retrieved): retry later
     // - acrInvalid for an incompatible status, content type or CONNECT request
     function AsyncResponseStart(Handle: TConnectionAsyncHandle;
       Status: cardinal; const ContentType: RawUtf8;
@@ -6779,6 +6785,18 @@ begin
     result := DoBodyDownload;
 end;
 
+procedure THttpAsyncServerConnection.DoAsyncHandle(
+  Request: THttpServerRequestAbstract);
+begin
+  // AsyncResponse*() may be called from another thread before Request()
+  // returned HTTP_ASYNCRESPONSE, so the connection must be found by its Handle,
+  // but ProcessClientStart() delays its registration until the subscription
+  // after Request() (with several threads): register it now - other requests,
+  // e.g. HTTP/1.0 fast requests, are still not registered
+  if not HasAnyFlag([fRegistered, fClosed, fInGC]) then // never a closed one
+    fOwner.ConnectionAdd(self);
+end;
+
 function THttpAsyncServerConnection.DoRequest: TPollAsyncSocketOnReadWrite;
 var
   op: PHttpServerConnectionOpaque;
@@ -6830,8 +6848,11 @@ begin
   op := GetConnectionOpaque;
   if fRequest = nil then
     // created once, if not rejected by OnBeforeBody
+  begin
     fRequest := fServer.fRequestClass.Create(fServer,
-      fConnectionID, fReadThread, fHandle, fRequestFlags, op)
+      fConnectionID, fReadThread, fHandle, fRequestFlags, op);
+    fRequest.OnAsyncHandle := DoAsyncHandle;
+  end
   else
     fRequest.Recycle(fConnectionID, fReadThread, fHandle, fRequestFlags, op);
   if not SetFlag(fProcessing) then // one outstanding request per connection

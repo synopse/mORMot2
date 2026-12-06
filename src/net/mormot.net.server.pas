@@ -376,6 +376,10 @@ type
   /// a dynamic array of TConnectionAsyncHandle identifiers
   TConnectionAsyncHandleDynArray = array of TConnectionAsyncHandle;
 
+  /// event raised by THttpServerRequest.AsyncHandle
+  // - e.g. THttpAsyncServer ensures the connection can be found by its handle
+  TOnHttpServerAsyncHandle = procedure(Request: THttpServerRequestAbstract) of object;
+
   /// the state of a THttpServerRequest chunked response
   // - hcrNone is a regular response, built from OutContent once Request() returned
   // - hcrStarted means BeginChunkedResponse sent the headers: SendChunk() may be
@@ -395,6 +399,7 @@ type
     fServer: THttpServerGeneric;
     fConnectionAsyncHandle: TConnectionAsyncHandle; // 32-bit
     fChunkedState: THttpServerChunkedState;         // 8-bit
+    fOnAsyncHandle: TOnHttpServerAsyncHandle;
     fErrorMessage: string;
     fChunkedSocket: TObject;  // THttpServerSocket set by THttpServer.Process
     fTempWriter: TJsonWriter; // reused between SetOutJson() calls
@@ -460,6 +465,8 @@ type
     /// return the low-level internal handle for Server.AsyncResponse() delayed call
     // - to be used in conjunction with a HTTP_ASYNCRESPONSE internal status code
     // - raise an EHttpServer exception if async responses are not available
+    // - AsyncResponse() may be called from another thread as soon as this method
+    // returned, even before Request() returned HTTP_ASYNCRESPONSE
     function AsyncHandle: TConnectionAsyncHandle;
     /// save the URI parameters (or POST content) as a TDocVariant
     // - Url/Method/InContent are stored as aParams.U['url'/'method'/'content']
@@ -468,6 +475,9 @@ type
     // - may be a THttpServer or a THttpApiServer class
     property Server: THttpServerGeneric
       read fServer;
+    /// low-level event raised by AsyncHandle, set by the server implementation
+    property OnAsyncHandle: TOnHttpServerAsyncHandle
+      read fOnAsyncHandle write fOnAsyncHandle;
     /// optional error message which will be used by SetupResponse
     property ErrorMessage: string
       read fErrorMessage write fErrorMessage;
@@ -2642,6 +2652,8 @@ begin
   result := fConnectionAsyncHandle;
   if result = 0 then
     EHttpServer.RaiseUtf8('% has no async response support', [fServer]);
+  if Assigned(fOnAsyncHandle) then
+    fOnAsyncHandle(self);
 end;
 
 procedure THttpServerRequest.ToDocVariant(out Dest: TDocVariantData);

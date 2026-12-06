@@ -206,6 +206,8 @@ type
     procedure DoTWebSocketAsyncServer(Sender: TObject);
     /// validate that THttpAsyncServer shutdown does close all its connections
     procedure DoHttpAsyncShutdown(Sender: TObject);
+    /// async responses produced before Request() returned, with several threads
+    procedure DoHttpAsyncEarly(Sender: TObject);
     {$ifndef USE_WINIOCP} // IOCP has no pending queue at accept()
     /// validate that accept() only counts the events still pending
     procedure DoHttpAcceptPending(Sender: TObject);
@@ -739,6 +741,7 @@ begin
     Run(DoTlsGroups, self, 'TlsGroups', true, false);
   {$endif USE_OPENSSL}
   Run(DoHttpClientRetry, self, 'HttpClientRetry', true, false);
+  Run(DoHttpAsyncEarly, self, 'HttpAsyncEarly', true, false);
   Run(DoHttpClientWire, self, 'HttpClientWire', true, false);
   Run(DoHttpErrors, self, 'HttpErrors', true, false);
   Run(DoHttpLongLine, self, 'HttpLongLine', true, false);
@@ -2017,6 +2020,190 @@ const
   NODES: array[0..10] of RawUtf8 = (
     'water', 'slow', 'slower', 'waste', 'watch', 'water',
     'toaster', 'team', 'tester', 't', 'toast');
+
+// a producer thread may answer before Request() returned HTTP_ASYNCRESPONSE
+// (as in #743), but with several threads ProcessClientStart() delays the
+// registration of a new connection: its Handle was then reported as closed
+// - now registered once AsyncHandle is retrieved, also for HTTP/1.0 requests
+// (other fast requests are still not registered, see DoHttpAsyncShutdown)
+type
+  THttpAsyncEarlyRegression = class
+  public
+    Server: THttpAsyncServer;
+    Worker: TLoggedWorkThread;
+    Handle: TConnectionAsyncHandle;
+    Chunked: boolean;
+    FirstResult: THttpAsyncChunkResult;
+    Attempted, Done: TSynEvent;
+    AnswerError: RawUtf8;
+    constructor Create;
+    destructor Destroy; override;
+    procedure Reset;
+    function OnRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+    procedure Answer(Sender: TObject);
+  end;
+
+constructor THttpAsyncEarlyRegression.Create;
+begin
+  inherited Create;
+  Attempted := TSynEvent.Create;
+  Done := TSynEvent.Create;
+end;
+
+destructor THttpAsyncEarlyRegression.Destroy;
+begin
+  Done.Free;
+  Attempted.Free;
+  inherited Destroy;
+end;
+
+procedure THttpAsyncEarlyRegression.Reset;
+begin
+  Attempted.ResetEvent;
+  Done.ResetEvent;
+  FirstResult := acrInvalid;
+  AnswerError := '';
+end;
+
+function THttpAsyncEarlyRegression.OnRequest(
+  Ctxt: THttpServerRequestAbstract): cardinal;
+begin
+  Handle := (Ctxt as THttpServerRequest).AsyncHandle;
+  Worker := TLoggedWorkThread.Create(TSynLog, 'async-early-regression',
+    self, Answer, {suspended=}false, {ManualWaitForAndFree=}true);
+  // ensure the first attempt is made while this handler still runs
+  Attempted.WaitFor(5000);
+  SleepHiRes(100);
+  result := HTTP_ASYNCRESPONSE;
+end;
+
+procedure THttpAsyncEarlyRegression.Answer(Sender: TObject);
+var
+  r: THttpAsyncChunkResult;
+  endtix: Int64;
+begin
+  try
+    if Chunked then
+    begin
+      // inside Request(): "not yet" (acrBackpressure), never "closed"
+      FirstResult := Server.AsyncResponseStart(Handle, HTTP_SUCCESS,
+        TEXT_CONTENT_TYPE);
+      Attempted.SetEvent;
+      r := FirstResult;
+      endtix := GetTickCount64 + 5000;
+      while (r = acrBackpressure) and
+            (GetTickCount64 < endtix) do
+      begin
+        SleepHiRes(1);
+        r := Server.AsyncResponseStart(Handle, HTTP_SUCCESS, TEXT_CONTENT_TYPE);
+      end;
+      if r = acrAccepted then
+      begin
+        repeat
+          r := Server.AsyncResponseChunk(Handle, pointer(RawUtf8('early')), 5);
+          if r <> acrBackpressure then
+            break;
+          SleepHiRes(1);
+        until GetTickCount64 > endtix;
+        repeat
+          r := Server.AsyncResponseEnd(Handle);
+          if r <> acrBackpressure then
+            break;
+          SleepHiRes(1);
+        until GetTickCount64 > endtix;
+      end;
+    end
+    else
+    begin
+      // AsyncResponse() retries by itself until Request() returned
+      Attempted.SetEvent;
+      Server.AsyncResponse(Handle, 'early', TEXT_CONTENT_TYPE);
+    end;
+  except
+    on E: Exception do
+      StringToUtf8(E.Message, AnswerError);
+  end;
+  Done.SetEvent;
+end;
+
+procedure TNetworkProtocols.DoHttpAsyncEarly(Sender: TObject);
+const
+  ROUNDS = 8;
+var
+  srv: THttpAsyncServer;
+  ctx: THttpAsyncEarlyRegression;
+  client: TCrtSocket;
+  raw, marker: RawByteString;
+  wedged: boolean;
+  mode, i, ok: integer;
+begin
+  ctx := THttpAsyncEarlyRegression.Create;
+  srv := nil;
+  wedged := false;
+  try
+    // several threads: ProcessClientStart() delays the subscription
+    srv := THttpAsyncServer.Create('127.0.0.1:0', nil, nil, 'asyncearly', 4);
+    ctx.Server := srv;
+    srv.OnRequest := ctx.OnRequest;
+    srv.WaitStarted(10);
+    // mode 0/1 = plain/chunked keep-alive, 2/3 = plain/chunked HTTP/1.0
+    // (e.g. from nginx): such requests are not registered unless AsyncHandle
+    // was retrieved, as HttpAsyncShutdown validates for fast requests
+    for mode := 0 to 3 do
+    begin
+      ok := 0;
+      for i := 1 to ROUNDS do
+      begin
+        ctx.Reset;
+        ctx.Chunked := odd(mode);
+        raw := '';
+        client := TCrtSocket.Open('127.0.0.1', srv.Sock.Port, nlTcp, 5000);
+        try
+          client.ReceiveTimeout := 3000;
+          // keep-alive: a chunked stream closes, AsyncResponse() does not
+          if mode < 2 then
+            client.SndLow('GET /early HTTP/1.1'#13#10'Host: 127.0.0.1'#13#10#13#10)
+          else
+            client.SndLow('GET /early HTTP/1.0'#13#10#13#10);
+          // a chunked HTTP/1.1 response must be complete (up to its last chunk)
+          if mode = 1 then
+            marker := '0'#13#10#13#10
+          else
+            marker := 'early';
+          while (PosEx(marker, raw) = 0) and
+                client.SockReceiveStringAppend(raw) do
+            ;
+        finally
+          client.Free;
+        end;
+        if not CheckUtf8(ctx.Done.WaitFor(8000), 'early worker mode=%',
+            [mode]) then
+        begin
+          wedged := true; // do not free objects referenced by a stuck worker
+          exit;
+        end;
+        ctx.Worker.WaitFor;
+        FreeAndNil(ctx.Worker);
+        CheckUtf8(ctx.AnswerError = '', 'early answer: %', [ctx.AnswerError]);
+        if odd(mode) then
+          CheckUtf8(ctx.FirstResult = acrBackpressure,
+            'early start mode=% inside Request()=% (acrClosed=0)',
+            [mode, ord(ctx.FirstResult)]);
+        if (PosEx(' 200 ', raw) > 0) and
+           (PosEx('early', raw) > 0) and
+           (PosEx(marker, raw) > 0) then
+          inc(ok);
+      end;
+      CheckUtf8(ok = ROUNDS, 'early responses mode=%: %/%', [mode, ok, ROUNDS]);
+    end;
+  finally
+    if not wedged then
+    begin
+      srv.Free;
+      ctx.Free;
+    end;
+  end;
+end;
 
 procedure TNetworkProtocols._TUriTree;
 var
