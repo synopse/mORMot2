@@ -1621,10 +1621,10 @@ begin
   begin
     mormot.crypt.factory.Asym(CAA_JWT[caaMlDsa44]).GeneratePem(pub, priv, '');
     TJwtEddsaOsl.GenerateKeys(priv2, pub2);
-    j := nil;
     try
       j := TJwtCrypt.Create(caaEdDSA, pub, [jrcIssuer], [], 60);
       Check(false, 'ML-DSA as EdDSA');
+      j.Free;
     except
       on E: Exception do
         Check(E.InheritsFrom(EJwtException));
@@ -1632,6 +1632,7 @@ begin
     try
       j := TJwtCrypt.Create(caaMlDsa44, pub2, [jrcIssuer], [], 60);
       Check(false, 'EdDSA as ML-DSA');
+      j.Free;
     except
       on E: Exception do
         Check(E.InheritsFrom(EJwtException));

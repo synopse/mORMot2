@@ -13,7 +13,7 @@ Details are available [on out GitHub repository](https://github.com/synopse/mORM
 - XML pull/SAX/DOM Parser
 - YAML 1.2 Read and Write Support
 - JOP tool JSON/XML/YAML/CSV/Text processor with DSL
-- HTTP Proxy Cache with FastCGI support
+- HTTP Proxy Cache with CGI/FastCGI support
 - HTTP over TFTP proxy
 - SChannel rewrite with full server-side support
 - DuckDB support (`mormot.db.sql.duckdb.pas`), including ORM integration and a native client of the DuckDB Quack protocol
