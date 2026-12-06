@@ -5593,6 +5593,11 @@ begin
     fServer.BindPort(fSockPort, nlTcp, acoReusePort in fOptions);
     if not fServer.SockIsDefined then // paranoid check
       EAsyncConnections.RaiseUtf8('%.Execute: bind % failed', [self, fSockPort]);
+    // the SO_LINGER=5 of BindPort() is inherited by accepted sockets on Linux:
+    // close() could block its caller (e.g. AsyncResponseEnd) up to 5 seconds
+    // with unacknowledged data - ask for a normal asynchronous close instead
+    // (a client completing its handshake before this line still inherits it)
+    fServer.Sock.SetLinger(-1);
     {$ifdef USE_WINIOCP}
     fIocpAcceptSub := fIocpAccept.Subscribe(fServer.Sock, 0);
     if not fIocpAccept.PrepareNext('first', fIocpAcceptSub, wieAccept) then
@@ -5730,13 +5735,6 @@ begin
         if res = nrRetry then // timeout
           continue;
         if res = nrOk then
-        begin
-          {$ifndef USE_WINIOCP} // GetNextAccept() already did it
-          // the SO_LINGER=5 of the listening socket is inherited on Linux, so
-          // close() could block its caller (e.g. AsyncResponseEnd) up to 5
-          // seconds with unread data: ask for a normal asynchronous close
-          client.SetLinger(-1);
-          {$endif USE_WINIOCP}
           // check if the remote IP is banned
           if fBanned.IsBanned(sin) then // IP filtering from blacklist
           begin
@@ -5764,7 +5762,6 @@ begin
               break;
             res := nrTooManyConnections;
           end;
-        end;
         // handle any socket error in fServer.Sock.Accept()
         if res <> nrOK then
         begin

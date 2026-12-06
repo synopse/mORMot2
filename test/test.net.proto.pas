@@ -44,6 +44,13 @@ uses
   {$ifdef OSPOSIX}
   mormot.lib.curl, // client code for TFTP server validation
   {$endif OSPOSIX}
+  {$ifdef OSLINUX}
+  {$ifdef FPC}
+  baseunix, // fpioctl(TIOCOUTQ) and SO_LINGER in DoHttpAsyncChunkedClose
+  termio,
+  sockets,
+  {$endif FPC}
+  {$endif OSLINUX}
   mormot.net.sock,
   mormot.net.http,
   {$ifdef USEWININET}
@@ -1814,21 +1821,57 @@ begin
   result := HTTP_ASYNCRESPONSE;
 end;
 
+// bytes not yet acknowledged by the peer, i.e. what a lingering close() waits for
+function UnackedBytes(sock: TNetSocket): integer;
+begin
+  result := -1; // unknown
+  {$ifdef OSLINUX}
+  {$ifdef FPC}
+  if fpioctl(sock.Socket, TIOCOUTQ, @result) <> 0 then // = SIOCOUTQ
+    result := -1;
+  {$endif FPC}
+  {$endif OSLINUX}
+end;
+
+// 1 if SO_LINGER is enabled, 0 if not, -1 if unknown
+function LingerOnOff(sock: TNetSocket): integer;
+{$ifdef OSLINUX}
+{$ifdef FPC}
+var
+  v: record
+    onoff, seconds: integer;
+  end;
+  len: TSockLen;
+{$endif FPC}
+{$endif OSLINUX}
+begin
+  result := -1;
+  {$ifdef OSLINUX}
+  {$ifdef FPC}
+  len := SizeOf(v);
+  if fpgetsockopt(sock.Socket, SOL_SOCKET, SO_LINGER, @v, @len) = 0 then
+    result := v.onoff;
+  {$endif FPC}
+  {$endif OSLINUX}
+end;
+
 procedure TNetworkProtocols.DoHttpAsyncChunkedClose(Sender: TObject);
 const
-  CHUNK = 128 shl 10;
+  PAYLOAD = 64 shl 10; // far more than the client window, less than server buffer
 var
   srv: THttpAsyncServer;
   ctx: THttpAsyncChunkedRegression;
   client: TCrtSocket;
+  sock: TNetSocket;
+  addr: TNetAddr;
+  conn: TAsyncConnection;
   data, raw: RawByteString;
   r: THttpAsyncChunkResult;
-  i: integer;
   pending: PtrInt;
-  sent, start, endtix, ms: Int64;
+  unacked, sndbuf: integer;
+  start, endtix, ms: Int64;
   res: TNetResult;
-  last, closedbyend: boolean;
-  before: PtrInt;
+  last: boolean;
 begin
   ctx := THttpAsyncChunkedRegression.Create;
   srv := nil;
@@ -1837,10 +1880,45 @@ begin
     srv := THttpAsyncServer.Create('127.0.0.1:0', nil, nil, 'asyncchunked', 1);
     srv.OnRequest := ctx.OnRequest;
     srv.WaitStarted(10);
-    client := TCrtSocket.Open('127.0.0.1', srv.Sock.Port, nlTcp, 5000);
+    // a tiny client receive buffer, set before connect() to limit its window:
+    // the client won't read anything until AsyncResponseEnd() returned
+    if CheckFailed(addr.SetFrom('127.0.0.1', srv.Sock.Port,
+         nlTcp) = nrOk, 'chunked addr') then
+      exit;
+    sock := NewRawSocket(nfIP4, nlTcp);
+    {$ifdef OSPOSIX} // not working as documented on Windows
+    sock.RecvBufferSize := 4096;
+    {$endif OSPOSIX}
+    if CheckFailed(addr.SocketConnect(sock, 5000) = nrOk, 'chunked connect') then
+    begin
+      sock.Close;
+      exit;
+    end;
+    client := TCrtSocket.Create(5000);
+    client.OpenBind('127.0.0.1', srv.Sock.Port, {bind=}false,
+      {tls=}false, nlTcp, sock);
     client.SndLow('GET /stream HTTP/1.1'#13#10'Host: 127.0.0.1'#13#10#13#10);
     if not Check(ctx.Ready.WaitFor(5000), 'chunked request') then
       exit;
+    // a large server send buffer, so that the whole payload and the last chunk
+    // fit in it: AsyncResponseEnd() can then send it and close() by itself
+    conn := srv.Async.ConnectionFind(ctx.Handle);
+    if CheckFailed(conn <> nil, 'chunked connection') then
+      exit;
+    {$ifdef OSLINUX}
+    {$ifdef FPC} // the fix itself: no linger inherited from the listener
+    CheckEqual(LingerOnOff(conn.Socket), 0, 'accepted socket linger');
+    {$endif FPC}
+    {$endif OSLINUX}
+    {$ifdef OSPOSIX}
+    conn.Socket.SendBufferSize := 4 * PAYLOAD; // may be capped by the OS
+    {$endif OSPOSIX}
+    sndbuf := conn.Socket.SendBufferSize;
+    {$ifdef OSLINUX}
+    if not CheckUtf8(sndbuf >= 2 * PAYLOAD, 'send buffer % too small (wmem_max?)',
+         [sndbuf]) then
+      exit;
+    {$endif OSLINUX}
     endtix := GetTickCount64 + 5000;
     repeat
       r := srv.AsyncResponseStart(ctx.Handle, HTTP_SUCCESS, TEXT_CONTENT_TYPE);
@@ -1850,44 +1928,35 @@ begin
     until GetTickCount64 > endtix;
     if CheckFailed(r = acrAccepted, 'chunked start') then
       exit;
-    // 1. send until the socket buffers are full and the server queues output
-    SetLength(data, CHUNK);
-    FillCharFast(pointer(data)^, CHUNK, ord('x'));
-    sent := 0;
-    pending := 0;
-    for i := 1 to 512 do // up to 64MB, far more than any socket buffer
-    begin
-      r := srv.AsyncResponseChunk(ctx.Handle, pointer(data), CHUNK);
-      if r = acrAccepted then
-        inc(sent, CHUNK)
-      else if r <> acrBackpressure then
-        break
-      else
-      begin
-        pending := srv.AsyncResponsePending(ctx.Handle);
-        if pending > 0 then
-          break;
-      end;
-    end;
-    if CheckFailed(pending > 0, 'chunked output queued') then
-      exit;
-    // 2. read just enough for the server queue to move to the socket buffers
-    raw := '';
+    // 1. the payload goes into the server socket buffer, not to the client
+    SetLength(data, PAYLOAD);
+    FillCharFast(pointer(data)^, PAYLOAD, ord('x'));
     endtix := GetTickCount64 + 5000;
     repeat
-      client.SockReceiveStringAppend(raw);
-      SleepHiRes(10);
-      pending := srv.AsyncResponsePending(ctx.Handle); // -2 if busy
-    until (pending = 0) or
-          (GetTickCount64 > endtix);
-    if CheckFailed(pending = 0, 'chunked queue drained') then
+      r := srv.AsyncResponseChunk(ctx.Handle, pointer(data), PAYLOAD);
+      if r <> acrBackpressure then
+        break;
+      SleepHiRes(1);
+    until GetTickCount64 > endtix;
+    if CheckFailed(r = acrAccepted, 'chunked data') then
       exit;
-    // make room in the socket buffers for the last chunk: AsyncResponseEnd()
-    // should then send it and close the connection itself
-    for i := 1 to 4 do
-      client.SockReceiveStringAppend(raw);
-    // 3. end the stream while the client has still unread data
-    before := length(raw);
+    repeat
+      pending := srv.AsyncResponsePending(ctx.Handle); // -2 if busy
+      if pending = 0 then
+        break;
+      SleepHiRes(1);
+    until GetTickCount64 > endtix;
+    // 2. AsyncResponseEnd() must close() by itself while data is not acknowledged
+    if CheckFailed(pending = 0, 'chunked payload in socket buffer') then
+      exit;
+    unacked := UnackedBytes(conn.Socket); // conn is still registered here
+    {$ifdef OSLINUX}
+    {$ifdef FPC}
+    if CheckFailed(unacked > 0, 'chunked unacked data') then
+      exit;
+    {$endif FPC}
+    {$endif OSLINUX}
+    // 3. end the stream: should not wait for the client to read
     start := GetTickCount64;
     repeat
       r := srv.AsyncResponseEnd(ctx.Handle);
@@ -1897,24 +1966,16 @@ begin
     until GetTickCount64 - start > 5000;
     ms := GetTickCount64 - start;
     CheckEqual(ord(r), ord(acrAccepted), 'chunked end');
-    // the measure is only relevant if AsyncResponseEnd() did the close() itself
-    // (not deferred to the write thread)
-    closedbyend := srv.Async.ConnectionFind(ctx.Handle) = nil;
+    CheckUtf8(ms < 1000, 'AsyncResponseEnd blocked %ms (unacked=% sndbuf=%)',
+      [ms, unacked, sndbuf]);
     // 4. the unread data and the terminating chunk are still delivered
+    raw := '';
     res := nrOk;
     while client.SockReceiveStringAppend(raw, @res) do
       ;
     CheckUtf8(res = nrClosed, 'chunked close %', [ToText(res)^]);
-    CheckEqual(ChunkedPayloadLen(raw, last), sent, 'chunked payload');
+    CheckEqual(ChunkedPayloadLen(raw, last), PAYLOAD, 'chunked payload');
     Check(last, 'last chunk');
-    // ... and while more than the last chunk was still unread by the client:
-    // otherwise the scenario was not reached and the timing proves nothing
-    if closedbyend and
-       (length(raw) - before > 5) then
-      CheckUtf8(ms < 1000, 'AsyncResponseEnd blocked %ms', [ms])
-    else
-      AddConsole('HttpAsyncChunkedClose: scenario not reached (closed=% unread=%)',
-        [ord(closedbyend), length(raw) - before]);
   finally
     client.Free;
     srv.Free;
