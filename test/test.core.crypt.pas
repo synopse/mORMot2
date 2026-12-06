@@ -49,7 +49,7 @@ type
     function DigestUser(const User, Realm: RawUtf8;
       out HA0: THash512Rec): TAuthServerResult;
     procedure CatalogRunAsym(Context: TObject);
-    procedure CatalogRunKem(Context: TObject);
+    procedure CatalogKem(cka: TCryptKeyAlgo);
     procedure CatalogRunCert(Context: TObject);
     procedure CatalogRunCertMismatch(const Cert: ICryptCert;
       Other: TCryptAsymAlgo);
@@ -4598,16 +4598,11 @@ begin
   {$endif USE_OPENSSL}
 end;
 
-procedure TTestCoreCrypto.CatalogRunKem(Context: TObject);
+procedure TTestCoreCrypto.CatalogKem(cka: TCryptKeyAlgo);
 const
-  KEM_NAME: array[0..3] of RawUtf8 = (
-    'ML-KEM-512', 'ML-KEM-768', 'ML-KEM-1024', 'X25519MLKEM768');
-  // public key, private key, encapsulation and shared secret sizes in bytes
-  KEM_SIZE: array[0..3, 0..3] of integer = (
-    (800,  1632, 768,  32),  // from FIPS 203
-    (1184, 2400, 1088, 32),
-    (1568, 3168, 1568, 32),
-    (1216, 2432, 1120, 64)); // ML-KEM-768 + X25519
+  // FIPS 203 encapsulation key and ciphertext sizes in bytes
+  MLKEM_PUB:    array[ckaMlKem512 .. ckaMlKem1024] of integer = (800, 1184, 1568);
+  MLKEM_CIPHER: array[ckaMlKem512 .. ckaMlKem1024] of integer = (768, 1088, 1568);
   // NIST ACVP ML-KEM-encapDecap-FIPS203 decapsulation vector tcId=76
   _mlkem512dk =
     'bwi1heiAgGDPDWu8Y1EFS1Sf59eebluPhMQB0nkGfxJWtZJhXfOreXFhBcM5uYQVRhGTtFap' +
@@ -4660,54 +4655,167 @@ const
   _mlkem512k =
     'F09D5760C772973A8416EF530725D295ED038CC3A7F5688AFEA8DB20A0DE577B';
 var
-  kem: TCryptKem absolute Context;
-  pub, priv, pub2, priv2, c, c2, s, s2: RawByteString;
-  i: PtrInt;
+  pk, pk2: ICryptPublicKey;
+  sk, sk2: ICryptPrivateKey;
+  pub, pub2, c, c2, s, s2, t: RawByteString;
+  pwd: RawUtf8;
+  other: TCryptKeyAlgo;
+  caa: TCryptAsymAlgo;
+  pem: boolean;
 begin
-  Check(mormot.crypt.factory.Kem(kem.AlgoName) = kem);
-  Check(mormot.crypt.factory.Kem(LowerCase(kem.AlgoName)) = kem);
-  kem.Generate(pub, priv);
-  kem.Generate(pub2, priv2);
-  Check(pub <> pub2);
-  Check(priv <> priv2);
-  Check(kem.Encapsulate(pub, c, s), 'encapsulate');
-  Check(kem.Encapsulate(pub, c2, s2));
+  if (CryptPublicKey[cka] = nil) or
+     (CryptPrivateKey[cka] = nil) or
+     (cka in CKA_RSA) then // RSA generation is slow and tested elsewhere
+    exit;
+  sk := CryptPrivateKey[cka].Create;
+  pub := sk.Generate(cka);
+  Check(pub <> '', 'generate');
+  Check(sk.KeyAlgo = cka);
+  Check(sk.ToSubjectPublicKey = pub);
+  Check(sk.Generate(cka) = '', 'generate twice');
+  pk := CryptPublicKey[cka].Create;
+  Check(not pk.Encapsulate(c, s), 'void pk');
+  if CheckFailed(pk.Load(cka, pub), 'pk') then
+    exit;
+  Check(pk.KeyAlgo = cka);
+  if not (cka in CKA_MLKEM) then
+  begin
+    // a signature key is generated from its first TCryptAsymAlgo
+    caa := low(caa);
+    while CAA_CKA[caa] <> cka do
+      inc(caa);
+    t := sk.Sign(caa, pub);
+    Check(t <> '', 'sign');
+    Check(pk.Verify(caa, pub, t), 'verify');
+    // and has no key encapsulation
+    Check(not pk.Encapsulate(c, s), 'no encapsulate');
+    Check(c = '');
+    Check(s = '');
+    Check(not sk.Decapsulate(pub, s), 'no decapsulate'); // pub = ECC point
+    Check(s = '');
+    exit;
+  end;
+  // ML-KEM: the public key is the raw FIPS 203 encapsulation key
+  CheckEqual(length(pub), MLKEM_PUB[cka], 'pub');
+  Check(OidToCka(CKA_OID[cka], '') = cka, 'oid');
+  if CheckFailed(pk.Encapsulate(c, s), 'encapsulate') then
+    exit;
+  CheckEqual(length(c), MLKEM_CIPHER[cka], 'cipher');
+  CheckEqual(length(s), 32, 'secret');
+  Check(pk.Encapsulate(c2, s2));
   Check(c <> c2, 'randomized');
   Check(s <> s2);
-  i := FindRawUtf8(KEM_NAME, kem.AlgoName);
-  if i >= 0 then
-  begin
-    CheckEqual(length(pub),  KEM_SIZE[i, 0], 'pub');
-    CheckEqual(length(priv), KEM_SIZE[i, 1], 'priv');
-    CheckEqual(length(c),    KEM_SIZE[i, 2], 'cipher');
-    CheckEqual(length(s),    KEM_SIZE[i, 3], 'secret');
-  end;
-  Check(kem.Decapsulate(priv, c, s2), 'decapsulate');
+  Check(sk.Decapsulate(c, s2), 'decapsulate');
   Check(s2 = s, 'shared');
-  Check(kem.Decapsulate(priv, c2, s2));
-  Check(s2 <> s);
-  // another key or a tampered encapsulation return an unrelated secret
-  Check(kem.Decapsulate(priv2, c, s2));
-  Check(s2 <> s, 'another key');
+  // a tampered encapsulation returns an unrelated secret
   c2 := c;
   c2[1] := AnsiChar(ord(c2[1]) xor 1);
-  Check(kem.Decapsulate(priv, c2, s2));
+  Check(sk.Decapsulate(c2, s2));
   Check(s2 <> s, 'tampered');
   // unexpected lengths are rejected
-  Check(not kem.Encapsulate('', c2, s2));
-  Check(not kem.Encapsulate(copy(pub, 2, maxInt), c2, s2), 'truncated pub');
-  Check(c2 = '');
+  Check(not sk.Decapsulate(copy(c, 2, maxInt), s2), 'truncated');
   Check(s2 = '');
-  Check(not kem.Encapsulate(priv, c2, s2), 'private as public');
-  Check(not kem.Decapsulate(priv, copy(c, 2, maxInt), s2), 'truncated cipher');
-  Check(s2 = '');
-  Check(not kem.Decapsulate(priv, '', s2));
-  Check(not kem.Decapsulate(pub, c, s2), 'public as private');
-  // the raw encodings are the FIPS 203 ones
-  if i <> 0 then
+  Check(not sk.Decapsulate(c + #0, s2), 'oversized');
+  Check(not sk.Decapsulate('', s2));
+  // raw KEM is not a signature, and distinct from Seal/Open and SharedSecret
+  Check(sk.Sign(caaES256, c) = '', 'sign1');
+  Check(sk.Sign(caaEdDSA, c) = '', 'sign2');
+  Check(sk.Sign(caaMlDsa65, c) = '', 'sign3');
+  Check(not pk.Verify(caaES256, c, c), 'verify1');
+  Check(not pk.Verify(caaEdDSA, c, c), 'verify2');
+  Check(not pk.Verify(caaMlDsa65, c, c), 'verify3');
+  Check(pk.Seal(c, 'aes-128-ctr') = '', 'seal');
+  Check(sk.Open(c, 'aes-128-ctr') = '', 'open');
+  Check(sk.SharedSecret(pk) = '', 'ecdh');
+  // the public key containers
+  t := X509PubKeyToDer(cka, pub);
+  pk2 := CryptPublicKey[cka].Create;
+  Check(pk2.Load(cka, t), 'der');
+  pk2 := CryptPublicKey[cka].Create;
+  Check(pk2.Load(cka, DerToPem(t, pemPublicKey)), 'pem');
+  Check(pk2.Encapsulate(c2, s2));
+  Check(sk.Decapsulate(c2, t));
+  Check(t = s2, 'reloaded pk');
+  // the private key containers
+  pwd := '';
+  repeat
+    for pem := false to true do
+    begin
+      t := sk.Save(pem, pwd);
+      Check(length(t) > MLKEM_PUB[cka] * 2, 'save');
+      sk2 := CryptPrivateKey[cka].Create;
+      Check(not sk2.Decapsulate(c, s2), 'void sk');
+      Check(sk2.Load(cka, pk, t, pwd), 'reload');
+      Check(sk2.Decapsulate(c, s2));
+      Check(s2 = s, 'reloaded sk');
+      Check(sk2.ToSubjectPublicKey = pub, 'repub');
+      if pwd = '' then
+        continue;
+      sk2 := CryptPrivateKey[cka].Create;
+      Check(not sk2.Load(cka, nil, t, 'wrong'), 'wrong password');
+    end;
+    if pwd <> '' then
+      break;
+    pwd := 'password';
+  until false;
+  // another key of the same parameter set
+  sk2 := CryptPrivateKey[cka].Create;
+  pub2 := sk2.Generate(cka);
+  Check(pub2 <> pub);
+  Check(sk2.Decapsulate(c, s2));
+  Check(s2 <> s, 'another key');
+  t := sk.Save({pem=}false, '');
+  pk2 := CryptPublicKey[cka].Create;
+  Check(pk2.Load(cka, pub2));
+  sk2 := CryptPrivateKey[cka].Create;
+  Check(not sk2.Load(cka, pk2, t, ''), 'associated');
+  // a key of another parameter set is rejected, whatever its format is
+  if cka = ckaMlKem1024 then
+    other := ckaMlKem512
+  else
+    other := succ(cka);
+  pk2 := CryptPublicKey[other].Create;
+  Check(not pk2.Load(other, pub), 'other raw');
+  Check(not pk2.Load(other, X509PubKeyToDer(cka, pub)), 'other der');
+  Check(pk2.KeyAlgo = ckaNone);
+  Check(not pk2.Encapsulate(c2, s2));
+  sk2 := CryptPrivateKey[other].Create;
+  Check(not sk2.Load(other, nil, t, ''), 'other priv');
+  Check(sk2.KeyAlgo = ckaNone);
+  Check(not sk2.Decapsulate(c, s2));
+  // a ML-KEM key is not a signature key, and the other way round
+  for other := ckaRsa to ckaMlDsa87 do
+  begin
+    pk2 := CryptPublicKey[cka].Create;
+    Check(not pk2.Load(other, X509PubKeyToDer(cka, pub)), 'kem as sign pk');
+    sk2 := CryptPrivateKey[cka].Create;
+    Check(not sk2.Load(other, nil, t, ''), 'kem as sign sk');
+    if (other in CKA_RSA) or
+       (CryptPrivateKey[other] = nil) then
+      continue;
+    sk2 := CryptPrivateKey[other].Create;
+    pub2 := sk2.Generate(other);
+    Check(pub2 <> '');
+    pk2 := CryptPublicKey[cka].Create;
+    Check(not pk2.Load(cka, X509PubKeyToDer(other, pub2)), 'sign as kem pk');
+    pub2 := sk2.Save({pem=}false, '');
+    sk2 := CryptPrivateKey[cka].Create;
+    Check(not sk2.Load(cka, nil, pub2, ''), 'sign as kem sk');
+  end;
+  // the keys are the FIPS 203 ones
+  if cka <> ckaMlKem512 then
     exit;
-  Check(kem.Decapsulate(
-    Base64ToBin(_mlkem512dk), Base64ToBin(_mlkem512c), s2), 'acvp');
+  t := Asn(ASN1_SEQ, [ // PKCS#8 with the expandedKey format of the private key
+         Asn(0),
+         CkaToSeq(cka),
+         Asn(ASN1_OCTSTR, [
+           Asn(ASN1_OCTSTR, [Base64ToBin(_mlkem512dk)])
+         ])
+       ]);
+  sk2 := CryptPrivateKey[cka].Create;
+  if CheckFailed(sk2.Load(cka, nil, t, ''), 'acvp dk') then
+    exit;
+  Check(sk2.Decapsulate(Base64ToBin(_mlkem512c), s2), 'acvp');
   CheckEqual(BinToHex(s2), _mlkem512k);
 end;
 
@@ -5223,6 +5331,7 @@ var
   crt: TCryptCertAlgo;
   str: TCryptStoreAlgo;
   alg: TCryptAlgos;
+  cka: TCryptKeyAlgo;
 
  procedure DoEcc(ecc: TCryptPublicKeyClass);
  var
@@ -5382,10 +5491,15 @@ begin
     Run(CatalogRunAsym, asy, asy.AlgoName,
       {threaded=} (asy.KeyAlgo in CKA_RSA) and fCatalogAllGenerate);
   end;
-  // validate Kem() High-Level Algorithms Factory
-  alg := TCryptKem.Instances;
-  for a := 0 to high(alg) do
-    Run(CatalogRunKem, alg[a], alg[a].AlgoName, {threaded=}false);
+  // validate key generation from TCryptKeyAlgo, and ML-KEM key encapsulation
+  for cka := succ(low(cka)) to high(cka) do
+    CatalogKem(cka);
+  {$ifdef USE_OPENSSL}
+  if OpenSslIsAvailable and
+     (OpenSslVersion >= OPENSSL35_VERNUM) then
+    for cka := ckaMlKem512 to ckaMlKem1024 do
+      Check(CryptPrivateKey[cka] = TCryptPrivateKeyOpenSsl, 'ml-kem');
+  {$endif USE_OPENSSL}
   // validate Cert() High-Level Algorithms Factory
   alg := TCryptCertAlgo.Instances;
   for a := 0 to high(alg) do
