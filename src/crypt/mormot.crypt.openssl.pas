@@ -1406,12 +1406,30 @@ function EvpKeyIsA(pkey: PEVP_PKEY; cka: TCryptKeyAlgo): boolean;
 const
   MLDSA_NAME: array[ckaMlDsa44 .. ckaMlDsa87] of PUtf8Char = (
     'ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87');
+var
+  name: PUtf8Char;
+  a, pure: TCryptKeyAlgo;
 begin
-  // ML-DSA has no digest, so OpenSSL would just follow the actual key type,
-  // whatever parameter set was requested: ensure both do match
-  result := (pkey <> nil) and
-            (not (cka in CKA_MLDSA) or
-             (StrComp(EVP_PKEY_get0_type_name(pkey), MLDSA_NAME[cka]) = 0));
+  result := pkey <> nil;
+  if (cka = ckaNone) or
+     not result then
+    exit; // generic call
+  // EdDSA and ML-DSA have no digest, so OpenSSL would just follow the actual
+  // key type, whatever algorithm was requested: ensure both do match
+  pure := ckaNone;
+  if EVP_PKEY_id(pkey) = EVP_PKEY_ED25519 then
+    pure := ckaEdDSA
+  else
+  begin
+    name := EVP_PKEY_get0_type_name(pkey); // nil before OpenSSL 3.0
+    if name <> nil then
+      for a := low(MLDSA_NAME) to high(MLDSA_NAME) do
+        if StrComp(name, MLDSA_NAME[a]) = 0 then
+          pure := a;
+  end;
+  if not (cka in CKA_MLDSA + [ckaEdDSA]) then
+    cka := ckaNone; // any other key is used with a digest
+  result := pure = cka;
 end;
 
 function OpenSslSign(const Algorithm: RawUtf8;
@@ -2044,7 +2062,8 @@ var
 begin
   if fPrivKey = nil then
     fPrivKey := LoadPrivateKey(fPrivateKey, fPrivateKeyPassword);
-  sig := fPrivKey^.Sign(fAlgoMd, pointer(headpayload), length(headpayload));
+  if EvpKeyIsA(fPrivKey, CAA_CKA[fAsymAlgo]) then
+    sig := fPrivKey^.Sign(fAlgoMd, pointer(headpayload), length(headpayload));
   if sig = '' then
   begin
     OpenSSL_error_short(ERR_get_error, tmp);
@@ -2062,8 +2081,9 @@ begin
   if fPubKey = nil then
     fPubKey := LoadPublicKey(fPublicKey, fPublicKeyPassword);
   der := SetSignatureSecurityRaw(fAsymAlgo, signature);
-  if fPubKey^.Verify(fAlgoMd, pointer(der), headpayload^.Text,
-      length(der), headpayload^.Len) then
+  if EvpKeyIsA(fPubKey, CAA_CKA[fAsymAlgo]) and
+     fPubKey^.Verify(fAlgoMd, pointer(der), headpayload^.Text,
+       length(der), headpayload^.Len) then
     result := jwtValid
   else
     result := jwtInvalidSignature;
@@ -2296,7 +2316,7 @@ function TCryptPublicKeyOpenSsl.Verify(Algorithm: TCryptAsymAlgo;
   Data, Sig: pointer; DataLen, SigLen: integer): boolean;
 begin
   // we don't check "if fPubKey=nil" because may be called without EVP_PKEY
-  result := (not (Algorithm in CAA_MLDSA) or
+  result := (not (Algorithm in CAA_PURESIGNATURE) or
              (CAA_CKA[Algorithm] = fKeyAlgo)) and // no digest to tell them apart
             fPubKey.Verify(OpenSslGetMd(Algorithm), Sig, Data, SigLen, DataLen);
 end;
@@ -2501,6 +2521,7 @@ type
     fPrivKey: PEVP_PKEY;
     fGenerateCsr: PX509_REQ;
     function GetMD: PEVP_MD;
+    function PubKeyIsA: boolean;
   public
     destructor Destroy; override;
     procedure Clear;
@@ -2731,6 +2752,16 @@ end;
 function TCryptCertOpenSsl.GetMD: PEVP_MD;
 begin
   result := (fCryptAlgo as TCryptCertAlgoOpenSsl).fHash;
+end;
+
+function TCryptCertOpenSsl.PubKeyIsA: boolean;
+var
+  key: PEVP_PKEY;
+begin
+  // our factory should not use a key of another algorithm with no digest
+  key := fX509.GetPublicKey;
+  result := EvpKeyIsA(key, CAA_CKA[AsymAlgo]);
+  key.Free; // X509_get_pubkey() did increase its reference count
 end;
 
 function TCryptCertOpenSsl.Generate(Usages: TCryptCertUsages;
@@ -3044,8 +3075,9 @@ begin
     fPrivKey := nil;
     fPrivKey := LoadPrivateKey(saved, PrivatePassword);
     if fPrivKey <> nil then
-      if (fX509 = nil) or // can load just the privkey
-         fX509.MatchPrivateKey(fPrivKey) then
+      if EvpKeyIsA(fPrivKey, CAA_CKA[AsymAlgo]) and
+         ((fX509 = nil) or // can load just the privkey
+          fX509.MatchPrivateKey(fPrivKey)) then
         result := true
       else
       begin
@@ -3095,6 +3127,9 @@ begin
             Clear;
       end;
   end;
+  if (fX509 <> nil) and
+     not PubKeyIsA then
+    Clear; // e.g. a ML-DSA certificate loaded from the EdDSA factory
   result := fX509 <> nil;
 end;
 
@@ -3137,6 +3172,7 @@ function TCryptCertOpenSsl.Sign(Data: pointer; Len: integer;
   Usage: TCryptCertUsage): RawByteString;
 begin
   if HasPrivateSecret and
+     EvpKeyIsA(fPrivKey, CAA_CKA[AsymAlgo]) and
      ((fX509 = nil) or
       fX509.HasUsage(TX509Usage(Usage))) then
     result := fPrivKey.Sign(GetMD, Data, Len)
@@ -3195,7 +3231,8 @@ begin
   else
     result := CanVerify(fX509, kuDigitalSignature, false, IgnoreError, TimeUtc);
   if result = cvValidSigned then
-    if fX509.GetPublicKey.Verify(GetMD, Sign, Data, SignLen, DataLen) then
+    if PubKeyIsA and
+       fX509.GetPublicKey.Verify(GetMD, Sign, Data, SignLen, DataLen) then
       if fX509.IsSelfSigned then
         result := cvValidSelfSigned
       else
