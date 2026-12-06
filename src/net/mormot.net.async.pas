@@ -5593,6 +5593,11 @@ begin
     fServer.BindPort(fSockPort, nlTcp, acoReusePort in fOptions);
     if not fServer.SockIsDefined then // paranoid check
       EAsyncConnections.RaiseUtf8('%.Execute: bind % failed', [self, fSockPort]);
+    // the SO_LINGER=5 of BindPort() is inherited by accepted sockets on Linux:
+    // close() could block its caller (e.g. AsyncResponseEnd) up to 5 seconds
+    // with unacknowledged data - ask for a normal asynchronous close instead
+    // (a client completing its handshake before this line still inherits it)
+    fServer.Sock.SetLinger(-1);
     {$ifdef USE_WINIOCP}
     fIocpAcceptSub := fIocpAccept.Subscribe(fServer.Sock, 0);
     if not fIocpAccept.PrepareNext('first', fIocpAcceptSub, wieAccept) then
