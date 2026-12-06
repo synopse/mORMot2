@@ -4659,7 +4659,8 @@ begin
   if caa in CAA_MLDSA then
   begin
     // e.g. '192 id-ml-dsa-65' and 'ML-DSA-65' from a key with no legacy NID
-    Check(PosEx(LowerCase(CAA_JWT[caa]), c1.GetSignatureInfo) > 0, 'siginfo');
+    Check(PosEx(LowerCase(CAA_JWT[caa]),
+      LowerCase(c1.GetSignatureInfo)) > 0, 'siginfo');
     Check(X509Parse(c1.Save(cccCertOnly, '', ccfBinary), nfo), 'parse');
     CheckEqual(nfo.PubAlg, CAA_JWT[caa], 'pubalg');
     // a factory rejects the keys of another algorithm with no digest
@@ -4668,6 +4669,31 @@ begin
     else
       CatalogRunCertMismatch(c1, succ(caa));
     CatalogRunCertMismatch(c1, caaEdDSA);
+    // mormot.crypt.x509 and OpenSSL should share such certificates
+    if (CryptCertX509[caa] <> nil) and
+       (CryptCertOpenSsl[caa] <> nil) then
+    begin
+      if crt = CryptCertX509[caa] then
+        c2 := CryptCertOpenSsl[caa].New
+      else
+        c2 := CryptCertX509[caa].New;
+      Check(c2.Load(c1.Save(cccCertOnly, '', ccfPem)), 'cross');
+      Check(c2.Verify(nil) = cvValidSelfSigned, 'cross self');
+      r := 'cross engine';
+      Check(c2.Verify(c1.Sign(r), r) = cvValidSelfSigned, 'cross verify');
+      Check(c2.Load(c1.Save(cccPrivateKeyOnly, '', ccfPem),
+        cccPrivateKeyOnly, ''), 'cross priv');
+      Check(c1.Verify(c2.Sign(r), r) = cvValidSelfSigned, 'cross sign');
+      // the private key of another parameter set is rejected
+      if caa = caaMlDsa87 then
+        c3 := CryptCertX509[caaMlDsa44].New
+      else
+        c3 := CryptCertX509[succ(caa)].New;
+      Check(c3.Load(c1.Save(cccCertOnly, '', ccfPem)), 'other cert');
+      Check(not c3.Load(c1.Save(cccPrivateKeyOnly, '', ccfPem),
+        cccPrivateKeyOnly, ''), 'other priv');
+      Check(not c3.HasPrivateSecret);
+    end;
   end;
   Check(c1.HasPrivateSecret);
   jwt := c1.JwtCompute([], {iss=}'myself', {sub=}'me', '', 0, 10);

@@ -133,7 +133,8 @@ type
 
   /// supported X.509 Signature Algorithms
   // - implement RSA, RSA-PSS and ECC-256 asymmetric algorithms using our units
-  // - ECC-384, ECC-512 and EdDSA are available if mormot.crypt.openssl is set
+  // - ECC-384, ECC-512, EdDSA and ML-DSA are available if mormot.crypt.openssl
+  // is set - the later with OpenSSL 3.5+
   // - for safety, any unsafe algorithms (e.g. MD5 or SHA-1) are not defined
   TXSignatureAlgorithm = (
     xsaNone,
@@ -146,7 +147,10 @@ type
     xsaSha256Ecc256,
     xsaSha384Ecc384,
     xsaSha512Ecc512,
-    xsaSha512EdDSA);
+    xsaSha512EdDSA,
+    xsaMlDsa44,
+    xsaMlDsa65,
+    xsaMlDsa87);
 
   /// supported TX509.SubjectPublicKeyAlgorithm values
   TXPublicKeyAlgorithm = (
@@ -156,7 +160,10 @@ type
     xkaEcc256,
     xkaEcc384,
     xkaEcc512,
-    xkaEdDSA);
+    xkaEdDSA,
+    xkaMlDsa44,
+    xkaMlDsa65,
+    xkaMlDsa87);
 
   /// store the CSV of the values of each kind of known attributes
   // - as used in TXName.Name and TX509.Issuer
@@ -264,7 +271,10 @@ const
     xkaEcc256,   // xsaSha256Ecc256
     xkaEcc384,   // xsaSha384Ecc384
     xkaEcc512,   // xsaSha512Ecc512
-    xkaEdDSA);   // xsaSha512EdDSA
+    xkaEdDSA,    // xsaSha512EdDSA
+    xkaMlDsa44,  // xsaMlDsa44
+    xkaMlDsa65,  // xsaMlDsa65
+    xkaMlDsa87); // xsaMlDsa87
 
   /// internal lookup table from X.509 Signature to Hash Algorithms
   XSA_TO_HF: array[TXSignatureAlgorithm] of THashAlgo = (
@@ -278,7 +288,10 @@ const
     hfSha256,    // xsaSha256Ecc256
     hfSha384,    // xsaSha384Ecc384
     hfSha512,    // xsaSha512Ecc512
-    hfSha512);   // xsaSha512EdDSA - the hash is embedded with OpenSSL
+    hfSha512,    // xsaSha512EdDSA - the hash is embedded with OpenSSL
+    hfSha512,    // xsaMlDsa44 - has no digest: SHA-512 as RFC 9882 for CMS
+    hfSha512,    // xsaMlDsa65
+    hfSha512);   // xsaMlDsa87
 
   /// internal lookup table from X.509 Signature to ICryptCert Algorithms
   XSA_TO_CAA: array[TXSignatureAlgorithm] of TCryptAsymAlgo = (
@@ -292,7 +305,10 @@ const
     caaES256,    // xsaSha256Ecc256
     caaES384,    // xsaSha256Ecc384
     caaES512,    // xsaSha256Ecc512
-    caaEdDSA);   // xsaSha512EdDSA
+    caaEdDSA,    // xsaSha512EdDSA
+    caaMlDsa44,  // xsaMlDsa44
+    caaMlDsa65,  // xsaMlDsa65
+    caaMlDsa87); // xsaMlDsa87
 
   /// internal lookup table from ICryptCert Algorithms to X.509 Signature
   CAA_TO_XSA: array[TCryptAsymAlgo] of TXSignatureAlgorithm = (
@@ -307,9 +323,9 @@ const
     xsaSha384RsaPss,  // caaPS384
     xsaSha512RsaPss,  // caaPS512
     xsaNone,          // caaEdDSA
-    xsaNone,          // caaMlDsa44
-    xsaNone,          // caaMlDsa65
-    xsaNone);         // caaMlDsa87
+    xsaMlDsa44,       // caaMlDsa44
+    xsaMlDsa65,       // caaMlDsa65
+    xsaMlDsa87);      // caaMlDsa87
 
   /// internal lookup table from X.509 Signature Algorithm as text
   XSA_TXT: array[TXSignatureAlgorithm] of RawUtf8 = (
@@ -323,7 +339,10 @@ const
     'SHA256 with prime256v1 ECDSA',   // xsaSha256Ecc256
     'SHA384 with secp384r1 ECDSA',    // xsaSha384Ecc384
     'SHA512 with secp521r1 ECDSA' ,   // xsaSha512Ecc512
-    'SHA512 with Ed25519 ECDSA');     // xsaSha512EdDSA
+    'SHA512 with Ed25519 ECDSA',      // xsaSha512EdDSA
+    'ML-DSA-44',                      // xsaMlDsa44
+    'ML-DSA-65',                      // xsaMlDsa65
+    'ML-DSA-87');                     // xsaMlDsa87
 
   /// internal lookup table from X.509 Public Key Algorithm as text
   XKA_TXT: array[TXPublicKeyAlgorithm] of RawUtf8 = (
@@ -333,7 +352,10 @@ const
     'prime256v1 ECDSA',    // xkaEcc256
     'secp384r1 ECDSA',     // xkaEcc384
     'secp521r1 ECDSA',     // xkaEcc512
-    'Ed25519 ECDSA');      // xkaEdDSA
+    'Ed25519 ECDSA',       // xkaEdDSA
+    'ML-DSA-44',           // xkaMlDsa44
+    'ML-DSA-65',           // xkaMlDsa65
+    'ML-DSA-87');          // xkaMlDsa87
 
   /// internal lookup table from X.509 Public Key Algorithm to our key algorithm
   XKA_TO_CKA: array[TXPublicKeyAlgorithm] of TCryptKeyAlgo = (
@@ -343,7 +365,10 @@ const
     ckaEcc256,    // xkaEcc256
     ckaEcc384,    // xkaEcc384
     ckaEcc512,    // xkaEcc512
-    ckaEdDSA);    // xkaEdDSA
+    ckaEdDSA,     // xkaEdDSA
+    ckaMlDsa44,   // xkaMlDsa44
+    ckaMlDsa65,   // xkaMlDsa65
+    ckaMlDsa87);  // xkaMlDsa87
 
   /// internal lookup table from our key algorithm to X.509 Public Key Algorithm
   // - this unit does not support all key types yet
@@ -356,9 +381,9 @@ const
     xkaEcc512,    // ckaEcc512
     xkaNone,      // ckaEcc256k
     xkaEdDSA,     // ckaEdDSA
-    xkaNone,      // ckaMlDsa44
-    xkaNone,      // ckaMlDsa65
-    xkaNone);     // ckaMlDsa87
+    xkaMlDsa44,   // ckaMlDsa44
+    xkaMlDsa65,   // ckaMlDsa65
+    xkaMlDsa87);  // ckaMlDsa87
 
   /// internal lookup table from X.509 Public Key Algorithm to our key algorithm
   // - this unit does not support all key types yet
@@ -370,7 +395,10 @@ const
     caaES256,  // xkaEcc256
     caaES384,  // xkaEcc384
     caaES512,  // xkaEcc512
-    caaEdDSA); // xkaEdDSA
+    caaEdDSA,    // xkaEdDSA
+    caaMlDsa44,  // xkaMlDsa44
+    caaMlDsa65,  // xkaMlDsa65
+    caaMlDsa87); // xkaMlDsa87
 
   /// the OID of all known TX509Name attributes, as defined in RFC 5280 A.1
   XA_OID: array[TXAttr] of PUtf8Char = (
@@ -441,7 +469,10 @@ const
      '1.2.840.10045.4.3.2',    // xsaSha256Ecc256 = sha256ECDSA
      '1.2.840.10045.4.3.3',    // xsaSha384Ecc384 = sha384ECDSA
      '1.2.840.10045.4.3.4',    // xsaSha512Ecc512 = sha512ECDSA
-     '1.3.101.110');           // xsaSha512EdDSA
+     '1.3.101.110',            // xsaSha512EdDSA
+     '2.16.840.1.101.3.4.3.17', // xsaMlDsa44 = CKA_OID[ckaMlDsa44]
+     '2.16.840.1.101.3.4.3.18', // xsaMlDsa65 = CKA_OID[ckaMlDsa65]
+     '2.16.840.1.101.3.4.3.19'); // xsaMlDsa87 = CKA_OID[ckaMlDsa87]
 
   ASN1_OID_PKCS1_MGF       = '1.2.840.113549.1.1.8';
   ASN1_OID_PKCS9_EXTREQ    = '1.2.840.113549.1.9.14';
@@ -1200,7 +1231,8 @@ function X509Load(const Cert: RawByteString): ICryptCert;
 // - is called once in this unit initialization section to register the already
 // known algorithms, i.e. ckaRsa, ckaRsaPss and ckaEcc256
 // - can be called after RegisterOpenSsl from mormot.crypt.openssl to register
-// TCryptCertAlgoX509 with the ckaEcc384, ckaEcc512 and ckaEdDSA algorithms
+// TCryptCertAlgoX509 with the ckaEcc384, ckaEcc512, ckaEdDSA and ckaMlDsa44/65/87
+// algorithms
 procedure RegisterX509;
 
 {
@@ -1357,7 +1389,7 @@ begin
             Asn(ASN1_CTC2, [Asn(HASH_SIZE[XSA_TO_HF[xsa]])]) // saltLength
           ])
         ]);
-    xsaSha256Ecc256 .. xsaSha512EdDSA:
+    xsaSha256Ecc256 .. xsaMlDsa87: // with no parameters
       result := Asn(ASN1_SEQ, [
                   AsnOid(pointer(ASN1_OID_SIGNATURE[xsa]))
                 ]);
