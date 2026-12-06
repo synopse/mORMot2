@@ -2032,8 +2032,8 @@ type
     Server: THttpAsyncServer;
     Worker: TLoggedWorkThread;
     Handle: TConnectionAsyncHandle;
-    Chunked: boolean;
-    FirstResult: THttpAsyncChunkResult;
+    Chunked, Found: boolean;
+    FirstResult, EndResult: THttpAsyncChunkResult;
     Attempted, Done: TSynEvent;
     AnswerError: RawUtf8;
     constructor Create;
@@ -2062,6 +2062,8 @@ begin
   Attempted.ResetEvent;
   Done.ResetEvent;
   FirstResult := acrInvalid;
+  EndResult := acrInvalid;
+  Found := false;
   AnswerError := '';
 end;
 
@@ -2069,6 +2071,8 @@ function THttpAsyncEarlyRegression.OnRequest(
   Ctxt: THttpServerRequestAbstract): cardinal;
 begin
   Handle := (Ctxt as THttpServerRequest).AsyncHandle;
+  // deterministic: the connection is registered once AsyncHandle is retrieved
+  Found := Server.Async.ConnectionFind(Handle) <> nil;
   Worker := TLoggedWorkThread.Create(TSynLog, 'async-early-regression',
     self, Answer, {suspended=}false, {ManualWaitForAndFree=}true);
   // ensure the first attempt is made while this handler still runs
@@ -2111,6 +2115,7 @@ begin
             break;
           SleepHiRes(1);
         until GetTickCount64 > endtix;
+        EndResult := r;
       end;
     end
     else
@@ -2165,12 +2170,14 @@ begin
             client.SndLow('GET /early HTTP/1.1'#13#10'Host: 127.0.0.1'#13#10#13#10)
           else
             client.SndLow('GET /early HTTP/1.0'#13#10#13#10);
-          // a chunked HTTP/1.1 response must be complete (up to its last chunk)
+          // a chunked response must be complete: up to its last chunk with
+          // HTTP/1.1, or up to the connection close with HTTP/1.0
           if mode = 1 then
             marker := '0'#13#10#13#10
           else
             marker := 'early';
-          while (PosEx(marker, raw) = 0) and
+          while ((mode = 3) or
+                 (PosEx(marker, raw) = 0)) and
                 client.SockReceiveStringAppend(raw) do
             ;
         finally
@@ -2185,6 +2192,10 @@ begin
         ctx.Worker.WaitFor;
         FreeAndNil(ctx.Worker);
         CheckUtf8(ctx.AnswerError = '', 'early answer: %', [ctx.AnswerError]);
+        CheckUtf8(ctx.Found, 'early handle found mode=%', [mode]);
+        if odd(mode) then
+          CheckUtf8(ctx.EndResult = acrAccepted, 'early end mode=%: %',
+            [mode, ord(ctx.EndResult)]);
         if odd(mode) then
           CheckUtf8(ctx.FirstResult = acrBackpressure,
             'early start mode=% inside Request()=% (acrClosed=0)',

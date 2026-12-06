@@ -1275,7 +1275,6 @@ type
     function DecodeHeaders: integer; virtual; // e.g. hfConnectionUpgrade override
     function DoHeaders: TPollAsyncSocketOnReadWrite;
     function DoRequest: TPollAsyncSocketOnReadWrite;
-    procedure DoAsyncHandle(Request: THttpServerRequestAbstract);
     function DoResponse(res: TPollAsyncSocketOnReadWrite): TPollAsyncSocketOnReadWrite;
     function WriteChunk(Data: pointer; Len: integer): boolean;
     procedure DoAfterResponse;
@@ -1375,6 +1374,7 @@ type
     function LockChunkConnection(Handle: TConnectionAsyncHandle;
       State: THttpRequestState; out Conn: THttpAsyncServerConnection): THttpAsyncChunkResult;
     procedure AppendHttpDate(var Dest: TRawByteStringBuffer); override;
+    procedure AsyncHandleRetrieved(Request: THttpServerRequest); override;
     // the main thread will Send output packets in the background
     procedure DoExecute; override;
     {$ifdef OSWINDOWS}
@@ -6235,6 +6235,10 @@ begin
 end;
 
 
+type
+  // to access THttpServerRequest.fAsyncConnection
+  THttpServerRequestAccess = class(THttpServerRequest);
+
 { THttpAsyncServerConnection }
 
 procedure THttpAsyncServerConnection.HttpInit;
@@ -6785,18 +6789,6 @@ begin
     result := DoBodyDownload;
 end;
 
-procedure THttpAsyncServerConnection.DoAsyncHandle(
-  Request: THttpServerRequestAbstract);
-begin
-  // AsyncResponse*() may be called from another thread before Request()
-  // returned HTTP_ASYNCRESPONSE, so the connection must be found by its Handle,
-  // but ProcessClientStart() delays its registration until the subscription
-  // after Request() (with several threads): register it now - other requests,
-  // e.g. HTTP/1.0 fast requests, are still not registered
-  if not HasAnyFlag([fRegistered, fClosed, fInGC]) then // never a closed one
-    fOwner.ConnectionAdd(self);
-end;
-
 function THttpAsyncServerConnection.DoRequest: TPollAsyncSocketOnReadWrite;
 var
   op: PHttpServerConnectionOpaque;
@@ -6851,7 +6843,7 @@ begin
   begin
     fRequest := fServer.fRequestClass.Create(fServer,
       fConnectionID, fReadThread, fHandle, fRequestFlags, op);
-    fRequest.OnAsyncHandle := DoAsyncHandle;
+    THttpServerRequestAccess(fRequest).fAsyncConnection := self;
   end
   else
     fRequest.Recycle(fConnectionID, fReadThread, fHandle, fRequestFlags, op);
@@ -7223,6 +7215,21 @@ begin
   finally
     c.UnLock({LockWrite=}false); // unless CloseConnection set c := nil
   end;
+end;
+
+procedure THttpAsyncServer.AsyncHandleRetrieved(Request: THttpServerRequest);
+var
+  c: THttpAsyncServerConnection;
+begin
+  // AsyncResponse*() may be called from another thread before Request()
+  // returned HTTP_ASYNCRESPONSE, so the connection must be found by its Handle,
+  // but ProcessClientStart() delays its registration until the subscription
+  // after Request() (with several threads): register it now - other requests,
+  // e.g. HTTP/1.0 fast requests, are still not registered
+  c := THttpServerRequestAccess(Request).fAsyncConnection as THttpAsyncServerConnection;
+  if (c <> nil) and
+     not c.HasAnyFlag([fRegistered, fClosed, fInGC]) then // never a closed one
+    fAsync.ConnectionAdd(c);
 end;
 
 function THttpAsyncServer.LockChunkConnection(Handle: TConnectionAsyncHandle;
