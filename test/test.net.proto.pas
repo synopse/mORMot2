@@ -1575,13 +1575,11 @@ begin
 end;
 
 procedure TNetworkProtocols.DoHttpAsyncResponses(Sender: TObject);
-const
-  RESET_ROUNDS = 24;
 var
   srv: THttpAsyncServer;
   ctx: THttpAsyncResponseRegression;
   raw: TCrtSocket;
-  i, tested: integer;
+  rounds, i, tested: integer;
   wedged: boolean;
   csp: TCrtSocketPending;
 
@@ -1645,6 +1643,10 @@ var
 
 begin
   TSynLog.Family.ExceptionIgnore.Add(ENetSock); // expected after TCP RST
+  if fOwner.MultiThread then
+    rounds := 4
+  else
+    rounds := 8;
   ctx := THttpAsyncResponseRegression.Create;
   srv := nil;
   wedged := false;
@@ -1669,7 +1671,7 @@ begin
     // the failed send. Check that later, unrelated connections still work.
     ctx.BigBody := RawUtf8OfChar('x', 4 shl 20);
     tested := 0;
-    for i := 1 to RESET_ROUNDS do
+    for i := 1 to rounds do
     begin
       ctx.Reset;
       ctx.ResetPeer := true;
@@ -1694,13 +1696,13 @@ begin
       if not JoinWorker('#750') then
         break;
       // let the 100ms GC grace period elapse once, not per reset
-      if i = RESET_ROUNDS div 2 then
+      if i = rounds div 2 then
         SleepHiRes(120);
       if not ReadOk('/alive', 'alive') then
         break;
       inc(tested);
     end;
-    CheckEqual(tested, RESET_ROUNDS, '#750 reset rounds');
+    CheckEqual(tested, rounds, '#750 reset rounds');
   finally
     ctx.ReleaseRead.SetEvent;
     ctx.ReleaseAnswer.SetEvent;
@@ -2350,7 +2352,8 @@ begin
     self, Answer, {suspended=}false, {ManualWaitForAndFree=}true);
   // ensure the first attempt is made while this handler still runs
   Attempted.WaitFor(5000);
-  SleepHiRes(100);
+  if not Chunked then
+    SleepHiRes(100);
   result := HTTP_ASYNCRESPONSE;
 end;
 

@@ -6240,10 +6240,6 @@ begin
 end;
 
 
-type
-  // to access THttpServerRequest.fAsyncConnection
-  THttpServerRequestAccess = class(THttpServerRequest);
-
 { THttpAsyncServerConnection }
 
 procedure THttpAsyncServerConnection.HttpInit;
@@ -6848,7 +6844,7 @@ begin
   begin
     fRequest := fServer.fRequestClass.Create(fServer,
       fConnectionID, fReadThread, fHandle, fRequestFlags, op);
-    THttpServerRequestAccess(fRequest).fAsyncConnection := self;
+    fRequest.Connection := self;
   end
   else
     fRequest.Recycle(fConnectionID, fReadThread, fHandle, fRequestFlags, op);
@@ -7231,7 +7227,7 @@ begin
   // but ProcessClientStart() delays its registration until the subscription
   // after Request() (with several threads): register it now - other requests,
   // e.g. HTTP/1.0 fast requests, are still not registered
-  c := THttpServerRequestAccess(Request).fAsyncConnection as THttpAsyncServerConnection;
+  c := Request.Connection as THttpAsyncServerConnection;
   if (c <> nil) and
      not c.HasAnyFlag([fRegistered, fClosed, fInGC]) then // never a closed one
     fAsync.ConnectionAdd(c);

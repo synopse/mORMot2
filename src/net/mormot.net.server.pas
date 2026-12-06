@@ -396,9 +396,9 @@ type
     fConnectionAsyncHandle: TConnectionAsyncHandle; // 32-bit
     fChunkedState: THttpServerChunkedState;         // 8-bit
     fErrorMessage: string;
-    fChunkedSocket: TObject;   // THttpServerSocket set by THttpServer.Process
-    fAsyncConnection: TObject; // e.g. THttpAsyncServerConnection
-    fTempWriter: TJsonWriter;  // reused between SetOutJson() calls
+    fChunkedSocket: TObject;  // THttpServerSocket set by THttpServer.Process
+    fConnection: TObject;     // e.g. THttpAsyncServerConnection
+    fTempWriter: TJsonWriter; // reused between SetOutJson() calls
     function GetFullUrl: RawUtf8; virtual;
     procedure DoPurgeHeaders;
     procedure ProcessErrorMessage;
@@ -472,6 +472,10 @@ type
     // - may be a THttpServer or a THttpApiServer class
     property Server: THttpServerGeneric
       read fServer;
+    // optional reference to the low-level associated connection
+    // - may be nil or e.g. a THttpAsyncServerConnection instance
+    property Connection: TObject
+      read fConnection write fConnection;
     /// optional error message which will be used by SetupResponse
     property ErrorMessage: string
       read fErrorMessage write fErrorMessage;
