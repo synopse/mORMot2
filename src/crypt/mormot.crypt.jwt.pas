@@ -1296,8 +1296,12 @@ end;
 
 function TJwtAbstract.VerifyAuthorizationHeader(
   const HttpAuthorizationHeader: RawUtf8; out Jwt: TJwtContent): boolean;
+var
+  len: PtrInt;
 begin
-  if (cardinal(length(HttpAuthorizationHeader) - 10) > JWT_MAXSIZE) or
+  len := length(HttpAuthorizationHeader);
+  if (len < 10) or
+     (len > JWT_MAXSIZE + 7) or
      not IdemPChar(pointer(HttpAuthorizationHeader), 'BEARER ') then
     Jwt.result := jwtWrongFormat
   else
