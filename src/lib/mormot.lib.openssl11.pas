@@ -10855,7 +10855,11 @@ begin
     EVP_PKEY_CTX_free(ctx);
   end;
   if result then
+  begin
+    FakeSetLength(Cipher, clen);
+    FakeSetLength(Secret, slen);
     exit;
+  end;
   FillZero(Secret);
   Cipher := '';
   Secret := '';
@@ -10886,7 +10890,10 @@ begin
     EVP_PKEY_CTX_free(ctx);
   end;
   if result then
+  begin
+    FakeSetLength(Secret, slen);
     exit;
+  end;
   FillZero(Secret);
   Secret := '';
 end;

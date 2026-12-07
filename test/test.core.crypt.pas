@@ -4665,8 +4665,27 @@ var
 begin
   if (CryptPublicKey[cka] = nil) or
      (CryptPrivateKey[cka] = nil) or
-     (cka in CKA_RSA) then // RSA generation is slow and tested elsewhere
+     (cka = ckaRsaPss) then // RSA generation is slow and tested elsewhere
     exit;
+  if cka = ckaRsa then
+  begin
+    // reuse the RSA-2048 fixture: OpenSSL may support RSASVE, but not our API
+    pk := CryptPublicKey[cka].Create;
+    sk := CryptPrivateKey[cka].Create;
+    if CheckFailed(pk.Load(cka, _rsapub), 'rsa pk') or
+       CheckFailed(sk.Load(cka, pk, _rsapriv, ''), 'rsa sk') then
+      exit;
+    Check(not pk.Encapsulate(c, s), 'rsa encapsulate');
+    Check(c = '');
+    Check(s = '');
+    // a modulus-sized, in-range ciphertext for RSASVE (integer 2)
+    FastNewRawByteString(c, 256);
+    FillCharFast(pointer(c)^, 256, 0);
+    c[256] := #2;
+    Check(not sk.Decapsulate(c, s), 'rsa decapsulate');
+    Check(s = '');
+    exit;
+  end;
   sk := CryptPrivateKey[cka].Create;
   pub := sk.Generate(cka);
   Check(pub <> '', 'generate');
@@ -4742,7 +4761,7 @@ begin
     for pem := false to true do
     begin
       t := sk.Save(pem, pwd);
-      Check(length(t) > MLKEM_PUB[cka] * 2, 'save');
+      Check(t <> '', 'save'); // PKCS#8 may contain only the seed
       sk2 := CryptPrivateKey[cka].Create;
       Check(not sk2.Decapsulate(c, s2), 'void sk');
       Check(sk2.Load(cka, pk, t, pwd), 'reload');
