@@ -913,12 +913,28 @@ begin
 end;
 
 procedure TTestCoreCrypto._PRNG;
+const
+  SIZES: array[0..11] of integer = (1, 15, 16, 17, 128, 192,
+    255, 256, 257, 480, 512, 1024);
 var
   timer: TPrecisionTimer;
-  i: integer;
+  i, n: integer;
   big: RawByteString;
   gen: PLecuyer;
+  guard: array[0..1025] of byte;
 begin
+  // boundary and guard bytes, including bounded POSIX padding
+  for i := low(SIZES) to high(SIZES) do
+  begin
+    n := SIZES[i];
+    FillCharFast(guard, SizeOf(guard), $a5);
+    Check(FillSystemRandom(@guard[1], n, false), 'OS random');
+    CheckEqual(guard[0], $a5, 'leading guard');
+    CheckEqual(guard[n + 1], $a5, 'trailing guard');
+  end;
+  Check(not FillSystemRandom(nil, 16, false), 'nil buffer');
+  Check(not FillSystemRandom(@guard, 0, false), 'zero length');
+  FillZero(guard, SizeOf(guard));
   SetLength(big, 100000);
   // validate TAesPrgn (+ TAesPrngOsl) generators
   check(TAesPrng.IsAvailable);

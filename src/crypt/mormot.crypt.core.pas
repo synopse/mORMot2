@@ -7706,12 +7706,13 @@ begin
     sha3.Update(@BaseEntropy, SizeOf(BaseEntropy));
     // 256-bit of mormot.core.os randomness state with strong forward secrecy
     sha3.Update(@SystemEntropy, SizeOf(SystemEntropy));
-    // 512-bit from OpenSSL audited random generator from mormot.crypt.openssl
+    // 512-bit from the optional OpenSSL random generator
+    FillZero(data.b);
     if Assigned(OpenSslRandBytes) then
-    begin
-      OpenSslRandBytes(@data, SizeOf(data));
-      sha3.Update(@data, SizeOf(data));
-    end;
+      if OpenSslRandBytes(@data, SizeOf(data)) = 1 then
+        sha3.Update(@data, SizeOf(data))
+      else
+        FillZero(data.b); // RAND_bytes failed: do not claim fresh provider data
     if Source <> gesSystemFast then // bypass this slow function by default
     begin
       // 512-bit of low-level Operating System current state from mormot.core.os

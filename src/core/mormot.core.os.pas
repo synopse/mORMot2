@@ -4147,16 +4147,15 @@ function GetDiskPartitions: TDiskPartitions;
 // - consider TAesPrng.GetEntropy() from mormot.crypt.core instead
 procedure XorOSEntropy(var e: THash512Rec);
 
-/// low-level function returning some random binary from the Operating System
+/// low-level function returning entropy material from the Operating System
 // - on Windows, calls ProcessPrng() since Windows 8 or fallback to RtlGenRandom()
-// - on POSIX, following "man urandom", only up to 256 bytes (2048-bits) are
-// retrieved from /dev/urandom or /dev/random or Linux 3.17+ getrandom syscall,
-// then Len > 256 will be padded with "L'Ecuyer" gsl_rng_taus2 - so you should
-// consider the returned data as a whole buffer with its own global entropy
-// - AllowBlocking=false would try /dev/random if /dev/urandom did fail
-// - you should not have to call this low-level procedure, but faster and broader
-// TAesPrng from mormot.crypt.core - also consider the TSystemPrng class or
-// TAesPrng.FillRandomTrusted() wrapper method if you require an audited source
+// - on POSIX, retrieves at most 256 bytes from getrandom() or /dev/urandom,
+// or 16 bytes from /dev/random; any tail is non-cryptographic L'Ecuyer padding
+// - the complete buffer is entropy material, not necessarily CSPRNG output
+// - AllowBlocking=true permits /dev/random if /dev/urandom cannot be opened;
+// even with false, getrandom() or a BSD random device may block at startup
+// - returns false on OS failure, with a non-cryptographic fallback buffer
+// - use TAesPrng.Fill() from mormot.crypt.core for cryptographic random bytes
 // - if you need some entropy source, consider TAesPrng.GetEntropy() instead
 function FillSystemRandom(Buffer: PByteArray; Len: integer; AllowBlocking: boolean): boolean;
 

@@ -2589,8 +2589,11 @@ begin
      result := BCryptGenRandom(nil, Buffer, Len, SYSTEM_PREFERRED_RNG) = NOERROR;
   end;
   if not result then
-    // OS API call failed -> fallback to our TLecuyer gsl_rng_taus2 generator
-    SharedRandom.Fill(pointer(Buffer), Len)
+  begin
+    // OS API failure: non-cryptographic fallback, result remains false
+    FillCharFast(Buffer^, Len, 0);
+    SharedRandom.Fill(pointer(Buffer), Len);
+  end
   else if Len >= SizeOf(SystemEntropy.LiveFeed) then
     crcblock(@SystemEntropy.LiveFeed, pointer(Buffer)); // shuffle live state
 end;

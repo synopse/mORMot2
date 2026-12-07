@@ -10818,6 +10818,7 @@ begin
   PHash128(@gen)^ := src^;
   gen.SeedGenerator;
   gen.Fill(dest, destsize); // XOR dest
+  FillZero(THash128(gen));  // clear the temporary seed/state
 end;
 
 

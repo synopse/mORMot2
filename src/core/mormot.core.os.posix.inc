@@ -2729,7 +2729,7 @@ begin
         crcblock(@SystemEntropy.LiveFeed, buf); // quickly shuffle live state
       result := true; // "man getrandom" states to read up to 256 bytes per call
     end
-    else
+    else if fpgeterrno = ESysENOSYS then
       include(_F0, fLinuxGetRandomFailed); // won't retry on syscall failure
 end;
 {$else}
@@ -4529,9 +4529,8 @@ const
 
 function FillSystemRandom(Buffer: PByteArray; Len: integer; AllowBlocking: boolean): boolean;
 var
-  rd, dev: integer;
+  rd, dev, n, got: integer;
 begin
-  result := false;
   result := false;
   if (Buffer = nil) or
      (Len <= 0) then
@@ -4550,20 +4549,41 @@ begin
       dev := FileOpenSequentialRead('/dev/urandom');
     if dev < 0 then
     begin
-      include(_F0, fNoURandom); // don't try any more (may be a chroot system)
+      if (not (fNoURandom in _F0)) and
+         (fpgeterrno = ESysENOENT) then
+        include(_F0, fNoURandom); // device absent e.g. in a chroot
       if AllowBlocking and // paranoid: any decent POSIX system has /dev/urandom
          not (fNoRandom in _F0) then
       begin
         rd := MinPtrInt(MAXFROMRANDOM, rd);     // avoid blocking /dev/random
-        dev := FpOpen('/dev/random', O_RDONLY); // direct PAnsiChar syscall
-        if dev < 0 then
-          include(_F0, fNoRandom); // not worth trying any more
+        repeat
+          dev := FpOpen('/dev/random', O_RDONLY); // direct PAnsiChar syscall
+        until (dev >= 0) or
+              (fpgeterrno <> ESysEINTR);
+        if (dev < 0) and
+           (fpgeterrno = ESysENOENT) then
+          include(_F0, fNoRandom);
       end;
     end;
     if dev >= 0 then // we can read some bytes from /dev/urandom or /dev/random
     begin
-      result := (fpRead(dev, pointer(Buffer), rd) = rd); // may block until entropy
-      FileClose(dev);
+      got := 0;
+      try
+        while got < rd do
+        begin
+          n := fpRead(dev, @Buffer[got], rd - got);
+          if n <= 0 then
+            if (n < 0) and
+               (fpgeterrno = ESysEINTR) then
+              continue
+            else
+              break;
+          inc(got, n);
+        end;
+      finally
+        FileClose(dev);
+      end;
+      result := got = rd;
       if result and
          (rd >= SizeOf(SystemEntropy.LiveFeed)) then // got at least 16 bytes
         crcblock(@SystemEntropy.LiveFeed, pointer(Buffer));
@@ -4579,9 +4599,11 @@ begin
     LecuyerDiffusion(@Buffer[rd], Len, pointer(Buffer));
   end
   else
-    // on OS API call failure (paranoid): fallback to TLecuyer
-    // - keep result=false if the Buffer^ was not really filled from OS
+  begin
+    // on OS API failure, keep result=false: the fallback is not a CSPRNG
+    FillCharFast(Buffer^, Len, 0); // SharedRandom.Fill XORs its destination
     SharedRandom.Fill(Buffer, Len);
+  end;
 end;
 
 function GetDiskInfo(var aDriveFolderOrFile: TFileName;
