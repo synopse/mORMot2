@@ -6524,20 +6524,56 @@ const
     'siC94x9I5sQUdpYL9Py/IxiRxJzKSD2WlOsytKc='#13#10 +
     '-----END CERTIFICATE-----'#13#10;
 
-  // openssl req -new -x509 -days 36524 -key "ecdsa384.key" -sha384 -out ecdsa384.crt
+  // P-384 CA, CSR and CRL generated with the same test key
   _selfsigned384_pem =
     '-----BEGIN CERTIFICATE-----'#13#10 +
-    'MIICCjCCAZCgAwIBAgIUPyVyjc+Jy1Wdxo22IeyVU5LZmBcwCgYIKoZIzj0EAwMw'#13#10 +
-    'OzELMAkGA1UEBhMCRlIxFTATBgNVBAoMDFN5bm9wc2UgSW5mbzEVMBMGA1UEAwwM'#13#10 +
-    'c3lub3BzZS5pbmZvMCAXDTI2MTIwNzA0MTgyM1oYDzIxMjYxMjA3MDQxODIzWjA7'#13#10 +
-    'MQswCQYDVQQGEwJGUjEVMBMGA1UECgwMU3lub3BzZSBJbmZvMRUwEwYDVQQDDAxz'#13#10 +
-    'eW5vcHNlLmluZm8wdjAQBgcqhkjOPQIBBgUrgQQAIgNiAAQ3a0nesToHVAzbs6j3'#13#10 +
-    'QCRlEMAKVXRdRtU8bnPMnT02Fh6GFXgz5YzBeLq2qXEgPqlk14LfthDSGFtVf3Xr'#13#10 +
-    'aL3on2/BooD8cyDK3UHp9DucBqgC/Cis2ew1Ovo/E8troxSjUzBRMB0GA1UdDgQW'#13#10 +
-    'BBTn/o9Z4TpFXamjLsYVjXxyB+amJzAfBgNVHSMEGDAWgBTn/o9Z4TpFXamjLsYV'#13#10 +
-    'jXxyB+amJzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMDA2gAMGUCMQC7KGIV'#13#10 +
-    '2k0fl3RrsAqeP/r3QytiY9kB9mHLatWSlw6WcExfsIiB0F3WZ82AuMR+2UECMF6g'#13#10 +
-    '7Bw5T6IlLkt4HY7U3cPchvZdvvD4R8WXCbsBbpKOh4yTTYWp59e4hqsEOw8qaw=='#13#10 +
+    'MIIB3TCCAWKgAwIBAgICQBEwCgYIKoZIzj0EAwMwJTEjMCEGA1UEAwwac3lub3Bz'#13#10 +
+    'ZS5pbmZvIFAtMzg0IHRlc3QgQ0EwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEw'#13#10 +
+    'MDAwMDBaMCUxIzAhBgNVBAMMGnN5bm9wc2UuaW5mbyBQLTM4NCB0ZXN0IENBMHYw'#13#10 +
+    'EAYHKoZIzj0CAQYFK4EEACIDYgAEAPDPAT4/luA7WCf+yDprF2Z4FxpiCzC+Y/zu'#13#10 +
+    'yRxpfWPGGZV6WE+vjYHK4/k+mqgiqASTsCBxOMsHaD9c8GY/LncBqKIa8eKQz30B'#13#10 +
+    'q2FTeQLtR7iMd3RpMWIpbpLhkF3Po2MwYTAPBgNVHRMBAf8EBTADAQH/MB0GA1Ud'#13#10 +
+    'DgQWBBTvQZ9bf3qOM3AYiyk0TxGZDDq7gjAfBgNVHSMEGDAWgBTvQZ9bf3qOM3AY'#13#10 +
+    'iyk0TxGZDDq7gjAOBgNVHQ8BAf8EBAMCAYYwCgYIKoZIzj0EAwMDaQAwZgIxAMkL'#13#10 +
+    'vwLGKHr25nUOv5Ai+JV1F/e8YY4yrBB0FxZ1PE3SDgfsF1pph59rDGSuSiS9aAIx'#13#10 +
+    'AMRy7kPzrbhTtQaGxMMipPZNvR2oWw7xQOzJIJBuW0smap2UuLkSquigoNNIoALf'#13#10 +
+    '4g=='#13#10 +
+    '-----END CERTIFICATE-----'#13#10;
+
+  _csr384_pem =
+    '-----BEGIN CERTIFICATE REQUEST-----'#13#10 +
+    'MIIBHjCBpAIBADAlMSMwIQYDVQQDDBpzeW5vcHNlLmluZm8gUC0zODQgdGVzdCBD'#13#10 +
+    'QTB2MBAGByqGSM49AgEGBSuBBAAiA2IABADwzwE+P5bgO1gn/sg6axdmeBcaYgsw'#13#10 +
+    'vmP87skcaX1jxhmVelhPr42ByuP5PpqoIqgEk7AgcTjLB2g/XPBmPy53AaiiGvHi'#13#10 +
+    'kM99AathU3kC7Ue4jHd0aTFiKW6S4ZBdz6AAMAoGCCqGSM49BAMDA2kAMGYCMQDy'#13#10 +
+    'X+Bkxb7VZwVVrsJFZKp9MErsD53cfHpR/mlTEqJ9Itxyol1HKUUqVrUAOLQ1n1MC'#13#10 +
+    'MQCMBmNmN0Mdt1QC7bdiwNxjZkCZBXF1e2qlXEHz8GBuKoRiSRJc0Tfdt45fe8zb'#13#10 +
+    'Wwg='#13#10 +
+    '-----END CERTIFICATE REQUEST-----'#13#10;
+
+  _crl384_pem =
+    '-----BEGIN X509 CRL-----'#13#10 +
+    'MIH/MIGHAgEBMAoGCCqGSM49BAMDMCUxIzAhBgNVBAMMGnN5bm9wc2UuaW5mbyBQ'#13#10 +
+    'LTM4NCB0ZXN0IENBFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFqgLzAt'#13#10 +
+    'MB8GA1UdIwQYMBaAFO9Bn1t/eo4zcBiLKTRPEZkMOruCMAoGA1UdFAQDAgEBMAoG'#13#10 +
+    'CCqGSM49BAMDA2cAMGQCMBQItmu4uYQ/xwRteebxNpsChIwtA0UqXDJVriCWrSg8'#13#10 +
+    '/FoBMZ8GKd0NM62EGQiMgAIwGn5mlc7k0YtfWImsfJPuxWhCmt4M1s+MWeJfcB3y'#13#10 +
+    'TwgN1zdFuYn1H2mgcZOuTUEI'#13#10 +
+    '-----END X509 CRL-----'#13#10;
+
+  // P-384 subject signed by a P-256 issuer (KeyAgreement, EncipherOnly)
+  _mixed384_pem =
+    '-----BEGIN CERTIFICATE-----'#13#10 +
+    'MIIBujCCAWGgAwIBAgICQBMwCgYIKoZIzj0EAwIwJTEjMCEGA1UEAwwac3lub3Bz'#13#10 +
+    'ZS5pbmZvIFAtMjU2IHRlc3QgQ0EwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEw'#13#10 +
+    'MDAwMDBaMCcxJTAjBgNVBAMMHHN5bm9wc2UuaW5mbyBQLTM4NCB0ZXN0IGxlYWYw'#13#10 +
+    'djAQBgcqhkjOPQIBBgUrgQQAIgNiAAQA8M8BPj+W4DtYJ/7IOmsXZngXGmILML5j'#13#10 +
+    '/O7JHGl9Y8YZlXpYT6+Ngcrj+T6aqCKoBJOwIHE4ywdoP1zwZj8udwGoohrx4pDP'#13#10 +
+    'fQGrYVN5Au1HuIx3dGkxYilukuGQXc+jYDBeMAwGA1UdEwEB/wQCMAAwHQYDVR0O'#13#10 +
+    'BBYEFO9Bn1t/eo4zcBiLKTRPEZkMOruCMB8GA1UdIwQYMBaAFFkoz7c4PZZT+nkS'#13#10 +
+    'UqhIpuXWiH56MA4GA1UdDwEB/wQEAwIACTAKBggqhkjOPQQDAgNHADBEAiBjF6yE'#13#10 +
+    '8RGaxA2/76crXcE2yFGHVnGRZ7nHnjQ3HhKo+QIgC9qDDLqZIgbMs0HJLAvq0Esl'#13#10 +
+    '1WSxhg3UDJ/5+nXcrO0='#13#10 +
     '-----END CERTIFICATE-----'#13#10;
 
   _crl_pem = // from http://crl3.digicert.com/CloudflareIncECCCA-3.crl
@@ -6699,7 +6735,7 @@ procedure TTestCoreCrypto._X509;
   end;
 
 var
-  bin, der: RawByteString;
+  bin, der, px, py: RawByteString;
   pem, sav, sn: RawUtf8;
   x, a: TX509;
   a1: TXAttr;
@@ -7001,6 +7037,18 @@ begin
     Check(x.SignatureAlgorithm = xsaSha384Ecc384);
     Check(x.Signed.SubjectPublicKeyAlgorithm = xkaEcc384);
     CheckEqual(x.SubjectPublicKeyAlgorithm, '384-bit secp384r1 ECDSA');
+    crl := TX509Crl.Create;
+    try
+      Check(crl.LoadFromPem(_crl384_pem), 'crl 384');
+      CheckEqual(crl.AuthorityKeyIdentifier,
+        x.Signed.Extension[xeSubjectKeyIdentifier]);
+      if CryptPublicKey[ckaEcc384] = nil then
+        Check(crl.Verify(x) = cvInvalidSignature, 'no crl verify')
+      else
+        Check(crl.Verify(x) = cvValidSigned, 'crl verify 384');
+    finally
+      crl.Free;
+    end;
     cc := X509Load(_selfsigned384_pem);
     if CryptCertX509[caaES384] = nil then
     begin
@@ -7020,6 +7068,23 @@ begin
   finally
     x.Free;
   end;
+  // a CSR must not dereference an unavailable public key
+  x := TX509.Create;
+  try
+    Check(x.LoadFromCsr(_csr384_pem) = (CryptPublicKey[ckaEcc384] <> nil),
+      'csr 384');
+  finally
+    x.Free;
+  end;
+  // a P-256 issuer with a P-384 subject can be loaded by X509Load
+  cc := X509Load(_mixed384_pem);
+  if CheckFailed(cc <> nil, 'mixed 384 load') then
+    exit;
+  Check(cuEncipherOnly in cc.GetUsage, 'mixed 384 usage');
+  Check(cc.GetKeyParams(px, py) = (CryptPublicKey[ckaEcc384] <> nil),
+    'mixed 384 params');
+  if CryptPublicKey[ckaEcc384] = nil then
+    CheckEqual(cc.Encrypt('test'), '', 'mixed 384 encrypt');
   // validate our X.509 CRL class
   crl := TX509Crl.Create;
   try

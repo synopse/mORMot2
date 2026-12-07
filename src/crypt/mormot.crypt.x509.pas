@@ -703,6 +703,7 @@ type
     /// return the associated Public Key instance
     // - initialize it from stored Signed.SubjectPublicKey, if needed
     // - may be a faster TCryptPublicKeyOpenSsl, if available
+    // - returns nil if the key is missing, invalid or not supported
     function PublicKey: ICryptPublicKey;
     /// compute the number of security bits of the digital signature
     // - e.g. 112 for RSA-2048, 128 for ECC-256
@@ -2783,7 +2784,8 @@ begin
      AsnNextAlgoOid(pos, der, oid, oid2) and
      OidToXsa(oid, xsa) and
      (AsnNextRaw(pos, der, sig) = ASN1_BITSTR) and
-     PublicKey.Verify(XSA_TO_CAA[xsa], nfo, sig) then // check self-signature
+     (PublicKey <> nil) and
+     fPublicKey.Verify(XSA_TO_CAA[xsa], nfo, sig) then // check self-signature
   begin
     // load any extensionRequest (PKCS #9 via CRMF)
     if (AsnNext(posnfo, nfo) = ASN1_CTC0) and // optional attributes sequence
@@ -3416,7 +3418,8 @@ begin
    result := CanVerify(
      Authority, cuCrlSign, {selfsigned=}false, IgnoreError, TimeUtc);
    if result = cvValidSigned then
-     if not Authority.PublicKey.Verify(XSA_TO_CAA[SignatureAlgorithm],
+     if (Authority.PublicKey = nil) or
+        not Authority.fPublicKey.Verify(XSA_TO_CAA[SignatureAlgorithm],
               Signed.ToDer, SignatureValue) then
        result := cvInvalidSignature;
 end;
@@ -4069,9 +4072,10 @@ end;
 function TCryptCertX509Abstract.Encrypt(const Message: RawByteString;
   const Cipher: RawUtf8): RawByteString;
 begin
-  if fX509.HasUsage(cuDataEncipherment) or
-     fX509.HasUsage(cuEncipherOnly) then
-    result := fX509.PublicKey.Seal(Message, Cipher)
+  if (fX509.HasUsage(cuDataEncipherment) or
+      fX509.HasUsage(cuEncipherOnly)) and
+     (fX509.PublicKey <> nil) then
+    result := fX509.fPublicKey.Seal(Message, Cipher)
   else
     FastAssignNew(result);
 end;
@@ -4111,7 +4115,8 @@ end;
 
 function TCryptCertX509Abstract.GetKeyParams(out x, y: RawByteString): boolean;
 begin
-  result := fX509.PublicKey.GetParams(x, y);
+  result := (fX509.PublicKey <> nil) and
+            fX509.fPublicKey.GetParams(x, y);
 end;
 
 
