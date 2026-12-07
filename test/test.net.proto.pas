@@ -11750,7 +11750,7 @@ var
     listener: TCrtSocket;
     client, origin, front, back, same, udp, unconnected, refused: TNetSocket;
     addr: TNetAddr;
-    payload, received: RawByteString;
+    payload, received, buffered: RawByteString;
     deadline: Int64;
     status: TNetResult;
 
@@ -11764,15 +11764,16 @@ var
                   'relay socket accept');
     end;
 
-    function ForwardAndFinish(source, dest: TNetSocket): boolean;
+    function ForwardAndFinish(source, dest: TNetSocket;
+      alreadySent: integer = 0): boolean;
     begin
-      SetLength(received, length(payload));
-      result := Check(source.SendAll(pointer(payload), length(payload)) = nrOk,
-                  'send relay payload') and
+      SetLength(received, length(buffered) + length(payload));
+      result := Check(source.SendAll(@payload[alreadySent + 1],
+                  length(payload) - alreadySent) = nrOk, 'send relay payload') and
                 Check(source.ShutdownSend = nrOk, 'send FIN') and
                 Check(dest.RecvAll(5000, pointer(received), length(received)) = nrOk,
                   'receive relay payload') and
-                CheckEqual(received, payload, 'ordered relay payload') and
+                CheckEqual(received, buffered + payload, 'ordered relay payload') and
                 Check(dest.RecvWait(5000, received) = nrClosed, 'receive FIN');
     end;
 
@@ -11797,6 +11798,7 @@ var
         server := TAsyncRelayTestServer.Create('0', nil, nil, TAsyncRelayTestConnection,
           'relay-flow', TSynLog, [acoRelayWork], 2);
       server.WaitStarted(5);
+      payload := RandomWinAnsi(2 * ASYNC_RELAY_SLOT_SIZE + 17) + #0;
       if flow = rfListener then
       begin
         if not Check(NewTcpClientSocket('127.0.0.1', server.Server.Port, 5000,
@@ -11841,14 +11843,21 @@ var
              'reject unconnected TCP') or
            not Check((front = same) and (unconnected <> nil),
              'unconnected rejection keeps ownership') or
-           not CheckEqual(server.ConnectionCount, 0, 'no registration on rejection') or
-           not Check(server.StartTcpRelay(front, back) = nrOk, 'start TCP relay') or
+           not CheckEqual(server.ConnectionCount, 0, 'no registration on rejection') then
+          exit;
+        buffered := RandomWinAnsi(ASYNC_RELAY_SLOT_SIZE - 1) + #0;
+        if not Check(server.StartTcpRelay(front, back, pointer(buffered),
+                 length(buffered) + 1) = nrInvalidParameter, 'reject oversized prefix') or
+           not Check((front = same) and (back <> nil), 'prefix rejection keeps ownership') or
+           not Check(client.SendAll(pointer(payload), 1) = nrOk, 'queue first socket byte') or
+           not Check(server.StartTcpRelay(front, back, pointer(buffered),
+                 length(buffered)) = nrOk, 'start TCP relay with buffered input') or
            not Check((front = nil) and (back = nil), 'relay took both sockets') then
           exit;
       end;
-      payload := RandomWinAnsi(2 * ASYNC_RELAY_SLOT_SIZE + 17) + #0;
-      if not ForwardAndFinish(client, origin) then
+      if not ForwardAndFinish(client, origin, ord(flow = rfPaired)) then
         exit;
+      buffered := '';
       payload := 'response after FIN';
       if not ForwardAndFinish(origin, client) then
         exit;

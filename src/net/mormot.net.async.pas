@@ -957,7 +957,9 @@ type
     // - validation failures leave them with the caller; once accepted both
     // arguments are nil and this method owns cleanup, including on failure
     // - use on a running relay-enabled owner, serialized with owner shutdown
-    function StartTcpRelay(var aFront, aBack: TNetSocket): TNetResult;
+    // - can copy up to ASYNC_RELAY_SLOT_SIZE bytes from aFrontData before returning
+    function StartTcpRelay(var aFront, aBack: TNetSocket;
+      aFrontData: pointer = nil; aFrontLen: PtrInt = 0): TNetResult;
     /// dial a resolved TCP address, then relay it to an unregistered frontend
     // - nrOk means the non-blocking dial was initiated
     // - validation failures leave aFront with the caller; once accepted
@@ -1142,7 +1144,7 @@ type
 
 
 const
-  /// maximum payload borrowed by one direction of a raw TCP relay
+  /// maximum payload borrowed by one direction of a raw TCP relay (32 KB)
   ASYNC_RELAY_SLOT_SIZE = 32 shl 10;
 
   /// the TAsyncConnectionsOptions for THttpAsyncServer running on production
@@ -4495,7 +4497,8 @@ begin
   // aConnection owns aSocket; caller must call Start or ConnectionAbortAndNil
 end;
 
-function TAsyncConnections.StartTcpRelay(var aFront, aBack: TNetSocket): TNetResult;
+function TAsyncConnections.StartTcpRelay(var aFront, aBack: TNetSocket;
+  aFrontData: pointer; aFrontLen: PtrInt): TNetResult;
 var
   front, back: TAsyncConnection;
   frontSocket, backSocket: TNetSocket;
@@ -4513,13 +4516,19 @@ var
 
 begin
   result := nrNotImplemented;
-  if not (acoRelayWork in fOptions) or (acoNoConnectionTrack in fOptions) then
+  if (acoNoConnectionTrack in fOptions) or
+     not (acoRelayWork in fOptions) then
     exit;
   result := nrNoSocket;
   if Terminated then
     exit;
   result := nrInvalidParameter;
-  if (aFront = nil) or (aBack = nil) or (aFront = aBack) then
+  if (aFront = nil) or
+     (aBack = nil) or
+     (aFront = aBack) or
+     (PtrUInt(aFrontLen) > PtrUInt(ASYNC_RELAY_SLOT_SIZE)) or
+     ((aFrontLen <> 0) and
+      (aFrontData = nil)) then
     exit;
   result := aFront.GetTcpPeer(frontAddr);
   if result <> nrOk then
@@ -4549,6 +4558,8 @@ begin
       if not back.TryLock(false) then
         exit;
       try
+        if aFrontLen <> 0 then
+          front.fRd.Append(aFrontData, aFrontLen);
         if front.StartRelay(back) then
           result := nrOk;
       finally
