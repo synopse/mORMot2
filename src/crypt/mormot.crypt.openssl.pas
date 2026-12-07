@@ -540,24 +540,29 @@ const
     EVP_PKEY_ML_DSA_65,   // caaMlDsa65
     EVP_PKEY_ML_DSA_87);  // caaMlDsa87
 
+  /// default RSA key size for OpenSSL on all platforms is 3072 (128-bit safety)
+  // - independent of mormot.crypt.rsa RSA_DEFAULT_GENERATION_BITS constant
+  // - can be overridden by OpenSslDefaultRsaBits()
+  OPENSSL_RSA_DEFAULT_GENERATION_BITS = 3072;
+
 var
   /// the default parameters used for keys generation
   // - use OpenSslDefaultRsaBits() to change RSA keysize globally for OpenSSL
   CAA_BITSORCURVE: array[TCryptAsymAlgo] of integer = (
-    NID_X9_62_prime256v1,        // caaES256
-    NID_secp384r1,               // caaES384
-    NID_secp521r1,               // caaES512
-    NID_secp256k1,               // caaES256K
-    RSA_DEFAULT_GENERATION_BITS, // caaRS256
-    RSA_DEFAULT_GENERATION_BITS, // caaRS384
-    RSA_DEFAULT_GENERATION_BITS, // caaRS512
-    RSA_DEFAULT_GENERATION_BITS, // caaPS256
-    RSA_DEFAULT_GENERATION_BITS, // caaPS384
-    RSA_DEFAULT_GENERATION_BITS, // caaPS512
-    0,                           // caaEdDSA
-    0,                           // caaMlDsa44
-    0,                           // caaMlDsa65
-    0);                          // caaMlDsa87
+    NID_X9_62_prime256v1,                // caaES256
+    NID_secp384r1,                       // caaES384
+    NID_secp521r1,                       // caaES512
+    NID_secp256k1,                       // caaES256K
+    OPENSSL_RSA_DEFAULT_GENERATION_BITS, // caaRS256
+    OPENSSL_RSA_DEFAULT_GENERATION_BITS, // caaRS384
+    OPENSSL_RSA_DEFAULT_GENERATION_BITS, // caaRS512
+    OPENSSL_RSA_DEFAULT_GENERATION_BITS, // caaPS256
+    OPENSSL_RSA_DEFAULT_GENERATION_BITS, // caaPS384
+    OPENSSL_RSA_DEFAULT_GENERATION_BITS, // caaPS512
+    0,                                   // caaEdDSA
+    0,                                   // caaMlDsa44
+    0,                                   // caaMlDsa65
+    0);                                  // caaMlDsa87
 
 
 { ************** JWT Implementation using any OpenSSL Algorithm }
@@ -634,10 +639,10 @@ type
       aIDObfuscationKey: RawUtf8 = ''; aIDObfuscationKeyNewKdf: integer = 0);
       reintroduce;
     /// generate a private/public keys pair for this algorithm in PEM text format
-    // - the new key will have RSA_DEFAULT_GENERATION_BITS, i.e. 3072/2048
+    // - the new key will have OPENSSL_RSA_DEFAULT_GENERATION_BITS, i.e. 3072
     class procedure GenerateKeys(out PrivateKey, PublicKey: RawUtf8);
     /// generate a private/public keys pair for this algorithm in raw DER format
-    // - the new key will have RSA_DEFAULT_GENERATION_BITS, i.e. 3072/2048
+    // - the new key will have OPENSSL_RSA_DEFAULT_GENERATION_BITS, i.e. 3072
     class procedure GenerateBinaryKeys(out PrivateKey, PublicKey: RawByteString);
     /// wrapper around OpenSslSupports() function
     class function IsAvailable: boolean; override;
@@ -742,7 +747,7 @@ function ToText(u: TX509Usages): ShortString; overload;
 // - assigned to mormot.core.secure X509Parse() redirection by RegisterOpenSsl
 function OpenSslX509Parse(const Cert: RawByteString; out Info: TX509Parsed): boolean;
 
-/// globally override default RSA_DEFAULT_GENERATION_BITS = 3072/2048 for OpenSSL
+/// globally override default OPENSSL_RSA_DEFAULT_GENERATION_BITS = 3072 for OpenSSL
 // - set at runtime after RegisterOpenSsl - expects bits = 2048/3072/4096/7680/8192
 // - updates global CAA_BITSORCURVE[] and existing CryptAsymOpenSsl[] classes
 procedure OpenSslDefaultRsaBits(bits: integer);
@@ -1410,11 +1415,12 @@ end;
 
 { ************** OpenSSL Asymmetric Cryptography }
 
-function EvpKeyIsA(pkey: PEVP_PKEY; cka: TCryptKeyAlgo): boolean;
 const
   PQC_NAME: array[ckaMlDsa44 .. ckaMlKem1024] of PUtf8Char = (
-    'ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87',
+    'ML-DSA-44',  'ML-DSA-65',  'ML-DSA-87',
     'ML-KEM-512', 'ML-KEM-768', 'ML-KEM-1024');
+
+function EvpKeyIsA(pkey: PEVP_PKEY; cka: TCryptKeyAlgo): boolean;
 var
   name: PUtf8Char;
   a, pure: TCryptKeyAlgo;
@@ -1437,7 +1443,7 @@ begin
         if StrComp(name, PQC_NAME[a]) = 0 then
           pure := a;
   end;
-  if not (cka in CKA_MLDSA + CKA_MLKEM + [ckaEdDSA]) then
+  if not (cka in (CKA_MLDSA + CKA_MLKEM + [ckaEdDSA])) then
     cka := ckaNone; // any other key is used with a digest
   result := pure = cka;
 end;
@@ -1691,43 +1697,43 @@ end;
 
 const
   CKA_EVPTYPE: array[TCryptKeyAlgo] of integer = (
-    0,                  // ckaNone
-    EVP_PKEY_RSA,       // ckaRsa
-    EVP_PKEY_RSA_PSS,   // ckaRsaPss
-    EVP_PKEY_EC,        // ckaEcc256
-    EVP_PKEY_EC,        // ckaEcc384
-    EVP_PKEY_EC,        // ckaEcc512
-    EVP_PKEY_EC,        // ckaEcc256k
-    EVP_PKEY_ED25519,    // ckaEdDSA
-    EVP_PKEY_ML_DSA_44,  // ckaMlDsa44
-    EVP_PKEY_ML_DSA_65,  // ckaMlDsa65
-    EVP_PKEY_ML_DSA_87,  // ckaMlDsa87
+    0,                     // ckaNone
+    EVP_PKEY_RSA,          // ckaRsa
+    EVP_PKEY_RSA_PSS,      // ckaRsaPss
+    EVP_PKEY_EC,           // ckaEcc256
+    EVP_PKEY_EC,           // ckaEcc384
+    EVP_PKEY_EC,           // ckaEcc512
+    EVP_PKEY_EC,           // ckaEcc256k
+    EVP_PKEY_ED25519,      // ckaEdDSA
+    EVP_PKEY_ML_DSA_44,    // ckaMlDsa44
+    EVP_PKEY_ML_DSA_65,    // ckaMlDsa65
+    EVP_PKEY_ML_DSA_87,    // ckaMlDsa87
     EVP_PKEY_ML_KEM_512,   // ckaMlKem512
     EVP_PKEY_ML_KEM_768,   // ckaMlKem768
     EVP_PKEY_ML_KEM_1024); // ckaMlKem1024
 
   CKA_BITSORCURVE: array[TCryptKeyAlgo] of integer = (
-    0,                            // ckaNone
-    RSA_DEFAULT_GENERATION_BITS,  // ckaRsa
-    RSA_DEFAULT_GENERATION_BITS,  // ckaRsaPss
-    NID_X9_62_prime256v1,         // ckaEcc256
-    NID_secp384r1,                // ckaEcc384
-    NID_secp521r1,                // ckaEcc512
-    NID_secp256k1,                // ckaEcc256k
-    0,                            // ckaEdDSA
-    0,                            // ckaMlDsa44
-    0,                            // ckaMlDsa65
-    0,                            // ckaMlDsa87
-    0,                            // ckaMlKem512
-    0,                            // ckaMlKem768
-    0);                           // ckaMlKem1024
+    0,                    // ckaNone
+    0,                    // ckaRsa: modulus size comes from key parameters
+    0,                    // ckaRsaPss: modulus size comes from key parameters
+    NID_X9_62_prime256v1, // ckaEcc256
+    NID_secp384r1,        // ckaEcc384
+    NID_secp521r1,        // ckaEcc512
+    NID_secp256k1,        // ckaEcc256k
+    0,                    // ckaEdDSA
+    0,                    // ckaMlDsa44
+    0,                    // ckaMlDsa65
+    0,                    // ckaMlDsa87
+    0,                    // ckaMlKem512
+    0,                    // ckaMlKem768
+    0);                   // ckaMlKem1024
 
   CKA_JWK: array[ckaEcc256 .. ckaEcc256k] of RawUtf8 = (
     'P-256',        // ckaEcc256
     'P-384',        // ckaEcc384
     'P-521',        // ckaEcc512
     'secp256k1');   // ckaEcc256k
-    // 'Ed25519');  // ckaEdDSA is not yet supported nor tested
+    // 'Ed25519');  // ckaEdDSA and ML-DSA/KEM are not yet supported nor tested
 
 function OpenSslLoadPublicKeyFromParams(algo: TCryptKeyAlgo;
   const x, y: RawByteString): PEVP_PKEY;

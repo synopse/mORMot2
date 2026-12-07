@@ -10490,7 +10490,7 @@ begin
   try
     ev := Listener.Sock.WaitFor(5000, [neRead, neError]);
     if not (neRead in ev) then
-      ESynException.RaiseUtf8('accept timeout', [byte(ev)]);
+      ESynException.RaiseUtf8('accept timeout ev=%', [byte(ev)]);
     peer := Listener.AcceptIncoming;
     if peer = nil then
       ESynException.RaiseU('accept failed');
