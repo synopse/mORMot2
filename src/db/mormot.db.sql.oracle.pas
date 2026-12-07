@@ -1699,7 +1699,7 @@ txt:                    VDBType := SQLT_STR; // use STR external data type (SQLT
                           {$endif FPC_64}
                           // OCI expects the int32 length just before the data, i.e. at the
                           // string length field (Delphi) or in its upper half (FPC_64)
-                          oData := pointer(PtrUInt(pointer(VData)) - SizeOf(integer));
+                          oData := PAnsiChar(pointer(VData)) - SizeOf(integer);
                           {$ifdef FPC_64}
                           PInteger(oData)^ := oLength;
                           {$endif FPC_64}
