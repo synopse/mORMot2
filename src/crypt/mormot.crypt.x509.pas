@@ -441,7 +441,7 @@ const
      '1.2.840.10045.4.3.2',    // xsaSha256Ecc256 = sha256ECDSA
      '1.2.840.10045.4.3.3',    // xsaSha384Ecc384 = sha384ECDSA
      '1.2.840.10045.4.3.4',    // xsaSha512Ecc512 = sha512ECDSA
-     '1.3.101.110');           // xsaSha512EdDSA
+     '1.3.101.112');           // xsaSha512EdDSA = CKA_OID[ckaEdDSA]
 
   ASN1_OID_PKCS1_MGF       = '1.2.840.113549.1.1.8';
   ASN1_OID_PKCS9_EXTREQ    = '1.2.840.113549.1.9.14';

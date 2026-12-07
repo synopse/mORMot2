@@ -4684,6 +4684,26 @@ begin
   check(c1.GetNotBefore <= NowUtc + CERT_DEPRECATION_THRESHOLD, 'nbef');
   check(c1.GetNotAfter > NowUtc - CERT_DEPRECATION_THRESHOLD, 'naft');
   check(c1.SetPrivateKey(c1.GetPrivateKey), 'in-place pk replace');
+  // mormot.crypt.x509 and OpenSSL should share their certificates
+  c2 := nil;
+  if crt = CryptCertOpenSsl[caa] then
+  begin
+    if CryptCertX509[caa] <> nil then
+      c2 := CryptCertX509[caa].New;
+  end
+  else if (crt = CryptCertX509[caa]) and
+          (CryptCertOpenSsl[caa] <> nil) then
+    c2 := CryptCertOpenSsl[caa].New;
+  if c2 <> nil then
+  begin
+    Check(c2.Load(c1.Save(cccCertOnly, '', ccfPem)), 'cross');
+    Check(c2.Verify(nil) = cvValidSelfSigned, 'cross self');
+    r := 'cross engine';
+    Check(c2.Verify(c1.Sign(r), r) = cvValidSelfSigned, 'cross verify');
+    Check(c2.Load(c1.Save(cccPrivateKeyOnly, '', ccfPem),
+      cccPrivateKeyOnly, ''), 'cross priv');
+    Check(c1.Verify(c2.Sign(r), r) = cvValidSelfSigned, 'cross sign');
+  end;
   jwk := c1.JwkCompute;
   if jwk <> '' then
   begin
@@ -6621,6 +6641,47 @@ procedure TTestCoreCrypto._X509;
     CheckEqual(k1.ToDer, k2.ToDer, 'resave');
   end;
 
+  procedure CheckEdDsaOid;
+  const
+    // x509-eddsa-int self-signed by mORMot 2.4, which did use the X25519 OID
+    // (1.3.101.110) as signature algorithm
+    LEGACY =
+      '-----BEGIN CERTIFICATE-----'#13#10 +
+      'MIIBXDCCAQ6gAwIBAgIUfpJVBD/+lfXi5b1ebTP+wXct38UwBQYDK2VuMBwxGjAY'#13#10 +
+      'BgNVBAMTEWxlZ2FjeS5lZGRzYS50ZXN0MCAXDTI2MTIwNTEzNTMzOFoYDzIxMjYx'#13#10 +
+      'MTEyMTM1MzM4WjAcMRowGAYDVQQDExFsZWdhY3kuZWRkc2EudGVzdDAqMAUGAytl'#13#10 +
+      'cAMhAOZLaQyHGaLUoeekCQTQRDUurByVUBhCHL5xybd2ANjEo2AwXjAPBgNVHRMB'#13#10 +
+      'Af8EBTADAQH/MA4GA1UdDwEB/wQEAwIAhDAdBgNVHQ4EFgQUHyU2iD0Av1ANTBAu'#13#10 +
+      'Mr9QpKK4ju0wHAYDVR0RBBUwE4IRbGVnYWN5LmVkZHNhLnRlc3QwBQYDK2VuA0EA'#13#10 +
+      'gklg3E7tIpCZSKQYBFqSxoy43btXmQdypQUCp3vhGWUuZ9K7FSZoPuPTTY5HH4NK'#13#10 +
+      'b4XMeu/O5qcqyUxlceWyDQ=='#13#10 +
+      '-----END CERTIFICATE-----'#13#10;
+  var
+    xsa: TXSignatureAlgorithm;
+    x5: TX509;
+    ed: ICryptCert;
+  begin
+    // RFC 8410 defines Ed25519 as 1.3.101.112 for both key and signature
+    CheckEqual(ASN1_OID_SIGNATURE[xsaSha512EdDSA], CKA_OID[ckaEdDSA]);
+    Check(OidToXsa(CKA_OID[ckaEdDSA], xsa), 'oid');
+    Check(xsa = xsaSha512EdDSA);
+    CheckEqual(CertAlgoName(CKA_OID[ckaEdDSA]), 'sha512EDDSA');
+    CheckEqual(CertAlgoHash(CKA_OID[ckaEdDSA]), 'SHA512');
+    // X25519 can not sign: the certificates generated with its OID as
+    // signature algorithm are rejected, and should be reissued
+    Check(not OidToXsa('1.3.101.110', xsa), 'x25519');
+    x5 := TX509.Create;
+    try
+      Check(not x5.LoadFromPem(LEGACY), 'legacy');
+    finally
+      x5.Free;
+    end;
+    if CryptCertX509[caaEdDSA] = nil then
+      exit; // no Ed25519 key, i.e. no OpenSSL
+    ed := CryptCertX509[caaEdDSA].New;
+    Check(not ed.Load(LEGACY), 'legacy load');
+  end;
+
 var
   bin, der: RawByteString;
   pem, sav, sn: RawUtf8;
@@ -6642,6 +6703,8 @@ var
 begin
   // validate standard PKCS#8 encrypted private keys
   CheckPkcs8;
+  // validate the Ed25519 signature OID
+  CheckEdDsaOid;
   // validate XName 500 normalization and escaping
   Check(TextToXa('') = xaNone);
   for a1 := succ(low(a1)) to high(a1) do

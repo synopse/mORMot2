@@ -4106,7 +4106,7 @@ const
     '1.2.840.10045.4.3.2',    // Sha256Ecc
     '1.2.840.10045.4.3.3',    // Sha384Ecc
     '1.2.840.10045.4.3.4',    // Sha512Ecc
-    '1.3.101.110');           // Sha512EdDSA
+    '1.3.101.112');           // Sha512EdDSA
   OID_CERT_NAME: array[-1 .. high(OID_CERT)] of RawUtf8 = (
     '',
     'md5RSA',        // Md5Rsa
