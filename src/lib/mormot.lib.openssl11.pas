@@ -1664,6 +1664,7 @@ type
   X509_REQ = object
   public
     function GetName: PX509_NAME;
+    /// the public key of this request - owned by it, so should not be freed
     function GetPublicKey: PEVP_PKEY;
     function ToBinary: RawByteString;
     function ToPem: RawUtf8;
@@ -1960,6 +1961,7 @@ type
       {$ifdef HASINLINE} inline; {$endif}
     function GetIssuerName: PX509_NAME;
       {$ifdef HASINLINE} inline; {$endif}
+    /// the public key of this certificate - owned by it, so should not be freed
     function GetPublicKey: PEVP_PKEY;
       {$ifdef HASINLINE} inline; {$endif}
     /// the Certificate Genuine Serial Number
@@ -2318,6 +2320,7 @@ function BIO_new_socket(sock: integer; close_flag: integer): PBIO; cdecl;
 function X509_get_issuer_name(a: PX509): PX509_NAME; cdecl;
 function X509_get_subject_name(a: PX509): PX509_NAME; cdecl;
 function X509_get_pubkey(x: PX509): PEVP_PKEY; cdecl;
+function X509_get0_pubkey(x: PX509): PEVP_PKEY; cdecl;
 function X509_get_signature_nid(x: PX509): integer; cdecl;
 function X509_get_signature_info(x: PX509; mdnid, pknid, secbits, flags: PInteger): integer; cdecl;
 function X509_up_ref(x: PX509): integer;
@@ -2342,6 +2345,7 @@ function i2d_X509_REQ_bio(bp: PBIO; req: PX509_REQ): integer; cdecl;
 function PEM_write_bio_X509_REQ(bp: PBIO; x: PX509_REQ): integer; cdecl;
 function X509_REQ_get_subject_name(req: PX509_REQ): PX509_NAME; cdecl;
 function X509_REQ_get_pubkey(req: PX509_REQ): PEVP_PKEY; cdecl;
+function X509_REQ_get0_pubkey(req: PX509_REQ): PEVP_PKEY; cdecl;
 function X509_REQ_set_pubkey(x: PX509_REQ; pkey: PEVP_PKEY): integer; cdecl;
 function X509_getm_notBefore(x: PX509): PASN1_TIME; cdecl;
 function X509_getm_notAfter(x: PX509): PASN1_TIME; cdecl;
@@ -3633,6 +3637,7 @@ type
     X509_get_issuer_name: function(a: PX509): PX509_NAME; cdecl;
     X509_get_subject_name: function(a: PX509): PX509_NAME; cdecl;
     X509_get_pubkey: function(x: PX509): PEVP_PKEY; cdecl;
+    X509_get0_pubkey: function(x: PX509): PEVP_PKEY; cdecl;
     X509_get_signature_nid: function(x: PX509): integer; cdecl;
     X509_get_signature_info: function(x: PX509; mdnid, pknid, secbits, flags: PInteger): integer; cdecl;
     X509_up_ref: function(x: PX509): integer; cdecl;
@@ -3656,6 +3661,7 @@ type
     PEM_write_bio_X509_REQ: function(bp: PBIO; x: PX509_REQ): integer; cdecl;
     X509_REQ_get_subject_name: function(req: PX509_REQ): PX509_NAME; cdecl;
     X509_REQ_get_pubkey: function(req: PX509_REQ): PEVP_PKEY; cdecl;
+    X509_REQ_get0_pubkey: function(req: PX509_REQ): PEVP_PKEY; cdecl;
     X509_REQ_set_pubkey: function(x: PX509_REQ; pkey: PEVP_PKEY): integer; cdecl;
     X509_getm_notBefore: function(x: PX509): PASN1_TIME; cdecl;
     X509_getm_notAfter: function(x: PX509): PASN1_TIME; cdecl;
@@ -3957,7 +3963,7 @@ type
   end;
 
 const
-  LIBCRYPTO_ENTRIES: array[0..364] of PAnsiChar = (
+  LIBCRYPTO_ENTRIES: array[0..366] of PAnsiChar = (
     'CRYPTO_malloc',
     'CRYPTO_set_mem_functions',
     'CRYPTO_free',
@@ -4004,6 +4010,7 @@ const
     'X509_get_issuer_name',
     'X509_get_subject_name',
     'X509_get_pubkey',
+    'X509_get0_pubkey',
     'X509_get_signature_nid',
     '?X509_get_signature_info',
     'X509_up_ref',
@@ -4027,6 +4034,7 @@ const
     'PEM_write_bio_X509_REQ',
     'X509_REQ_get_subject_name',
     'X509_REQ_get_pubkey',
+    'X509_REQ_get0_pubkey',
     'X509_REQ_set_pubkey',
     'X509_getm_notBefore',
     'X509_getm_notAfter',
@@ -4577,6 +4585,11 @@ begin
   result := libcrypto.X509_get_pubkey(x);
 end;
 
+function X509_get0_pubkey(x: PX509): PEVP_PKEY;
+begin
+  result := libcrypto.X509_get0_pubkey(x);
+end;
+
 function X509_get_signature_nid(x: PX509): integer;
 begin
   result := libcrypto.X509_get_signature_nid(x);
@@ -4693,6 +4706,11 @@ end;
 function X509_REQ_get_pubkey(req: PX509_REQ): PEVP_PKEY;
 begin
   result := libcrypto.X509_REQ_get_pubkey(req);
+end;
+
+function X509_REQ_get0_pubkey(req: PX509_REQ): PEVP_PKEY;
+begin
+  result := libcrypto.X509_REQ_get0_pubkey(req);
 end;
 
 function X509_REQ_set_pubkey(x: PX509_REQ; pkey: PEVP_PKEY): integer;
@@ -6909,6 +6927,9 @@ function X509_get_subject_name(a: PX509): PX509_NAME; cdecl;
 function X509_get_pubkey(x: PX509): PEVP_PKEY; cdecl;
   external LIB_CRYPTO name _PU + 'X509_get_pubkey';
 
+function X509_get0_pubkey(x: PX509): PEVP_PKEY; cdecl;
+  external LIB_CRYPTO name _PU + 'X509_get0_pubkey';
+
 function X509_get_signature_nid(x: PX509): integer; cdecl;
   external LIB_CRYPTO name _PU + 'X509_get_signature_nid';
 
@@ -6978,6 +6999,9 @@ function X509_REQ_get_subject_name(req: PX509_REQ): PX509_NAME; cdecl;
 
 function X509_REQ_get_pubkey(req: PX509_REQ): PEVP_PKEY; cdecl;
   external LIB_CRYPTO name _PU + 'X509_REQ_get_pubkey';
+
+function X509_REQ_get0_pubkey(req: PX509_REQ): PEVP_PKEY; cdecl;
+  external LIB_CRYPTO name _PU + 'X509_REQ_get0_pubkey';
 
 function X509_REQ_set_pubkey(x: PX509_REQ; pkey: PEVP_PKEY): integer; cdecl;
   external LIB_CRYPTO name _PU + 'X509_REQ_set_pubkey';
@@ -8382,7 +8406,7 @@ begin
   if @self = nil then
     result := nil
   else
-    result := X509_REQ_get_pubkey(@self);
+    result := X509_REQ_get0_pubkey(@self); // no reference count increment
 end;
 
 function X509_REQ.Verify(pkey: PEVP_PKEY): boolean;
@@ -8395,17 +8419,8 @@ begin
 end;
 
 function X509_REQ.VerifySelf: boolean;
-var
-  pkey: PEVP_PKEY;
 begin
-  result := false;
-  if @self = nil then
-    exit;
-  pkey := X509_REQ_get_pubkey(@self);
-  if pkey = nil then
-    exit;
-  result := Verify(pkey);
-  pkey.Free;
+  result := Verify(GetPublicKey); // both methods do check for nil
 end;
 
 const
@@ -9782,7 +9797,7 @@ begin
   if @self = nil then
     result := nil
   else
-    result := X509_get_pubkey(@self);
+    result := X509_get0_pubkey(@self); // no reference count increment
 end;
 
 function X509.SerialNumber: RawUtf8;

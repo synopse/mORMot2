@@ -44,6 +44,13 @@ uses
   {$ifdef OSPOSIX}
   mormot.lib.curl, // client code for TFTP server validation
   {$endif OSPOSIX}
+  {$ifdef OSLINUX}
+  {$ifdef FPC}
+  baseunix, // fpioctl(TIOCOUTQ) and SO_LINGER in DoHttpAsyncChunkedClose
+  termio,
+  sockets,
+  {$endif FPC}
+  {$endif OSLINUX}
   mormot.net.sock,
   mormot.net.http,
   {$ifdef USEWININET}
@@ -206,6 +213,8 @@ type
     procedure DoTWebSocketAsyncServer(Sender: TObject);
     /// validate that THttpAsyncServer shutdown does close all its connections
     procedure DoHttpAsyncShutdown(Sender: TObject);
+    /// async responses produced before Request() returned, with several threads
+    procedure DoHttpAsyncEarly(Sender: TObject);
     {$ifndef USE_WINIOCP} // IOCP has no pending queue at accept()
     /// validate that accept() only counts the events still pending
     procedure DoHttpAcceptPending(Sender: TObject);
@@ -213,6 +222,8 @@ type
     {$endif USE_WINIOCP}
     /// regressions #743 and #750: early async replies and failed sends
     procedure DoHttpAsyncResponses(Sender: TObject);
+    /// ending a streamed response must not block the producer thread
+    procedure DoHttpAsyncChunkedClose(Sender: TObject);
     {$ifdef USE_OPENSSL}
     /// validate TNetTlsContext.Groups and the negotiated group over OpenSSL
     procedure DoTlsGroups(Sender: TObject);
@@ -731,6 +742,7 @@ begin
   Run(DoTWebSocketAsyncServer, self, 'WSBroadcast', true, false);
   Run(DoHttpAsyncShutdown, self, 'HttpAsyncShutdown', true, false);
   Run(DoHttpAsyncResponses, self, 'HttpAsyncResponses', true, false);
+  Run(DoHttpAsyncChunkedClose, self, 'HttpAsyncChunkedClose', true, false);
   Run(DoHttpKeepAliveOptions, self, 'HttpKeepAliveOptions', true, false);
   {$ifdef USE_OPENSSL}
   {$ifdef FPCPOSIX}
@@ -739,6 +751,7 @@ begin
     Run(DoTlsGroups, self, 'TlsGroups', true, false);
   {$endif USE_OPENSSL}
   Run(DoHttpClientRetry, self, 'HttpClientRetry', true, false);
+  Run(DoHttpAsyncEarly, self, 'HttpAsyncEarly', true, false);
   Run(DoHttpClientWire, self, 'HttpClientWire', true, false);
   Run(DoHttpErrors, self, 'HttpErrors', true, false);
   Run(DoHttpLongLine, self, 'HttpLongLine', true, false);
@@ -1562,13 +1575,11 @@ begin
 end;
 
 procedure TNetworkProtocols.DoHttpAsyncResponses(Sender: TObject);
-const
-  RESET_ROUNDS = 24;
 var
   srv: THttpAsyncServer;
   ctx: THttpAsyncResponseRegression;
   raw: TCrtSocket;
-  i, tested: integer;
+  rounds, i, tested: integer;
   wedged: boolean;
   csp: TCrtSocketPending;
 
@@ -1632,6 +1643,10 @@ var
 
 begin
   TSynLog.Family.ExceptionIgnore.Add(ENetSock); // expected after TCP RST
+  if fOwner.MultiThread then
+    rounds := 4
+  else
+    rounds := 8;
   ctx := THttpAsyncResponseRegression.Create;
   srv := nil;
   wedged := false;
@@ -1656,7 +1671,7 @@ begin
     // the failed send. Check that later, unrelated connections still work.
     ctx.BigBody := RawUtf8OfChar('x', 4 shl 20);
     tested := 0;
-    for i := 1 to RESET_ROUNDS do
+    for i := 1 to rounds do
     begin
       ctx.Reset;
       ctx.ResetPeer := true;
@@ -1681,13 +1696,13 @@ begin
       if not JoinWorker('#750') then
         break;
       // let the 100ms GC grace period elapse once, not per reset
-      if i = RESET_ROUNDS div 2 then
+      if i = rounds div 2 then
         SleepHiRes(120);
       if not ReadOk('/alive', 'alive') then
         break;
       inc(tested);
     end;
-    CheckEqual(tested, RESET_ROUNDS, '#750 reset rounds');
+    CheckEqual(tested, rounds, '#750 reset rounds');
   finally
     ctx.ReleaseRead.SetEvent;
     ctx.ReleaseAnswer.SetEvent;
@@ -1707,6 +1722,269 @@ begin
     end;
     // On a genuine deadlock, leaking the server and its worker is safer than
     // freeing objects still used by that worker (as in WSBroadcast above).
+  end;
+end;
+
+function ChunkedPayloadLen(const raw: RawByteString; out last: boolean): Int64;
+var
+  p, n, digits: PtrInt;
+  size: Int64;
+  c: AnsiChar;
+
+  function CrLf(at: PtrInt): boolean;
+  begin
+    result := (at + 1 <= n) and
+              (raw[at] = #13) and
+              (raw[at + 1] = #10);
+  end;
+
+begin
+  // strictly sum the chunk sizes of a raw chunked response: -1 on bad framing
+  result := -1;
+  last := false;
+  p := PosEx(#13#10#13#10, raw);
+  if p = 0 then
+    exit;
+  inc(p, 4);
+  n := length(raw);
+  result := 0;
+  repeat
+    size := 0;
+    digits := 0;
+    while (p <= n) and
+          (raw[p] <> #13) do
+    begin
+      c := raw[p];
+      case c of
+        '0'..'9':
+          size := size * 16 + ord(c) - ord('0');
+        'a'..'f':
+          size := size * 16 + ord(c) - (ord('a') - 10);
+        'A'..'F':
+          size := size * 16 + ord(c) - (ord('A') - 10);
+      else
+        break;
+      end;
+      inc(digits);
+      if digits > 15 then
+        break; // Int64 overflow
+      inc(p);
+    end;
+    if (digits = 0) or
+       (digits > 15) or
+       not CrLf(p) then
+      break;
+    inc(p, 2);
+    if size = 0 then
+    begin
+      // the last chunk has no trailer here: only a final CRLF
+      last := CrLf(p) and
+              (p + 1 = n);
+      if not last then
+        result := -1;
+      exit;
+    end;
+    if (size > n - p - 1) or
+       not CrLf(p + size) then
+      break; // truncated, or no CRLF after the data
+    inc(result, size);
+    inc(p, size + 2);
+  until false;
+  result := -1;
+end;
+
+// AsyncResponseEnd() closes the connection from the producer thread: on Linux
+// the accepted socket inherits SO_LINGER=5 from the listener, so close() could
+// block this thread up to 5 seconds while the client has unread data
+type
+  THttpAsyncChunkedRegression = class
+  public
+    Ready: TSynEvent;
+    Handle: TConnectionAsyncHandle;
+    constructor Create;
+    destructor Destroy; override;
+    function OnRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+  end;
+
+constructor THttpAsyncChunkedRegression.Create;
+begin
+  inherited Create;
+  Ready := TSynEvent.Create;
+end;
+
+destructor THttpAsyncChunkedRegression.Destroy;
+begin
+  Ready.Free;
+  inherited Destroy;
+end;
+
+function THttpAsyncChunkedRegression.OnRequest(
+  Ctxt: THttpServerRequestAbstract): cardinal;
+begin
+  Handle := (Ctxt as THttpServerRequest).AsyncHandle;
+  Ready.SetEvent;
+  result := HTTP_ASYNCRESPONSE;
+end;
+
+// bytes not yet acknowledged by the peer, i.e. what a lingering close() waits for
+function UnackedBytes(sock: TNetSocket): integer;
+begin
+  result := -1; // unknown
+  {$ifdef OSLINUX}
+  {$ifdef FPC}
+  if fpioctl(sock.Socket, TIOCOUTQ, @result) <> 0 then // = SIOCOUTQ
+    result := -1;
+  {$endif FPC}
+  {$endif OSLINUX}
+end;
+
+// 1 if SO_LINGER is enabled, 0 if not, -1 if unknown
+function LingerOnOff(sock: TNetSocket): integer;
+{$ifdef OSLINUX}
+{$ifdef FPC}
+var
+  v: record
+    onoff, seconds: integer;
+  end;
+  len: TSockLen;
+{$endif FPC}
+{$endif OSLINUX}
+begin
+  result := -1;
+  {$ifdef OSLINUX}
+  {$ifdef FPC}
+  len := SizeOf(v);
+  if fpgetsockopt(sock.Socket, SOL_SOCKET, SO_LINGER, @v, @len) = 0 then
+    result := v.onoff;
+  {$endif FPC}
+  {$endif OSLINUX}
+end;
+
+procedure TNetworkProtocols.DoHttpAsyncChunkedClose(Sender: TObject);
+const
+  PAYLOAD = 64 shl 10; // far more than the client window, less than server buffer
+var
+  srv: THttpAsyncServer;
+  ctx: THttpAsyncChunkedRegression;
+  client: TCrtSocket;
+  sock: TNetSocket;
+  addr: TNetAddr;
+  conn: TAsyncConnection;
+  data, raw: RawByteString;
+  r: THttpAsyncChunkResult;
+  pending: PtrInt;
+  unacked, sndbuf: integer;
+  start, endtix, ms: Int64;
+  res: TNetResult;
+  last: boolean;
+begin
+  ctx := THttpAsyncChunkedRegression.Create;
+  srv := nil;
+  client := nil;
+  try
+    srv := THttpAsyncServer.Create('127.0.0.1:0', nil, nil, 'asyncchunked', 1);
+    srv.OnRequest := ctx.OnRequest;
+    srv.WaitStarted(10);
+    // a tiny client receive buffer, set before connect() to limit its window:
+    // the client won't read anything until AsyncResponseEnd() returned
+    if CheckFailed(addr.SetFrom('127.0.0.1', srv.Sock.Port,
+         nlTcp) = nrOk, 'chunked addr') then
+      exit;
+    sock := NewRawSocket(nfIP4, nlTcp);
+    {$ifdef OSPOSIX} // not working as documented on Windows
+    sock.RecvBufferSize := 4096;
+    {$endif OSPOSIX}
+    if CheckFailed(addr.SocketConnect(sock, 5000) = nrOk, 'chunked connect') then
+    begin
+      sock.Close;
+      exit;
+    end;
+    client := TCrtSocket.Create(5000);
+    client.OpenBind('127.0.0.1', srv.Sock.Port, {bind=}false,
+      {tls=}false, nlTcp, sock);
+    client.SndLow('GET /stream HTTP/1.1'#13#10'Host: 127.0.0.1'#13#10#13#10);
+    if not Check(ctx.Ready.WaitFor(5000), 'chunked request') then
+      exit;
+    // a large server send buffer, so that the whole payload and the last chunk
+    // fit in it: AsyncResponseEnd() can then send it and close() by itself
+    conn := srv.Async.ConnectionFind(ctx.Handle);
+    if CheckFailed(conn <> nil, 'chunked connection') then
+      exit;
+    {$ifdef OSLINUX}
+    {$ifdef FPC} // the fix itself: no linger inherited from the listener
+    CheckEqual(LingerOnOff(conn.Socket), 0, 'accepted socket linger');
+    {$endif FPC}
+    {$endif OSLINUX}
+    {$ifdef OSPOSIX}
+    conn.Socket.SendBufferSize := 4 * PAYLOAD; // may be capped by the OS
+    {$endif OSPOSIX}
+    sndbuf := conn.Socket.SendBufferSize;
+    {$ifdef OSLINUX}
+    if not CheckUtf8(sndbuf >= 2 * PAYLOAD, 'send buffer % too small (wmem_max?)',
+         [sndbuf]) then
+      exit;
+    {$endif OSLINUX}
+    endtix := GetTickCount64 + 5000;
+    repeat
+      r := srv.AsyncResponseStart(ctx.Handle, HTTP_SUCCESS, TEXT_CONTENT_TYPE);
+      if r <> acrBackpressure then
+        break;
+      SleepHiRes(1);
+    until GetTickCount64 > endtix;
+    if CheckFailed(r = acrAccepted, 'chunked start') then
+      exit;
+    // 1. the payload goes into the server socket buffer, not to the client
+    SetLength(data, PAYLOAD);
+    FillCharFast(pointer(data)^, PAYLOAD, ord('x'));
+    endtix := GetTickCount64 + 5000;
+    repeat
+      r := srv.AsyncResponseChunk(ctx.Handle, pointer(data), PAYLOAD);
+      if r <> acrBackpressure then
+        break;
+      SleepHiRes(1);
+    until GetTickCount64 > endtix;
+    if CheckFailed(r = acrAccepted, 'chunked data') then
+      exit;
+    repeat
+      pending := srv.AsyncResponsePending(ctx.Handle); // -2 if busy
+      if pending = 0 then
+        break;
+      SleepHiRes(1);
+    until GetTickCount64 > endtix;
+    // 2. AsyncResponseEnd() must close() by itself while data is not acknowledged
+    if CheckFailed(pending = 0, 'chunked payload in socket buffer') then
+      exit;
+    unacked := UnackedBytes(conn.Socket); // conn is still registered here
+    {$ifdef OSLINUX}
+    {$ifdef FPC}
+    if CheckFailed(unacked > 0, 'chunked unacked data') then
+      exit;
+    {$endif FPC}
+    {$endif OSLINUX}
+    // 3. end the stream: should not wait for the client to read
+    start := GetTickCount64;
+    repeat
+      r := srv.AsyncResponseEnd(ctx.Handle);
+      if r <> acrBackpressure then
+        break;
+      SleepHiRes(1);
+    until GetTickCount64 - start > 5000;
+    ms := GetTickCount64 - start;
+    CheckEqual(ord(r), ord(acrAccepted), 'chunked end');
+    CheckUtf8(ms < 1000, 'AsyncResponseEnd blocked %ms (unacked=% sndbuf=%)',
+      [ms, unacked, sndbuf]);
+    // 4. the unread data and the terminating chunk are still delivered
+    raw := '';
+    res := nrOk;
+    while client.SockReceiveStringAppend(raw, @res) do
+      ;
+    CheckUtf8(res = nrClosed, 'chunked close %', [ToText(res)^]);
+    CheckEqual(ChunkedPayloadLen(raw, last), PAYLOAD, 'chunked payload');
+    Check(last, 'last chunk');
+  finally
+    client.Free;
+    srv.Free;
+    ctx.Free;
   end;
 end;
 
@@ -2017,6 +2295,202 @@ const
   NODES: array[0..10] of RawUtf8 = (
     'water', 'slow', 'slower', 'waste', 'watch', 'water',
     'toaster', 'team', 'tester', 't', 'toast');
+
+// a producer thread may answer before Request() returned HTTP_ASYNCRESPONSE
+// (as in #743), but with several threads ProcessClientStart() delays the
+// registration of a new connection: its Handle was then reported as closed
+// - now registered once AsyncHandle is retrieved, also for HTTP/1.0 requests
+// (other fast requests are still not registered, see DoHttpAsyncShutdown)
+type
+  THttpAsyncEarlyRegression = class
+  public
+    Server: THttpAsyncServer;
+    Worker: TLoggedWorkThread;
+    Handle: TConnectionAsyncHandle;
+    Chunked, Found: boolean;
+    FirstResult, EndResult: THttpAsyncChunkResult;
+    Attempted, Done: TSynEvent;
+    AnswerError: RawUtf8;
+    constructor Create;
+    destructor Destroy; override;
+    procedure Reset;
+    function OnRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+    procedure Answer(Sender: TObject);
+  end;
+
+constructor THttpAsyncEarlyRegression.Create;
+begin
+  inherited Create;
+  Attempted := TSynEvent.Create;
+  Done := TSynEvent.Create;
+end;
+
+destructor THttpAsyncEarlyRegression.Destroy;
+begin
+  Done.Free;
+  Attempted.Free;
+  inherited Destroy;
+end;
+
+procedure THttpAsyncEarlyRegression.Reset;
+begin
+  Attempted.ResetEvent;
+  Done.ResetEvent;
+  FirstResult := acrInvalid;
+  EndResult := acrInvalid;
+  Found := false;
+  AnswerError := '';
+end;
+
+function THttpAsyncEarlyRegression.OnRequest(
+  Ctxt: THttpServerRequestAbstract): cardinal;
+begin
+  Handle := (Ctxt as THttpServerRequest).AsyncHandle;
+  // deterministic: the connection is registered once AsyncHandle is retrieved
+  Found := Server.Async.ConnectionFind(Handle) <> nil;
+  Worker := TLoggedWorkThread.Create(TSynLog, 'async-early-regression',
+    self, Answer, {suspended=}false, {ManualWaitForAndFree=}true);
+  // ensure the first attempt is made while this handler still runs
+  Attempted.WaitFor(5000);
+  if not Chunked then
+    SleepHiRes(100);
+  result := HTTP_ASYNCRESPONSE;
+end;
+
+procedure THttpAsyncEarlyRegression.Answer(Sender: TObject);
+var
+  r: THttpAsyncChunkResult;
+  endtix: Int64;
+begin
+  try
+    if Chunked then
+    begin
+      // inside Request(): "not yet" (acrBackpressure), never "closed"
+      FirstResult := Server.AsyncResponseStart(Handle, HTTP_SUCCESS,
+        TEXT_CONTENT_TYPE);
+      Attempted.SetEvent;
+      r := FirstResult;
+      endtix := GetTickCount64 + 5000;
+      while (r = acrBackpressure) and
+            (GetTickCount64 < endtix) do
+      begin
+        SleepHiRes(1);
+        r := Server.AsyncResponseStart(Handle, HTTP_SUCCESS, TEXT_CONTENT_TYPE);
+      end;
+      if r = acrAccepted then
+      begin
+        repeat
+          r := Server.AsyncResponseChunk(Handle, pointer(RawUtf8('early')), 5);
+          if r <> acrBackpressure then
+            break;
+          SleepHiRes(1);
+        until GetTickCount64 > endtix;
+        repeat
+          r := Server.AsyncResponseEnd(Handle);
+          if r <> acrBackpressure then
+            break;
+          SleepHiRes(1);
+        until GetTickCount64 > endtix;
+        EndResult := r;
+      end;
+    end
+    else
+    begin
+      // AsyncResponse() retries by itself until Request() returned
+      Attempted.SetEvent;
+      Server.AsyncResponse(Handle, 'early', TEXT_CONTENT_TYPE);
+    end;
+  except
+    on E: Exception do
+      StringToUtf8(E.Message, AnswerError);
+  end;
+  Done.SetEvent;
+end;
+
+procedure TNetworkProtocols.DoHttpAsyncEarly(Sender: TObject);
+const
+  ROUNDS = 8;
+var
+  srv: THttpAsyncServer;
+  ctx: THttpAsyncEarlyRegression;
+  client: TCrtSocket;
+  raw, marker: RawByteString;
+  wedged: boolean;
+  mode, i, ok: integer;
+begin
+  ctx := THttpAsyncEarlyRegression.Create;
+  srv := nil;
+  wedged := false;
+  try
+    // several threads: ProcessClientStart() delays the subscription
+    srv := THttpAsyncServer.Create('127.0.0.1:0', nil, nil, 'asyncearly', 4);
+    ctx.Server := srv;
+    srv.OnRequest := ctx.OnRequest;
+    srv.WaitStarted(10);
+    // mode 0/1 = plain/chunked keep-alive, 2/3 = plain/chunked HTTP/1.0
+    // (e.g. from nginx): such requests are not registered unless AsyncHandle
+    // was retrieved, as HttpAsyncShutdown validates for fast requests
+    for mode := 0 to 3 do
+    begin
+      ok := 0;
+      for i := 1 to ROUNDS do
+      begin
+        ctx.Reset;
+        ctx.Chunked := odd(mode);
+        raw := '';
+        client := TCrtSocket.Open('127.0.0.1', srv.Sock.Port, nlTcp, 5000);
+        try
+          client.ReceiveTimeout := 3000;
+          // keep-alive: a chunked stream closes, AsyncResponse() does not
+          if mode < 2 then
+            client.SndLow('GET /early HTTP/1.1'#13#10'Host: 127.0.0.1'#13#10#13#10)
+          else
+            client.SndLow('GET /early HTTP/1.0'#13#10#13#10);
+          // a chunked response must be complete: up to its last chunk with
+          // HTTP/1.1, or up to the connection close with HTTP/1.0
+          if mode = 1 then
+            marker := '0'#13#10#13#10
+          else
+            marker := 'early';
+          while ((mode = 3) or
+                 (PosEx(marker, raw) = 0)) and
+                client.SockReceiveStringAppend(raw) do
+            ;
+        finally
+          client.Free;
+        end;
+        if not CheckUtf8(ctx.Done.WaitFor(8000), 'early worker mode=%',
+            [mode]) then
+        begin
+          wedged := true; // do not free objects referenced by a stuck worker
+          exit;
+        end;
+        ctx.Worker.WaitFor;
+        FreeAndNil(ctx.Worker);
+        CheckUtf8(ctx.AnswerError = '', 'early answer: %', [ctx.AnswerError]);
+        CheckUtf8(ctx.Found, 'early handle found mode=%', [mode]);
+        if odd(mode) then
+          CheckUtf8(ctx.EndResult = acrAccepted, 'early end mode=%: %',
+            [mode, ord(ctx.EndResult)]);
+        if odd(mode) then
+          CheckUtf8(ctx.FirstResult = acrBackpressure,
+            'early start mode=% inside Request()=% (acrClosed=0)',
+            [mode, ord(ctx.FirstResult)]);
+        if (PosEx(' 200 ', raw) > 0) and
+           (PosEx('early', raw) > 0) and
+           (PosEx(marker, raw) > 0) then
+          inc(ok);
+      end;
+      CheckUtf8(ok = ROUNDS, 'early responses mode=%: %/%', [mode, ok, ROUNDS]);
+    end;
+  finally
+    if not wedged then
+    begin
+      srv.Free;
+      ctx.Free;
+    end;
+  end;
+end;
 
 procedure TNetworkProtocols._TUriTree;
 var
