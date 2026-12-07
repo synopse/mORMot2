@@ -1550,7 +1550,7 @@ begin
     AnswerStarted.SetEvent;
     if ResetPeer and
        not ReleaseAnswer.WaitFor(5000) then
-      raise Exception.Create('reset was not signaled to answer worker');
+      ESynLogSilent.RaiseU('reset was not signaled to answer worker');
     if ResetPeer then
       Server.AsyncResponse(Handle, BigBody, BINARY_CONTENT_TYPE)
     else
@@ -10432,11 +10432,12 @@ begin
   if CheckExpect then
   begin
     if expectcount <> 1 then
-      raise Exception.Create('missing or duplicate Expect header');
+      ESynLogSilent.RaiseUtf8('missing or duplicate Expect header count=%',
+        [expectcount]);
     // A timeout fallback may legally send the body before we are scheduled.
     if (RejectBody or ((Interim <> '') and not LateContinue)) and
        (Peer.SockInPending(30) > 0) then
-      raise Exception.Create('body sent before Continue');
+      ESynLogSilent.RaiseU('body sent before Continue');
     if RejectBody then
       exit;
     if LateContinue then
@@ -10455,13 +10456,15 @@ end;
 procedure THttpClientWirePeer.Serve(Sender: TObject);
 var
   peer: TCrtSocket;
+  ev: TNetEvents;
 begin
   try
-    if not (neRead in Listener.Sock.WaitFor(5000, [neRead, neError])) then
-      raise Exception.Create('accept timeout');
+    ev := Listener.Sock.WaitFor(5000, [neRead, neError]);
+    if not (neRead in ev) then
+      ESynException.RaiseUtf8('accept timeout', [byte(ev)]);
     peer := Listener.AcceptIncoming;
     if peer = nil then
-      raise Exception.Create('accept failed');
+      ESynException.RaiseU('accept failed');
     try
       peer.SetTimeouts(5000, 5000, 5000);
       ReadRequest(peer);
@@ -11366,7 +11369,7 @@ end;
 
 procedure TAsyncRelayTestConnection.OnAfterWriteSubscribe;
 begin
-  raise Exception.Create('unexpected protocol write subscription');
+  ESynLogSilent.RaiseU('unexpected protocol write subscription');
 end;
 
 {$ifndef USE_WINIOCP}
