@@ -222,6 +222,15 @@ type
       read fTerminated;
   end;
 
+/// forward a buffered GET or POST from an existing THttpAsyncServer handler
+// - return this status from OnRequest; Upstream is the complete routed URI
+// - hsoHeadersUnfiltered allows forwarding end-to-end request fields; otherwise
+// only explicit UpstreamHeaders are sent. Non-empty UpstreamHeaders override them
+// - uses the server's existing I/O threads and replies through Ctxt.AsyncHandle
+// - MaxBytes bounds each buffered body; stream uploads and upgrades are unsupported
+function HttpAsyncProxyRequest(Ctxt: THttpServerRequest; var Upstream: TUri;
+  const UpstreamHeaders: RawUtf8 = ''; MaxBytes: integer = 8 shl 20): cardinal;
+
 
 { ******************** High Level Web Server Definitions }
 
@@ -1902,6 +1911,197 @@ begin
   finally
     h.Store.Done;
     options.Free;
+  end;
+end;
+
+type
+  THttpProxyExchange = class
+    Server: THttpAsyncServer;
+    Handle: TConnectionAsyncHandle;
+    Limit: integer;
+    RequestHeaders: RawUtf8;
+    function OnState(Sender: TObject; State: TOnHttpClientState;
+      Connection: THttpAsyncClientConnection): TPollAsyncSocketOnReadWrite;
+  end;
+
+threadvar
+  // StartRequest may report a setup failure inline while OnRequest owns the
+  // frontend lock. In this case OnRequest itself returns the gateway error.
+  StartingExchange: THttpProxyExchange;
+
+function ProxyHeaders(const Source: RawUtf8; Request: boolean;
+  out Headers: RawUtf8): boolean;
+var
+  p, e, next, colon, v: PUtf8Char;
+  len: PtrInt;
+  options: TRawUtf8List;
+  h: TSynTempAdder;
+begin
+  result := false;
+  p := pointer(Source);
+  e := p + length(Source);
+  options := nil;
+  h.Init;
+  try
+    while p < e do
+    begin
+      next := PosChar(p, e - p, #10);
+      if next = nil then
+        next := e;
+      len := next - p;
+      if next < e then
+        inc(next);
+      if (len <> 0) and (p[len - 1] = #13) then
+        dec(len);
+      colon := PosChar(p, len, ':');
+      if (colon = nil) or
+         not HttpTokenValid(p, colon - p) then
+        exit;
+      v := colon + 1;
+      while v < p + len do
+      begin
+        if ((v^ < ' ') and (v^ <> #9)) or (v^ = #127) then
+          exit;
+        inc(v);
+      end;
+      case IdemPPChar(p, @FCGI_CGIHEADER) of
+        4:
+          if not CgiConnectionOptions(colon + 1, p + len - colon - 1, options) then
+            exit;
+        1, 2, 5..12:
+          ; // content type passed separately; framing is local
+      else
+        if not Request or
+           not (IdemPChar(p, 'HOST:') or
+                IdemPChar(p, 'USER-AGENT:') or
+                IdemPChar(p, 'EXPECT:') or
+                IdemPChar(p, 'REMOTEIP:')) then
+        begin
+          h.Add(p, len);
+          h.AddDirect(#13, #10);
+        end;
+      end;
+      p := next;
+    end;
+    CgiRemoveConnectionHeaders(h, options);
+    if h.Size > 0 then
+      FastSetString(Headers, h.Buffer, h.Size - 2);
+    result := true;
+  finally
+    options.Free;
+    h.Store.Done;
+  end;
+end;
+
+function THttpProxyExchange.OnState(Sender: TObject; State: TOnHttpClientState;
+  Connection: THttpAsyncClientConnection): TPollAsyncSocketOnReadWrite;
+var
+  http: PHttpRequestContext;
+  headers: RawUtf8;
+begin
+  http := @Connection.Http;
+  result := soContinue;
+  case State of
+    hcsBeforeSendHeaders:
+      begin
+        http^.ContentMaxSize := Limit;
+        if RequestHeaders <> '' then
+        begin
+          dec(http^.Head.Len, 2); // replace the final empty line
+          http^.Head.Append([RequestHeaders, #13#10#13#10]);
+          RequestHeaders := '';
+        end;
+      end;
+    hcsHeadersReceived:
+      if (Connection.ResponseStatus = HTTP_NOCONTENT) or
+         (Connection.ResponseStatus = HTTP_NOTMODIFIED) then
+        http^.State := hrsWaitProcessing // no payload, even with a length on 304
+      else if (http^.ContentLength > Limit) or
+              ((http^.ContentLength < 0) and
+               not (hfTransferChunked in http^.HeaderFlags) and
+               (Connection.ResponseStatus <> HTTP_RESETCONTENT)) then
+        result := soClose; // oversized or EOF-delimited upstream response
+    hcsFinished,
+    hcsFailed:
+      begin
+        result := soClose;
+        if StartingExchange = self then
+          exit;
+        try
+          if Server.Async.Terminated then
+            exit; // the frontend registry is being released
+          if (State = hcsFinished) and (Connection.ResponseStatus >= 200) and
+             (length(http^.Content) <= Limit) and
+             ((http^.ContentType = '') or (http^.ContentType[1] <> '!')) and
+             ProxyHeaders(http^.Headers, false, headers) then
+            Server.AsyncResponse(Handle, RawUtf8(http^.Content), http^.ContentType,
+              Connection.ResponseStatus, headers)
+          else
+            Server.AsyncResponseError(Handle, 'Upstream request failed', HTTP_BADGATEWAY);
+        finally
+          Free;
+        end;
+      end;
+  end;
+end;
+
+function HttpAsyncProxyRequest(Ctxt: THttpServerRequest; var Upstream: TUri;
+  const UpstreamHeaders: RawUtf8; MaxBytes: integer): cardinal;
+var
+  exchange, previous: THttpProxyExchange;
+  owner: THttpAsyncServer;
+  handle: TConnectionAsyncHandle;
+  headers: RawUtf8;
+begin
+  result := HTTP_BADREQUEST;
+  if (Ctxt = nil) or not (Ctxt.Server is THttpAsyncServer) or (MaxBytes <= 0) or
+     HasControlChars(pointer(Upstream.Address), length(Upstream.Address)) or
+     HasControlChars(pointer(Upstream.Server), length(Upstream.Server)) or
+     (PosExChar(' ', Upstream.Address) <> 0) then
+    exit;
+  result := HTTP_NOTALLOWED;
+  if not (IsGet(Ctxt.Method) or IsPost(Ctxt.Method)) then
+    exit;
+  result := HTTP_NOTIMPLEMENTED;
+  if (Ctxt.ConnectionHttp = nil) or
+     (hfConnectionUpgrade in Ctxt.ConnectionHttp^.HeaderFlags) then
+    exit;
+  result := HTTP_UNSUPPORTEDMEDIATYPE;
+  if FindNameValue(pointer(Ctxt.InHeaders), 'CONTENT-ENCODING:') <> nil then
+    exit; // a still-encoded entity requires an explicit upstream encoding policy
+  result := HTTP_PAYLOADTOOLARGE;
+  if (Ctxt.InContentStream <> nil) or (length(Ctxt.InContent) > MaxBytes) then
+    exit;
+  result := HTTP_BADREQUEST;
+  if UpstreamHeaders <> '' then
+  begin
+    if not ProxyHeaders(UpstreamHeaders, true, headers) then
+      exit;
+  end
+  else if hroHeadersUnfiltered in Ctxt.ConnectionHttp^.Options then
+    if not ProxyHeaders(Ctxt.InHeaders, true, headers) then
+      exit;
+  owner := THttpAsyncServer(Ctxt.Server);
+  handle := Ctxt.AsyncHandle;
+  exchange := THttpProxyExchange.Create;
+  exchange.Server := owner;
+  exchange.Handle := handle;
+  exchange.Limit := MaxBytes;
+  exchange.RequestHeaders := headers;
+  previous := StartingExchange;
+  StartingExchange := exchange;
+  try
+    result := HTTP_BADGATEWAY;
+    if owner.Clients.StartRequest(nil, Upstream, Ctxt.Method, '', '',
+         nil, exchange.OnState, nil, [hcsBeforeSendHeaders, hcsHeadersReceived, hcsFinished, hcsFailed],
+         Ctxt.InContent, Ctxt.InContentType) = nrOk then
+    begin
+      exchange := nil; // terminal callback owns the exchange
+      result := HTTP_ASYNCRESPONSE;
+    end;
+  finally
+    StartingExchange := previous;
+    exchange.Free;
   end;
 end;
 

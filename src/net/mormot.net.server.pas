@@ -2539,7 +2539,7 @@ begin
     exit; // a zero-sized chunk would end the body
   if (Data = nil) or
      (Len < 0) or
-     (Len > MaxInt - 32) then
+     (Len > MaxHttpChunkSize) then
   begin
     EndChunkedResponse;
     result := false;

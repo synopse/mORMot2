@@ -256,6 +256,7 @@ type
     /// verify owner-control wake, coalescing and queue-owned references
     procedure DoTcpRelayWork(Sender: TObject);
     procedure DoHttpAsyncClient(Sender: TObject);
+    procedure DoHttpAsyncProxy(Sender: TObject);
     procedure DoHttpAsyncClientFirstRead(Sender: TPollAsyncConnection);
     function DoHttpAsyncClientOrigin(Ctxt: THttpServerRequestAbstract): cardinal;
     function DoHttpAsyncClientState(Sender: TObject; State: TOnHttpClientState;
@@ -761,6 +762,7 @@ begin
   Run(DoHttpLongLine, self, 'HttpLongLine', true, false);
   Run(DoHttpReadMaxBytes, self, 'HttpReadMaxBytes', true, false);
   Run(DoHttpAsyncClient, self, 'HttpAsyncClient', true, false);
+  Run(DoHttpAsyncProxy, self, 'HttpAsyncProxy', true, false);
   Run(DoTcpHalfClose, self, 'TcpHalfClose', true, false);
   Run(DoPollReadOnce, self, 'PollReadOnce', true, false);
   {$ifndef USE_WINIOCP}
@@ -10983,7 +10985,10 @@ end;
 function TNetworkProtocols.DoHttpAsyncClientOrigin(
   Ctxt: THttpServerRequestAbstract): cardinal;
 begin
-  Ctxt.OutContent := 'async client';
+  if IsPost(Ctxt.Method) then
+    Ctxt.OutContent := Ctxt.InContent
+  else
+    Ctxt.OutContent := 'async client';
   Ctxt.OutContentType := TEXT_CONTENT_TYPE;
   result := HTTP_SUCCESS;
 end;
@@ -12155,6 +12160,103 @@ begin
   end;
 end;
 
+type
+  TAsyncHttpProxyTest = class
+    First, Second, Front: THttpAsyncServer;
+    RefusedPort: RawUtf8;
+    function Request(Ctxt: THttpServerRequestAbstract): cardinal;
+  end;
+
+function TAsyncHttpProxyTest.Request(Ctxt: THttpServerRequestAbstract): cardinal;
+var
+  r: THttpServerRequest absolute Ctxt;
+  uri: TUri;
+  port, value: RawUtf8;
+begin
+  if r.Server = Front then
+  begin
+    if Ctxt.Url = '/first' then
+      port := First.Async.Server.Port
+    else if Ctxt.Url = '/refused' then
+      port := RefusedPort
+    else
+      port := Second.Async.Server.Port;
+    if uri.From('http://127.0.0.1:' + port + Ctxt.Url) then
+      if Ctxt.Url = '/limit' then
+        result := HttpAsyncProxyRequest(r, uri, '', 4)
+      else
+        result := HttpAsyncProxyRequest(r, uri)
+    else
+      result := HTTP_BADREQUEST;
+    exit;
+  end;
+  Ctxt.OutContentType := BINARY_CONTENT_TYPE;
+  if r.Server = First then
+    Ctxt.OutContent := 'first'
+  else if Ctxt.Url = '/limit' then
+    Ctxt.OutContent := 'too large'
+  else
+    Ctxt.OutContent := Ctxt.InContent;
+  if GetHeader(Ctxt.InHeaders, 'X-ROUTE', value) then
+    Ctxt.OutCustomHeaders := 'X-Origin: ' + value;
+  if GetHeader(Ctxt.InHeaders, 'X-LOCAL', value) then
+    Ctxt.OutContent := 'leaked connection option';
+  result := HTTP_SUCCESS;
+end;
+
+procedure TNetworkProtocols.DoHttpAsyncProxy(Sender: TObject);
+var
+  env: TAsyncHttpProxyTest;
+  client: THttpClientSocket;
+  payload: RawByteString;
+  addr: TNetAddr;
+  refused: TNetSocket;
+
+  function Start(const name: RawUtf8; options: THttpServerOptions = []): THttpAsyncServer;
+  begin
+    result := THttpAsyncServer.Create('127.0.0.1:0', nil, nil, name, 2, 30000, options);
+    result.OnRequest := env.Request;
+    result.WaitStarted;
+  end;
+
+begin
+  env := TAsyncHttpProxyTest.Create;
+  client := nil;
+  refused := nil;
+  try
+    if not Check(addr.SetFrom('127.0.0.1', '0', nlTcp) = nrOk) then
+      exit;
+    refused := addr.NewSocket(nlTcp);
+    if not Check(refused <> nil) or not Check(addr.SocketBind(refused) = nrOk) or
+       not Check(refused.GetName(addr) = nrOk) then
+      exit;
+    env.RefusedPort := UInt32ToUtf8(addr.Port);
+    env.First := Start('proxy-first');
+    env.Second := Start('proxy-second');
+    env.Front := Start('proxy-front', [hsoHeadersUnfiltered]);
+    client := THttpClientSocket.Open('127.0.0.1', env.Front.Async.Server.Port);
+    if not Check(client <> nil) then
+      exit;
+    CheckEqual(client.Get('/first', 5000, 'X-Route: test'#13#10 +
+      'X-Local: hidden'#13#10'Connection: X-Local'), HTTP_SUCCESS);
+    CheckEqual(client.Content, 'first');
+    CheckEqual(client.HeaderGetValue('X-ORIGIN'), 'test', 'end-to-end headers');
+    payload := RandomWinAnsi(128 shl 10) + #0;
+    CheckEqual(client.Post('/second', payload, BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
+    CheckEqual(client.Content, payload, 'binary POST through second route');
+    CheckEqual(client.Get('/limit', 5000), HTTP_BADGATEWAY, 'oversized response');
+    CheckEqual(client.Get('/refused', 5000), HTTP_BADGATEWAY);
+    CheckEqual(env.Front.Async.Accepted, 1, 'same frontend connection for all routes');
+  finally
+    client.Free;
+    env.Front.Free;
+    env.Second.Free;
+    env.First.Free;
+    refused.Close;
+    env.Free;
+  end;
+end;
+
 procedure TNetworkProtocols.DoHttpAsyncClient(Sender: TObject);
 var
   origin: THttpServer;
@@ -12305,12 +12407,14 @@ begin
     begin
       ResetSt;
       CheckUtf8(uri.From('http://127.0.0.1:8876/x'), 'uri');
-      if i = 3 then
-        Sender := nil // force short writes and fragmented response
+      if i = 3 then // force short writes and fragmented response
+        Check(async.Clients.StartRequest(nil, uri, 'POST', '', '', nil,
+          DoHttpAsyncClientState, nil,
+          [low(TOnHttpClientState)..high(TOnHttpClientState)],
+          'short'#0'write', BINARY_CONTENT_TYPE) = nrOk, 'start POST')
       else
-        Sender := self;
-      Check(async.Clients.StartRequest(Sender, uri, 'GET', '', '', nil,
-        DoHttpAsyncClientState) = nrOk, 'start');
+        Check(async.Clients.StartRequest(self, uri, 'GET', '', '', nil,
+          DoHttpAsyncClientState) = nrOk, 'start');
       if not SetSt then
         exit;
       Check(hcsBeforeSendHeaders in st, 'request sent');
@@ -12318,7 +12422,10 @@ begin
       Check(hcsFinished in st, 'finished');
       Check(not (hcsFailed in st), 'not failed');
       CheckEqual(asyncstatus, HTTP_SUCCESS, 'status');
-      CheckEqual(asyncbody, 'async client', 'response body');
+      if i = 3 then
+        CheckEqual(asyncbody, 'short'#0'write', 'POST after short header write')
+      else
+        CheckEqual(asyncbody, 'async client', 'response body');
       CheckEqual(asyncfinished, 1, 'one success');
       CheckEqual(asyncfailed, 0, 'no failure on successful close');
     end;

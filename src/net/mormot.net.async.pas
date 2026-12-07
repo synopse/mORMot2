@@ -1223,10 +1223,11 @@ type
   protected
     fOnStateChanged: TOnHttpClientAsync;
     fResponseStatus: integer;
-    fOnStateChange: TOnHttpClientStates;
+    fOnStateChange: TOnHttpClientStates; // 8-bit
     fTerminal: boolean; // hcsFinished or hcsFailed, even if not subscribed
     fTls: TNetTlsContext;
     fSecureHost: RawUtf8;
+    fRequestBody: RawByteString;
     fSender: TObject;
     procedure AfterCreate; override;
     procedure OnClose; override;
@@ -1236,6 +1237,9 @@ type
     function NotifyStateChange(state: TOnHttpClientState): TPollAsyncSocketOnReadWrite;
       {$ifdef HASINLINE} inline; {$endif}
   public
+    /// access the request/response parser from within a state callback
+    property Http: THttpRequestContext
+      read fHttp;
     /// access to the associated progress event callback
     property OnStateChanged: TOnHttpClientAsync
       read fOnStateChanged;
@@ -1349,13 +1353,15 @@ type
     constructor Create(aOwner: TAsyncConnections;
       aConnectionTimeoutSec: integer); reintroduce;
     /// start an async connection to a remote HTTP server using a callback
+    // - aBody is retained until sent; supply aContentType for an empty entity
     // - the aOnStateChanged event will be called after each http.State change
     function StartRequest(aSender: TObject; var aUrl: TUri;
       const aMethod, aHeaders: RawUtf8; const aDestFileName: TFileName;
       aTls: PNetTlsContext = nil; const aOnStateChanged: TOnHttpClientAsync = nil;
       aConnection: PHttpAsyncClientConnection = nil;
       aOnStateChange: TOnHttpClientStates =
-        [low(TOnHttpClientState) .. high(TOnHttpClientState)]): TNetResult;
+        [low(TOnHttpClientState) .. high(TOnHttpClientState)];
+      const aBody: RawByteString = ''; const aContentType: RawUtf8 = ''): TNetResult;
     /// called to notify that the main process is about to finish
     procedure Shutdown;
     /// allow to customize the User-Agent used by each client connection
@@ -6109,7 +6115,18 @@ begin
           if fHttp.Headers <> '' then // after PurgeHeaders(trim=true)
             fHttp.Head.Append([fHttp.Headers, #13#10]);
           fHttp.Head.Append(['User-Agent: ', fHttp.UserAgent, #13#10]);
-          // no Content-Encoding Content-Length Content-Type support yet
+          if (fRequestBody <> '') or 
+             (fHttp.ContentType <> '') then
+          begin
+            fHttp.Head.AppendShort('Content-Length: ');
+            fHttp.Head.Append(length(fRequestBody));
+            fHttp.Head.AppendCRLF;
+          end;
+          if fHttp.ContentType <> '' then
+          begin
+            fHttp.Head.Append(['Content-Type: ', fHttp.ContentType, #13#10]);
+            fHttp.ContentType := ''; // next use belongs to the upstream response
+          end;
           fHttp.Head.AppendCRLF; // end of header
           // allow customization
           fHttp.State := hrsSendHeaders;
@@ -6133,6 +6150,22 @@ begin
         ; // ProcessWrite drained the pending request header
     else
       break;
+    end;
+    if fRequestBody <> '' then
+    begin
+      // Only after every header byte was accepted, including short IOCP sends.
+      data := pointer(fRequestBody);
+      datalen := length(fRequestBody);
+      if not fOwner.fSockets.RawWrite(self, data, datalen) then
+        break;
+      if datalen <> 0 then
+        fWr.Append(data, datalen);
+      fRequestBody := '';
+      if datalen <> 0 then
+      begin
+        result := soContinue; // ProcessWrite will drain the unsent suffix
+        exit;
+      end;
     end;
     fHttp.Headers := '';
     fHttp.Options := [hroHeadersUnfiltered];
@@ -6185,7 +6218,8 @@ function THttpAsyncClientConnections.StartRequest(aSender: TObject;
   const aDestFileName: TFileName; aTls: PNetTlsContext;
   const aOnStateChanged: TOnHttpClientAsync;
   aConnection: PHttpAsyncClientConnection;
-  aOnStateChange: TOnHttpClientStates): TNetResult;
+  aOnStateChange: TOnHttpClientStates; const aBody: RawByteString;
+  const aContentType: RawUtf8): TNetResult;
 var
   addr: TNetAddr;
   sock: TNetSocket;
@@ -6212,6 +6246,12 @@ var
 begin
   if aConnection <> nil then
     aConnection^ := nil;
+  if (length(aBody) > MaxHttpInMemSize) or
+     HasControlChars(pointer(aContentType), length(aContentType)) then
+  begin
+    result := nrInvalidParameter;
+    exit;
+  end;
   // validate the input parameters
   if (fOwner = nil) or
      ((aOnStateChange <> []) and
@@ -6259,6 +6299,8 @@ begin
         TFileStreamEx.CreateFromHandle(h, aDestFileName);
       include(c.fHttp.ResponseFlags, rfContentStreamNeedFree);
     end;
+    c.fRequestBody := aBody;
+    c.fHttp.ContentType := aContentType;
     c.fHttp.CommandMethod := aMethod;
     c.fHttp.CommandUri := aUrl.Address;
     c.fHttp.UserAgent := fUserAgent;
