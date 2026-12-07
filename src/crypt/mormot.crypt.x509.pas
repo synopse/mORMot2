@@ -2022,7 +2022,8 @@ var
   rnd: THash256Rec;
 begin
   Random128(@rnd.l, @rnd.h);     // unpredictable
-  rnd.b[0] := rnd.b[0] and $7f;  // ensure > 0
+  // $40..$7f = positive ASN1_INT with no padding, as expected by DER
+  rnd.b[0] := (rnd.b[0] and $3f) or $40;
   ToHumanHex(result, @rnd, SizeOf(rnd.sha1)); // 20 bytes is the usual size
 end;
 

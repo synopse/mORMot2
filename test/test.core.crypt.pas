@@ -6974,6 +6974,8 @@ begin
     cus := [];
     include(cus, cu);
     c[cu] := ca.CertAlgo.Generate(cus, ShortStringToUtf8(ToText(cu)^), cint);
+    sn := c[cu].GetSerial; // $40..$7f = positive with no DER padding
+    Check((sn <> '') and (sn[1] in ['4' .. '7']), 'serial');
     Check(c[cu].Verify(ca) = cvUnknownAuthority);
     Check(c[cu].Verify(cint) = cvValidSigned);
   end;
