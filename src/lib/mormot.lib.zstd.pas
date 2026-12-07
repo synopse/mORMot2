@@ -326,7 +326,7 @@ type
     function AlgoCompressDestLen(PlainLen: integer): integer; override;
     function AlgoCompress(Plain: pointer; PlainLen: integer;
       Comp: pointer): integer; override;
-    function AlgoDecompressDestLen(Comp: pointer): integer; override;
+    function AlgoDecompressDestLen(Comp: pointer; CompLen: integer): integer; override;
     function AlgoDecompress(Comp: pointer; CompLen: integer;
       Plain: pointer): integer; override;
     function AlgoDecompressPartial(Comp: pointer; CompLen: integer;
@@ -420,21 +420,10 @@ begin
 end;
 
 function TAlgoZstd.AlgoDecompress(Comp: pointer; CompLen: integer; Plain: pointer): integer;
-var
-  n: UInt64;
 begin
-  result := 0;
-  if (Zstd = nil) or
-     (Comp = nil) or
-     (CompLen <= 0) or
-     (Plain = nil) then
-    exit;
   // legacy API: caller has allocated the full frame content size
-  n := Zstd.getFrameContentSize(Comp, CompLen);
-  if (n = 0) or
-     (n > UInt64(MaxInt)) then // includes UNKNOWN and ERROR
-    exit;
-  result := DecompressTo(Comp, CompLen, Plain, integer(n));
+  result := DecompressTo(Comp, CompLen, Plain,
+    AlgoDecompressDestLen(Comp, CompLen));
 end;
 
 function TAlgoZstd.AlgoCompressDestLen(PlainLen: integer): integer;
@@ -445,12 +434,18 @@ begin
     result := Zstd.compressBound(PlainLen);
 end;
 
-function TAlgoZstd.AlgoDecompressDestLen(Comp: pointer): integer;
+function TAlgoZstd.AlgoDecompressDestLen(Comp: pointer; CompLen: integer): integer;
+var
+  n: UInt64;
 begin
-  if Zstd = nil then
-    result := 0
-  else
-    result := Zstd.getFrameContentSize(Comp, MemSize(Comp) {Todo});
+  result := 0;
+  if (Zstd = nil) or
+     (Comp = nil) or
+     (CompLen <= 0) then
+    exit;
+  n := Zstd.getFrameContentSize(Comp, CompLen);
+  if n <= UInt64(MaxInt) then // excludes UNKNOWN and ERROR
+    result := integer(n);
 end;
 
 function TAlgoZstd.AlgoDecompressPartial(Comp: pointer; CompLen: integer;

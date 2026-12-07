@@ -246,8 +246,9 @@ type
     /// this method will compress the supplied data
     function AlgoCompress(Plain: pointer; PlainLen: integer;
       Comp: pointer): integer; virtual; abstract;
-    /// this method will return the size of the decompressed data
-    function AlgoDecompressDestLen(Comp: pointer): integer; virtual; abstract;
+    /// return the decompressed size, or 0 on invalid/truncated input
+    // - CompLen is the available size of the raw compressed buffer
+    function AlgoDecompressDestLen(Comp: pointer; CompLen: integer): integer; virtual; abstract;
     /// this method will decompress the supplied data
     function AlgoDecompress(Comp: pointer; CompLen: integer;
       Plain: pointer): integer; virtual; abstract;
@@ -479,7 +480,7 @@ type
     /// compress the supplied data using SynLZ
     function AlgoCompress(Plain: pointer; PlainLen: integer; Comp: pointer): integer; override;
     /// return the size of the SynLZ decompressed data
-    function AlgoDecompressDestLen(Comp: pointer): integer; override;
+    function AlgoDecompressDestLen(Comp: pointer; CompLen: integer): integer; override;
     /// decompress the supplied data using SynLZ
     function AlgoDecompress(Comp: pointer; CompLen: integer; Plain: pointer): integer; override;
     /// partial (and safe) decompression of the supplied data using SynLZ
@@ -506,7 +507,7 @@ type
     /// performs the compression, storing PlainLen and calling protected RawProcess
     function AlgoCompress(Plain: pointer; PlainLen: integer; Comp: pointer): integer; override;
     /// return the size of the decompressed data (using FromVarUInt32)
-    function AlgoDecompressDestLen(Comp: pointer): integer; override;
+    function AlgoDecompressDestLen(Comp: pointer; CompLen: integer): integer; override;
     /// performs the decompression, retrieving PlainLen and calling protected RawProcess
     function AlgoDecompress(Comp: pointer; CompLen: integer; Plain: pointer): integer; override;
     /// performs the decompression, retrieving PlainLen and calling protected RawProcess
@@ -5560,6 +5561,8 @@ begin
   if (self = nil) or
      (CompLen <= 9) or
      (Comp = nil) or
+     (Partial = nil) or
+     (PartialLen <= 0) or
      (PartialLenMax < PartialLen) then
     exit;
   EnsureAlgoHasNoForcedFormat('DecompressPartial');
@@ -5569,8 +5572,10 @@ begin
     else
       exit
   else if Comp[4] = AnsiChar(AlgoID) then
-    BodyLen := AlgoDecompressDestLen(Comp + 9)
+    BodyLen := AlgoDecompressDestLen(Comp + 9, CompLen - 9)
   else
+    exit;
+  if BodyLen <= 0 then
     exit;
   if PartialLen > BodyLen then
     PartialLen := BodyLen;
@@ -5750,6 +5755,9 @@ begin
   resultSize := 0;
   repeat
     // read next chunk from Source
+    if (head.CompressedSize <= 0) or
+       (head.UnCompressedSize <= 0) then
+      exit;
     inc(sourcePosition, SizeOf(head));
     S := GetStreamBuffer(Source);
     if S <> nil then
@@ -5772,7 +5780,7 @@ begin
     stored := (head.CompressedSize = head.UnCompressedSize) and
               (head.CompressedHash = head.UncompressedHash);
     if not stored then
-      if AlgoDecompressDestLen(S) <> head.UnCompressedSize then
+      if AlgoDecompressDestLen(S, head.CompressedSize) <> head.UnCompressedSize then
         break;
     if AlgoHash(ForceHash32, S, head.CompressedSize) <> head.CompressedHash then
       break;
@@ -5944,7 +5952,7 @@ begin
       result := CompLen - 9;
   end
   else if Comp[4] = AnsiChar(AlgoID) then
-    result := AlgoDecompressDestLen(Comp + 9);
+    result := AlgoDecompressDestLen(Comp + 9, CompLen - 9);
 end;
 
 function TAlgoCompress.DecompressBody(Comp, Plain: PAnsiChar;
@@ -5999,8 +6007,15 @@ begin
   result := SynLZdecompress1(Comp, CompLen, Plain);
 end;
 
-function TAlgoSynLZ.AlgoDecompressDestLen(Comp: pointer): integer;
+function TAlgoSynLZ.AlgoDecompressDestLen(Comp: pointer; CompLen: integer): integer;
 begin
+  result := 0;
+  if (Comp = nil) or
+     (CompLen < 2) then
+    exit;
+  if (PWord(Comp)^ and $8000 <> 0) and
+     (CompLen < 4) then
+    exit;
   result := SynLZdecompressdestlen(Comp);
 end;
 
@@ -6033,12 +6048,22 @@ begin
     result := 0;
 end;
 
-function TAlgoCompressWithNoDestLen.AlgoDecompressDestLen(Comp: pointer): integer;
+function TAlgoCompressWithNoDestLen.AlgoDecompressDestLen(Comp: pointer;
+  CompLen: integer): integer;
+var
+  src, last: PByte;
+  n: cardinal;
 begin
-  if Comp = nil then
-    result := 0
-  else
-    result := FromVarUInt32(PByte(Comp));
+  result := 0;
+  if (Comp = nil) or
+     (CompLen <= 0) then
+    exit;
+  last := PByte(PAnsiChar(Comp) + CompLen);
+  src := FromVarUInt32Safe(PByte(Comp), last, n);
+  if (src <> nil) and
+     (src <> last) and
+     (n <= cardinal(MaxInt)) then
+    result := integer(n);
 end;
 
 function TAlgoCompressWithNoDestLen.AlgoDecompressPartial(Comp: pointer;

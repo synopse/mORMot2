@@ -4556,8 +4556,8 @@ type
   public
     /// set AlgoID = 9 as genuine byte identifier for .gz (even if not used)
     constructor Create; override;
-    /// this method raises EAlgoCompress because we don't know the Comp length
-    function AlgoDecompressDestLen(Comp: pointer): integer; override;
+    /// this raw method raises EAlgoCompress: use DecompressHeader() for .gz
+    function AlgoDecompressDestLen(Comp: pointer; CompLen: integer): integer; override;
     // those other methods are properly implemented for .gz content
     function AlgoCompressDestLen(PlainLen: integer): integer; override;
     function AlgoCompress(Plain: pointer; PlainLen: integer;
@@ -4608,9 +4608,9 @@ begin
    result := GZWrite(Plain, Comp, PlainLen, fCompressionLevel);
 end;
 
-function TAlgoGZ.AlgoDecompressDestLen(Comp: pointer): integer;
+function TAlgoGZ.AlgoDecompressDestLen(Comp: pointer; CompLen: integer): integer;
 begin
-  // .gz has the length at the end of the file, with no way of knowing its size
+  // preserve the forced-format API: DecompressHeader() handles .gz
   EnsureAlgoHasNoForcedFormat('AlgoDecompressDestLen');
   result := 0; // make compiler happy
 end;

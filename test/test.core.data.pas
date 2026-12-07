@@ -15188,7 +15188,22 @@ procedure TTestCoreCompression._TAlgoCompress(Sender: TObject);
 
 var
   i: PtrInt;
+  h: array[0 .. 3] of byte;
 begin
+  // length-aware raw header parsing (never allocate or decode a body)
+  FillChar(h, SizeOf(h), 0);
+  h[0] := 16;
+  CheckEqual(AlgoSynLZ.AlgoDecompressDestLen(@h, 0), 0);
+  CheckEqual(AlgoSynLZ.AlgoDecompressDestLen(@h, 1), 0);
+  CheckEqual(AlgoSynLZ.AlgoDecompressDestLen(@h, 2), 16);
+  h[1] := $80;
+  CheckEqual(AlgoSynLZ.AlgoDecompressDestLen(@h, 2), 0);
+  CheckEqual(AlgoSynLZ.AlgoDecompressDestLen(@h, 3), 0);
+  h[2] := 1;
+  CheckEqual(AlgoSynLZ.AlgoDecompressDestLen(@h, 4), 32784);
+  CheckEqual(AlgoDeflateFast.AlgoDecompressDestLen(nil, 0), 0);
+  h[0] := $80;
+  CheckEqual(AlgoDeflateFast.AlgoDecompressDestLen(@h, 1), 0);
   CheckEqual(AlgoSynLZ.AlgoID, COMPRESS_SYNLZ);
   CheckEqual(AlgoDeflateFast.AlgoID, COMPRESS_DEFLATEFAST);
   Check(AlgoSynLZ.AlgoName = 'synlz');
