@@ -2588,8 +2588,9 @@ begin
   result := fPublicKey;
   if (result <> nil) or
      (Signed.SubjectPublicKey = '') or
-     (Signed.SubjectPublicKeyAlgorithm = xkaNone) then
-    exit;
+     (Signed.SubjectPublicKeyAlgorithm = xkaNone) or
+     (CryptPublicKey[XKA_TO_CKA[Signed.SubjectPublicKeyAlgorithm]] = nil) then
+    exit; // e.g. xkaEcc384 with no OpenSSL
   fSafe.Lock;
   try
     if fPublicKey = nil then
@@ -4928,7 +4929,8 @@ begin
   x := TX509.Create;
   try
     if x.LoadFromDer(der) and
-       (x.SignatureAlgorithm <> xsaNone) then // support PEM or DER input
+       (x.SignatureAlgorithm <> xsaNone) and // support PEM or DER input
+       (CryptCertX509[XSA_TO_CAA[x.SignatureAlgorithm]] <> nil) then
     begin
       result := CryptCertX509[XSA_TO_CAA[x.SignatureAlgorithm]].FromHandle(x);
       if result <> nil then

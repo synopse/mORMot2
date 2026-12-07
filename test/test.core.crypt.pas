@@ -6524,6 +6524,22 @@ const
     'siC94x9I5sQUdpYL9Py/IxiRxJzKSD2WlOsytKc='#13#10 +
     '-----END CERTIFICATE-----'#13#10;
 
+  // openssl req -new -x509 -days 36524 -key "ecdsa384.key" -sha384 -out ecdsa384.crt
+  _selfsigned384_pem =
+    '-----BEGIN CERTIFICATE-----'#13#10 +
+    'MIICCjCCAZCgAwIBAgIUPyVyjc+Jy1Wdxo22IeyVU5LZmBcwCgYIKoZIzj0EAwMw'#13#10 +
+    'OzELMAkGA1UEBhMCRlIxFTATBgNVBAoMDFN5bm9wc2UgSW5mbzEVMBMGA1UEAwwM'#13#10 +
+    'c3lub3BzZS5pbmZvMCAXDTI2MTIwNzA0MTgyM1oYDzIxMjYxMjA3MDQxODIzWjA7'#13#10 +
+    'MQswCQYDVQQGEwJGUjEVMBMGA1UECgwMU3lub3BzZSBJbmZvMRUwEwYDVQQDDAxz'#13#10 +
+    'eW5vcHNlLmluZm8wdjAQBgcqhkjOPQIBBgUrgQQAIgNiAAQ3a0nesToHVAzbs6j3'#13#10 +
+    'QCRlEMAKVXRdRtU8bnPMnT02Fh6GFXgz5YzBeLq2qXEgPqlk14LfthDSGFtVf3Xr'#13#10 +
+    'aL3on2/BooD8cyDK3UHp9DucBqgC/Cis2ew1Ovo/E8troxSjUzBRMB0GA1UdDgQW'#13#10 +
+    'BBTn/o9Z4TpFXamjLsYVjXxyB+amJzAfBgNVHSMEGDAWgBTn/o9Z4TpFXamjLsYV'#13#10 +
+    'jXxyB+amJzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMDA2gAMGUCMQC7KGIV'#13#10 +
+    '2k0fl3RrsAqeP/r3QytiY9kB9mHLatWSlw6WcExfsIiB0F3WZ82AuMR+2UECMF6g'#13#10 +
+    '7Bw5T6IlLkt4HY7U3cPchvZdvvD4R8WXCbsBbpKOh4yTTYWp59e4hqsEOw8qaw=='#13#10 +
+    '-----END CERTIFICATE-----'#13#10;
+
   _crl_pem = // from http://crl3.digicert.com/CloudflareIncECCCA-3.crl
     '-----BEGIN X509 CRL-----'#13#10 +
     'MIIBTDCB8wIBATAKBggqhkjOPQQDAjBKMQswCQYDVQQGEwJVUzEZMBcGA1UEChMQ'#13#10 +
@@ -6975,6 +6991,32 @@ begin
     CheckHash(x.PeerInfo, $D8E4E82D, 'peerinfo3');
     CheckHash(ObjectToJson(x), $158D943B);
     Check(AsnDecChunk(x.SaveToDer), 'x.SaveToDer');
+  finally
+    x.Free;
+  end;
+  // an ECC384 certificate is always parsed, but its key needs e.g. OpenSSL
+  x := TX509.Create;
+  try
+    Check(x.LoadFromPem(_selfsigned384_pem), 'selfsigned384 pem');
+    Check(x.SignatureAlgorithm = xsaSha384Ecc384);
+    Check(x.Signed.SubjectPublicKeyAlgorithm = xkaEcc384);
+    CheckEqual(x.SubjectPublicKeyAlgorithm, '384-bit secp384r1 ECDSA');
+    cc := X509Load(_selfsigned384_pem);
+    if CryptCertX509[caaES384] = nil then
+    begin
+      // with no registered algorithm, it is neither verified nor loaded
+      Check(x.PublicKey = nil, 'no key');
+      Check(x.Verify = cvInvalidSignature, 'no verify');
+      Check(cc = nil, 'no load');
+    end
+    else
+    begin
+      Check(x.Verify = cvValidSelfSigned, 'verify 384');
+      if CheckFailed(cc <> nil, 'load 384') then
+        exit;
+      Check(cc.CertAlgo = CryptCertX509[caaES384]);
+      Check(cc.Verify(nil) = cvValidSelfSigned, 'load verify 384');
+    end;
   finally
     x.Free;
   end;
