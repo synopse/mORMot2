@@ -2949,9 +2949,10 @@ function SetSystemTime(utctime: TUnixTime): boolean;
 function GetDesktopWindow: PtrUInt;
   {$ifdef OSWINDOWS} stdcall; {$else} inline; {$endif}
 
-/// returns the curent system code page for the plain AnsiString type values
+/// returns the effective code page for plain AnsiString values
 // - as used to initialize CurrentAnsiConvert in mormot.core.unicode unit
-// - calls GetACP() on Delphi Windows, or DefaultSystemCodePage otherwise
+// - follows the RTL DefaultSystemCodePage, including any override
+// - falls back to GetACP() on Delphi Windows if needed
 // - typically CP_UTF8 on POSIX, or with the Lazarus LCL on Windows
 function Unicode_CodePage: integer;
   {$ifdef FPC} inline; {$endif}
@@ -7668,12 +7669,16 @@ end;
 function Unicode_CodePage: integer;
 begin
   {$ifdef WINDELPHI}
-  // Delphi on Windows (even ARM) always uses the main Operating System Code Page
-  result := GetACP;
-  {$else}
-  // = GetSystemCodePage on POSIX, Lazarus may override to be CP_UTF8 on Windows
+  {$ifdef UNICODE}
+  // honor SetMultiByteConversionCodePage() code page override of Delphi RTL
   result := DefaultSystemCodePage;
-  {$endif WINTELDELPHI}
+  if result = CP_ACP then
+  {$endif UNICODE}
+    result := GetACP; // resolve the actual Windows ANSI code page (even on ARM)
+  {$else}
+  // RTL default code page, typically CP_UTF8 on POSIX or Lazarus
+  result := DefaultSystemCodePage;
+  {$endif WINDELPHI}
 end;
 
 function Unicode_CompareString(PW1, PW2: PWideChar; L1, L2: PtrInt;
