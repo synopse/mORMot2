@@ -6643,8 +6643,8 @@ procedure TTestCoreCrypto._X509;
 
   procedure CheckEdDsaOid;
   const
-    // x509-eddsa-int self-signed up to 2126 by mORMot 2.4, which did use the
-    // X25519 OID (1.3.101.110) as signature algorithm
+    // x509-eddsa-int self-signed by mORMot 2.4, which did use the X25519 OID
+    // (1.3.101.110) as signature algorithm
     LEGACY =
       '-----BEGIN CERTIFICATE-----'#13#10 +
       'MIIBXDCCAQ6gAwIBAgIUfpJVBD/+lfXi5b1ebTP+wXct38UwBQYDK2VuMBwxGjAY'#13#10 +
@@ -6667,20 +6667,19 @@ procedure TTestCoreCrypto._X509;
     Check(xsa = xsaSha512EdDSA);
     CheckEqual(CertAlgoName(CKA_OID[ckaEdDSA]), 'sha512EDDSA');
     CheckEqual(CertAlgoHash(CKA_OID[ckaEdDSA]), 'SHA512');
-    // the certificates generated with the previous OID are still loaded
+    // X25519 can not sign: the certificates generated with its OID as
+    // signature algorithm are rejected, and should be reissued
+    Check(not OidToXsa('1.3.101.110', xsa), 'x25519');
     x5 := TX509.Create;
     try
-      Check(x5.LoadFromPem(LEGACY), 'legacy');
-      Check(x5.SignatureAlgorithm = xsaSha512EdDSA, 'legacy xsa');
+      Check(not x5.LoadFromPem(LEGACY), 'legacy');
     finally
       x5.Free;
     end;
     if CryptCertX509[caaEdDSA] = nil then
       exit; // no Ed25519 key, i.e. no OpenSSL
     ed := CryptCertX509[caaEdDSA].New;
-    Check(ed.Load(LEGACY), 'legacy load');
-    Check(ed.Verify(nil, [], EncodeDate(2030, 1, 1)) = cvValidSelfSigned,
-      'legacy verify');
+    Check(not ed.Load(LEGACY), 'legacy load');
   end;
 
 var

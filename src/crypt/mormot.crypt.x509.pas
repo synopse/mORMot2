@@ -1406,10 +1406,7 @@ begin
       result := true;
       exit;
     end;
-  // up to mORMot 2.4, this unit did generate Ed25519 with the X25519 OID
-  result := oid = '1.3.101.110';
-  if result then
-    xsa := xsaSha512EdDSA;
+  result := false;
 end;
 
 function OidToXka(const oid, oid2: RawUtf8; out xka: TXPublicKeyAlgorithm): boolean;

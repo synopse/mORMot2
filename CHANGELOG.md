@@ -25,6 +25,7 @@ Details are available [on out GitHub repository](https://github.com/synopse/mORM
 - extracted `THttpProxyServer` from `mormot.net.async.pas` into the new `mormot.net.proxy.pas` unit: add it to your `uses` clause if you use the HTTP proxy cache
 - deprecated GetExecutableVersion and TSynLog format as RawUtf8
 - refined cross-platform and cross-cpu conditionals (e.g. new internal `ASM*` definitions)
+- `mormot.crypt.x509` now writes Ed25519 certificates with the RFC 8410 signature OID: the `x509-eddsa-int` certificates of previous versions had the X25519 OID, so are now rejected and should be reissued
 ### Changed
 - Numerous bug fixes, optimisations and enhancements
 
