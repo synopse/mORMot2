@@ -4521,43 +4521,51 @@ const
   // - "man getrandom" states that the Linux syscall can always return 256 bytes
   MAXFROMOS = 256;
 
+  // /dev/random may block on older Linux kernels due to entropy depletion, or
+  // on Linux/FreeBSD/NetBSD before initial seeding
+  // - on OpenBSD and macOS, /dev/random and /dev/urandom are equivalent
+  // - keep entropy acquisition small for legacy and embedded systems
+  MAXFROMRANDOM = 16;
+
 function FillSystemRandom(Buffer: PByteArray; Len: integer; AllowBlocking: boolean): boolean;
 var
   rd, dev: integer;
 begin
   result := false;
-  if Len <= 0 then
+  result := false;
+  if (Buffer = nil) or
+     (Len <= 0) then
     exit;
-  // retrieve up to MAXFROMOS=256 bytes max - as required by "man urandom"
-  rd := MinPtrInt(Len, MAXFROMOS);
+  // limit OS randomness consumption and stay within the Linux getrandom()
+  // small-read guarantees once the kernel entropy pool is initialized
+  rd := MinPtrInt(MAXFROMOS, Len);
   {$ifdef HASGETRANDOM} // a single syscall to rule them all on Linux
   result := LinuxGetRandom(Buffer, rd);
   if not result then
   {$endif HASGETRANDOM}
   begin
-    dev := 0;
+    dev := -1;
     if not (fNoURandom in _F0) then
       // /dev/urandom non blocking on Linux, but may block at boot time on BSD
       dev := FileOpenSequentialRead('/dev/urandom');
-    if dev <= 0 then
+    if dev < 0 then
     begin
       include(_F0, fNoURandom); // don't try any more (may be a chroot system)
       if AllowBlocking and // paranoid: any decent POSIX system has /dev/urandom
          not (fNoRandom in _F0) then
       begin
-        if rd > 16 then
-          rd := 16; // better to get only 128-bit from raw blocking /dev/random
+        rd := MinPtrInt(MAXFROMRANDOM, rd);     // avoid blocking /dev/random
         dev := FpOpen('/dev/random', O_RDONLY); // direct PAnsiChar syscall
-        if dev <= 0 then
+        if dev < 0 then
           include(_F0, fNoRandom); // not worth trying any more
       end;
     end;
-    if dev > 0 then // we can read some bytes from /dev/urandom or /dev/random
+    if dev >= 0 then // we can read some bytes from /dev/urandom or /dev/random
     begin
       result := (fpRead(dev, pointer(Buffer), rd) = rd); // may block until entropy
       FileClose(dev);
       if result and
-         (rd >= SizeOf(SystemEntropy.LiveFeed)) then
+         (rd >= SizeOf(SystemEntropy.LiveFeed)) then // got at least 16 bytes
         crcblock(@SystemEntropy.LiveFeed, pointer(Buffer));
     end;
   end;
@@ -4566,8 +4574,9 @@ begin
     dec(Len, rd);
     if Len = 0 then
       exit;
-    // diffusion/padding of remaining bytes > rd=MAXFROMOS=256 (unlikely)
-    LecuyerDiffusion(@Buffer[MAXFROMOS], Len, pointer(Buffer)); // gsl_rng_taus2
+    // pad remaining bytes without consuming more OS entropy
+    FillCharFast(Buffer[rd], Len, 0);
+    LecuyerDiffusion(@Buffer[rd], Len, pointer(Buffer));
   end
   else
     // on OS API call failure (paranoid): fallback to TLecuyer

@@ -4151,8 +4151,8 @@ procedure XorOSEntropy(var e: THash512Rec);
 // - on Windows, calls ProcessPrng() since Windows 8 or fallback to RtlGenRandom()
 // - on POSIX, following "man urandom", only up to 256 bytes (2048-bits) are
 // retrieved from /dev/urandom or /dev/random or Linux 3.17+ getrandom syscall,
-// then any Len > 256 will be padded with "L'Ecuyer" gsl_rng_taus2 - so you
-// may consider that the output Buffer is always filled with randomness
+// then Len > 256 will be padded with "L'Ecuyer" gsl_rng_taus2 - so you should
+// consider the returned data as a whole buffer with its own global entropy
 // - AllowBlocking=false would try /dev/random if /dev/urandom did fail
 // - you should not have to call this low-level procedure, but faster and broader
 // TAesPrng from mormot.crypt.core - also consider the TSystemPrng class or
