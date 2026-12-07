@@ -49,6 +49,7 @@ type
     function DigestUser(const User, Realm: RawUtf8;
       out HA0: THash512Rec): TAuthServerResult;
     procedure CatalogRunAsym(Context: TObject);
+    procedure CatalogKem(cka: TCryptKeyAlgo);
     procedure CatalogRunCert(Context: TObject);
     procedure CatalogRunCertMismatch(const Cert: ICryptCert;
       Other: TCryptAsymAlgo);
@@ -4597,6 +4598,227 @@ begin
   {$endif USE_OPENSSL}
 end;
 
+procedure TTestCoreCrypto.CatalogKem(cka: TCryptKeyAlgo);
+const
+  // FIPS 203 encapsulation key and ciphertext sizes in bytes
+  MLKEM_PUB:    array[ckaMlKem512 .. ckaMlKem1024] of integer = (800, 1184, 1568);
+  MLKEM_CIPHER: array[ckaMlKem512 .. ckaMlKem1024] of integer = (768, 1088, 1568);
+  // NIST ACVP ML-KEM-encapDecap-FIPS203 decapsulation vector tcId=76
+  _mlkem512dk =
+    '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' +
+    'NawcGBL+E9QRYygn';
+  _mlkem512c =
+    'L7zm2HbNyb4+6v5AxdUzhF23aMfj9wrdAxmTGQ377llkPJj2L6EDcqPFIXJnIVfVrKZ/6BMa' +
+    'FBa/31GGV6piPgjckVcFJMZ+GEXUIs14tS+RCrI85H1aikuKWPWhQKUHm6ljodVY8aQRmP83' +
+    'uWAHVzNRLhSjFtpY6Tfcm5fIYZtDqBMsSQ+y+DluNaUNzaPbcm9gSDNs+YmagBu3MoBaG9YP' +
+    'PHOU2zLcm57zVdmb7vSh1QshqJcl2QLTYfPmwDZURkhTYGdzbke7R//3gRyFan21GtIZMNYQ' +
+    'M+YUhIKb2xMOKcUF2Uq78mwjlAbvaYTNChZ0P+EimKXFir52Gk09Lx2T651SEbiBUxrxX2wZ' +
+    '4C3CXCiVSM+ObXQEewEaRRTNYjyJgJr0aBLBqR9w/L07c6xM+6VjWs8rwZkT24E9aQM5UBYx' +
+    '2x4g9fHZSjN1iZ8n0qVBYp+DM/tMeEmd6BsY+spmS8l2TiK8JC2lgBMpZPpznvfu8TDPUnCY' +
+    'hKyYMRQIpThGRObRZPjPmDUqM2H/XksAagQXvQ8qx7gLLP6qqysHgIw7zhPhccW3ijnD0t1h' +
+    '4hVWvydbtxftGEj/SptC5gZY3gwRIm1gJTs6izNC5CbD6u6rMG28c3EYi1rfQ6s9tJV16A8I' +
+    'P8S6+Aed60PzXLF1xxNYELVumcnoyw9+kimzFN81y9Qua5FPTC0FM+w2wXghZuOmV4RJp243' +
+    '0gTau5FPnuakNA8MxNChRQEgfzgSM+7t9t5pOW26x8477z0eIPWZz+3ZAzoJarMYxSYtTcFz' +
+    'Rb89Db4TOsy1ntGNVTjR+cvs3W0rvxxCiNXYS4q8F6FSnA8qr7FnfXZ8Bsdfre/pm48M1Vud' +
+    '8Rsbp+8aHVmBGvFguQE6lWR7itoApdqsrwhJVbsy569EjcmUXF9oh8eSrRg0OXkC4DjFzXP4' +
+    'tf1a1qqBnn5EQeqC2c6rn7YfTWbBQDBV5jQ8rNGqdwG+sy168X+85uuT9M7TtRtnrHiHoNCf' +
+    'x+5KUSILb/p6CsjZ';
+  _mlkem512k =
+    'F09D5760C772973A8416EF530725D295ED038CC3A7F5688AFEA8DB20A0DE577B';
+var
+  pk, pk2: ICryptPublicKey;
+  sk, sk2: ICryptPrivateKey;
+  pub, pub2, c, c2, s, s2, t: RawByteString;
+  pwd: RawUtf8;
+  other: TCryptKeyAlgo;
+  caa: TCryptAsymAlgo;
+  pem: boolean;
+begin
+  if (CryptPublicKey[cka] = nil) or
+     (CryptPrivateKey[cka] = nil) or
+     (cka in CKA_RSA) then // RSA generation is slow and tested elsewhere
+    exit;
+  sk := CryptPrivateKey[cka].Create;
+  pub := sk.Generate(cka);
+  Check(pub <> '', 'generate');
+  Check(sk.KeyAlgo = cka);
+  Check(sk.ToSubjectPublicKey = pub);
+  Check(sk.Generate(cka) = '', 'generate twice');
+  pk := CryptPublicKey[cka].Create;
+  Check(not pk.Encapsulate(c, s), 'void pk');
+  if CheckFailed(pk.Load(cka, pub), 'pk') then
+    exit;
+  Check(pk.KeyAlgo = cka);
+  if not (cka in CKA_MLKEM) then
+  begin
+    // a signature key is generated from its first TCryptAsymAlgo
+    caa := low(caa);
+    while CAA_CKA[caa] <> cka do
+      inc(caa);
+    t := sk.Sign(caa, pub);
+    Check(t <> '', 'sign');
+    Check(pk.Verify(caa, pub, t), 'verify');
+    // and has no key encapsulation
+    Check(not pk.Encapsulate(c, s), 'no encapsulate');
+    Check(c = '');
+    Check(s = '');
+    Check(not sk.Decapsulate(pub, s), 'no decapsulate'); // pub = ECC point
+    Check(s = '');
+    exit;
+  end;
+  // ML-KEM: the public key is the raw FIPS 203 encapsulation key
+  CheckEqual(length(pub), MLKEM_PUB[cka], 'pub');
+  Check(OidToCka(CKA_OID[cka], '') = cka, 'oid');
+  if CheckFailed(pk.Encapsulate(c, s), 'encapsulate') then
+    exit;
+  CheckEqual(length(c), MLKEM_CIPHER[cka], 'cipher');
+  CheckEqual(length(s), 32, 'secret');
+  Check(pk.Encapsulate(c2, s2));
+  Check(c <> c2, 'randomized');
+  Check(s <> s2);
+  Check(sk.Decapsulate(c, s2), 'decapsulate');
+  Check(s2 = s, 'shared');
+  // a tampered encapsulation returns an unrelated secret
+  c2 := c;
+  c2[1] := AnsiChar(ord(c2[1]) xor 1);
+  Check(sk.Decapsulate(c2, s2));
+  Check(s2 <> s, 'tampered');
+  // unexpected lengths are rejected
+  Check(not sk.Decapsulate(copy(c, 2, maxInt), s2), 'truncated');
+  Check(s2 = '');
+  Check(not sk.Decapsulate(c + #0, s2), 'oversized');
+  Check(not sk.Decapsulate('', s2));
+  // raw KEM is not a signature, and distinct from Seal/Open and SharedSecret
+  Check(sk.Sign(caaES256, c) = '', 'sign1');
+  Check(sk.Sign(caaEdDSA, c) = '', 'sign2');
+  Check(sk.Sign(caaMlDsa65, c) = '', 'sign3');
+  Check(not pk.Verify(caaES256, c, c), 'verify1');
+  Check(not pk.Verify(caaEdDSA, c, c), 'verify2');
+  Check(not pk.Verify(caaMlDsa65, c, c), 'verify3');
+  Check(pk.Seal(c, 'aes-128-ctr') = '', 'seal');
+  Check(sk.Open(c, 'aes-128-ctr') = '', 'open');
+  Check(sk.SharedSecret(pk) = '', 'ecdh');
+  // the public key containers
+  t := X509PubKeyToDer(cka, pub);
+  pk2 := CryptPublicKey[cka].Create;
+  Check(pk2.Load(cka, t), 'der');
+  pk2 := CryptPublicKey[cka].Create;
+  Check(pk2.Load(cka, DerToPem(t, pemPublicKey)), 'pem');
+  Check(pk2.Encapsulate(c2, s2));
+  Check(sk.Decapsulate(c2, t));
+  Check(t = s2, 'reloaded pk');
+  // the private key containers
+  pwd := '';
+  repeat
+    for pem := false to true do
+    begin
+      t := sk.Save(pem, pwd);
+      Check(length(t) > MLKEM_PUB[cka] * 2, 'save');
+      sk2 := CryptPrivateKey[cka].Create;
+      Check(not sk2.Decapsulate(c, s2), 'void sk');
+      Check(sk2.Load(cka, pk, t, pwd), 'reload');
+      Check(sk2.Decapsulate(c, s2));
+      Check(s2 = s, 'reloaded sk');
+      Check(sk2.ToSubjectPublicKey = pub, 'repub');
+      if pwd = '' then
+        continue;
+      sk2 := CryptPrivateKey[cka].Create;
+      Check(not sk2.Load(cka, nil, t, 'wrong'), 'wrong password');
+    end;
+    if pwd <> '' then
+      break;
+    pwd := 'password';
+  until false;
+  // another key of the same parameter set
+  sk2 := CryptPrivateKey[cka].Create;
+  pub2 := sk2.Generate(cka);
+  Check(pub2 <> pub);
+  Check(sk2.Decapsulate(c, s2));
+  Check(s2 <> s, 'another key');
+  t := sk.Save({pem=}false, '');
+  pk2 := CryptPublicKey[cka].Create;
+  Check(pk2.Load(cka, pub2));
+  sk2 := CryptPrivateKey[cka].Create;
+  Check(not sk2.Load(cka, pk2, t, ''), 'associated');
+  // a key of another parameter set is rejected, whatever its format is
+  if cka = ckaMlKem1024 then
+    other := ckaMlKem512
+  else
+    other := succ(cka);
+  pk2 := CryptPublicKey[other].Create;
+  Check(not pk2.Load(other, pub), 'other raw');
+  Check(not pk2.Load(other, X509PubKeyToDer(cka, pub)), 'other der');
+  Check(pk2.KeyAlgo = ckaNone);
+  Check(not pk2.Encapsulate(c2, s2));
+  sk2 := CryptPrivateKey[other].Create;
+  Check(not sk2.Load(other, nil, t, ''), 'other priv');
+  Check(sk2.KeyAlgo = ckaNone);
+  Check(not sk2.Decapsulate(c, s2));
+  // a ML-KEM key is not a signature key, and the other way round
+  for other := ckaRsa to ckaMlDsa87 do
+  begin
+    pk2 := CryptPublicKey[cka].Create;
+    Check(not pk2.Load(other, X509PubKeyToDer(cka, pub)), 'kem as sign pk');
+    sk2 := CryptPrivateKey[cka].Create;
+    Check(not sk2.Load(other, nil, t, ''), 'kem as sign sk');
+    if (other in CKA_RSA) or
+       (CryptPrivateKey[other] = nil) then
+      continue;
+    sk2 := CryptPrivateKey[other].Create;
+    pub2 := sk2.Generate(other);
+    Check(pub2 <> '');
+    pk2 := CryptPublicKey[cka].Create;
+    Check(not pk2.Load(cka, X509PubKeyToDer(other, pub2)), 'sign as kem pk');
+    pub2 := sk2.Save({pem=}false, '');
+    sk2 := CryptPrivateKey[cka].Create;
+    Check(not sk2.Load(cka, nil, pub2, ''), 'sign as kem sk');
+  end;
+  // the keys are the FIPS 203 ones
+  if cka <> ckaMlKem512 then
+    exit;
+  t := Asn(ASN1_SEQ, [ // PKCS#8 with the expandedKey format of the private key
+         Asn(0),
+         CkaToSeq(cka),
+         Asn(ASN1_OCTSTR, [
+           Asn(ASN1_OCTSTR, [Base64ToBin(_mlkem512dk)])
+         ])
+       ]);
+  sk2 := CryptPrivateKey[cka].Create;
+  if CheckFailed(sk2.Load(cka, nil, t, ''), 'acvp dk') then
+    exit;
+  Check(sk2.Decapsulate(Base64ToBin(_mlkem512c), s2), 'acvp');
+  CheckEqual(BinToHex(s2), _mlkem512k);
+end;
+
 procedure TTestCoreCrypto.CatalogRunCert(Context: TObject);
 var
   crt: TCryptCertAlgo absolute Context;
@@ -5129,6 +5351,7 @@ var
   crt: TCryptCertAlgo;
   str: TCryptStoreAlgo;
   alg: TCryptAlgos;
+  cka: TCryptKeyAlgo;
 
  procedure DoEcc(ecc: TCryptPublicKeyClass);
  var
@@ -5288,6 +5511,15 @@ begin
     Run(CatalogRunAsym, asy, asy.AlgoName,
       {threaded=} (asy.KeyAlgo in CKA_RSA) and fCatalogAllGenerate);
   end;
+  // validate key generation from TCryptKeyAlgo, and ML-KEM key encapsulation
+  for cka := succ(low(cka)) to high(cka) do
+    CatalogKem(cka);
+  {$ifdef USE_OPENSSL}
+  if OpenSslIsAvailable and
+     (OpenSslVersion >= OPENSSL35_VERNUM) then
+    for cka := ckaMlKem512 to ckaMlKem1024 do
+      Check(CryptPrivateKey[cka] = TCryptPrivateKeyOpenSsl, 'ml-kem');
+  {$endif USE_OPENSSL}
   // validate Cert() High-Level Algorithms Factory
   alg := TCryptCertAlgo.Instances;
   for a := 0 to high(alg) do

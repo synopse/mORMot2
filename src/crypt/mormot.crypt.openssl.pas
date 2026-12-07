@@ -773,6 +773,7 @@ type
     function GetParams(out x, y: RawByteString): boolean; override;
     function Seal(const Message: RawByteString;
       const Cipher: RawUtf8): RawByteString; override;
+    function Encapsulate(out Cipher, Secret: RawByteString): boolean; override;
   end;
 
   /// store an OpenSSL private key in ICryptPrivateKey format
@@ -780,12 +781,17 @@ type
   TCryptPrivateKeyOpenSsl = class(TCryptPrivateKey)
   protected
     fPrivKey: PEVP_PKEY;
+    function GenerateEvp(cka: TCryptKeyAlgo;
+      EvpType, BitsOrCurve: integer): RawByteString;
   public
     destructor Destroy; override;
     function Load(Algorithm: TCryptKeyAlgo; const AssociatedKey: ICryptPublicKey;
       const PrivateKeySaved: RawByteString; const Password: SpiUtf8): boolean; override;
     function Save(AsPem: boolean; const Password: SpiUtf8): RawByteString; override;
-    function Generate(Algorithm: TCryptAsymAlgo): RawByteString; override;
+    function Generate(Algorithm: TCryptAsymAlgo): RawByteString;
+      overload; override;
+    function Generate(Algorithm: TCryptKeyAlgo): RawByteString;
+      overload; override;
     function Sign(Algorithm: TCryptAsymAlgo;
       Data: pointer; DataLen: integer): RawByteString; overload; override;
     function ToDer: RawByteString; override;
@@ -794,6 +800,8 @@ type
       const Cipher: RawUtf8): RawByteString; override;
     function SharedSecret(const PeerKey: ICryptPublicKey): RawByteString;
       override;
+    function Decapsulate(const Cipher: RawByteString;
+      out Secret: RawByteString): boolean; override;
   end;
 
   /// maintain a cache of OpenSSL X.509 ICryptCert instances, from their DER/binary
@@ -1404,8 +1412,9 @@ end;
 
 function EvpKeyIsA(pkey: PEVP_PKEY; cka: TCryptKeyAlgo): boolean;
 const
-  MLDSA_NAME: array[ckaMlDsa44 .. ckaMlDsa87] of PUtf8Char = (
-    'ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87');
+  PQC_NAME: array[ckaMlDsa44 .. ckaMlKem1024] of PUtf8Char = (
+    'ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87',
+    'ML-KEM-512', 'ML-KEM-768', 'ML-KEM-1024');
 var
   name: PUtf8Char;
   a, pure: TCryptKeyAlgo;
@@ -1416,6 +1425,7 @@ begin
     exit; // generic call
   // EdDSA and ML-DSA have no digest, so OpenSSL would just follow the actual
   // key type, whatever algorithm was requested: ensure both do match
+  // - and a ML-KEM key is only for its own parameter set
   pure := ckaNone;
   if EVP_PKEY_id(pkey) = EVP_PKEY_ED25519 then
     pure := ckaEdDSA
@@ -1423,11 +1433,11 @@ begin
   begin
     name := EVP_PKEY_get0_type_name(pkey); // nil before OpenSSL 3.0
     if name <> nil then
-      for a := low(MLDSA_NAME) to high(MLDSA_NAME) do
-        if StrComp(name, MLDSA_NAME[a]) = 0 then
+      for a := low(PQC_NAME) to high(PQC_NAME) do
+        if StrComp(name, PQC_NAME[a]) = 0 then
           pure := a;
   end;
-  if not (cka in CKA_MLDSA + [ckaEdDSA]) then
+  if not (cka in CKA_MLDSA + CKA_MLKEM + [ckaEdDSA]) then
     cka := ckaNone; // any other key is used with a digest
   result := pure = cka;
 end;
@@ -1489,10 +1499,10 @@ begin
       (EvpType = EVP_PKEY_ED25519)) and
      (OpenSslVersion < OPENSSL11_VERNUM) then
     ctx := nil // those curves require at least OpenSSL 1.1.1
-  else if (EvpType >= EVP_PKEY_ML_DSA_44) and
+  else if (EvpType >= EVP_PKEY_ML_KEM_512) and
           (EvpType <= EVP_PKEY_ML_DSA_87) and
           (OpenSslVersion < OPENSSL35_VERNUM) then
-    ctx := nil // post-quantum ML-DSA require at least OpenSSL 3.5
+    ctx := nil // post-quantum ML-KEM and ML-DSA require at least OpenSSL 3.5
   else
     ctx := EVP_PKEY_CTX_new_id(EvpType, nil);
   if ctx = nil then
@@ -1555,7 +1565,7 @@ begin
       EVP_PKEY_RSA,
       EVP_PKEY_RSA_PSS,
       EVP_PKEY_ED25519,
-      EVP_PKEY_ML_DSA_44 .. EVP_PKEY_ML_DSA_87:
+      EVP_PKEY_ML_KEM_512 .. EVP_PKEY_ML_DSA_87:
         begin
           EOpenSsl.Check(EVP_PKEY_keygen_init(ctx));
           case EvpType of
@@ -1691,7 +1701,10 @@ const
     EVP_PKEY_ED25519,    // ckaEdDSA
     EVP_PKEY_ML_DSA_44,  // ckaMlDsa44
     EVP_PKEY_ML_DSA_65,  // ckaMlDsa65
-    EVP_PKEY_ML_DSA_87); // ckaMlDsa87
+    EVP_PKEY_ML_DSA_87,  // ckaMlDsa87
+    EVP_PKEY_ML_KEM_512,   // ckaMlKem512
+    EVP_PKEY_ML_KEM_768,   // ckaMlKem768
+    EVP_PKEY_ML_KEM_1024); // ckaMlKem1024
 
   CKA_BITSORCURVE: array[TCryptKeyAlgo] of integer = (
     0,                            // ckaNone
@@ -1704,7 +1717,10 @@ const
     0,                            // ckaEdDSA
     0,                            // ckaMlDsa44
     0,                            // ckaMlDsa65
-    0);                           // ckaMlDsa87
+    0,                            // ckaMlDsa87
+    0,                            // ckaMlKem512
+    0,                            // ckaMlKem768
+    0);                           // ckaMlKem1024
 
   CKA_JWK: array[ckaEcc256 .. ckaEcc256k] of RawUtf8 = (
     'P-256',        // ckaEcc256
@@ -2346,6 +2362,13 @@ begin
     FastAssignNew(result);
 end;
 
+function TCryptPublicKeyOpenSsl.Encapsulate(
+  out Cipher, Secret: RawByteString): boolean;
+begin
+  result := (fKeyAlgo in CKA_MLKEM) and
+            fPubKey.Encapsulate(Cipher, Secret);
+end;
+
 
 { TCryptPrivateKeyOpenSsl }
 
@@ -2403,26 +2426,42 @@ begin
     result := fPrivKey.PrivateToDer(Password);
 end;
 
-function TCryptPrivateKeyOpenSsl.Generate(
-  Algorithm: TCryptAsymAlgo): RawByteString;
+function TCryptPrivateKeyOpenSsl.GenerateEvp(cka: TCryptKeyAlgo;
+  EvpType, BitsOrCurve: integer): RawByteString;
 begin
   FastAssignNew(result);
   if (self = nil) or
      (fKeyAlgo <> ckaNone) or
      (fPrivKey <> nil) then
     exit;
-  fPrivKey := OpenSslGenerateKeys(
-                CAA_EVPTYPE[Algorithm], CAA_BITSORCURVE[Algorithm]);
+  fPrivKey := OpenSslGenerateKeys(EvpType, BitsOrCurve);
   if fPrivKey = nil then
     exit;
   result := ToSubjectPublicKey;
   if result <> '' then
   begin
-    fKeyAlgo := CAA_CKA[Algorithm];
+    fKeyAlgo := cka;
     exit;
   end;
   fPrivKey.Free;
   fPrivKey := nil;
+end;
+
+function TCryptPrivateKeyOpenSsl.Generate(
+  Algorithm: TCryptAsymAlgo): RawByteString;
+begin
+  result := GenerateEvp(CAA_CKA[Algorithm],
+              CAA_EVPTYPE[Algorithm], CAA_BITSORCURVE[Algorithm]);
+end;
+
+function TCryptPrivateKeyOpenSsl.Generate(
+  Algorithm: TCryptKeyAlgo): RawByteString;
+begin
+  if Algorithm in CKA_MLKEM then // has no TCryptAsymAlgo
+    result := GenerateEvp(Algorithm,
+                CKA_EVPTYPE[Algorithm], CKA_BITSORCURVE[Algorithm])
+  else
+    result := inherited Generate(Algorithm);
 end;
 
 function TCryptPrivateKeyOpenSsl.Sign(Algorithm: TCryptAsymAlgo;
@@ -2490,6 +2529,14 @@ begin
           FillZero(sec);
         end;
     end;
+end;
+
+function TCryptPrivateKeyOpenSsl.Decapsulate(const Cipher: RawByteString;
+  out Secret: RawByteString): boolean;
+begin
+  result := (self <> nil) and
+            (fKeyAlgo in CKA_MLKEM) and
+            fPrivKey.Decapsulate(Cipher, Secret);
 end;
 
 
@@ -3858,6 +3905,7 @@ end;
 procedure RegisterOpenSsl;
 var
   caa: TCryptAsymAlgo;
+  cka: TCryptKeyAlgo;
 begin
   if HasOpenSsl or
      not OpenSslIsAvailable then
@@ -3911,6 +3959,12 @@ begin
         CryptPublicKey[CAA_CKA[caa]]  := TCryptPublicKeyOpenSsl;
         CryptPrivateKey[CAA_CKA[caa]] := TCryptPrivateKeyOpenSsl;
       end;
+    end;
+  for cka := ckaMlKem512 to ckaMlKem1024 do // key encapsulation has no caa
+    if OpenSslSupports(CKA_EVPTYPE[cka]) then
+    begin
+      CryptPublicKey[cka]  := TCryptPublicKeyOpenSsl;
+      CryptPrivateKey[cka] := TCryptPrivateKeyOpenSsl;
     end;
   CryptStoreOpenSsl := TCryptStoreAlgoOpenSsl.Implements(['x509-store']);
   // OpenSSL is slower than our SSE2 mormot.crypt.other.pas RawSCrypt() :)
