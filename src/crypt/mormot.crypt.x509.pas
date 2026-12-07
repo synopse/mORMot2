@@ -358,7 +358,10 @@ const
     xkaEdDSA,     // ckaEdDSA
     xkaNone,      // ckaMlDsa44
     xkaNone,      // ckaMlDsa65
-    xkaNone);     // ckaMlDsa87
+    xkaNone,      // ckaMlDsa87
+    xkaNone,      // ckaMlKem512
+    xkaNone,      // ckaMlKem768
+    xkaNone);     // ckaMlKem1024
 
   /// internal lookup table from X.509 Public Key Algorithm to our key algorithm
   // - this unit does not support all key types yet

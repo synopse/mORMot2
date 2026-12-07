@@ -512,6 +512,9 @@ const
   NID_sect571r1 = 734;
   SN_ED25519 = 'ED25519';
   NID_ED25519 = 1087;
+  NID_ML_KEM_512 = 1454; // OpenSSL 3.5+
+  NID_ML_KEM_768 = 1455;
+  NID_ML_KEM_1024 = 1456;
   NID_ML_DSA_44 = 1457; // OpenSSL 3.5+
   NID_ML_DSA_65 = 1458;
   NID_ML_DSA_87 = 1459;
@@ -557,6 +560,9 @@ const
   EVP_PKEY_DH = NID_dhKeyAgreement;
   EVP_PKEY_EC = NID_X9_62_id_ecPublicKey;
   EVP_PKEY_ED25519 = NID_ED25519;
+  EVP_PKEY_ML_KEM_512 = NID_ML_KEM_512; // OpenSSL 3.5+
+  EVP_PKEY_ML_KEM_768 = NID_ML_KEM_768;
+  EVP_PKEY_ML_KEM_1024 = NID_ML_KEM_1024;
   EVP_PKEY_ML_DSA_44 = NID_ML_DSA_44; // OpenSSL 3.5+
   EVP_PKEY_ML_DSA_65 = NID_ML_DSA_65;
   EVP_PKEY_ML_DSA_87 = NID_ML_DSA_87;
@@ -1406,6 +1412,10 @@ type
     // methods below are for ECC algorithm only
     procedure EccGetPubKeyCompressed(out k: RawByteString);
     procedure EccGetPubKeyUncompressed(out x, y: RawByteString);
+    // methods below are for KEM algorithms only, e.g. ML-KEM since OpenSSL 3.5
+    function Encapsulate(out Cipher, Secret: RawByteString): boolean;
+    function Decapsulate(const Cipher: RawByteString;
+      out Secret: RawByteString): boolean;
   end;
 
   PEVP_PKEY = ^EVP_PKEY;
@@ -2645,6 +2655,12 @@ function EVP_PKEY_paramgen_init(ctx: PEVP_PKEY_CTX): integer; cdecl;
 function EVP_PKEY_paramgen(ctx: PEVP_PKEY_CTX; ppkey: PPEVP_PKEY): integer; cdecl;
 function EVP_PKEY_keygen_init(ctx: PEVP_PKEY_CTX): integer; cdecl;
 function EVP_PKEY_keygen(ctx: PEVP_PKEY_CTX; ppkey: PPEVP_PKEY): integer; cdecl;
+function EVP_PKEY_encapsulate_init(ctx: PEVP_PKEY_CTX; params: pointer): integer; cdecl;
+function EVP_PKEY_encapsulate(ctx: PEVP_PKEY_CTX; wrapped: PByte;
+  wrappedlen: PPtrUInt; secret: PByte; secretlen: PPtrUInt): integer; cdecl;
+function EVP_PKEY_decapsulate_init(ctx: PEVP_PKEY_CTX; params: pointer): integer; cdecl;
+function EVP_PKEY_decapsulate(ctx: PEVP_PKEY_CTX; secret: PByte;
+  secretlen: PPtrUInt; wrapped: PByte; wrappedlen: PtrUInt): integer; cdecl;
 function EVP_PKEY_assign(pkey: PEVP_PKEY; typ: integer; key: pointer): integer; cdecl;
 function EVP_PKEY_CTX_ctrl(ctx: PEVP_PKEY_CTX; keytype: integer; optype: integer;
   cmd: integer; p1: integer; p2: pointer): integer; cdecl;
@@ -3913,6 +3929,10 @@ type
     EVP_PKEY_paramgen: function(ctx: PEVP_PKEY_CTX; ppkey: PPEVP_PKEY): integer; cdecl;
     EVP_PKEY_keygen_init: function(ctx: PEVP_PKEY_CTX): integer; cdecl;
     EVP_PKEY_keygen: function(ctx: PEVP_PKEY_CTX; ppkey: PPEVP_PKEY): integer; cdecl;
+    EVP_PKEY_encapsulate_init: function(ctx: PEVP_PKEY_CTX; params: pointer): integer; cdecl;
+    EVP_PKEY_encapsulate: function(ctx: PEVP_PKEY_CTX; wrapped: PByte; wrappedlen: PPtrUInt; secret: PByte; secretlen: PPtrUInt): integer; cdecl;
+    EVP_PKEY_decapsulate_init: function(ctx: PEVP_PKEY_CTX; params: pointer): integer; cdecl;
+    EVP_PKEY_decapsulate: function(ctx: PEVP_PKEY_CTX; secret: PByte; secretlen: PPtrUInt; wrapped: PByte; wrappedlen: PtrUInt): integer; cdecl;
     EVP_PKEY_assign: function(pkey: PEVP_PKEY; typ: integer; key: pointer): integer; cdecl;
     EVP_PKEY_CTX_ctrl: function(ctx: PEVP_PKEY_CTX; keytype: integer; optype: integer; cmd: integer; p1: integer; p2: pointer): integer; cdecl;
     EVP_PKEY_CTX_set1_pbe_pass: function(ctx: PEVP_PKEY_CTX; pass: PAnsiChar; passlen: integer): integer; cdecl;
@@ -3943,7 +3963,7 @@ type
   end;
 
 const
-  LIBCRYPTO_ENTRIES: array[0..362] of PAnsiChar = (
+  LIBCRYPTO_ENTRIES: array[0..366] of PAnsiChar = (
     'CRYPTO_malloc',
     'CRYPTO_set_mem_functions',
     'CRYPTO_free',
@@ -4280,6 +4300,10 @@ const
     'EVP_PKEY_paramgen',
     'EVP_PKEY_keygen_init',
     'EVP_PKEY_keygen',
+    '?EVP_PKEY_encapsulate_init', // OpenSSL 3.0+
+    '?EVP_PKEY_encapsulate',
+    '?EVP_PKEY_decapsulate_init',
+    '?EVP_PKEY_decapsulate',
     'EVP_PKEY_assign',
     'EVP_PKEY_CTX_ctrl',
     '?EVP_PKEY_CTX_set1_pbe_pass', // macros, not real functions on OpenSSL 1.1
@@ -6086,6 +6110,40 @@ begin
   result := libcrypto.EVP_PKEY_keygen(ctx, ppkey);
 end;
 
+function EVP_PKEY_encapsulate_init(ctx: PEVP_PKEY_CTX; params: pointer): integer;
+begin
+  if Assigned(libcrypto.EVP_PKEY_encapsulate_init) then
+    result := libcrypto.EVP_PKEY_encapsulate_init(ctx, params)
+  else
+    result := 0; // before OpenSSL 3.0
+end;
+
+function EVP_PKEY_encapsulate(ctx: PEVP_PKEY_CTX; wrapped: PByte;
+  wrappedlen: PPtrUInt; secret: PByte; secretlen: PPtrUInt): integer;
+begin
+  if Assigned(libcrypto.EVP_PKEY_encapsulate) then
+    result := libcrypto.EVP_PKEY_encapsulate(ctx, wrapped, wrappedlen, secret, secretlen)
+  else
+    result := 0; // before OpenSSL 3.0
+end;
+
+function EVP_PKEY_decapsulate_init(ctx: PEVP_PKEY_CTX; params: pointer): integer;
+begin
+  if Assigned(libcrypto.EVP_PKEY_decapsulate_init) then
+    result := libcrypto.EVP_PKEY_decapsulate_init(ctx, params)
+  else
+    result := 0; // before OpenSSL 3.0
+end;
+
+function EVP_PKEY_decapsulate(ctx: PEVP_PKEY_CTX; secret: PByte;
+  secretlen: PPtrUInt; wrapped: PByte; wrappedlen: PtrUInt): integer;
+begin
+  if Assigned(libcrypto.EVP_PKEY_decapsulate) then
+    result := libcrypto.EVP_PKEY_decapsulate(ctx, secret, secretlen, wrapped, wrappedlen)
+  else
+    result := 0; // before OpenSSL 3.0
+end;
+
 function EVP_PKEY_assign(pkey: PEVP_PKEY; typ: integer; key: pointer): integer;
 begin
   result := libcrypto.EVP_PKEY_assign(pkey, typ, key);
@@ -7783,6 +7841,28 @@ function EVP_PKEY_keygen_init(ctx: PEVP_PKEY_CTX): integer; cdecl;
 
 function EVP_PKEY_keygen(ctx: PEVP_PKEY_CTX; ppkey: PPEVP_PKEY): integer; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_PKEY_keygen';
+
+function EVP_PKEY_encapsulate_init(ctx: PEVP_PKEY_CTX; params: pointer): integer; cdecl;
+begin
+  result := 0; // only OpenSSL 1.1 is supported yet as static linking
+end;
+
+function EVP_PKEY_encapsulate(ctx: PEVP_PKEY_CTX; wrapped: PByte;
+  wrappedlen: PPtrUInt; secret: PByte; secretlen: PPtrUInt): integer; cdecl;
+begin
+  result := 0; // only OpenSSL 1.1 is supported yet as static linking
+end;
+
+function EVP_PKEY_decapsulate_init(ctx: PEVP_PKEY_CTX; params: pointer): integer; cdecl;
+begin
+  result := 0; // only OpenSSL 1.1 is supported yet as static linking
+end;
+
+function EVP_PKEY_decapsulate(ctx: PEVP_PKEY_CTX; secret: PByte;
+  secretlen: PPtrUInt; wrapped: PByte; wrappedlen: PtrUInt): integer; cdecl;
+begin
+  result := 0; // only OpenSSL 1.1 is supported yet as static linking
+end;
 
 function EVP_PKEY_assign(pkey: PEVP_PKEY; typ: integer; key: pointer): integer; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_PKEY_assign';
@@ -10750,6 +10830,65 @@ begin
   FastSetRawByteString(x, pub + 1, publen);
   FastSetRawByteString(y, pub + publen + 1, publen);
   OPENSSL_free(pub);
+end;
+
+function EVP_PKEY.Encapsulate(out Cipher, Secret: RawByteString): boolean;
+var
+  ctx: PEVP_PKEY_CTX;
+  clen, slen: PtrUInt;
+begin
+  // expects @self to be a public (or private) key
+  result := false;
+  if @self = nil then
+    exit;
+  ctx := EVP_PKEY_CTX_new(@self, nil);
+  if ctx = nil then
+    exit;
+  try
+    result :=
+      (EVP_PKEY_encapsulate_init(ctx, nil) = OPENSSLSUCCESS) and
+      (EVP_PKEY_encapsulate(ctx, nil, @clen, nil, @slen) = OPENSSLSUCCESS) and
+      (EVP_PKEY_encapsulate(ctx,
+         FastNewRawByteString(Cipher, clen), @clen,
+         FastNewRawByteString(Secret, slen), @slen) = OPENSSLSUCCESS);
+  finally
+    EVP_PKEY_CTX_free(ctx);
+  end;
+  if result then
+    exit;
+  FillZero(Secret);
+  Cipher := '';
+  Secret := '';
+end;
+
+function EVP_PKEY.Decapsulate(const Cipher: RawByteString;
+  out Secret: RawByteString): boolean;
+var
+  ctx: PEVP_PKEY_CTX;
+  slen: PtrUInt;
+begin
+  // expects @self to be a private key
+  result := false;
+  if @self = nil then
+    exit;
+  ctx := EVP_PKEY_CTX_new(@self, nil);
+  if ctx = nil then
+    exit;
+  try
+    result :=
+      (EVP_PKEY_decapsulate_init(ctx, nil) = OPENSSLSUCCESS) and
+      (EVP_PKEY_decapsulate(ctx, nil, @slen,
+         pointer(Cipher), length(Cipher)) = OPENSSLSUCCESS) and
+      (EVP_PKEY_decapsulate(ctx,
+         FastNewRawByteString(Secret, slen), @slen,
+         pointer(Cipher), length(Cipher)) = OPENSSLSUCCESS);
+  finally
+    EVP_PKEY_CTX_free(ctx);
+  end;
+  if result then
+    exit;
+  FillZero(Secret);
+  Secret := '';
 end;
 
 

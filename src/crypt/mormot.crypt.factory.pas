@@ -284,6 +284,10 @@ type
   /// the algorithms supported by a ICryptPublicKey/ICryptPrivateKey
   // - does not match TCryptAsymAlgo because ckaRsa/ckaRsaPss do not define the
   // hash algorithm needed, so dedicated caaRSxxx/caaPSxxx items are needed
+  // - ckaMlKem512, ckaMlKem768 and ckaMlKem1024 are the FIPS 203 ML-KEM
+  // post-quantum key encapsulation of OpenSSL 3.5+ (128, 192 and 256-bit of
+  // security): they can not sign, so have no TCryptAsymAlgo, and only support
+  // ICryptPublicKey.Encapsulate and ICryptPrivateKey.Decapsulate
   TCryptKeyAlgo = (
     ckaNone,
     ckaRsa,
@@ -295,7 +299,10 @@ type
     ckaEdDSA,
     ckaMlDsa44,
     ckaMlDsa65,
-    ckaMlDsa87);
+    ckaMlDsa87,
+    ckaMlKem512,
+    ckaMlKem768,
+    ckaMlKem1024);
 
   /// asymmetric public-key cryptography parent class, as returned by Asym()
   TCryptAsym = class(TCryptAlgo)
@@ -399,6 +406,12 @@ type
     /// use EciesSeal or RSA sealing, i.e. encryption with this public key
     function Seal(const Message: RawByteString;
       const Cipher: RawUtf8): RawByteString;
+    /// generate a new shared secret and its encapsulation for this public key
+    // - only for a Key Encapsulation Mechanism, e.g. ckaMlKem768
+    // - Cipher is to be sent to the owner of the associated private key
+    // - Secret should not be used directly as key, but through a KDF
+    // - returns false if this key or its provider does not support it
+    function Encapsulate(out Cipher, Secret: RawByteString): boolean;
     /// the high-level asymmetric algorithm used for this public key
     function KeyAlgo: TCryptKeyAlgo;
     /// direct access to the class instance implementing this interface
@@ -417,7 +430,13 @@ type
     /// create a new private / public key pair
     // - this instance should be void, i.e. just created with no prior Load
     // - returns the associated public key binary in X.509 SubjectPublicKey format
-    function Generate(Algorithm: TCryptAsymAlgo): RawByteString;
+    function Generate(Algorithm: TCryptAsymAlgo): RawByteString; overload;
+    /// create a new private / public key pair from its key algorithm
+    // - to be used e.g. for ckaMlKem768, which has no TCryptAsymAlgo
+    // - this instance should be void, i.e. just created with no prior Load
+    // - returns the associated public key binary in X.509 SubjectPublicKey
+    // format, which is the raw FIPS 203 encapsulation key for ML-KEM
+    function Generate(Algorithm: TCryptKeyAlgo): RawByteString; overload;
     /// return the private key as raw binary
     // - follow PKCS#8 PrivateKeyInfo encoding for RSA and prime256v1
     function ToDer: RawByteString;
@@ -439,6 +458,15 @@ type
     /// compute the shared-secret with another public key
     // - by design, ECDHE is only available for ECC
     function SharedSecret(const PeerKey: ICryptPublicKey): RawByteString;
+    /// retrieve the shared secret of an encapsulation with this private key
+    // - only for a Key Encapsulation Mechanism, e.g. ckaMlKem768
+    // - returns false e.g. if Cipher has not the expected length, or if this
+    // key or its provider does not support it
+    // - a tampered Cipher of the expected length is not detected by ML-KEM,
+    // but returns true with an unrelated Secret: both parties should confirm
+    // that they share the same key before using it
+    function Decapsulate(const Cipher: RawByteString;
+      out Secret: RawByteString): boolean;
     /// the high-level asymmetric algorithm used for this private key
     function KeyAlgo: TCryptKeyAlgo;
     /// direct access to the class instance implementing this interface
@@ -472,6 +500,7 @@ type
     function GetParams(out x, y: RawByteString): boolean; virtual; abstract;
     function Seal(const Message: RawByteString;
       const Cipher: RawUtf8): RawByteString; virtual; abstract;
+    function Encapsulate(out Cipher, Secret: RawByteString): boolean; virtual;
   end;
 
   /// abstract public key metaclass, as stored by the CryptPublicKey[] factory
@@ -490,7 +519,10 @@ type
     // ICryptPrivateKey methods
     function Load(Algorithm: TCryptKeyAlgo; const AssociatedKey: ICryptPublicKey;
       const PrivateKeySaved: RawByteString; const Password: SpiUtf8): boolean; virtual;
-    function Generate(Algorithm: TCryptAsymAlgo): RawByteString; virtual; abstract;
+    function Generate(Algorithm: TCryptAsymAlgo): RawByteString;
+      overload; virtual; abstract;
+    function Generate(Algorithm: TCryptKeyAlgo): RawByteString;
+      overload; virtual;
     function ToDer: RawByteString; virtual; abstract;
     function ToSubjectPublicKey: RawByteString; virtual; abstract;
     function Save(AsPem: boolean; const Password: SpiUtf8): RawByteString; virtual;
@@ -502,6 +534,8 @@ type
       const Cipher: RawUtf8): RawByteString; virtual; abstract;
     function SharedSecret(
       const PeerKey: ICryptPublicKey): RawByteString; virtual;
+    function Decapsulate(const Cipher: RawByteString;
+      out Secret: RawByteString): boolean; virtual;
   end;
 
   /// abstract public key metaclass class, as stored by the CryptPrivateKey factory
@@ -800,6 +834,9 @@ const
 
   /// the known key algorithms which implement ML-DSA cryptography
   CKA_MLDSA = [ckaMlDsa44 .. ckaMlDsa87];
+
+  /// the known key algorithms which implement ML-KEM key encapsulation
+  CKA_MLKEM = [ckaMlKem512 .. ckaMlKem1024];
 
   /// such a Certificate could be used for anything
   CU_ALL = [low(TCryptCertUsage) .. high(TCryptCertUsage)];
@@ -1972,7 +2009,10 @@ const
     '1.3.101.112',            // ckaEdDSA
     '2.16.840.1.101.3.4.3.17',  // ckaMlDsa44
     '2.16.840.1.101.3.4.3.18',  // ckaMlDsa65
-    '2.16.840.1.101.3.4.3.19'); // ckaMlDsa87
+    '2.16.840.1.101.3.4.3.19',  // ckaMlDsa87
+    '2.16.840.1.101.3.4.4.1',   // ckaMlKem512
+    '2.16.840.1.101.3.4.4.2',   // ckaMlKem768
+    '2.16.840.1.101.3.4.4.3');  // ckaMlKem1024
 
 /// cipher a PrivateKeyInfo DER binary into standard PKCS#8 encryptedPrivateKeyInfo
 function PrivateKeyToPkcs8(Algorithm: TCryptKeyAlgo;
@@ -3078,7 +3118,10 @@ const
     'syneddsa',   // ckaEdDSA
     'synmld44',   // ckaMlDsa44
     'synmld65',   // ckaMlDsa65
-    'synmld87');  // ckaMlDsa87
+    'synmld87',   // ckaMlDsa87
+    'synmlk512',  // ckaMlKem512
+    'synmlk768',  // ckaMlKem768
+    'synmlk1024'); // ckaMlKem1024
 
   /// per algorithm PrivateKeyEncrypt/PrivateKeyDecrypt AF-32 rounds
   // - ckaRsa/ckaRsaPss share the same public/private key files by definition
@@ -3094,7 +3137,10 @@ const
     31,    // ckaEdDSA
     31,    // ckaMlDsa44
     31,    // ckaMlDsa65
-    31);   // ckaMlDsa87
+    31,    // ckaMlDsa87
+    31,    // ckaMlKem512
+    31,    // ckaMlKem768
+    31);   // ckaMlKem1024
 
 { TCryptAbstractKey }
 
@@ -3139,8 +3185,26 @@ begin
     pointer(Data), pointer(Sig), length(Data), length(Sig));
 end;
 
+function TCryptPublicKey.Encapsulate(out Cipher, Secret: RawByteString): boolean;
+begin
+  result := false; // unsupported by this algorithm or this provider
+end;
+
 
 { TCryptPrivateKey }
+
+function TCryptPrivateKey.Generate(Algorithm: TCryptKeyAlgo): RawByteString;
+var
+  caa: TCryptAsymAlgo;
+begin
+  for caa := low(caa) to high(caa) do
+    if CAA_CKA[caa] = Algorithm then
+    begin
+      result := Generate(caa); // e.g. caaRS256 for ckaRsa
+      exit;
+    end;
+  FastAssignNew(result); // e.g. ML-KEM is unsupported by this provider
+end;
 
 function TCryptPrivateKey.Save(AsPem: boolean;
   const Password: SpiUtf8): RawByteString;
@@ -3283,6 +3347,12 @@ function TCryptPrivateKey.SharedSecret(
   const PeerKey: ICryptPublicKey): RawByteString;
 begin
   FastAssignNew(result); // unsupported by this algorithm (only ECC by now)
+end;
+
+function TCryptPrivateKey.Decapsulate(const Cipher: RawByteString;
+  out Secret: RawByteString): boolean;
+begin
+  result := false; // unsupported by this algorithm or this provider
 end;
 
 
@@ -4921,7 +4991,7 @@ begin
     result := ckaEdDSA
   else
   begin
-    for result := ckaMlDsa44 to ckaMlDsa87 do
+    for result := ckaMlDsa44 to ckaMlKem1024 do
       if oid = CKA_OID[result] then
         exit;
     result := ckaNone;
@@ -4938,7 +5008,7 @@ begin
                 ]);
     ckaRsaPss,
     ckaEdDSA,
-    ckaMlDsa44 .. ckaMlDsa87:
+    ckaMlDsa44 .. ckaMlKem1024:
       result := Asn(ASN1_SEQ, [
                   AsnOid(pointer(CKA_OID[cka]))
                 ]);
