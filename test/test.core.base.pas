@@ -8281,6 +8281,10 @@ const
   UTF8_UCS4: array[0..11] of cardinal = ($01, $81, $801, $fff, $ffff, $10000,
     UNICODE_MAX, UNICODE_MAX + 1, $1000000, $2000000, $10000000, $7f000000);
 begin
+  {$ifdef DELPHIPOSIX} // see #881
+  CheckEqual(Unicode_CodePage, DefaultSystemCodePage);
+  CheckEqual(CurrentAnsiConvert.CodePage, DefaultSystemCodePage);
+  {$endif DELPHIPOSIX}
   // Trim*() functions
   CheckEqual(TrimU(''), '');
   CheckEqual(TrimU('a'), 'a');

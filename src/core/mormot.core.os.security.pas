@@ -2973,6 +2973,12 @@ const
 
   NERR_Success = 0;
 
+  DSROLE_PRIMARY_DS_RUNNING          = $00000001;
+  DSROLE_PRIMARY_DS_MIXED_MODE       = $00000002;
+  DSROLE_UPGRADE_IN_PROGRESS         = $00000004;
+  DSROLE_PRIMARY_DS_READONLY         = $00000008;
+  DSROLE_PRIMARY_DOMAIN_GUID_PRESENT = $01000000;
+
 type
   TNetApiStatus = cardinal;
 
@@ -2983,7 +2989,41 @@ type
     jsWorkgroup,
     jsDomain);
 
-// published since used by mormot.lib.sspi
+type
+  /// the role of a computer in its primary domain or workgroup
+  TWinDomainRole = (
+    wdrStandaloneWorkstation,
+    wdrMemberWorkstation,
+    wdrStandaloneServer,
+    wdrMemberServer,
+    wdrBackupDomainController,
+    wdrPrimaryDomainController);
+
+  /// the local computer domain information as returned by WinPrimaryDomainInfo()
+  // - retrieved from the Windows DsRoleGetPrimaryDomainInformation() API
+  // - could also identify a standalone computer or a workgroup member
+  TWinDomainInfo = record
+    /// the role of the computer within its domain or workgroup
+    Role: TWinDomainRole;
+    /// the raw DSROLE_PRIMARY_* flags returned by the Windows API
+    Flags: cardinal;
+    /// the DNS name of the joined Active Directory domain
+    // - e.g. 'ad.mycompany.com', or '' if no AD domain is available
+    DomainName: RawUtf8;
+    /// the NetBIOS name of the domain or workgroup
+    // - e.g. 'MYCOMPANY' or 'WORKGROUP'
+    NetbiosDomain: RawUtf8;
+    /// the DNS name of the Active Directory forest root domain
+    // - may differ from DomainName if joined to a child domain
+    // - could be used to discover Global Catalog servers
+    ForestName: RawUtf8;
+    /// the unique identifier of the joined Active Directory domain
+    // - is not the computer, domain controller or forest GUID
+    // - equals GUID_NULL if DSROLE_PRIMARY_DOMAIN_GUID_PRESENT is not set
+    DomainGuid: TGuid;
+  end;
+
+/// published raw netapi32.dll function since needed by mormot.lib.sspi
 function NetApiBufferFree(Buffer: pointer): TNetApiStatus;
     stdcall; external netapi32;
 
@@ -2991,6 +3031,15 @@ function NetApiBufferFree(Buffer: pointer): TNetApiStatus;
 // - could return the associated joined workgroup or domain name
 // - the value is cached for the current computer (server = '')
 function WinJoinStatus(const server: RawUtf8 = ''; name: PRawUtf8 = nil): TJoinStatus;
+
+/// retrieve the local computer domain membership information
+// - returns false if the DsRol*() Windows API is unavailable or failed
+// - may return true on a standalone computer with no AD domain
+function WinPrimaryDomainInfo(var Info: TWinDomainInfo): boolean;
+
+/// retrieve the DNS name of the joined Active Directory domain
+// - returns '' if unavailable or not joined to an AD domain
+function WinPrimaryAdDomainName: RawUtf8;
 
 
 { some Windows API redefined here for Delphi and FPC consistency }
@@ -4106,7 +4155,7 @@ const
     '1.2.840.10045.4.3.2',    // Sha256Ecc
     '1.2.840.10045.4.3.3',    // Sha384Ecc
     '1.2.840.10045.4.3.4',    // Sha512Ecc
-    '1.3.101.110');           // Sha512EdDSA
+    '1.3.101.112');           // Sha512EdDSA
   OID_CERT_NAME: array[-1 .. high(OID_CERT)] of RawUtf8 = (
     '',
     'md5RSA',        // Md5Rsa
@@ -9114,6 +9163,68 @@ begin
     win_join := result;
   win_safe.UnLock;
 end;
+
+type
+  PDsRolePrimaryDomainInfoBasic = ^TDsRolePrimaryDomainInfoBasic;
+  TDsRolePrimaryDomainInfoBasic = record
+    MachineRole: DWord;
+    Flags: DWord;
+    DomainNameFlat: PWideChar;
+    DomainNameDns: PWideChar;
+    DomainForestName: PWideChar;
+    DomainGuid: TGuid;
+  end;
+
+const
+  DsRolePrimaryDomainInfoBasic = 1;
+
+var
+  dsrolelib: THandle;
+  DsRoleGetPrimaryDomainInformation: function(Server: PWideChar;
+    InfoLevel: DWord; var Buffer: PDsRolePrimaryDomainInfoBasic): TNetApiStatus; stdcall;
+  DsRoleFreeMemory: procedure(Buffer: pointer); stdcall;
+
+function WinPrimaryDomainInfo(var Info: TWinDomainInfo): boolean;
+var
+  p: PDsRolePrimaryDomainInfoBasic;
+begin
+  result := false;
+  Finalize(Info);
+  FillCharFast(Info, SizeOf(Info), 0);
+  if not DelayedProc(DsRoleFreeMemory, dsrolelib, netapi32,
+       'DsRoleFreeMemory') or
+     not DelayedProc(DsRoleGetPrimaryDomainInformation, dsrolelib, netapi32,
+       'DsRoleGetPrimaryDomainInformation') then
+    exit;
+  p := nil;
+  if (DsRoleGetPrimaryDomainInformation(
+       nil, DsRolePrimaryDomainInfoBasic, p) = ERROR_SUCCESS) and
+     (p <> nil) then
+    try
+      if p^.MachineRole > byte(high(TWinDomainRole)) then
+        exit;
+      Info.Role := TWinDomainRole(p^.MachineRole);
+      Info.Flags := p^.Flags;
+      Win32PWideCharToUtf8(p^.DomainNameDns,    Info.DomainName);
+      Win32PWideCharToUtf8(p^.DomainNameFlat,   Info.NetbiosDomain);
+      Win32PWideCharToUtf8(p^.DomainForestName, Info.ForestName);
+      if Info.Flags and DSROLE_PRIMARY_DOMAIN_GUID_PRESENT <> 0 then
+        Info.DomainGuid := p^.DomainGuid;
+      result := true;
+    finally
+      DsRoleFreeMemory(p);
+    end;
+end;
+
+function WinPrimaryAdDomainName: RawUtf8;
+var
+  info: TWinDomainInfo;
+begin
+  result := '';
+  if WinPrimaryDomainInfo(info) then
+    result := info.DomainName;
+end;
+
 
 function GetNamedSecurityInfoW(pObjectName: PWideChar; ObjectType,
   SecurityInfo: cardinal; ppsidOwner, ppsidGroup, ppDacl, ppSacl: pointer;

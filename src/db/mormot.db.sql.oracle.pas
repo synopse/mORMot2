@@ -1692,14 +1692,17 @@ txt:                    VDBType := SQLT_STR; // use STR external data type (SQLT
                             ESqlDBOracle.RaiseUtf8('%.ExecutePrepared: % ' +
                               'blob length exceeds max size for parameter #%',
                               [self, KB(oLength), i + 1]);
-                          UniqueString(VData); // for thread-safety
-                          PInteger(PtrUInt(pointer(VData)) - SizeOf(integer))^ := oLength;
+                          UniqueString(VData); // for thread-safety (before taking the pointer)
                           if {%H-}wasStringHacked = nil then
                             SetLength(wasStringHacked, fParamCount shr 3 + 1);
                           SetBitPtr(pointer(wasStringHacked), i); // for unpatching below
                           {$endif FPC_64}
-                          oData := pointer(VData);
-                          dec(oDataStr, SizeOf(integer));
+                          // OCI expects the int32 length just before the data, i.e. at the
+                          // string length field (Delphi) or in its upper half (FPC_64)
+                          oData := PAnsiChar(pointer(VData)) - SizeOf(integer);
+                          {$ifdef FPC_64}
+                          PInteger(oData)^ := oLength;
+                          {$endif FPC_64}
                           Inc(oLength, SizeOf(integer));
                         end;
                       end;

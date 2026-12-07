@@ -512,6 +512,9 @@ const
   NID_sect571r1 = 734;
   SN_ED25519 = 'ED25519';
   NID_ED25519 = 1087;
+  NID_ML_KEM_512 = 1454; // OpenSSL 3.5+
+  NID_ML_KEM_768 = 1455;
+  NID_ML_KEM_1024 = 1456;
   NID_ML_DSA_44 = 1457; // OpenSSL 3.5+
   NID_ML_DSA_65 = 1458;
   NID_ML_DSA_87 = 1459;
@@ -557,6 +560,9 @@ const
   EVP_PKEY_DH = NID_dhKeyAgreement;
   EVP_PKEY_EC = NID_X9_62_id_ecPublicKey;
   EVP_PKEY_ED25519 = NID_ED25519;
+  EVP_PKEY_ML_KEM_512 = NID_ML_KEM_512; // OpenSSL 3.5+
+  EVP_PKEY_ML_KEM_768 = NID_ML_KEM_768;
+  EVP_PKEY_ML_KEM_1024 = NID_ML_KEM_1024;
   EVP_PKEY_ML_DSA_44 = NID_ML_DSA_44; // OpenSSL 3.5+
   EVP_PKEY_ML_DSA_65 = NID_ML_DSA_65;
   EVP_PKEY_ML_DSA_87 = NID_ML_DSA_87;
@@ -1406,6 +1412,10 @@ type
     // methods below are for ECC algorithm only
     procedure EccGetPubKeyCompressed(out k: RawByteString);
     procedure EccGetPubKeyUncompressed(out x, y: RawByteString);
+    // methods below are for KEM algorithms only, e.g. ML-KEM since OpenSSL 3.5
+    function Encapsulate(out Cipher, Secret: RawByteString): boolean;
+    function Decapsulate(const Cipher: RawByteString;
+      out Secret: RawByteString): boolean;
   end;
 
   PEVP_PKEY = ^EVP_PKEY;
@@ -1654,6 +1664,7 @@ type
   X509_REQ = object
   public
     function GetName: PX509_NAME;
+    /// the public key of this request - owned by it, so should not be freed
     function GetPublicKey: PEVP_PKEY;
     function ToBinary: RawByteString;
     function ToPem: RawUtf8;
@@ -1950,6 +1961,7 @@ type
       {$ifdef HASINLINE} inline; {$endif}
     function GetIssuerName: PX509_NAME;
       {$ifdef HASINLINE} inline; {$endif}
+    /// the public key of this certificate - owned by it, so should not be freed
     function GetPublicKey: PEVP_PKEY;
       {$ifdef HASINLINE} inline; {$endif}
     /// the Certificate Genuine Serial Number
@@ -2308,6 +2320,7 @@ function BIO_new_socket(sock: integer; close_flag: integer): PBIO; cdecl;
 function X509_get_issuer_name(a: PX509): PX509_NAME; cdecl;
 function X509_get_subject_name(a: PX509): PX509_NAME; cdecl;
 function X509_get_pubkey(x: PX509): PEVP_PKEY; cdecl;
+function X509_get0_pubkey(x: PX509): PEVP_PKEY; cdecl;
 function X509_get_signature_nid(x: PX509): integer; cdecl;
 function X509_get_signature_info(x: PX509; mdnid, pknid, secbits, flags: PInteger): integer; cdecl;
 function X509_up_ref(x: PX509): integer;
@@ -2332,6 +2345,7 @@ function i2d_X509_REQ_bio(bp: PBIO; req: PX509_REQ): integer; cdecl;
 function PEM_write_bio_X509_REQ(bp: PBIO; x: PX509_REQ): integer; cdecl;
 function X509_REQ_get_subject_name(req: PX509_REQ): PX509_NAME; cdecl;
 function X509_REQ_get_pubkey(req: PX509_REQ): PEVP_PKEY; cdecl;
+function X509_REQ_get0_pubkey(req: PX509_REQ): PEVP_PKEY; cdecl;
 function X509_REQ_set_pubkey(x: PX509_REQ; pkey: PEVP_PKEY): integer; cdecl;
 function X509_getm_notBefore(x: PX509): PASN1_TIME; cdecl;
 function X509_getm_notAfter(x: PX509): PASN1_TIME; cdecl;
@@ -2641,6 +2655,12 @@ function EVP_PKEY_paramgen_init(ctx: PEVP_PKEY_CTX): integer; cdecl;
 function EVP_PKEY_paramgen(ctx: PEVP_PKEY_CTX; ppkey: PPEVP_PKEY): integer; cdecl;
 function EVP_PKEY_keygen_init(ctx: PEVP_PKEY_CTX): integer; cdecl;
 function EVP_PKEY_keygen(ctx: PEVP_PKEY_CTX; ppkey: PPEVP_PKEY): integer; cdecl;
+function EVP_PKEY_encapsulate_init(ctx: PEVP_PKEY_CTX; params: pointer): integer; cdecl;
+function EVP_PKEY_encapsulate(ctx: PEVP_PKEY_CTX; wrapped: PByte;
+  wrappedlen: PPtrUInt; secret: PByte; secretlen: PPtrUInt): integer; cdecl;
+function EVP_PKEY_decapsulate_init(ctx: PEVP_PKEY_CTX; params: pointer): integer; cdecl;
+function EVP_PKEY_decapsulate(ctx: PEVP_PKEY_CTX; secret: PByte;
+  secretlen: PPtrUInt; wrapped: PByte; wrappedlen: PtrUInt): integer; cdecl;
 function EVP_PKEY_assign(pkey: PEVP_PKEY; typ: integer; key: pointer): integer; cdecl;
 function EVP_PKEY_CTX_ctrl(ctx: PEVP_PKEY_CTX; keytype: integer; optype: integer;
   cmd: integer; p1: integer; p2: pointer): integer; cdecl;
@@ -3617,6 +3637,7 @@ type
     X509_get_issuer_name: function(a: PX509): PX509_NAME; cdecl;
     X509_get_subject_name: function(a: PX509): PX509_NAME; cdecl;
     X509_get_pubkey: function(x: PX509): PEVP_PKEY; cdecl;
+    X509_get0_pubkey: function(x: PX509): PEVP_PKEY; cdecl;
     X509_get_signature_nid: function(x: PX509): integer; cdecl;
     X509_get_signature_info: function(x: PX509; mdnid, pknid, secbits, flags: PInteger): integer; cdecl;
     X509_up_ref: function(x: PX509): integer; cdecl;
@@ -3640,6 +3661,7 @@ type
     PEM_write_bio_X509_REQ: function(bp: PBIO; x: PX509_REQ): integer; cdecl;
     X509_REQ_get_subject_name: function(req: PX509_REQ): PX509_NAME; cdecl;
     X509_REQ_get_pubkey: function(req: PX509_REQ): PEVP_PKEY; cdecl;
+    X509_REQ_get0_pubkey: function(req: PX509_REQ): PEVP_PKEY; cdecl;
     X509_REQ_set_pubkey: function(x: PX509_REQ; pkey: PEVP_PKEY): integer; cdecl;
     X509_getm_notBefore: function(x: PX509): PASN1_TIME; cdecl;
     X509_getm_notAfter: function(x: PX509): PASN1_TIME; cdecl;
@@ -3907,6 +3929,10 @@ type
     EVP_PKEY_paramgen: function(ctx: PEVP_PKEY_CTX; ppkey: PPEVP_PKEY): integer; cdecl;
     EVP_PKEY_keygen_init: function(ctx: PEVP_PKEY_CTX): integer; cdecl;
     EVP_PKEY_keygen: function(ctx: PEVP_PKEY_CTX; ppkey: PPEVP_PKEY): integer; cdecl;
+    EVP_PKEY_encapsulate_init: function(ctx: PEVP_PKEY_CTX; params: pointer): integer; cdecl;
+    EVP_PKEY_encapsulate: function(ctx: PEVP_PKEY_CTX; wrapped: PByte; wrappedlen: PPtrUInt; secret: PByte; secretlen: PPtrUInt): integer; cdecl;
+    EVP_PKEY_decapsulate_init: function(ctx: PEVP_PKEY_CTX; params: pointer): integer; cdecl;
+    EVP_PKEY_decapsulate: function(ctx: PEVP_PKEY_CTX; secret: PByte; secretlen: PPtrUInt; wrapped: PByte; wrappedlen: PtrUInt): integer; cdecl;
     EVP_PKEY_assign: function(pkey: PEVP_PKEY; typ: integer; key: pointer): integer; cdecl;
     EVP_PKEY_CTX_ctrl: function(ctx: PEVP_PKEY_CTX; keytype: integer; optype: integer; cmd: integer; p1: integer; p2: pointer): integer; cdecl;
     EVP_PKEY_CTX_set1_pbe_pass: function(ctx: PEVP_PKEY_CTX; pass: PAnsiChar; passlen: integer): integer; cdecl;
@@ -3937,7 +3963,7 @@ type
   end;
 
 const
-  LIBCRYPTO_ENTRIES: array[0..360] of PAnsiChar = (
+  LIBCRYPTO_ENTRIES: array[0..366] of PAnsiChar = (
     'CRYPTO_malloc',
     'CRYPTO_set_mem_functions',
     'CRYPTO_free',
@@ -3984,6 +4010,7 @@ const
     'X509_get_issuer_name',
     'X509_get_subject_name',
     'X509_get_pubkey',
+    'X509_get0_pubkey',
     'X509_get_signature_nid',
     '?X509_get_signature_info',
     'X509_up_ref',
@@ -4007,6 +4034,7 @@ const
     'PEM_write_bio_X509_REQ',
     'X509_REQ_get_subject_name',
     'X509_REQ_get_pubkey',
+    'X509_REQ_get0_pubkey',
     'X509_REQ_set_pubkey',
     'X509_getm_notBefore',
     'X509_getm_notAfter',
@@ -4272,6 +4300,10 @@ const
     'EVP_PKEY_paramgen',
     'EVP_PKEY_keygen_init',
     'EVP_PKEY_keygen',
+    '?EVP_PKEY_encapsulate_init', // OpenSSL 3.0+
+    '?EVP_PKEY_encapsulate',
+    '?EVP_PKEY_decapsulate_init',
+    '?EVP_PKEY_decapsulate',
     'EVP_PKEY_assign',
     'EVP_PKEY_CTX_ctrl',
     '?EVP_PKEY_CTX_set1_pbe_pass', // macros, not real functions on OpenSSL 1.1
@@ -4553,6 +4585,11 @@ begin
   result := libcrypto.X509_get_pubkey(x);
 end;
 
+function X509_get0_pubkey(x: PX509): PEVP_PKEY;
+begin
+  result := libcrypto.X509_get0_pubkey(x);
+end;
+
 function X509_get_signature_nid(x: PX509): integer;
 begin
   result := libcrypto.X509_get_signature_nid(x);
@@ -4669,6 +4706,11 @@ end;
 function X509_REQ_get_pubkey(req: PX509_REQ): PEVP_PKEY;
 begin
   result := libcrypto.X509_REQ_get_pubkey(req);
+end;
+
+function X509_REQ_get0_pubkey(req: PX509_REQ): PEVP_PKEY;
+begin
+  result := libcrypto.X509_REQ_get0_pubkey(req);
 end;
 
 function X509_REQ_set_pubkey(x: PX509_REQ; pkey: PEVP_PKEY): integer;
@@ -6068,6 +6110,40 @@ begin
   result := libcrypto.EVP_PKEY_keygen(ctx, ppkey);
 end;
 
+function EVP_PKEY_encapsulate_init(ctx: PEVP_PKEY_CTX; params: pointer): integer;
+begin
+  if Assigned(libcrypto.EVP_PKEY_encapsulate_init) then
+    result := libcrypto.EVP_PKEY_encapsulate_init(ctx, params)
+  else
+    result := 0; // before OpenSSL 3.0
+end;
+
+function EVP_PKEY_encapsulate(ctx: PEVP_PKEY_CTX; wrapped: PByte;
+  wrappedlen: PPtrUInt; secret: PByte; secretlen: PPtrUInt): integer;
+begin
+  if Assigned(libcrypto.EVP_PKEY_encapsulate) then
+    result := libcrypto.EVP_PKEY_encapsulate(ctx, wrapped, wrappedlen, secret, secretlen)
+  else
+    result := 0; // before OpenSSL 3.0
+end;
+
+function EVP_PKEY_decapsulate_init(ctx: PEVP_PKEY_CTX; params: pointer): integer;
+begin
+  if Assigned(libcrypto.EVP_PKEY_decapsulate_init) then
+    result := libcrypto.EVP_PKEY_decapsulate_init(ctx, params)
+  else
+    result := 0; // before OpenSSL 3.0
+end;
+
+function EVP_PKEY_decapsulate(ctx: PEVP_PKEY_CTX; secret: PByte;
+  secretlen: PPtrUInt; wrapped: PByte; wrappedlen: PtrUInt): integer;
+begin
+  if Assigned(libcrypto.EVP_PKEY_decapsulate) then
+    result := libcrypto.EVP_PKEY_decapsulate(ctx, secret, secretlen, wrapped, wrappedlen)
+  else
+    result := 0; // before OpenSSL 3.0
+end;
+
 function EVP_PKEY_assign(pkey: PEVP_PKEY; typ: integer; key: pointer): integer;
 begin
   result := libcrypto.EVP_PKEY_assign(pkey, typ, key);
@@ -6851,6 +6927,9 @@ function X509_get_subject_name(a: PX509): PX509_NAME; cdecl;
 function X509_get_pubkey(x: PX509): PEVP_PKEY; cdecl;
   external LIB_CRYPTO name _PU + 'X509_get_pubkey';
 
+function X509_get0_pubkey(x: PX509): PEVP_PKEY; cdecl;
+  external LIB_CRYPTO name _PU + 'X509_get0_pubkey';
+
 function X509_get_signature_nid(x: PX509): integer; cdecl;
   external LIB_CRYPTO name _PU + 'X509_get_signature_nid';
 
@@ -6920,6 +6999,9 @@ function X509_REQ_get_subject_name(req: PX509_REQ): PX509_NAME; cdecl;
 
 function X509_REQ_get_pubkey(req: PX509_REQ): PEVP_PKEY; cdecl;
   external LIB_CRYPTO name _PU + 'X509_REQ_get_pubkey';
+
+function X509_REQ_get0_pubkey(req: PX509_REQ): PEVP_PKEY; cdecl;
+  external LIB_CRYPTO name _PU + 'X509_REQ_get0_pubkey';
 
 function X509_REQ_set_pubkey(x: PX509_REQ; pkey: PEVP_PKEY): integer; cdecl;
   external LIB_CRYPTO name _PU + 'X509_REQ_set_pubkey';
@@ -7760,6 +7842,28 @@ function EVP_PKEY_keygen_init(ctx: PEVP_PKEY_CTX): integer; cdecl;
 function EVP_PKEY_keygen(ctx: PEVP_PKEY_CTX; ppkey: PPEVP_PKEY): integer; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_PKEY_keygen';
 
+function EVP_PKEY_encapsulate_init(ctx: PEVP_PKEY_CTX; params: pointer): integer; cdecl;
+begin
+  result := 0; // only OpenSSL 1.1 is supported yet as static linking
+end;
+
+function EVP_PKEY_encapsulate(ctx: PEVP_PKEY_CTX; wrapped: PByte;
+  wrappedlen: PPtrUInt; secret: PByte; secretlen: PPtrUInt): integer; cdecl;
+begin
+  result := 0; // only OpenSSL 1.1 is supported yet as static linking
+end;
+
+function EVP_PKEY_decapsulate_init(ctx: PEVP_PKEY_CTX; params: pointer): integer; cdecl;
+begin
+  result := 0; // only OpenSSL 1.1 is supported yet as static linking
+end;
+
+function EVP_PKEY_decapsulate(ctx: PEVP_PKEY_CTX; secret: PByte;
+  secretlen: PPtrUInt; wrapped: PByte; wrappedlen: PtrUInt): integer; cdecl;
+begin
+  result := 0; // only OpenSSL 1.1 is supported yet as static linking
+end;
+
 function EVP_PKEY_assign(pkey: PEVP_PKEY; typ: integer; key: pointer): integer; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_PKEY_assign';
 
@@ -8302,7 +8406,7 @@ begin
   if @self = nil then
     result := nil
   else
-    result := X509_REQ_get_pubkey(@self);
+    result := X509_REQ_get0_pubkey(@self); // no reference count increment
 end;
 
 function X509_REQ.Verify(pkey: PEVP_PKEY): boolean;
@@ -8315,17 +8419,8 @@ begin
 end;
 
 function X509_REQ.VerifySelf: boolean;
-var
-  pkey: PEVP_PKEY;
 begin
-  result := false;
-  if @self = nil then
-    exit;
-  pkey := X509_REQ_get_pubkey(@self);
-  if pkey = nil then
-    exit;
-  result := Verify(pkey);
-  pkey.Free;
+  result := Verify(GetPublicKey); // both methods do check for nil
 end;
 
 const
@@ -9702,7 +9797,7 @@ begin
   if @self = nil then
     result := nil
   else
-    result := X509_get_pubkey(@self);
+    result := X509_get0_pubkey(@self); // no reference count increment
 end;
 
 function X509.SerialNumber: RawUtf8;
@@ -10735,6 +10830,72 @@ begin
   FastSetRawByteString(x, pub + 1, publen);
   FastSetRawByteString(y, pub + publen + 1, publen);
   OPENSSL_free(pub);
+end;
+
+function EVP_PKEY.Encapsulate(out Cipher, Secret: RawByteString): boolean;
+var
+  ctx: PEVP_PKEY_CTX;
+  clen, slen: PtrUInt;
+begin
+  // expects @self to be a public (or private) key
+  result := false;
+  if @self = nil then
+    exit;
+  ctx := EVP_PKEY_CTX_new(@self, nil);
+  if ctx = nil then
+    exit;
+  try
+    result :=
+      (EVP_PKEY_encapsulate_init(ctx, nil) = OPENSSLSUCCESS) and
+      (EVP_PKEY_encapsulate(ctx, nil, @clen, nil, @slen) = OPENSSLSUCCESS) and
+      (EVP_PKEY_encapsulate(ctx,
+         FastNewRawByteString(Cipher, clen), @clen,
+         FastNewRawByteString(Secret, slen), @slen) = OPENSSLSUCCESS);
+  finally
+    EVP_PKEY_CTX_free(ctx);
+  end;
+  if result then
+  begin
+    FakeSetLength(Cipher, clen);
+    FakeSetLength(Secret, slen);
+    exit;
+  end;
+  FillZero(Secret);
+  Cipher := '';
+  Secret := '';
+end;
+
+function EVP_PKEY.Decapsulate(const Cipher: RawByteString;
+  out Secret: RawByteString): boolean;
+var
+  ctx: PEVP_PKEY_CTX;
+  slen: PtrUInt;
+begin
+  // expects @self to be a private key
+  result := false;
+  if @self = nil then
+    exit;
+  ctx := EVP_PKEY_CTX_new(@self, nil);
+  if ctx = nil then
+    exit;
+  try
+    result :=
+      (EVP_PKEY_decapsulate_init(ctx, nil) = OPENSSLSUCCESS) and
+      (EVP_PKEY_decapsulate(ctx, nil, @slen,
+         pointer(Cipher), length(Cipher)) = OPENSSLSUCCESS) and
+      (EVP_PKEY_decapsulate(ctx,
+         FastNewRawByteString(Secret, slen), @slen,
+         pointer(Cipher), length(Cipher)) = OPENSSLSUCCESS);
+  finally
+    EVP_PKEY_CTX_free(ctx);
+  end;
+  if result then
+  begin
+    FakeSetLength(Secret, slen);
+    exit;
+  end;
+  FillZero(Secret);
+  Secret := '';
 end;
 
 

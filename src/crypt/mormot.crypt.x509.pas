@@ -383,7 +383,10 @@ const
     xkaEdDSA,     // ckaEdDSA
     xkaMlDsa44,   // ckaMlDsa44
     xkaMlDsa65,   // ckaMlDsa65
-    xkaMlDsa87);  // ckaMlDsa87
+    xkaMlDsa87,   // ckaMlDsa87
+    xkaNone,      // ckaMlKem512
+    xkaNone,      // ckaMlKem768
+    xkaNone);     // ckaMlKem1024
 
   /// internal lookup table from X.509 Public Key Algorithm to our key algorithm
   // - this unit does not support all key types yet
@@ -469,7 +472,7 @@ const
      '1.2.840.10045.4.3.2',    // xsaSha256Ecc256 = sha256ECDSA
      '1.2.840.10045.4.3.3',    // xsaSha384Ecc384 = sha384ECDSA
      '1.2.840.10045.4.3.4',    // xsaSha512Ecc512 = sha512ECDSA
-     '1.3.101.110',            // xsaSha512EdDSA
+     '1.3.101.112',            // xsaSha512EdDSA = CKA_OID[ckaEdDSA]
      '2.16.840.1.101.3.4.3.17', // xsaMlDsa44 = CKA_OID[ckaMlDsa44]
      '2.16.840.1.101.3.4.3.18', // xsaMlDsa65 = CKA_OID[ckaMlDsa65]
      '2.16.840.1.101.3.4.3.19'); // xsaMlDsa87 = CKA_OID[ckaMlDsa87]
@@ -734,6 +737,7 @@ type
     /// return the associated Public Key instance
     // - initialize it from stored Signed.SubjectPublicKey, if needed
     // - may be a faster TCryptPublicKeyOpenSsl, if available
+    // - returns nil if the key is missing, invalid or not supported
     function PublicKey: ICryptPublicKey;
     /// compute the number of security bits of the digital signature
     // - e.g. 112 for RSA-2048, 128 for ECC-256
@@ -2054,7 +2058,8 @@ var
   rnd: THash256Rec;
 begin
   Random128(@rnd.l, @rnd.h);     // unpredictable
-  rnd.b[0] := rnd.b[0] and $7f;  // ensure > 0
+  // $40..$7f = positive ASN1_INT with no padding, as expected by DER
+  rnd.b[0] := (rnd.b[0] and $3f) or $40;
   ToHumanHex(result, @rnd, SizeOf(rnd.sha1)); // 20 bytes is the usual size
 end;
 
@@ -2619,8 +2624,9 @@ begin
   result := fPublicKey;
   if (result <> nil) or
      (Signed.SubjectPublicKey = '') or
-     (Signed.SubjectPublicKeyAlgorithm = xkaNone) then
-    exit;
+     (Signed.SubjectPublicKeyAlgorithm = xkaNone) or
+     (CryptPublicKey[XKA_TO_CKA[Signed.SubjectPublicKeyAlgorithm]] = nil) then
+    exit; // e.g. xkaEcc384 with no OpenSSL
   fSafe.Lock;
   try
     if fPublicKey = nil then
@@ -2813,7 +2819,8 @@ begin
      AsnNextAlgoOid(pos, der, oid, oid2) and
      OidToXsa(oid, xsa) and
      (AsnNextRaw(pos, der, sig) = ASN1_BITSTR) and
-     PublicKey.Verify(XSA_TO_CAA[xsa], nfo, sig) then // check self-signature
+     (PublicKey <> nil) and
+     fPublicKey.Verify(XSA_TO_CAA[xsa], nfo, sig) then // check self-signature
   begin
     // load any extensionRequest (PKCS #9 via CRMF)
     if (AsnNext(posnfo, nfo) = ASN1_CTC0) and // optional attributes sequence
@@ -3446,7 +3453,8 @@ begin
    result := CanVerify(
      Authority, cuCrlSign, {selfsigned=}false, IgnoreError, TimeUtc);
    if result = cvValidSigned then
-     if not Authority.PublicKey.Verify(XSA_TO_CAA[SignatureAlgorithm],
+     if (Authority.PublicKey = nil) or
+        not Authority.fPublicKey.Verify(XSA_TO_CAA[SignatureAlgorithm],
               Signed.ToDer, SignatureValue) then
        result := cvInvalidSignature;
 end;
@@ -4099,9 +4107,10 @@ end;
 function TCryptCertX509Abstract.Encrypt(const Message: RawByteString;
   const Cipher: RawUtf8): RawByteString;
 begin
-  if fX509.HasUsage(cuDataEncipherment) or
-     fX509.HasUsage(cuEncipherOnly) then
-    result := fX509.PublicKey.Seal(Message, Cipher)
+  if (fX509.HasUsage(cuDataEncipherment) or
+      fX509.HasUsage(cuEncipherOnly)) and
+     (fX509.PublicKey <> nil) then
+    result := fX509.fPublicKey.Seal(Message, Cipher)
   else
     FastAssignNew(result);
 end;
@@ -4141,7 +4150,8 @@ end;
 
 function TCryptCertX509Abstract.GetKeyParams(out x, y: RawByteString): boolean;
 begin
-  result := fX509.PublicKey.GetParams(x, y);
+  result := (fX509.PublicKey <> nil) and
+            fX509.fPublicKey.GetParams(x, y);
 end;
 
 
@@ -4963,7 +4973,8 @@ begin
   x := TX509.Create;
   try
     if x.LoadFromDer(der) and
-       (x.SignatureAlgorithm <> xsaNone) then // support PEM or DER input
+       (x.SignatureAlgorithm <> xsaNone) and // support PEM or DER input
+       (CryptCertX509[XSA_TO_CAA[x.SignatureAlgorithm]] <> nil) then
     begin
       result := CryptCertX509[XSA_TO_CAA[x.SignatureAlgorithm]].FromHandle(x);
       if result <> nil then

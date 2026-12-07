@@ -397,6 +397,7 @@ type
     fChunkedState: THttpServerChunkedState;         // 8-bit
     fErrorMessage: string;
     fChunkedSocket: TObject;  // THttpServerSocket set by THttpServer.Process
+    fConnection: TObject;     // e.g. THttpAsyncServerConnection
     fTempWriter: TJsonWriter; // reused between SetOutJson() calls
     function GetFullUrl: RawUtf8; virtual;
     procedure DoPurgeHeaders;
@@ -460,6 +461,9 @@ type
     /// return the low-level internal handle for Server.AsyncResponse() delayed call
     // - to be used in conjunction with a HTTP_ASYNCRESPONSE internal status code
     // - raise an EHttpServer exception if async responses are not available
+    // - should be retrieved from the request thread, i.e. within Request()
+    // - AsyncResponse() may be called from another thread as soon as this method
+    // returned, even before Request() returned HTTP_ASYNCRESPONSE
     function AsyncHandle: TConnectionAsyncHandle;
     /// save the URI parameters (or POST content) as a TDocVariant
     // - Url/Method/InContent are stored as aParams.U['url'/'method'/'content']
@@ -468,6 +472,10 @@ type
     // - may be a THttpServer or a THttpApiServer class
     property Server: THttpServerGeneric
       read fServer;
+    // optional reference to the low-level associated connection
+    // - may be nil or e.g. a THttpAsyncServerConnection instance
+    property Connection: TObject
+      read fConnection write fConnection;
     /// optional error message which will be used by SetupResponse
     property ErrorMessage: string
       read fErrorMessage write fErrorMessage;
@@ -584,6 +592,8 @@ type
     procedure SetOptions(opt: THttpServerOptions);
     procedure SetOnRequest(const aRequest: TOnHttpServerRequest); virtual;
     procedure SetOnBeforeBody(const aEvent: TOnHttpServerBeforeBody); virtual;
+    /// called by THttpServerRequest.AsyncHandle - void by default
+    procedure AsyncHandleRetrieved(Request: THttpServerRequest); virtual;
     procedure SetOnBodyDownload(const aEvent: TOnHttpServerBodyDownload); virtual;
     procedure SetOnBeforeRequest(const aEvent: TOnHttpServerRequest); virtual;
     procedure SetOnAfterRequest(const aEvent: TOnHttpServerRequest); virtual;
@@ -2642,6 +2652,8 @@ begin
   result := fConnectionAsyncHandle;
   if result = 0 then
     EHttpServer.RaiseUtf8('% has no async response support', [fServer]);
+  if fServer <> nil then
+    fServer.AsyncHandleRetrieved(self); // e.g. THttpAsyncServer registration
 end;
 
 procedure THttpServerRequest.ToDocVariant(out Dest: TDocVariantData);
@@ -2940,6 +2952,11 @@ procedure THttpServerGeneric.SetOnBeforeBody(
   const aEvent: TOnHttpServerBeforeBody);
 begin
   fOnBeforeBody := aEvent;
+end;
+
+procedure THttpServerGeneric.AsyncHandleRetrieved(Request: THttpServerRequest);
+begin
+  // nothing to do by default
 end;
 
 procedure THttpServerGeneric.SetOnBodyDownload(

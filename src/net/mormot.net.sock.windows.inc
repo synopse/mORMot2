@@ -1120,6 +1120,16 @@ var
   tmp: RawByteString;
 begin
   result := nil;
+  if getAD then
+  begin
+    dom := WinPrimaryAdDomainName;
+    if dom <> '' then
+    begin
+      SetLength(result, 1);
+      result[0] := dom;
+      exit;
+    end;
+  end;
   siz := 0;
   if not DelayedProc(GetNetworkParams, iphlp, iphlpapi, 'GetNetworkParams') or
      (GetNetworkParams(nil, @siz) <> ERROR_BUFFER_OVERFLOW) then

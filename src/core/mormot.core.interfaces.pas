@@ -5009,12 +5009,12 @@ function FakeThunkBase: pointer; cdecl; external ARMOBJ
 {$endif FPC}
 
 {$ifdef NOASMBLOCK}
-var
-  _fakecall: function(stack: PFakeCallStack): Int64 of object;
-
-procedure dofakecall; {$ifdef FPC} public name 'fakecall'; {$endif}
-begin // just redirect to TInterfacedObjectFakeRaw.FakeCall
-  TProcedure(TMethod(_fakecall).Code)();
+// the external x64 stub calls fakecall(Instance, Stack)
+function dofakecall(Instance: TInterfacedObjectFakeRaw;
+  Stack: PFakeCallStack): Int64; cdecl;
+  {$ifdef FPC} public name 'fakecall'; {$endif}
+begin
+  result := Instance.FakeCall(Stack); // FakeCall uses SelfFromInterface
 end;
 
 {$ifdef ISDELPHI}
@@ -8982,11 +8982,6 @@ begin
   GlobalInterfaceResolver.Add(TypeInfo(ILockedDocVariant), TLockedDocVariant);
   InterfaceFactoryCache :=
     RegisterGlobalShutdownRelease(TSynObjectListLightLocked.Create);
-  {$ifdef NOASMBLOCK}
-  {$ifdef ABIX64}
-  _fakecall := TInterfacedObjectFakeRaw(nil).FakeCall;
-  {$endif ABIX64}
-  {$endif NOASMBLOCK}
 end;
 
 
