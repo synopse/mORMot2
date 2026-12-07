@@ -7667,8 +7667,8 @@ end;
 
 function Unicode_CodePage: integer;
 begin
-  {$ifdef WINTELDELPHI}
-  // Delphi on Windows always uses the main Operating System Code Page
+  {$ifdef WINDELPHI}
+  // Delphi on Windows (even ARM) always uses the main Operating System Code Page
   result := GetACP;
   {$else}
   // = GetSystemCodePage on POSIX, Lazarus may override to be CP_UTF8 on Windows
