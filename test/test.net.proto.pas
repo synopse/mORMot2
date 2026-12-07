@@ -11456,6 +11456,8 @@ end;
 {$endif USE_WINIOCP}
 
 procedure TNetworkProtocols.DoTcpRelayWork(Sender: TObject);
+type
+  TRelayFlow = (rfPaired, rfDialed, rfListener);
 var
   raw: TAsyncServer;
   http: THttpAsyncServer;
@@ -11742,9 +11744,9 @@ var
     end;
   end;
 
-  procedure CheckFlow(dial: boolean);
+  procedure CheckFlow(flow: TRelayFlow);
   var
-    server: TAsyncRelayTestServer;
+    server: TAsyncServer;
     listener: TCrtSocket;
     client, origin, front, back, same, udp, unconnected, refused: TNetSocket;
     addr: TNetAddr;
@@ -11785,18 +11787,33 @@ var
     server := nil;
     listener := TCrtSocket.Bind('127.0.0.1:0');
     try
-      server := TAsyncRelayTestServer.Create('0', nil, nil, TAsyncRelayTestConnection,
-        'relay-flow', TSynLog, [acoRelayWork], 2);
-      server.WaitStarted(5);
-      if not Connect(client, front) then
-        exit;
-      if dial then
+      if flow = rfListener then
       begin
-        if not Check(addr.SetFrom('127.0.0.1', listener.Port, nlTcp) = nrOk,
-             'resolved relay upstream') or
-           not Check(server.DialTcpRelay(front, addr) = nrOk, 'dial TCP relay') or
-           not Check(front = nil, 'dial owns frontend') or
-           not Check(neRead in listener.Sock.WaitFor(5000, [neRead]),
+        if not Check(listener.Sock.GetName(addr) = nrOk, 'relay listener upstream') then
+          exit;
+        server := TAsyncServer.CreateRelay('127.0.0.1:0', addr, 'relay-flow', TSynLog);
+      end
+      else
+        server := TAsyncRelayTestServer.Create('0', nil, nil, TAsyncRelayTestConnection,
+          'relay-flow', TSynLog, [acoRelayWork], 2);
+      server.WaitStarted(5);
+      if flow = rfListener then
+      begin
+        if not Check(NewTcpClientSocket('127.0.0.1', server.Server.Port, 5000,
+                  client) = nrOk, 'connect through relay listener') then
+          exit;
+      end
+      else if not Connect(client, front) then
+        exit;
+      if flow <> rfPaired then
+      begin
+        if (flow = rfDialed) and
+           (not Check(addr.SetFrom('127.0.0.1', listener.Port, nlTcp) = nrOk,
+              'resolved relay upstream') or
+            not Check(server.DialTcpRelay(front, addr) = nrOk, 'dial TCP relay') or
+            not Check(front = nil, 'dial owns frontend')) then
+          exit;
+        if not Check(neRead in listener.Sock.WaitFor(5000, [neRead]),
              'dial arrived at origin') or
            not Check(listener.Sock.Accept(origin, addr, false) = nrOk,
              'accept relay dial') then
@@ -11839,7 +11856,9 @@ var
       while (server.ConnectionCount <> 0) and (GetTickCount64 < deadline) do
         SleepHiRes(1);
       CheckEqual(server.ConnectionCount, 0, 'relay endpoints retired');
-      if dial then
+      if flow = rfListener then
+        CheckEqual(server.Accepted, 1, 'one accepted relay client')
+      else if flow = rfDialed then
       begin
         // Reserve a local port without listening, so no other test can take it.
         client.Close;
@@ -11875,8 +11894,9 @@ var
   end;
 
 begin
-  CheckFlow(false);
-  CheckFlow(true);
+  CheckFlow(rfPaired);
+  CheckFlow(rfDialed);
+  CheckFlow(rfListener);
   CheckWake;
   CheckActiveWait;
   {$ifdef USE_WINIOCP}
