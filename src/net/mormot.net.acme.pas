@@ -546,14 +546,14 @@ end;
 
 function AcmeTextToStatus(p: PUtf8Char): TAcmeStatus;
 begin
-  if IdemPChar(p, 'VALID') or   // request has been successfully validated
-     IdemPChar(p, 'READY') then // request is ready for the next step
-    result := asValid
-  else if IdemPChar(p, 'PENDING') or      // request is still being processed
-          IdemPChar(p, 'PROCESSING') then
-    result := asPending
+  case IdemPCharSep(p, 'VALID|READY|PENDING|PROCESSING|') of
+    0, 1:
+      result := asValid;
+    2, 3:
+      result := asPending;
   else
     result := asInvalid;
+  end;
 end;
 
 function ToText(status: TAcmeStatus): PShortString;

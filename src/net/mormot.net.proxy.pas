@@ -2023,9 +2023,11 @@ begin
         13:
           keep := not Request; // upstream Host is generated from configuration
         14:
-          keep := Streaming or not Request; // end-to-end User-Agent
+          keep := Streaming or
+                  (not Request); // end-to-end User-Agent
         15, 16:
-          keep := not Request and not Streaming; // Expect, RemoteIP
+          keep := (not Request) and
+                  (not Streaming); // Expect, RemoteIP
         17..22:
           // never forward client-supplied identity assertions if StripIdentity
           keep := not (Request and StripIdentity);

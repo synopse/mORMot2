@@ -3060,60 +3060,65 @@ begin
     // MultiPartFormDataDecode from mormot.core.buffers, as needed for a
     // server-side decoder receiving requests from any client stack
     P := pointer(line);
-    if IdemPChar(P, 'CONTENT-DISPOSITION:') then
-    begin
-      inc(P, 20);
-      // parse name=.. and filename=.. in any order, quoted or as plain token
-      repeat
-        while P^ in [' ', #9, ';'] do
-          inc(P);
-        if P^ = #0 then
-          break;
-        v := nil;
-        if IdemPChar(P, 'FILENAME=') then
+    case IdemPCharSep(P,
+        'CONTENT-DISPOSITION:|CONTENT-TYPE:|CONTENT-TRANSFER-ENCODING:|') of
+      0: // Content-Disposition
         begin
-          inc(P, 9);
-          v := @fCurrent.FileName;
-        end
-        else if IdemPChar(P, 'NAME=') then
-        begin
-          inc(P, 5);
-          v := @fCurrent.Name;
+          inc(P, 20);
+          // parse name=.. and filename=.. in any order, quoted or as plain token
+          repeat
+            while P^ in [' ', #9, ';'] do
+              inc(P);
+            if P^ = #0 then
+              break;
+            v := nil;
+            case IdemPCharSep(P, 'FILENAME=|NAME=|') of
+              0:
+                begin
+                  inc(P, 9);
+                  v := @fCurrent.FileName;
+                end;
+              1:
+                begin
+                  inc(P, 5);
+                  v := @fCurrent.Name;
+                end;
+            end;
+            if v = nil then
+            begin
+              while not (P^ in [';', #0]) do
+                inc(P); // e.g. skip the form-data token itself
+              continue;
+            end;
+            if P^ = '"' then
+            begin
+              inc(P);
+              if not GetQuotedParamValue(P, v^) then
+                break; // unbalanced quote: don't parse this line any further
+            end
+            else
+            begin
+              s := P;
+              while not (P^ in [';', ' ', #9, #0]) do
+                inc(P);
+              FastSetString(v^, s, P - s);
+            end;
+          until false;
         end;
-        if v = nil then
+      1: // Content-Type
         begin
-          while not (P^ in [';', #0]) do
-            inc(P); // e.g. skip the form-data token itself
-          continue;
-        end;
-        if P^ = '"' then
-        begin
-          inc(P);
-          if not GetQuotedParamValue(P, v^) then
-            break; // unbalanced quote: don't parse this line any further
-        end
-        else
-        begin
-          s := P;
-          while not (P^ in [';', ' ', #9, #0]) do
+          inc(P, 13);
+          while P^ in [' ', #9] do
             inc(P);
-          FastSetString(v^, s, P - s);
+          FastSetString(fCurrent.ContentType, P, StrLen(P));
         end;
-      until false;
-    end
-    else if IdemPChar(P, 'CONTENT-TYPE:') then
-    begin
-      inc(P, 13);
-      while P^ in [' ', #9] do
-        inc(P);
-      FastSetString(fCurrent.ContentType, P, StrLen(P));
-    end
-    else if IdemPChar(P, 'CONTENT-TRANSFER-ENCODING:') then
-    begin
-      inc(P, 26);
-      while P^ in [' ', #9] do
-        inc(P);
-      FastSetString(fCurrent.Encoding, P, StrLen(P));
+      2: // Content-Transfer-Encoding
+        begin
+          inc(P, 26);
+          while P^ in [' ', #9] do
+            inc(P);
+          FastSetString(fCurrent.Encoding, P, StrLen(P));
+        end;
     end;
   until false;
   THttpMultiPartDecoderStream(fCurrent.Content).Rewind;

@@ -12362,7 +12362,7 @@ var
 
   procedure CheckPipeline;
   const
-    PATH: array[0..3] of RawUtf8 = ('/api/one', '/buffered/two',
+    PATH: array[0..3] of RawUtf8 = ('/api/one', '/buffered/slow',
       '/buffered/three', '/api/four');
   var
     c: THttpSocket;
@@ -12383,14 +12383,72 @@ var
         CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-REQUEST'),
           'GET /base/' + copy(PATH[i], PosEx('/', PATH[i], 2) + 1, MaxInt));
         c.GetBody;
+        if i = 1 then
+          CheckEqual(length(c.Http.Content), 4 shl 20, 'large buffered response after exchange')
+        else
+          CheckEqual(length(c.Http.Content), 0);
       end;
     finally
       c.Free;
     end;
   end;
 
+  procedure CheckFragmentedPipeline;
+  const
+    REPLY: RawByteString = 'HTTP/1.1 200 OK'#13#10'Content-Length: 4'#13#10#13#10'hold';
+  var
+    c: THttpSocket;
+    peer: TNetSocket;
+    remote: TNetAddr;
+    request: RawByteString;
+    status: RawUtf8;
+  begin
+    peer := nil;
+    c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
+    try
+      if not Check(c <> nil) then
+        exit;
+      c.CreateSockIn;
+      c.SndLow('GET /api/first HTTP/1.1'#13#10'Host: localhost'#13#10#13#10);
+      c.SockRecvLn(status);
+      if not Check(PosEx(' 200 ', status) > 0) or not Check(c.GetHeader(true)) then
+        exit;
+      c.GetBody;
+      c.SndLow('GET /wire-buffered/hold HTTP/1.1'#13#10'Host: localhost'#13#10#13#10);
+      if not Check(neRead in listener.Sock.WaitFor(5000, [neRead])) or
+         not Check(listener.Sock.Accept(peer, remote, false) = nrOk) or
+         not Check(peer.RecvWait(5000, request) = nrOk) then
+        exit;
+      // The buffered exchange is now waiting for an origin response. Neither
+      // of the following fragments is a new request to parse before it drains.
+      c.SndLow('GET /api/after HTTP/1.1'#13#10'Host: local');
+      c.SndLow('host'#13#10#13#10'GET /api/last HTTP/1.1'#13#10'Host: localhost'#13#10#13#10);
+      if not Check(peer.SendAll(@REPLY[1], length(REPLY)) = nrOk) then
+        exit;
+      c.SockRecvLn(status);
+      if not Check(PosEx(' 200 ', status) > 0) or not Check(c.GetHeader(true)) then
+        exit;
+      c.GetBody;
+      CheckEqual(c.Http.Content, 'hold');
+      c.SockRecvLn(status);
+      if not Check(PosEx(' 200 ', status) > 0) or not Check(c.GetHeader(true)) then
+        exit;
+      CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-REQUEST'), 'GET /base/after');
+      c.GetBody;
+      c.SockRecvLn(status);
+      if not Check(PosEx(' 200 ', status) > 0) or not Check(c.GetHeader(true)) then
+        exit;
+      CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-REQUEST'), 'GET /base/last');
+      c.GetBody;
+    finally
+      peer.ShutdownAndClose(true);
+      c.Free;
+    end;
+  end;
+
   procedure CheckOrigin(Timeout: boolean; const Method: RawUtf8 = 'GET';
-    const MetadataReply: RawUtf8 = ''; ExpectedLength: integer = -1);
+    const MetadataReply: RawUtf8 = ''; ExpectedLength: integer = -1;
+    StallAfterHead: boolean = false);
   const
     HEAD: RawByteString = 'HTTP/1.1 200 OK'#13#10'Content-Length: 100'#13#10#13#10'abc';
   var
@@ -12422,7 +12480,7 @@ var
           Check(PosEx('Content-Length: ' + Int32ToUtf8(ExpectedLength) + #13#10, reply) <> 0);
         exit;
       end;
-      if not Timeout then
+      if not Timeout or StallAfterHead then
       begin
         Check(peer.SendAll(@HEAD[1], length(HEAD)) = nrOk);
         repeat
@@ -12431,7 +12489,19 @@ var
             exit;
           reply := reply + part;
         until PosEx(#13#10#13#10'abc', reply) <> 0;
-        peer.ShutdownAndClose(true);
+        if not StallAfterHead then
+          peer.ShutdownAndClose(true);
+      end
+      else
+      begin
+        // Before final commitment the upstream inactivity is an HTTP error.
+        repeat
+          if not Check(c.RecvWait(5000, part) = nrOk, '504 before final response') then
+            exit;
+          reply := reply + part;
+        until PosEx(#13#10#13#10, reply) <> 0;
+        Check(PosEx('HTTP/1.1 504 ', reply) = 1, 'gateway timeout');
+        Check(PosEx('Content-Length: 0'#13#10, reply) <> 0);
       end;
       Check(c.RecvWait(5000, part) = nrClosed, 'unfinished exchange closed');
     finally
@@ -12490,6 +12560,7 @@ begin
     end;
     listener := TCrtSocket.Bind('127.0.0.1:0');
     settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire').StreamFixedLength := true;
+    settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire-buffered');
     {$ifdef OSPOSIX}
     settings.AddAsyncProxy('http://unix:/tmp/mormot-unused.sock:/', 'unix').StreamFixedLength := true;
     {$endif OSPOSIX}
@@ -12555,6 +12626,7 @@ begin
     CheckEqual(client.Get('/buffered/big-in', 5000), HTTP_BADREQUEST);
     CheckEqual(client.Get('/api/big-out', 5000), HTTP_BADGATEWAY);
     CheckPipeline;
+    CheckFragmentedPipeline;
     raw := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
     try
       raw.CreateSockIn;
@@ -12578,6 +12650,7 @@ begin
     proxy.Server.ServerKeepAliveTimeOut := 1000;
     try
       CheckOrigin(true);
+      CheckOrigin(true, 'GET', '', -1, true); // no second status after final head
     finally
       proxy.Server.ServerKeepAliveTimeOut := 30000;
     end;
