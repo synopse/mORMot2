@@ -7345,8 +7345,10 @@ begin
   vtype := ord(Buffer[Pos]);
   inc(Pos);
   AsnSize := AsnDecLen(Pos, Buffer);
-  if (Pos + AsnSize - 1) > len then
-    exit; // avoid overflow
+  dec(len, Pos - 1); // remaining bytes after this header
+  if (len < 0) or
+     (cardinal(AsnSize) > cardinal(len)) then
+    exit; // avoid overflow - also with a negative AsnSize
   AsnType := vtype;
   result := true;
 end;
@@ -7441,9 +7443,9 @@ begin // very optimized code
       vlen := n;
     end;
   end;
+  if PtrUInt(vlen) > PtrUInt(ilen) then
+    exit; // avoid overflow - also with a negative vlen
   dec(ilen, vlen);
-  if ilen < 0 then
-    exit;
   result := PByte(Input.Data)^; // return ASN.1 type on success
   Input.Data := @p[vlen];
   Input.Len := ilen;

@@ -2840,6 +2840,12 @@ var
   hdr: PDnsHeader;
   endtix: cardinal;
   start: Int64;
+  ap: integer;
+  av: TAsnBuffer;
+const
+  ASN_NULL = mormot.core.os.security.ASN1_NULL; // not the OpenSSL type
+  ASN_BADLEN: array[0 .. 2] of RawUtf8 = (
+    '0484fffffffa', '0488fffffffffffffffa', '04847ffffffa');
 begin
   // validate NTP/SNTP client using NTP_DEFAULT_SERVER = time.google.com
   if not Executable.Command.Get('ntp', ntp) then
@@ -3229,6 +3235,24 @@ begin
   CheckEqual(RawLdapTranslateFilter('| ( )', {noraise=}true), '');
   CheckEqual(RawLdapTranslateFilter('(toto)', {noraise=}true), '');
   CheckEqual(RawLdapTranslateFilter('x', {noraise=}true), '');
+  // validate ASN.1 length decoding
+  o := HexToBin('0403616263');
+  ap := 1;
+  CheckEqual(AsnNext(ap, o), ASN1_OCTSTR);
+  CheckEqual(ap, 6);
+  ap := 1;
+  CheckEqual(AsnNextBuffer(ap, o, av), ASN1_OCTSTR);
+  CheckEqual(ap, 6);
+  CheckEqual(av.Len, 3);
+  for i := 0 to high(ASN_BADLEN) do
+  begin
+    // a length above the buffer size is no negative value
+    o := HexToBin(ASN_BADLEN[i]);
+    ap := 1;
+    CheckEqual(AsnNext(ap, o), ASN_NULL, ASN_BADLEN[i]);
+    ap := 1;
+    CheckEqual(AsnNextBuffer(ap, o, av), ASN_NULL, ASN_BADLEN[i]);
+  end;
   // validate LDAP attributes definitions
   n := 0;
   ats2 := [];
