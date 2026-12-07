@@ -247,6 +247,10 @@ type
     procedure DoTcpHalfClose(Sender: TObject);
     /// verify one read notification per reserved transfer slot
     procedure DoPollReadOnce(Sender: TObject);
+    {$ifndef USE_WINIOCP}
+    /// pending queue ownership must not depend on the execution lock
+    procedure DoPollReadPending(Sender: TObject);
+    {$endif USE_WINIOCP}
     /// validate bounded bidirectional payload ownership and directional EOF
     procedure DoTcpRelaySlots(Sender: TObject);
     /// verify owner-control wake, coalescing and queue-owned references
@@ -759,6 +763,9 @@ begin
   Run(DoHttpAsyncClient, self, 'HttpAsyncClient', true, false);
   Run(DoTcpHalfClose, self, 'TcpHalfClose', true, false);
   Run(DoPollReadOnce, self, 'PollReadOnce', true, false);
+  {$ifndef USE_WINIOCP}
+  Run(DoPollReadPending, self, 'PollReadPending', true, false);
+  {$endif USE_WINIOCP}
   Run(DoTcpRelaySlots, self, 'TcpRelaySlots', true, false);
   Run(DoTcpRelayWork, self, 'TcpRelayWork', true, false);
   {$ifdef OSPOSIX}
@@ -11226,6 +11233,11 @@ type
     function OnRead: TPollAsyncSocketOnReadWrite; override;
     procedure OnAfterWriteSubscribe; override;
   end;
+  {$ifndef USE_WINIOCP}
+  TPollReadPendingTest = class(TPollReadSockets)
+    function MergeRead(aConnection: TPollAsyncConnection): integer;
+  end;
+  {$endif USE_WINIOCP}
   TAsyncRelayWorkOwner = class(TAsyncConnections)
     function QueueClosed: boolean;
   end;
@@ -11341,6 +11353,107 @@ procedure TAsyncRelayTestConnection.OnAfterWriteSubscribe;
 begin
   raise Exception.Create('unexpected protocol write subscription');
 end;
+
+{$ifndef USE_WINIOCP}
+
+function TPollReadPendingTest.MergeRead(aConnection: TPollAsyncConnection): integer;
+var
+  notif: TPollSocketResults;
+begin
+  notif.Count := 1;
+  SetLength(notif.Events, 1);
+  SetRes(notif.Events[0], TPollSocketTag(aConnection), [pseRead]);
+  fPendingSafe.Lock;
+  try
+    result := MergePendingEvents(notif);
+  finally
+    fPendingSafe.UnLock;
+  end;
+end;
+
+procedure TNetworkProtocols.DoPollReadPending(Sender: TObject);
+var
+  poll: TPollReadPendingTest;
+  a, b, c: TAsyncRelayTestConnection;
+  addr: TNetAddr;
+  notif: TPollSocketResult;
+
+  function Next(expected: TPollAsyncConnection): boolean;
+  begin
+    result := Check(poll.GetOnePending(notif, 'read-pending'), 'pending read') and
+              CheckEqual(ResToTag(notif), TPollSocketTag(expected), 'read tag');
+  end;
+
+begin
+  if not Check(addr.SetFrom('127.0.0.1', '0', nlTcp) = nrOk, 'address') then
+    exit;
+  poll := nil;
+  a := nil;
+  b := nil;
+  c := nil;
+  try
+    // No OS I/O is needed: feed the actual merge/dequeue path deterministically
+    poll := TPollReadPendingTest.Create;
+    a := TAsyncRelayTestConnection.Create(nil, addr);
+    b := TAsyncRelayTestConnection.Create(nil, addr);
+    c := TAsyncRelayTestConnection.Create(nil, addr);
+    a.fHandle := 1;
+    b.fHandle := 2;
+    c.fHandle := 3;
+    CheckEqual(poll.MergeRead(a), 1, 'first readiness');
+    CheckEqual(poll.MergeRead(a), 0, 'deduplicate queued readiness');
+    CheckEqual(poll.MergeRead(b), 1, 'second readiness');
+    CheckEqual(poll.MergeRead(c), 1, 'third readiness');
+    a.fRWSafe[0].Lock;
+    try
+      // Busy continuous read is skipped, but B and C keep the queue nonempty
+      if not Next(b) then
+        exit;
+      Check(not a.HasFlagFast(fReadPending), 'discard clears pending bit');
+    finally
+      a.fRWSafe[0].UnLock;
+    end;
+    CheckEqual(poll.Pending, 1, 'queue has not drained');
+    if not CheckEqual(poll.MergeRead(a), 1, 'readiness after unlock') then
+      exit;
+    CheckEqual(poll.MergeRead(a), 0, 'deduplicate new readiness');
+    if not Next(c) or
+       not Next(a) then
+      exit;
+    CheckEqual(poll.Pending, 0, 'queue drained');
+    Check(not a.HasFlagFast(fReadPending), 'dequeue clears pending bit');
+
+    // One-shot relay readiness cannot be discarded even if its owner is busy
+    a.SetFlag(fRelayActive);
+    a.fRWSafe[0].Lock;
+    try
+      CheckEqual(poll.MergeRead(a), 1, 'relay readiness');
+      if not Next(a) then
+        exit;
+      Check(not a.HasFlagFast(fReadPending), 'relay pending bit cleared');
+    finally
+      a.fRWSafe[0].UnLock;
+      a.ClearFlag(fRelayActive);
+    end;
+
+    // Initial accept() notifications do not necessarily set fReadPending
+    poll.AddOnePending(TPollSocketTag(a), [pseRead], false);
+    Check(not a.HasFlagFast(fReadPending), 'synthetic read without flag');
+    if not Next(a) then
+      exit;
+    a.fHandle := 0;
+    poll.AddOnePending(TPollSocketTag(a), [pseRead], false);
+    poll.AddOnePending(0, [pseRead], false);
+    Check(not poll.GetOnePending(notif, 'read-pending'), 'invalid tags ignored');
+  finally
+    poll.Free;
+    c.Free;
+    b.Free;
+    a.Free;
+  end;
+end;
+
+{$endif USE_WINIOCP}
 
 procedure TNetworkProtocols.DoTcpRelayWork(Sender: TObject);
 var

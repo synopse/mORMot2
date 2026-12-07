@@ -1811,21 +1811,17 @@ var
 begin
   result := false;
   c := pointer(tag);
-  if c <> nil then
-    // same paranoid logic than TPollAsyncConnection IsDangling() + TryLock()
-    if // avoid dangling pointer
-       (c.fHandle <> 0) and
-       // relay's one-shot read subscriptions can't afford any retry
-       (c.HasFlagFast(fRelayActive) or
-        // another atpReadPending thread may currently own this connection
-        // (occurs if PollForPendingEvents was called in between)
-        not c.fRWSafe[0].IsLocked) then
-    begin
-      if c.HasFlagFast(fReadPending) then
-        c.ClearFlag(fReadPending);
-      // AddOnePending may have queued this event without setting fReadPending
-      result := true;
-    end;
+  if (c = nil) or
+     (c.fHandle = 0) then
+    exit;
+  // the queue entry is consumed even if the notification is discarded
+  // - AddOnePending may have queued it without setting fReadPending
+  if c.HasFlagFast(fReadPending) then
+    c.ClearFlag(fReadPending);
+  // continuous reads may be polled again, but relay reads are one-shot
+  // - the actual execution lock is acquired by ProcessRead/relay work
+  result := c.HasFlagFast(fRelayActive) or
+            not c.fRWSafe[0].IsLocked;
 end;
 
 {$endif USE_WINIOCP}
@@ -2381,7 +2377,6 @@ begin
     CloseConnection(connection, 'ProcessRead terminated');
     exit;
   end;
-  connection.fReadThread := Sender;
   LockedInc32(@fProcessingRead);
   try
     pse := ResToEvents(notif);
@@ -2410,6 +2405,7 @@ begin
       if connection.TryLock({writer=}false) then
       // GetOnePending may be from several threads -> ensure locked
       begin
+        connection.fReadThread := Sender; // only the actual read owner
         // implement TLS handshake at socket level before any user-level process
         if (not connection.HasFlagFast(fFirstRead)) and
            (not connection.SetFlag(fFirstRead)) then
