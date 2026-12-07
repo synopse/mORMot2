@@ -970,6 +970,9 @@ type
     /// low-level method to connect a client to this server
     // - is called e.g. from fThreadClients
     function ThreadClientsConnect: TAsyncConnection;
+    /// low-level method to check the current GC #2 state (mostly for testing)
+    // - true if at least one HTTP connection is available for recycling
+    function GC2Ready(EndTix: cardinal = 0): boolean;
     /// log some binary data with proper escape as sllTrace
     // - can be executed e.g. from an TAsyncConnection.OnRead method as such:
     // $ if acoVerboseLog in fOwner.Options then
@@ -4422,6 +4425,23 @@ begin
     ConnectionAbortAndNil(result);
 end;
 
+function TAsyncConnections.GC2Ready(EndTix: cardinal): boolean;
+begin
+  repeat
+    fGC2.Safe.Lock;
+    try
+      result := fGC2.Count > 0;
+    finally
+      fGC2.Safe.UnLock;
+    end;
+    if result or
+       (EndTix = 0) then
+      exit;
+    SleepHiRes(10);
+  until Terminated or
+        (GetTickSec > EndTix);
+end;
+
 procedure TAsyncConnections.DoLog(Level: TSynLogLevel; TextFmt: PUtf8Char;
   const TextArgs: array of const; Instance: TObject);
 begin
@@ -7628,7 +7648,7 @@ begin
     pname := fAsync.ProcessName;
     fAsync.DoLog(sllTrace, 'Execute: main % loop over %', [pname, fSock], self);
     IdleEverySecond; // initialize idle process (e.g. fHttpDateNowUtc)
-    tix := GetTickSec shr 6; // delay=500 after 64s idle
+    tix := GetTickSec shr 6; // delay=500 after 64 seconds idle
     lasttix := tix;
     lastidle := 0;
     mscallbacks := 0;
