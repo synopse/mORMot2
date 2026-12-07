@@ -861,11 +861,17 @@ type
     const Uri: TUriMatchName; Met: TUriRouterMethod;
     ProxyUrl: THttpProxyUrl): cardinal of object;
 
+  /// edit filtered header lines, separated by CRLF with no trailing CRLF
+  // - Status is zero for a request; callbacks may run concurrently
+  // - set before Start and keep the callback target alive until server shutdown
+  TOnHttpProxyHeaders = procedure(const Method, Url: RawUtf8;
+    Status: integer; var Headers: RawUtf8) of object;
+
   /// define one URL content / THttpProxyUrl setting for THttpProxyServer
   THttpProxyUrlSettings = class(TSynAutoCreateFields)
   protected
     fUrl, fSource: RawUtf8;
-    fDisabled, fAsyncProxy: boolean;
+    fDisabled, fAsyncProxy, fStreamFixedLength: boolean;
     fOptions: THttpProxyUrlOptions;
     fMethods: TUriRouterMethods;
     fCacheControlMaxAgeSec: integer;
@@ -880,6 +886,7 @@ type
     fLocalFolder: TFileName;
     fOnRemoteClient: TOnHttpProxyUrlClient;
     fOnRequest: TOnHttpProxyServerRequest;
+    fOnUpstreamRequestHeaders, fOnDownstreamResponseHeaders: TOnHttpProxyHeaders;
   public
     /// setup the default values of this URL
     constructor Create; override;
@@ -891,7 +898,17 @@ type
     /// optional event handler when a callback is to be called
     property OnRequest: TOnHttpProxyServerRequest
       read fOnRequest write fOnRequest;
+    /// optional event handler to customize incoming HTTP proxy headers
+    property OnUpstreamRequestHeaders: TOnHttpProxyHeaders
+      read fOnUpstreamRequestHeaders write fOnUpstreamRequestHeaders;
+    /// optional event handler to customize outgoing HTTP proxy headers
+    property OnDownstreamResponseHeaders: TOnHttpProxyHeaders
+      read fOnDownstreamResponseHeaders write fOnDownstreamResponseHeaders;
   published
+    /// opt in for plain upstreams returning fixed-length responses
+    // - unknown-length or chunked origin responses will fail on this path
+    property StreamFixedLength: boolean
+      read fStreamFixedLength write fStreamFixedLength;
     /// this source won't be processed if this property is set to true
     property Disabled: boolean
       read fDisabled write fDisabled;
@@ -1226,6 +1243,7 @@ type
     fSettings: THttpProxyUrlSettings;
     fOwner: THttpProxyServer;
     fSource: THttpProxySource;
+    fProxyStreaming: boolean;
     fAlgos: THashAlgos; // may be in [hfMD5, hfSha1, hfSha256] range
     fRemoteUri: TUri;
     fFastCgi: TFastCgiAsyncConnections; // for hpsFastCgi
@@ -1240,6 +1258,7 @@ type
     fReject: TUriMatch;
     fRemoteClient: IHttpClient;
     fOsSafe: TOSLightLock; // non-reentrant lock for fRemoteClient + file access
+    fProxyAddr: TNetAddr; // immutable, resolved during AfterServerStarted
     procedure SetRemoteClient;
     procedure BackgroundGet(Sender: TObject);
   public
@@ -1303,9 +1322,14 @@ type
     procedure AfterServerStarted; virtual;
     procedure OnIdle(Sender: TObject; NowTix: Int64);
     function OnExecute(Ctxt: THttpServerRequestAbstract): cardinal;
+    function OnAsyncRoute(Ctxt: THttpServerRequestAbstract): cardinal;
+    function OnEarlyRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+    function OnEarlyExecute(Ctxt: THttpServerRequestAbstract): cardinal;
+    function ExecuteRoute(Ctxt: THttpServerRequestAbstract; Early: boolean): cardinal;
     function OnGetHeadLocalFolder(Ctxt: THttpServerRequest; const Uri: TUriMatchName): cardinal;
     function OnGetHeadRemoteUri(Ctxt: THttpServerRequest; var Uri: TUriMatchName): cardinal;
-    function OnAsyncProxy(Ctxt: THttpServerRequest; One: THttpProxyUrl): cardinal;
+    function OnAsyncProxy(Ctxt: THttpServerRequest; One: THttpProxyUrl;
+      Early: boolean = false): cardinal;
     function OnFastCgi(Ctxt: THttpServerRequest; const Uri: TUriMatchName): cardinal;
     function OnFastCgiIndex(Ctxt: THttpServerRequest; const Uri: TUriMatchName;
       One: THttpProxyUrl; var Path: TSynTempAdder): cardinal;
@@ -1909,7 +1933,21 @@ begin
 end;
 
 type
-  THttpProxyExchange = class
+  TProxyHeaderContext = record
+    Method, Url: RawUtf8;
+    MaxHeaderBytes: integer;
+    Response: TOnHttpProxyHeaders;
+  end;
+
+  THttpProxyExchange = class(THttpAsyncExchange)
+  protected
+    Policy: TProxyHeaderContext;
+    function ResponseHeaders(var Http: THttpRequestContext; out Status: integer;
+      out Headers: RawUtf8): boolean; override;
+  end;
+
+  THttpBufferedProxyExchange = class
+    Policy: TProxyHeaderContext;
     Server: THttpAsyncServer;
     Handle: TConnectionAsyncHandle;
     Limit: integer;
@@ -1921,17 +1959,20 @@ type
 threadvar
   // StartRequest may report a setup failure inline while OnRequest owns the
   // frontend lock. In this case OnRequest itself returns the gateway error.
-  StartingExchange: THttpProxyExchange;
+  StartingExchange: THttpBufferedProxyExchange;
 
 function ProxyHeaders(const Source: RawUtf8; Request: boolean;
-  out Headers: RawUtf8): boolean;
+  out Headers: RawUtf8; Streaming: boolean = false;
+  StripIdentity: boolean = false; Encoding: PRawUtf8 = nil): boolean;
 var
   p, e, next, colon, v: PUtf8Char;
   len: PtrInt;
   options: TRawUtf8List;
   h: TSynTempAdder;
+  keep: boolean;
 begin
   result := false;
+  Headers := '';
   p := pointer(Source);
   e := p + length(Source);
   options := nil;
@@ -1958,31 +1999,49 @@ begin
           exit;
         inc(v);
       end;
+      keep := false;
       case IdemPCharSep(p, PROXY_CGIHEADER) of
+        0:
+          keep := not Streaming; // CGI Status is not a forwarded HTTP field
+        1:
+          keep := Streaming; // otherwise content type is passed separately
+        2, 5..12:
+          ; // framing/hop-by-hop fields are generated per hop
         4:
           if not CgiConnectionOptions(colon + 1, p + len - colon - 1, options) then
             exit;
-        1, 2, 5..12:
-          ; // content type passed separately; framing is local
-        13..16:
-          if not Request then
-          begin
-            h.Add(p, len);
-            h.AddDirect(#13, #10);
-          end;
+        13:
+          keep := not Request; // upstream Host is generated from configuration
+        14:
+          keep := Streaming or not Request; // end-to-end User-Agent
+        15, 16:
+          keep := not Request and not Streaming; // Expect, RemoteIP
       else
-        if not (Request and
-                IdemPChar(p, 'HOST:')) then
-        begin
-          h.Add(p, len);
-          h.AddDirect(#13, #10);
-        end;
+        keep := not (Request and IdemPChar(p, 'HOST:'));
+      end;
+      // Conservative identity trust policy: forward no client-supplied identity
+      // assertion. Do not invent a trusted value from rewritten RemoteIP here.
+      if Request and StripIdentity and
+         (IdemPChar(p, 'FORWARDED:') or IdemPChar(p, 'X-FORWARDED-') or
+          IdemPChar(p, 'X-REAL-IP:') or IdemPChar(p, 'X-CLIENT-IP:') or
+          IdemPChar(p, 'TRUE-CLIENT-IP:') or IdemPChar(p, 'CF-CONNECTING-IP:')) then
+        keep := false;
+      if (Encoding <> nil) and IdemPChar(p, 'CONTENT-ENCODING:') then
+        Encoding^ := Encoding^ + copy(Source, p - PUtf8Char(pointer(Source)) + 1, len) + #13#10;
+      if keep then
+      begin
+        h.Add(p, len);
+        h.AddDirect(#13, #10);
       end;
       p := next;
     end;
     CgiRemoveConnectionHeaders(h, options);
     if h.Size > 0 then
       FastSetString(Headers, h.Buffer, h.Size - 2);
+    if Streaming and
+       (FindNameValue(pointer(Source), 'CONTENT-ENCODING:') <> nil) and
+       (FindNameValue(pointer(Headers), 'CONTENT-ENCODING:') = nil) then
+      exit; // do not silently relabel unchanged compressed representation bytes
     result := true;
   finally
     options.Free;
@@ -1990,7 +2049,56 @@ begin
   end;
 end;
 
-function THttpProxyExchange.OnState(Sender: TObject; State: TOnHttpClientState;
+function RouteHeaders(const Source: RawUtf8; Request, Streaming: boolean;
+  const Method, Url: RawUtf8; Status, MaxBytes: integer; Event: TOnHttpProxyHeaders;
+  out Headers: RawUtf8): boolean;
+var
+  edited, encoding, afterEncoding: RawUtf8;
+begin
+  result := false;
+  if length(Source) > MaxBytes then
+    exit;
+  if not Assigned(Event) then
+  begin
+    result := ProxyHeaders(Source, Request, Headers, Streaming, true);
+    exit;
+  end;
+  result := false;
+  if not ProxyHeaders(Source, Request, edited, Streaming, true, @encoding) then
+    exit;
+  try
+    Event(Method, Url, Status, edited);
+  except
+    exit;
+  end;
+  // Validate again after edits. Reject reserved fields and representation changes.
+  result := (length(edited) <= MaxBytes) and
+            ProxyHeaders(edited, Request, Headers, Streaming, false, @afterEncoding) and
+            (Headers = edited) and (encoding = afterEncoding);
+end;
+
+function THttpProxyExchange.ResponseHeaders(var Http: THttpRequestContext;
+  out Status: integer; out Headers: RawUtf8): boolean;
+var
+  cmd: RawUtf8;
+begin
+  result := false;
+  cmd := Http.CommandUri;
+  if (length(cmd) < 12) or
+     not (cmd[10] in ['0' .. '9']) or not (cmd[11] in ['0' .. '9']) or
+     not (cmd[12] in ['0' .. '9']) or
+     ((length(cmd) > 12) and (cmd[13] <> ' ')) or
+     HasControlChars(pointer(cmd), length(cmd)) or
+     not Http.ParseResponse(Status, 100) then
+    exit;
+  if (Status < HTTP_SUCCESS) and not (Status in [100, 103]) then
+    exit; // live 101 handoff is a separate patch
+  Http.ParseHeaderFinalize;
+  result := RouteHeaders(Http.Headers, false, true, Policy.Method, Policy.Url,
+    Status, Policy.MaxHeaderBytes, Policy.Response, Headers);
+end;
+
+function THttpBufferedProxyExchange.OnState(Sender: TObject; State: TOnHttpClientState;
   Connection: THttpAsyncClientConnection): TPollAsyncSocketOnReadWrite;
 var
   http: PHttpRequestContext;
@@ -2030,7 +2138,8 @@ begin
           if (State = hcsFinished) and (Connection.ResponseStatus >= 200) and
              (length(http^.Content) <= Limit) and
              ((http^.ContentType = '') or (http^.ContentType[1] <> '!')) and
-             ProxyHeaders(http^.Headers, false, headers) then
+             RouteHeaders(http^.Headers, false, false, Policy.Method, Policy.Url,
+               Connection.ResponseStatus, Server.HeadersMaximumSize, Policy.Response, headers) then
             Server.AsyncResponse(Handle, RawUtf8(http^.Content), http^.ContentType,
               Connection.ResponseStatus, headers)
           else
@@ -2042,10 +2151,10 @@ begin
   end;
 end;
 
-function HttpAsyncProxyRequest(Ctxt: THttpServerRequest; var Upstream: TUri;
-  const UpstreamHeaders: RawUtf8; MaxBytes: integer): cardinal;
+function BufferedProxyRequest(Ctxt: THttpServerRequest; var Upstream: TUri;
+  const UpstreamHeaders: RawUtf8; MaxBytes: integer; Route: THttpProxyUrlSettings): cardinal;
 var
-  exchange, previous: THttpProxyExchange;
+  exchange, previous: THttpBufferedProxyExchange;
   owner: THttpAsyncServer;
   handle: TConnectionAsyncHandle;
   headers: RawUtf8;
@@ -2067,7 +2176,13 @@ begin
   if (Ctxt.InContentStream <> nil) or (length(Ctxt.InContent) > MaxBytes) then
     exit;
   result := HTTP_BADREQUEST;
-  if UpstreamHeaders <> '' then
+  if Route <> nil then
+  begin
+    if not RouteHeaders(Ctxt.InHeaders, true, false, Ctxt.Method, Ctxt.Url, 0,
+        THttpAsyncServer(Ctxt.Server).HeadersMaximumSize, Route.OnUpstreamRequestHeaders, headers) then
+      exit;
+  end
+  else if UpstreamHeaders <> '' then
   begin
     if not ProxyHeaders(UpstreamHeaders, true, headers) then
       exit;
@@ -2077,7 +2192,13 @@ begin
       exit;
   owner := THttpAsyncServer(Ctxt.Server);
   handle := Ctxt.AsyncHandle;
-  exchange := THttpProxyExchange.Create;
+  exchange := THttpBufferedProxyExchange.Create;
+  if (Route <> nil) and Assigned(Route.OnDownstreamResponseHeaders) then
+  begin
+    exchange.Policy.Method := Ctxt.Method;
+    exchange.Policy.Url := Ctxt.Url;
+    exchange.Policy.Response := Route.OnDownstreamResponseHeaders;
+  end;
   exchange.Server := owner;
   exchange.Handle := handle;
   exchange.Limit := MaxBytes;
@@ -2097,6 +2218,13 @@ begin
     StartingExchange := previous;
     exchange.Free;
   end;
+end;
+
+
+function HttpAsyncProxyRequest(Ctxt: THttpServerRequest; var Upstream: TUri;
+  const UpstreamHeaders: RawUtf8; MaxBytes: integer): cardinal;
+begin
+  result := BufferedProxyRequest(Ctxt, Upstream, UpstreamHeaders, MaxBytes, nil);
 end;
 
 
@@ -3215,7 +3343,11 @@ begin
     if not fSettings.Url[i].Disabled and fSettings.Url[i].fAsyncProxy then
     begin
       include(hso, hsoHeadersUnfiltered);
-      break;
+      if fSettings.Url[i].StreamFixedLength then
+      begin
+        include(hso, hsoRelayWork);
+        break;
+      end;
     end;
   tls.PrivatePassword := aPrivateKeyPassword; // if not in fSettings
   if (psoHttpsSelfSigned in fSettings.Server.Options) or
@@ -3244,6 +3376,8 @@ begin
     fServer.RegisterCompress(CompressGZip);
   // setup the URI routes
   AfterServerStarted;
+  if (hsoRelayWork in hso) and (hpsAsyncProxy in fSources) then
+    fServer.OnEarlyRequest := OnEarlyRequest;
   if hpsRemoteUri in fSources then
   begin
     fPartials := THttpPartials.Create;
@@ -3413,8 +3547,19 @@ begin
           if one.fRemoteUri.From(s.Source) then
             if s.fAsyncProxy then
             begin
-              if one.fRemoteUri.Layer = nlTcp then
+              if one.fRemoteUri.Https or not s.StreamFixedLength then
+              begin
+                // keep the existing buffered HTTPS upstream behavior
+                if one.fRemoteUri.Layer = nlTcp then
+                  hps := hpsAsyncProxy;
+              end
+              else if (one.fRemoteUri.Layer in [nlTcp, nlUnix]) and
+                      (one.fProxyAddr.SetFrom(one.fRemoteUri.Server,
+                        one.fRemoteUri.Port, one.fRemoteUri.Layer) = nrOk) then
+              begin
                 hps := hpsAsyncProxy;
+                one.fProxyStreaming := true;
+              end;
             end
             else
               hps := hpsRemoteUri;
@@ -3495,10 +3640,20 @@ begin
          (uri[1] <> '/') then
         insert('/', uri, 1);
       one.fFastCgiPrefix := uri;
-      if uri <> '' then
-        new.Run(s.Methods, uri, OnExecute, one);
-      new.Run(s.Methods, uri + '/', OnExecute, one);
-      new.Run(s.Methods, uri + '/*', OnExecute, one);
+      if one.fProxyStreaming then
+      begin
+        if uri <> '' then
+          new.Run(s.Methods, uri, OnAsyncRoute, one);
+        new.Run(s.Methods, uri + '/', OnAsyncRoute, one);
+        new.Run(s.Methods, uri + '/*', OnAsyncRoute, one);
+      end
+      else
+      begin
+        if uri <> '' then
+          new.Run(s.Methods, uri, OnExecute, one);
+        new.Run(s.Methods, uri + '/', OnExecute, one);
+        new.Run(s.Methods, uri + '/*', OnExecute, one);
+      end;
       fLog.Add.Log(sllDebug, 'AfterServerStarted: register % URI as % from %%%',
         [uri, ToText(hps)^, s.fLocalFolder, one.fRemoteUri.URI, nfo], self);
     end;
@@ -3988,10 +4143,11 @@ begin
 end;
 
 function THttpProxyServer.OnAsyncProxy(Ctxt: THttpServerRequest;
-  One: THttpProxyUrl): cardinal;
+  One: THttpProxyUrl; Early: boolean): cardinal;
 var
   upstream: TUri;
-  suffix, query: RawUtf8;
+  suffix, query, headers: RawUtf8;
+  exchange: THttpProxyExchange;
   p: PUtf8Char;
   prefixlen: PtrInt;
 begin
@@ -4022,10 +4178,70 @@ begin
     end;
   end;
   Append(upstream.Address, query);
-  result := HttpAsyncProxyRequest(Ctxt, upstream, '', 8 * 1024 * 1024);
+  if not Early then
+  begin
+    // Chunked messages and the old explicit helper retain buffered behavior.
+    result := BufferedProxyRequest(Ctxt, upstream, '', 8 * 1024 * 1024, One.Settings);
+    exit;
+  end;
+  result := HTTP_BADREQUEST;
+  if HasControlChars(pointer(upstream.Address), length(upstream.Address)) or
+     HasControlChars(pointer(upstream.Server), length(upstream.Server)) or
+     (PosExChar(' ', upstream.Address) <> 0) or
+     not RouteHeaders(Ctxt.InHeaders, true, true, Ctxt.Method, Ctxt.Url, 0,
+       fServer.HeadersMaximumSize, One.Settings.OnUpstreamRequestHeaders, headers) then
+    exit;
+  exchange := THttpProxyExchange.Create;
+  exchange.Policy.MaxHeaderBytes := fServer.HeadersMaximumSize;
+  if Assigned(One.Settings.OnDownstreamResponseHeaders) then
+  begin
+    exchange.Policy.Method := Ctxt.Method;
+    exchange.Policy.Url := Ctxt.Url;
+    exchange.Policy.Response := One.Settings.OnDownstreamResponseHeaders;
+  end;
+  // Start consumes the initial reference. Route URI/address are copied before
+  // the backend is published; no route object is retained by the exchange.
+  result := exchange.Start(THttpAsyncServerConnection(Ctxt.Connection),
+    upstream, One.fProxyAddr, headers);
 end;
 
 function THttpProxyServer.OnExecute(Ctxt: THttpServerRequestAbstract): cardinal;
+begin
+  result := ExecuteRoute(Ctxt, false);
+end;
+
+function THttpProxyServer.OnAsyncRoute(Ctxt: THttpServerRequestAbstract): cardinal;
+begin
+  result := ExecuteRoute(Ctxt, false); // buffered compatibility for declined route
+end;
+
+function THttpProxyServer.OnEarlyRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+begin
+  result := 0;
+  if not (Ctxt is THttpServerRequest) or not (fUrlSet in fFlags) then
+    exit;
+  result := fServer.Router.Process(Ctxt, OnAsyncRoute, OnEarlyExecute);
+end;
+
+function THttpProxyServer.OnEarlyExecute(Ctxt: THttpServerRequestAbstract): cardinal;
+var
+  front: THttpAsyncServerConnection;
+begin
+  front := THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection);
+  result := HTTP_NOTIMPLEMENTED;
+  if hfConnectionUpgrade in front.Http.HeaderFlags then
+    exit;
+  if hfTransferChunked in front.Http.HeaderFlags then
+    if THttpProxyUrl(Ctxt.RouteOpaque).fRemoteUri.Layer = nlUnix then
+      exit // buffered client only dials TCP: explicitly unsupported
+    else
+      result := 0 // use existing buffered path until chunk spans are implemented
+  else
+    result := ExecuteRoute(Ctxt, true);
+end;
+
+function THttpProxyServer.ExecuteRoute(Ctxt: THttpServerRequestAbstract;
+  Early: boolean): cardinal;
 var
   one: THttpProxyUrl;
   uri: TUriMatchName;
@@ -4064,7 +4280,7 @@ begin
     hpsCgi:
       result := OnCgi(THttpServerRequest(Ctxt), uri);
     hpsAsyncProxy:
-      result := OnAsyncProxy(THttpServerRequest(Ctxt), one);
+      result := OnAsyncProxy(THttpServerRequest(Ctxt), one, Early);
   else
     case met of
       urmGet,

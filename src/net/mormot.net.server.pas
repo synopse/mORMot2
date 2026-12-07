@@ -292,7 +292,9 @@ type
     // - should return 0 to continue the process, on a HTTP status code to abort
     // if the request has been handled by a TOnHttpServerRequest callback
     // - this method is thread-safe
-    function Process(Ctxt: THttpServerRequestAbstract): integer;
+    function Process(Ctxt: THttpServerRequestAbstract;
+      const OnlyExecute: TOnHttpServerRequest = nil;
+      const EarlyExecute: TOnHttpServerRequest = nil): integer;
     /// search for a given URI match
     // - could be used e.g. in OnBeforeBody() to quickly reject an invalid URI
     // - this method is thread-safe
@@ -2159,7 +2161,8 @@ begin
         TOnHttpServerRequest(met[m].Method));
 end;
 
-function TUriRouter.Process(Ctxt: THttpServerRequestAbstract): integer;
+function TUriRouter.Process(Ctxt: THttpServerRequestAbstract;
+  const OnlyExecute, EarlyExecute: TOnHttpServerRequest): integer;
 var
   m: TUriRouterMethod;
   t: TUriTree;
@@ -2190,6 +2193,16 @@ begin
   finally
   {$endif HASFASTTRYFINALLY}
     fSafe.ReadUnLock;
+  end;
+  if Assigned(OnlyExecute) then
+  begin
+    if (found = nil) or not Assigned(EarlyExecute) or
+       (TMethod(found.Data.Execute).Code <> TMethod(OnlyExecute).Code) or
+       (TMethod(found.Data.Execute).Data <> TMethod(OnlyExecute).Data) then
+      exit;
+    req.fRouteNode := found;
+    result := EarlyExecute(req);
+    exit;
   end;
   if found <> nil then
     // there is something to react on

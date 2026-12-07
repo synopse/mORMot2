@@ -3904,7 +3904,7 @@ begin
     CheckEqual(d.RecvLensRai[dorCircuitId], 0, 'truncated RAI');
     // four legal options fit the full packet, but exceed the options-only size
     rule := scope.Main.AddRule;
-    value := RawUtf8(StringOfChar('x', 245));
+    value := RawUtf8OfChar('x', 245);
     rule.Always := Join(['{200:"', value, '",201:"', value, '",202:"',
       value, '",203:"', value, '"}']);
     server.Setup(settings);
@@ -3914,7 +3914,7 @@ begin
     Check(d.SendLen <= SizeOf(d.Send));
     Check(DhcpParse(@d.Send, d.SendLen, lens) = dmtOffer, 'large OFFER');
     // the same precomputed blob must be rejected before writing past Send
-    value := RawUtf8(StringOfChar('x', 250));
+    value := RawUtf8OfChar('x', 250);
     rule.Always := Join(['{200:"', value, '",201:"', value, '",202:"',
       value, '",203:"', value, '",204:"', value, '"}']);
     server.Setup(settings);
@@ -3935,7 +3935,7 @@ begin
   CheckEqual(d.Send.options[high(d.Send.options)], 255);
   d.SendEnd := @d.Send.options;
   d.SendOptions := [];
-  value := RawUtf8(StringOfChar('x', 256));
+  value := RawUtf8OfChar('x', 256);
   d.AddOptionOnceU(doDomainName, pointer(value));
   CheckEqual(d.Flush, 0, 'TLV length overflow');
 end;
@@ -12249,10 +12249,27 @@ end;
 
 type
   TAsyncHttpProxyTest = class
+  public
     First, Second, Front: THttpAsyncServer;
     RefusedPort: RawUtf8;
+    procedure EditHeaders(const Method, Url: RawUtf8; Status: integer;
+      var Headers: RawUtf8);
     function Request(Ctxt: THttpServerRequestAbstract): cardinal;
   end;
+
+procedure TAsyncHttpProxyTest.EditHeaders(const Method, Url: RawUtf8;
+  Status: integer; var Headers: RawUtf8);
+begin
+  if Headers <> '' then
+    Append(Headers, #13#10);
+  if ((Url = '/buffered/big-in') and (Status = 0)) or
+     ((Url = '/api/big-out') and (Status <> 0)) then
+    Headers := Join(['X-Test: ', RawUtf8OfChar('x', 70000)])
+  else if Status = 0 then
+    Append(Headers, 'X-Route: injected')
+  else
+    Append(Headers, 'X-Edited: yes');
+end;
 
 function TAsyncHttpProxyTest.Request(Ctxt: THttpServerRequestAbstract): cardinal;
 var
@@ -12291,6 +12308,12 @@ begin
     if GetHeader(Ctxt.InHeaders, 'X-ROUTE', value) then
       Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders + #13#10 +
         'X-Origin-Route: ' + value;
+    if GetHeader(Ctxt.InHeaders, 'CONTENT-ENCODING', value) then
+      Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders + #13#10 +
+        'Content-Encoding: ' + value;
+    if GetHeader(Ctxt.InHeaders, 'X-FORWARDED-FOR', value) then
+      Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders + #13#10 +
+        'X-Leaked-Identity: ' + value;
   end
   else if Ctxt.Url = '/limit' then
     Ctxt.OutContent := 'too large'
@@ -12301,19 +12324,34 @@ begin
     Ctxt.OutCustomHeaders := 'X-Origin: ' + value;
   if GetHeader(Ctxt.InHeaders, 'X-LOCAL', value) then
     Ctxt.OutContent := 'leaked connection option';
-  result := HTTP_SUCCESS;
+  if Ctxt.Url = '/base/slow' then
+    Ctxt.OutContent := RawUtf8OfChar('s', 4 shl 20);
+  if Ctxt.Url = '/base/range' then
+  begin
+    Ctxt.OutContent := 'abc';
+    Ctxt.OutCustomHeaders := 'Content-Range: bytes 1-3/7';
+    result := HTTP_PARTIALCONTENT;
+  end
+  else
+    result := HTTP_SUCCESS;
 end;
 
 procedure TNetworkProtocols.DoHttpAsyncProxy(Sender: TObject);
 var
   env: TAsyncHttpProxyTest;
   client: THttpClientSocket;
+  raw: THttpSocket;
+  line: RawUtf8;
   settings: THttpProxyServerSettings;
   proxy: THttpProxyServer;
   payload: RawByteString;
   uri: RawUtf8;
   addr: TNetAddr;
   refused: TNetSocket;
+  listener: TCrtSocket;
+  {$ifdef USE_OPENSSL}
+  tls: TNetTlsContext;
+  {$endif USE_OPENSSL}
 
   function Start(const name: RawUtf8; options: THttpServerOptions = []): THttpAsyncServer;
   begin
@@ -12322,12 +12360,93 @@ var
     result.WaitStarted;
   end;
 
+  procedure CheckPipeline;
+  const
+    PATH: array[0..3] of RawUtf8 = ('/api/one', '/buffered/two',
+      '/buffered/three', '/api/four');
+  var
+    c: THttpSocket;
+    requests, status: RawUtf8;
+    i: integer;
+  begin
+    c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
+    try
+      c.CreateSockIn;
+      for i := 0 to high(PATH) do
+        requests := requests + 'GET ' + PATH[i] + ' HTTP/1.1'#13#10'Host: localhost'#13#10#13#10;
+      c.SndLow(requests);
+      for i := 0 to high(PATH) do
+      begin
+        c.SockRecvLn(status);
+        if not Check(PosEx(' 200 ', status) > 0) or not Check(c.GetHeader(true)) then
+          exit;
+        CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-REQUEST'),
+          'GET /base/' + copy(PATH[i], PosEx('/', PATH[i], 2) + 1, MaxInt));
+        c.GetBody;
+      end;
+    finally
+      c.Free;
+    end;
+  end;
+
+  procedure CheckOrigin(Timeout: boolean; const Method: RawUtf8 = 'GET';
+    const MetadataReply: RawUtf8 = ''; ExpectedLength: integer = -1);
+  const
+    HEAD: RawByteString = 'HTTP/1.1 200 OK'#13#10'Content-Length: 100'#13#10#13#10'abc';
+  var
+    c, peer: TNetSocket;
+    remote: TNetAddr;
+    part, reply, request: RawByteString;
+    res: TNetResult;
+  begin
+    c := nil;
+    peer := nil;
+    request := Method + ' /wire/x HTTP/1.1'#13#10'Host: localhost'#13#10#13#10;
+    try
+      if not Check(NewTcpClientSocket('127.0.0.1', proxy.Server.Async.Server.Port,
+          5000, c) = nrOk) or not Check(c.SendAll(pointer(request), length(request)) = nrOk) or
+         not Check(neRead in listener.Sock.WaitFor(5000, [neRead])) or
+         not Check(listener.Sock.Accept(peer, remote, false) = nrOk) or
+         not Check(peer.RecvWait(5000, part) = nrOk) then
+        exit;
+      if MetadataReply <> '' then
+      begin
+        Check(peer.SendAll(pointer(MetadataReply), length(MetadataReply)) = nrOk);
+        repeat
+          if not Check(c.RecvWait(5000, part) = nrOk, 'complete bodyless reply') then
+            exit;
+          reply := reply + part;
+        until PosEx(#13#10#13#10, reply) <> 0;
+        Check((PosEx('Content-Length:', reply) <> 0) = (ExpectedLength >= 0));
+        if ExpectedLength >= 0 then
+          Check(PosEx('Content-Length: ' + Int32ToUtf8(ExpectedLength) + #13#10, reply) <> 0);
+        exit;
+      end;
+      if not Timeout then
+      begin
+        Check(peer.SendAll(@HEAD[1], length(HEAD)) = nrOk);
+        repeat
+          res := c.RecvWait(5000, part);
+          if not Check(res = nrOk, 'response started before backend EOF') then
+            exit;
+          reply := reply + part;
+        until PosEx(#13#10#13#10'abc', reply) <> 0;
+        peer.ShutdownAndClose(true);
+      end;
+      Check(c.RecvWait(5000, part) = nrClosed, 'unfinished exchange closed');
+    finally
+      c.ShutdownAndClose(true);
+      peer.ShutdownAndClose(true);
+    end;
+  end;
+
 begin
   env := TAsyncHttpProxyTest.Create;
   client := nil;
   settings := nil;
   proxy := nil;
   refused := nil;
+  listener := nil;
   try
     if not Check(addr.SetFrom('127.0.0.1', '0', nlTcp) = nrOk) then
       exit;
@@ -12359,14 +12478,32 @@ begin
     settings.Server.Port := '0';
     settings.Server.ThreadCount := 2;
     uri := 'http://127.0.0.1:' + env.Second.Async.Server.Port + '/base';
-    settings.AddAsyncProxy(uri, 'api');
-    settings.AddAsyncProxy('http://127.0.0.1:' + env.RefusedPort, 'down');
+    with settings.AddAsyncProxy(uri, 'buffered') do
+    begin
+      OnUpstreamRequestHeaders := env.EditHeaders;
+      OnDownstreamResponseHeaders := env.EditHeaders;
+    end;
+    with settings.AddAsyncProxy(uri, 'api') do
+    begin
+      StreamFixedLength := true;
+      OnDownstreamResponseHeaders := env.EditHeaders;
+    end;
+    listener := TCrtSocket.Bind('127.0.0.1:0');
+    settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire').StreamFixedLength := true;
+    {$ifdef OSPOSIX}
+    settings.AddAsyncProxy('http://unix:/tmp/mormot-unused.sock:/', 'unix').StreamFixedLength := true;
+    {$endif OSPOSIX}
+    settings.AddAsyncProxy('http://127.0.0.1:' + env.RefusedPort, 'down').StreamFixedLength := true;
     proxy := THttpProxyServer.Create(settings);
     proxy.Start;
     client := THttpClientSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port);
     if not Check(client <> nil, 'routed proxy client') then
       exit;
+    CheckEqual(client.Get('/buffered/get', 5000), HTTP_SUCCESS);
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-ROUTE'), 'injected');
+    CheckEqual(client.HeaderGetValue('X-EDITED'), 'yes');
     CheckEqual(client.Get('/api/get?key=one', 5000, 'X-Route: forwarded'), HTTP_SUCCESS);
+    CheckEqual(client.HeaderGetValue('X-EDITED'), 'yes', 'streamed response hook');
     CheckEqual(client.Content, '', 'routed GET empty body');
     CheckEqual(client.HeaderGetValue('X-ORIGIN-REQUEST'),
       'GET /base/get?key=one', 'routed request line');
@@ -12374,6 +12511,14 @@ begin
       'routed end-to-end header');
     CheckEqual(client.HeaderGetValue('X-ORIGIN-HOST'),
       '127.0.0.1:' + env.Second.Async.Server.Port, 'upstream Host');
+    // More than the old 8 MB buffered proxy limit, in both directions.
+    payload := RandomWinAnsi(9 shl 20) + #0;
+    CheckEqual(client.Post('/api/large', payload, BINARY_CONTENT_TYPE, 30000),
+      HTTP_SUCCESS);
+    CheckEqual(client.Content, payload, 'large fixed-length upload and download');
+    CheckEqual(client.Get('/api/range', 5000), HTTP_PARTIALCONTENT);
+    CheckEqual(client.HeaderGetValue('CONTENT-RANGE'), 'bytes 1-3/7');
+    CheckEqual(client.Content, 'abc');
     payload := RandomWinAnsi(128 shl 10) + #0;
     CheckEqual(client.Post('/api/post?q=two', payload, BINARY_CONTENT_TYPE, 5000),
       HTTP_SUCCESS);
@@ -12407,6 +12552,106 @@ begin
     CheckEqual(client.Get('/down/failure', 5000), HTTP_BADGATEWAY,
       'routed upstream failure');
     CheckEqual(proxy.Server.Async.Accepted, 1, 'one frontend keep-alive connection');
+    CheckEqual(client.Get('/buffered/big-in', 5000), HTTP_BADREQUEST);
+    CheckEqual(client.Get('/api/big-out', 5000), HTTP_BADGATEWAY);
+    CheckPipeline;
+    raw := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
+    try
+      raw.CreateSockIn;
+      raw.SndLow('GET /api/slow HTTP/1.1'#13#10'Host: localhost'#13#10#13#10);
+      raw.SockRecvLn(line);
+      if Check(PosEx(' 200 ', line) > 0) and Check(raw.GetHeader(true)) then
+      begin
+        // Leave this response unread while another frontend needs the writer.
+        CheckEqual(client.Get('/api/parallel', 5000), HTTP_SUCCESS);
+        raw.GetBody;
+        CheckEqual(length(raw.Http.Content), 4 shl 20, 'slow consumer resumed');
+      end;
+    finally
+      raw.Free;
+    end;
+    CheckOrigin(false, 'HEAD', 'HTTP/1.1 200 OK'#13#10'Content-Length: 37'#13#10#13#10, 37);
+    CheckOrigin(false, 'HEAD', 'HTTP/1.1 200 OK'#13#10'Transfer-Encoding: chunked'#13#10#13#10);
+    CheckOrigin(false, 'GET', 'HTTP/1.1 304 Not Modified'#13#10#13#10);
+    CheckOrigin(false, 'GET', 'HTTP/1.1 304 Not Modified'#13#10'Content-Length: 37'#13#10#13#10, 37);
+    CheckOrigin(false);
+    proxy.Server.ServerKeepAliveTimeOut := 1000;
+    try
+      CheckOrigin(true);
+    finally
+      proxy.Server.ServerKeepAliveTimeOut := 30000;
+    end;
+    {$ifdef OSPOSIX}
+    raw := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
+    try
+      raw.CreateSockIn;
+      raw.SndLow('POST /unix/x HTTP/1.1'#13#10'Host: localhost'#13#10 +
+        'Transfer-Encoding: chunked'#13#10#13#10'0'#13#10#13#10);
+      raw.SockRecvLn(line);
+      Check(PosEx(' 501 ', line) > 0, 'Unix chunked upload declined before dial');
+    finally
+      raw.Free;
+    end;
+    {$endif OSPOSIX}
+    // Raw binary representation bytes, deliberately NOT a valid gzip entity.
+    // The proxy has registered gzip; it must claim before UncompressData.
+    raw := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
+    try
+      raw.CreateSockIn;
+      raw.SndLow('POST /api/encoded HTTP/1.1'#13#10'Host: localhost'#13#10 +
+        'Content-Length: 7'#13#10'Content-Encoding: gzip'#13#10 +
+        'X-Forwarded-For: 192.0.2.1'#13#10'Connection: X-Local'#13#10 +
+        'X-Local: secret'#13#10#13#10#31#8#0'abc'#127);
+      line := '';
+      raw.SockRecvLn(line);
+      Check(PosEx(' 200 ', line) > 0, 'opaque encoded request');
+      if Check(raw.GetHeader(true)) then
+      begin
+        CheckEqual(raw.Http.HeaderGetValue('CONTENT-ENCODING'), 'gzip');
+        Check(not raw.Http.HeaderHasValue('X-LEAKED-IDENTITY:'));
+        raw.GetBody;
+        CheckEqual(raw.Http.Content, #31#8#0'abc'#127, 'opaque encoded response');
+      end;
+      // malformed framing must be rejected before starting a backend request
+      raw.SndLow('POST /api/invalid HTTP/1.1'#13#10'Host: localhost'#13#10 +
+        'Content-Length: 0'#13#10'Transfer-Encoding: chunked'#13#10#13#10);
+      line := '';
+      raw.SockRecvLn(line);
+      Check(PosEx(' 400 ', line) > 0, 'ambiguous framing rejected');
+    finally
+      raw.Free;
+    end;
+    // An origin can reject at header time, without waiting for the upload.
+    env.Second.MaximumAllowedContentLength := 1;
+    raw := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
+    try
+      raw.CreateSockIn;
+      raw.SndLow('POST /api/early HTTP/1.1'#13#10'Host: localhost'#13#10 +
+        'Content-Length: 100'#13#10#13#10);
+      line := '';
+      raw.SockRecvLn(line);
+      Check(PosEx(' 413 ', line) > 0, 'upstream response before request body');
+    finally
+      raw.Free;
+      env.Second.MaximumAllowedContentLength := 0;
+    end;
+    {$ifdef USE_OPENSSL}
+    if OpenSslIsAvailable then
+    begin
+      FreeAndNil(client);
+      FreeAndNil(proxy);
+      settings.Server.Options := settings.Server.Options + [psoHttpsSelfSigned];
+      proxy := THttpProxyServer.Create(settings);
+      proxy.Start;
+      InitNetTlsContext(tls);
+      tls.IgnoreCertificateErrors := true;
+      client := THttpClientSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port,
+        nlTcp, 5000, true, @tls);
+      payload := RandomWinAnsi(128 shl 10) + #0;
+      CheckEqual(client.Post('/api/tls', payload, BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
+      CheckEqual(client.Content, payload, 'multiple TLS records');
+    end;
+    {$endif USE_OPENSSL}
   finally
     client.Free;
     proxy.Free;
@@ -12414,6 +12659,7 @@ begin
     env.Front.Free;
     env.Second.Free;
     env.First.Free;
+    listener.Free;
     refused.Close;
     env.Free;
   end;
