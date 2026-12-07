@@ -2775,7 +2775,8 @@ begin
     4:
       result := PCardinal(method)^ = HEAD_32;
     5:
-      result := (PCardinal(method)^ = TRAC_32) and (method[5] = 'E');
+      result := (PCardinal(method)^ = TRAC_32) and
+                (method[5] = 'E');
     6:
       result := (PCardinal(method)^ = DELE_32) and
                 (PWord(PAnsiChar(method) + 4)^ = $4554); // TE
@@ -3318,19 +3319,26 @@ begin
   q := v;
   while q < e do
   begin
-    if ((q^ < ' ') and (q^ <> #9)) or (q^ = #127) then
+    if ((q^ < ' ') and
+        (q^ <> #9)) or
+       (q^ = #127) then
       exit;
     inc(q);
   end;
-  while (v < e) and (v^ in [' ', #9]) do
+  while (v < e) and
+        (v^ in [' ', #9]) do
     inc(v);
-  while (e > v) and (e[-1] in [' ', #9]) do
+  while (e > v) and
+        (e[-1] in [' ', #9]) do
     dec(e);
   // match the exact field names, independently of the fast legacy classifier
-  if (colon - P = 14) and IdemPChar(P, 'CONTENT-LENGTH:') then
+  if (colon - P = 14) and
+     IdemPChar(P, 'CONTENT-LENGTH:') then
   begin
     Header := hhContentLength;
-    if (ContentLength >= 0) or (hfTransferChunked in HeaderFlags) or (v = e) then
+    if (ContentLength >= 0) or
+       (hfTransferChunked in HeaderFlags) or
+       (v = e) then
       exit; // reject duplicate lengths, including equal values, and CL + TE
     len := 0;
     while v < e do
@@ -3345,11 +3353,14 @@ begin
     end;
     ContentLength := len;
   end
-  else if (colon - P = 17) and IdemPChar(P, 'TRANSFER-ENCODING:') then
+  else if (colon - P = 17) and
+       IdemPChar(P, 'TRANSFER-ENCODING:') then
   begin
     Header := hhTransferEncoding;
-    if (ContentLength >= 0) or (hfTransferChunked in HeaderFlags) or
-       (e - v <> 7) or not IdemPChar(v, 'CHUNKED') then
+    if (ContentLength >= 0) or
+       (hfTransferChunked in HeaderFlags) or
+       (e - v <> 7) or
+       not IdemPChar(v, 'CHUNKED') then
       exit; // only a single chunked coding is supported
     include(HeaderFlags, hfTransferChunked);
   end
@@ -3971,12 +3982,15 @@ begin
   st.Line := nil;
   st.LineLen := 0;
   result := hbrInvalid;
-  if (MaxSize < 0) or (st.Len < 0) or
-     ((st.Len <> 0) and (st.P = nil)) or
-     not (hroStrictFramingHeaders in Options) or
-     not (nfHeadersParsed in HeaderFlags) or
+  if (MaxSize < 0) or
+     (st.Len < 0) or
+     ((st.Len <> 0) and
+      (st.P = nil)) or
+     (not (hroStrictFramingHeaders in Options)) or
+     (not (nfHeadersParsed in HeaderFlags)) or
      (hfTransferChunked in HeaderFlags) or
-     (ContentStream <> nil) or (Content <> '') then
+     (ContentStream <> nil) or
+     (Content <> '') then
     exit;
   if State = hrsWaitProcessing then
   begin

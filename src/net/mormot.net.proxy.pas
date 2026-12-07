@@ -1522,8 +1522,9 @@ const
     'TRANSFER-ENCODING:|KEEP-ALIVE:|PROXY-CONNECTION:|TE:|TRAILER:|' +
     'UPGRADE:|PROXY-AUTHENTICATE:|PROXY-AUTHORIZATION:|';
   PROXY_CGIHEADER = FCGI_CGIHEADER +
-    'HOST:|USER-AGENT:|EXPECT:|REMOTEIP:|';
-
+    'HOST:|USER-AGENT:|EXPECT:|REMOTEIP:|' +
+    'FORWARDED:|X-FORWARDED-|X-REAL-IP:|X-CLIENT-IP:|' +
+    'TRUE-CLIENT-IP:|CF-CONNECTING-IP:|CONTENT-ENCODING:|';
 
 procedure TCgiParams.AddHeaders(P, PEnd: PUtf8Char);
 var
@@ -1632,7 +1633,8 @@ var
 begin
   result := false;
   if (PathLen < 0) or
-     ((PathLen = 0) and not Wsgi) then
+     ((PathLen = 0) and
+      not Wsgi) then
     exit;
   // decode the path once, with no temporary RawUtf8 allocation
   name := nil;
@@ -1745,7 +1747,8 @@ var
   name: RawUtf8;
 begin
   result := false;
-  while (P <> nil) and (Len > 0) do
+  while (P <> nil) and
+        (Len > 0) do
   begin
     n := GetNextItemBufferLen(P, Len, ',', item, {TrimValue=}true);
     if n = 0 then
@@ -1774,7 +1777,8 @@ var
   p, e, next, dest, colon: PUtf8Char;
   name: RawUtf8;
 begin
-  if (Options = nil) or (H.Size = 0) then
+  if (Options = nil) or
+     (H.Size = 0) then
     exit;
   p := H.Buffer;
   e := p + H.Size;
@@ -1848,7 +1852,8 @@ begin
       q := v;
       while q < p + len do
       begin
-        if ((q^ < ' ') and (q^ <> #9)) or
+        if ((q^ < ' ') and
+            (q^ <> #9)) or
            (q^ = #127) then
           break;
         inc(q);
@@ -1867,7 +1872,8 @@ begin
         0: // STATUS:
           begin
             if (p + len - v < 3) or
-               ((v + 3 < p + len) and not (v[3] in [' ', #9])) then
+               ((v + 3 < p + len) and
+                not (v[3] in [' ', #9])) then
               break;
             Status := GetCardinal(v, v + 3);
             if (Status < 200) or
@@ -1876,7 +1882,8 @@ begin
           end;
         1: // CONTENT-TYPE:
           begin
-            if (v < p + len) and (v^ = '!') then
+            if (v < p + len) and
+               (v^ = '!') then
               break; // reserved for internal HTTP server responses
             FastSetString(ContentType, v, p + len - v);
           end;
@@ -1986,7 +1993,8 @@ begin
       len := next - p;
       if next < e then
         inc(next);
-      if (len <> 0) and (p[len - 1] = #13) then
+      if (len <> 0) and
+         (p[len - 1] = #13) then
         dec(len);
       colon := PosChar(p, len, ':');
       if (colon = nil) or
@@ -1995,7 +2003,9 @@ begin
       v := colon + 1;
       while v < p + len do
       begin
-        if ((v^ < ' ') and (v^ <> #9)) or (v^ = #127) then
+        if ((v^ < ' ') and
+            (v^ <> #9)) or
+           (v^ = #127) then
           exit;
         inc(v);
       end;
@@ -2016,18 +2026,21 @@ begin
           keep := Streaming or not Request; // end-to-end User-Agent
         15, 16:
           keep := not Request and not Streaming; // Expect, RemoteIP
+        17..22:
+          // never forward client-supplied identity assertions if StripIdentity
+          keep := not (Request and StripIdentity);
+        23: // Content-Encoding
+          begin
+            keep := true;
+            if Encoding <> nil then
+            begin
+              Append(Encoding^, p, len);
+              Append(Encoding^, #13#10);
+            end;
+          end;
       else
-        keep := not (Request and IdemPChar(p, 'HOST:'));
+        keep := true; // Location and any other end-to-end header
       end;
-      // Conservative identity trust policy: forward no client-supplied identity
-      // assertion. Do not invent a trusted value from rewritten RemoteIP here.
-      if Request and StripIdentity and
-         (IdemPChar(p, 'FORWARDED:') or IdemPChar(p, 'X-FORWARDED-') or
-          IdemPChar(p, 'X-REAL-IP:') or IdemPChar(p, 'X-CLIENT-IP:') or
-          IdemPChar(p, 'TRUE-CLIENT-IP:') or IdemPChar(p, 'CF-CONNECTING-IP:')) then
-        keep := false;
-      if (Encoding <> nil) and IdemPChar(p, 'CONTENT-ENCODING:') then
-        Encoding^ := Encoding^ + copy(Source, p - PUtf8Char(pointer(Source)) + 1, len) + #13#10;
       if keep then
       begin
         h.Add(p, len);
@@ -2074,24 +2087,25 @@ begin
   // Validate again after edits. Reject reserved fields and representation changes.
   result := (length(edited) <= MaxBytes) and
             ProxyHeaders(edited, Request, Headers, Streaming, false, @afterEncoding) and
-            (Headers = edited) and (encoding = afterEncoding);
+            (Headers = edited) and
+            (encoding = afterEncoding);
 end;
 
 function THttpProxyExchange.ResponseHeaders(var Http: THttpRequestContext;
   out Status: integer; out Headers: RawUtf8): boolean;
-var
-  cmd: RawUtf8;
 begin
   result := false;
-  cmd := Http.CommandUri;
-  if (length(cmd) < 12) or
-     not (cmd[10] in ['0' .. '9']) or not (cmd[11] in ['0' .. '9']) or
-     not (cmd[12] in ['0' .. '9']) or
-     ((length(cmd) > 12) and (cmd[13] <> ' ')) or
-     HasControlChars(pointer(cmd), length(cmd)) or
+  if (length(Http.CommandUri) < 12) or
+     not (Http.CommandUri[10] in ['0' .. '9']) or
+     not (Http.CommandUri[11] in ['0' .. '9']) or
+     not (Http.CommandUri[12] in ['0' .. '9']) or
+     ((length(Http.CommandUri) > 12) and
+      (Http.CommandUri[13] <> ' ')) or
+     HasControlChars(pointer(Http.CommandUri), length(Http.CommandUri)) or
      not Http.ParseResponse(Status, 100) then
     exit;
-  if (Status < HTTP_SUCCESS) and not (Status in [100, 103]) then
+  if (Status < HTTP_SUCCESS) and
+     not (Status in [100, 103]) then
     exit; // live 101 handoff is a separate patch
   Http.ParseHeaderFinalize;
   result := RouteHeaders(Http.Headers, false, true, Policy.Method, Policy.Url,
@@ -2135,9 +2149,11 @@ begin
         try
           if Server.Async.Terminated then
             exit; // the frontend registry is being released
-          if (State = hcsFinished) and (Connection.ResponseStatus >= 200) and
+          if (State = hcsFinished) and
+             (Connection.ResponseStatus >= 200) and
              (length(http^.Content) <= Limit) and
-             ((http^.ContentType = '') or (http^.ContentType[1] <> '!')) and
+             ((http^.ContentType = '') or
+              (http^.ContentType[1] <> '!')) and
              RouteHeaders(http^.Headers, false, false, Policy.Method, Policy.Url,
                Connection.ResponseStatus, Server.HeadersMaximumSize, Policy.Response, headers) then
             Server.AsyncResponse(Handle, RawUtf8(http^.Content), http^.ContentType,
@@ -2160,7 +2176,9 @@ var
   headers: RawUtf8;
 begin
   result := HTTP_BADREQUEST;
-  if (Ctxt = nil) or not (Ctxt.Server is THttpAsyncServer) or (MaxBytes <= 0) or
+  if (Ctxt = nil) or
+     (not (Ctxt.Server is THttpAsyncServer)) or
+     (MaxBytes <= 0) or
      HasControlChars(pointer(Upstream.Address), length(Upstream.Address)) or
      HasControlChars(pointer(Upstream.Server), length(Upstream.Server)) or
      (PosExChar(' ', Upstream.Address) <> 0) then
@@ -2173,7 +2191,8 @@ begin
   if FindNameValue(pointer(Ctxt.InHeaders), 'CONTENT-ENCODING:') <> nil then
     exit; // a still-encoded entity requires an explicit upstream encoding policy
   result := HTTP_PAYLOADTOOLARGE;
-  if (Ctxt.InContentStream <> nil) or (length(Ctxt.InContent) > MaxBytes) then
+  if (Ctxt.InContentStream <> nil) or
+     (length(Ctxt.InContent) > MaxBytes) then
     exit;
   result := HTTP_BADREQUEST;
   if Route <> nil then
@@ -2577,7 +2596,8 @@ begin
           status := HTTP_BADGATEWAY;
           break;
         end;
-        if (fDeadline <> 0) and (GetTickCount64 >= fDeadline) then
+        if (fDeadline <> 0) and
+           (GetTickCount64 >= fDeadline) then
         begin
           error := 'CGI script timed out';
           status := HTTP_GATEWAYTIMEOUT;
@@ -3376,7 +3396,8 @@ begin
     fServer.RegisterCompress(CompressGZip);
   // setup the URI routes
   AfterServerStarted;
-  if (hsoRelayWork in hso) and (hpsAsyncProxy in fSources) then
+  if (hsoRelayWork in hso) and
+     (hpsAsyncProxy in fSources) then
     fServer.OnEarlyRequest := OnEarlyRequest;
   if hpsRemoteUri in fSources then
   begin
@@ -3547,7 +3568,8 @@ begin
           if one.fRemoteUri.From(s.Source) then
             if s.fAsyncProxy then
             begin
-              if one.fRemoteUri.Https or not s.StreamFixedLength then
+              if one.fRemoteUri.Https or
+                 not s.StreamFixedLength then
               begin
                 // keep the existing buffered HTTPS upstream behavior
                 if one.fRemoteUri.Layer = nlTcp then
@@ -4063,7 +4085,8 @@ begin
         (GetFileNameExtIndex(script, one.Settings.CgiExtensions) < 0)) or
        not FileExists(script) then
       exit;
-    if (one.Settings.CgiInterpreter = '') and not FileIsExecutable(script) then
+    if (one.Settings.CgiInterpreter = '') and
+       not FileIsExecutable(script) then
     begin
       result := HTTP_FORBIDDEN;
       exit;
@@ -4152,7 +4175,8 @@ var
   prefixlen: PtrInt;
 begin
   result := HTTP_BADREQUEST;
-  if (Ctxt = nil) or (One = nil) then
+  if (Ctxt = nil) or
+     (One = nil) then
     exit;
   // Remove the local route prefix while keeping the original encoded path and
   // query string. Router validation in OnExecute already matched this prefix.
@@ -4218,7 +4242,8 @@ end;
 function THttpProxyServer.OnEarlyRequest(Ctxt: THttpServerRequestAbstract): cardinal;
 begin
   result := 0;
-  if not (Ctxt is THttpServerRequest) or not (fUrlSet in fFlags) then
+  if (not (Ctxt is THttpServerRequest)) or
+     (not (fUrlSet in fFlags)) then
     exit;
   result := fServer.Router.Process(Ctxt, OnAsyncRoute, OnEarlyExecute);
 end;
