@@ -317,6 +317,8 @@ type
     fCompressionContext: TZSTD_CCtx;
     fDecompressionContext: TZSTD_DCtx;
     fCompressionLevel: integer;
+    function DecompressTo(Comp: pointer; CompLen: integer;
+      Plain: pointer; PlainLenMax: integer): integer;
   public
     /// set AlgoID = 11 as genuine byte identifier for zstd (even if not used)
     constructor Create; override;
@@ -378,30 +380,61 @@ begin
   end;
 end;
 
-function TAlgoZstd.AlgoDecompress(Comp: pointer; CompLen: integer; Plain: pointer): integer;
+function TAlgoZstd.DecompressTo(Comp: pointer; CompLen: integer;
+  Plain: pointer; PlainLenMax: integer): integer;
 var
   ctx: TZSTD_DCtx;
+  locked: boolean;
+  n: PtrUInt;
 begin
   result := 0;
-  if Zstd = nil then
+  if (Zstd = nil) or
+     (Comp = nil) or
+     (CompLen <= 0) or
+     (Plain = nil) or
+     (PlainLenMax <= 0) then
     exit;
-  if fDecompressionContextSafe.TryLock then // acquired shared context
-  begin
-    if fDecompressionContext = nil then
-      fDecompressionContext := Zstd.createDCtx;
-    ctx := fDecompressionContext;
-  end
-  else
-    ctx := Zstd.createDCtx; // transient context for this thread on contention
+  ctx := nil;
+  locked := fDecompressionContextSafe.TryLock;
   try
-    result := zstd.decompressDCtx(ctx, Plain,
-      Zstd.getFrameContentSize(Comp, CompLen) {Todo}, Comp, CompLen);
-  finally
-    if ctx = fDecompressionContext then
-      fDecompressionContextSafe.UnLock
+    if locked then // acquired shared context
+    begin
+      if fDecompressionContext = nil then
+        fDecompressionContext := Zstd.createDCtx;
+      ctx := fDecompressionContext;
+    end
     else
+      ctx := Zstd.createDCtx; // transient context for this thread on contention
+    if ctx = nil then
+      exit;
+    n := Zstd.decompressDCtx(ctx, Plain, PlainLenMax, Comp, CompLen);
+    if (Zstd.isError(n) = 0) and
+       (n <= PtrUInt(PlainLenMax)) then
+      result := integer(n);
+  finally
+    if locked then
+      fDecompressionContextSafe.UnLock
+    else if ctx <> nil then
       Zstd.freeDCtx(ctx);
   end;
+end;
+
+function TAlgoZstd.AlgoDecompress(Comp: pointer; CompLen: integer; Plain: pointer): integer;
+var
+  n: UInt64;
+begin
+  result := 0;
+  if (Zstd = nil) or
+     (Comp = nil) or
+     (CompLen <= 0) or
+     (Plain = nil) then
+    exit;
+  // legacy API: caller has allocated the full frame content size
+  n := Zstd.getFrameContentSize(Comp, CompLen);
+  if (n = 0) or
+     (n > UInt64(MaxInt)) then // includes UNKNOWN and ERROR
+    exit;
+  result := DecompressTo(Comp, CompLen, Plain, integer(n));
 end;
 
 function TAlgoZstd.AlgoCompressDestLen(PlainLen: integer): integer;
@@ -423,7 +456,15 @@ end;
 function TAlgoZstd.AlgoDecompressPartial(Comp: pointer; CompLen: integer;
   Partial: pointer; PartialLen, PartialLenMax: integer): integer;
 begin
-  result := 0; // not supported by our zstd wrapper
+  result := 0;
+  if (PartialLen <= 0) or
+     (PartialLen > PartialLenMax) then
+    exit;
+  // one-shot Zstd decoding requires enough space for the whole content:
+  // may return more than PartialLen, but never more than PartialLenMax
+  result := DecompressTo(Comp, CompLen, Partial, PartialLenMax);
+  if result < PartialLen then
+    result := 0;
 end;
 
 
