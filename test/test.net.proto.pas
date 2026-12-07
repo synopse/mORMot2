@@ -878,7 +878,8 @@ var
   p: TWebSocketProcessMem;
   settings: TWebSocketProcessSettings;
   bak: PtrUInt;
-  len: integer;
+  s: RawByteString;
+  i, len: integer;
 begin
   settings.SetDefaults;
   bak := WebSocketsMaxFrameMB;
@@ -895,6 +896,14 @@ begin
     // RFC 6455 5.2: the most significant bit of a 64-bit length must be 0
     Check(p.Parse(WebSocketRawFrame(FIN or BIN, Low(Int64), 0), len) = pfsError);
     Check(p.Parse(WebSocketRawFrame(FIN or BIN, Low(Int64) + 3, 3), len) = pfsError);
+    // the limit also applies to a whole fragmented message
+    s := WebSocketRawFrame(BIN, 65535, 65535);
+    for i := 2 to 16 do
+      Append(s, WebSocketRawFrame(ord(focContinuation), 65535, 65535));
+    CheckEqual(length(s), 16 * (65535 + 4));
+    Check(p.Parse(s + WebSocketRawFrame(FIN, 16, 16), len) = pfsDone);
+    CheckEqual(len, MB);
+    Check(p.Parse(s + WebSocketRawFrame(FIN, 17, 17), len) = pfsError);
   finally
     WebSocketsMaxFrameMB := bak;
     p.Free;
