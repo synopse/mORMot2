@@ -322,7 +322,7 @@ const
     xsaSha256RsaPss,  // caaPS256
     xsaSha384RsaPss,  // caaPS384
     xsaSha512RsaPss,  // caaPS512
-    xsaNone,          // caaEdDSA
+    xsaSha512EdDSA,   // caaEdDSA
     xsaMlDsa44,       // caaMlDsa44
     xsaMlDsa65,       // caaMlDsa65
     xsaMlDsa87);      // caaMlDsa87
@@ -678,6 +678,9 @@ type
     function GetSubjectDN: RawUtf8;
       {$ifdef HASINLINE} inline; {$endif}
     function GetSubjectPublicKeyAlgorithm: RawUtf8;
+    function VerifyData(Algorithm: TCryptAsymAlgo; Sig, Data: pointer;
+      SigLen, DataLen: integer; IgnoreError: TCryptCertValidities;
+      TimeUtc: TDateTime): TCryptCertValidity;
   public
     /// setup this instance
     constructor Create; override;
@@ -1410,6 +1413,12 @@ begin
   posseq := 1;
   result := (AsnNextRaw(pos, der, seq) = ASN1_SEQ) and
             (AsnNext(posseq, seq, @oid) = ASN1_OBJID); // decode OID as text
+  if result and
+     (OidToCka(oid, '') in [ckaMlDsa44 .. ckaMlDsa87]) then
+  begin
+    result := posseq > length(seq); // RFC 9881: parameters MUST be absent
+    exit;
+  end;
   if result then
     case AsnNext(posseq, seq, @oid2) of
       ASN1_OBJID:
@@ -1420,6 +1429,8 @@ begin
            (AsnNext(posseq, seq) <> ASN1_SEQ) or
            (AsnNext(posseq, seq, @oid2) <> ASN1_OBJID) then
           oid2 := ''
+        else if OidToCka(oid2, '') in [ckaMlDsa44 .. ckaMlDsa87] then
+          result := false // ML-DSA is not an RSA-PSS hash algorithm
         else
           // ASN1_OID_SIGNATURE[xsa] is the hash algorithm for RSA-PSS
           oid := oid2;
@@ -2544,6 +2555,29 @@ begin
     result := cvUnknownAuthority;
 end;
 
+// keep legacy RSA/ECC selection, but pure signatures depend on the subject key
+function X509UsesPureSignature(x: TX509): boolean;
+begin
+  result := [XSA_TO_CAA[x.SignatureAlgorithm],
+             XKA_TO_CAA[x.Signed.SubjectPublicKeyAlgorithm]] *
+            CAA_PURESIGNATURE <> [];
+end;
+
+function X509SubjectAlgo(x: TX509): TCryptAsymAlgo;
+begin
+  if X509UsesPureSignature(x) then
+    result := XKA_TO_CAA[x.Signed.SubjectPublicKeyAlgorithm]
+  else
+    result := XSA_TO_CAA[x.SignatureAlgorithm];
+end;
+
+function X509KeyMatches(x: TX509; expected: TXPublicKeyAlgorithm): boolean;
+begin
+  result := (x.Signed.SubjectPublicKeyAlgorithm = expected) or
+            ([XKA_TO_CAA[x.Signed.SubjectPublicKeyAlgorithm],
+              XKA_TO_CAA[expected]] * CAA_PURESIGNATURE = []);
+end;
+
 function TX509.Verify(Authority: TX509; IgnoreError: TCryptCertValidities;
   TimeUtc: TDateTime): TCryptCertValidity;
 begin
@@ -2596,6 +2630,17 @@ end;
 function TX509.Verify(Sig, Data: pointer; SigLen, DataLen: integer;
   IgnoreError: TCryptCertValidities; TimeUtc: TDateTime): TCryptCertValidity;
 begin
+  if self = nil then
+    result := cvBadParameter
+  else
+    result := VerifyData(X509SubjectAlgo(self), Sig, Data, SigLen, DataLen,
+      IgnoreError, TimeUtc);
+end;
+
+function TX509.VerifyData(Algorithm: TCryptAsymAlgo; Sig, Data: pointer;
+  SigLen, DataLen: integer; IgnoreError: TCryptCertValidities;
+  TimeUtc: TDateTime): TCryptCertValidity;
+begin
   result := cvBadParameter;
   if (self = nil) or
      (SigLen <= 0) or
@@ -2604,8 +2649,7 @@ begin
     exit;
   result := CanVerify(self, cuDigitalSignature, false, IgnoreError, TimeUtc);
   if result = cvValidSigned then
-    if fPublicKey.Verify(
-         XSA_TO_CAA[SignatureAlgorithm], Data, Sig, DataLen, SigLen) then
+    if fPublicKey.Verify(Algorithm, Data, Sig, DataLen, SigLen) then
       if IsSelfSigned then
         result := cvValidSelfSigned
       else
@@ -4076,7 +4120,18 @@ end;
 function TCryptCertX509Abstract.Verify(Sign, Data: pointer; SignLen, DataLen: integer;
   IgnoreError: TCryptCertValidities; TimeUtc: TDateTime): TCryptCertValidity;
 begin
-  result := fX509.Verify(Sign, Data, SignLen, DataLen, IgnoreError, TimeUtc);
+  if (fX509 <> nil) and
+     X509UsesPureSignature(fX509) then
+  begin
+    // An explicit RSA factory may select a digest other than the default.
+    if CAA_CKA[AsymAlgo] <> XKA_TO_CKA[fX509.Signed.SubjectPublicKeyAlgorithm] then
+      result := cvInvalidSignature
+    else
+      result := fX509.VerifyData(AsymAlgo, Sign, Data, SignLen, DataLen,
+        IgnoreError, TimeUtc);
+  end
+  else
+    result := fX509.Verify(Sign, Data, SignLen, DataLen, IgnoreError, TimeUtc);
 end;
 
 function TCryptCertX509Abstract.Verify(const Authority: ICryptCert;
@@ -4225,7 +4280,8 @@ var
   instance: TCryptCertX509;
 begin
   if (Handle = nil) or
-     not TObject(Handle).InheritsFrom(TX509) then
+     not TObject(Handle).InheritsFrom(TX509) or
+     not X509KeyMatches(TX509(Handle), fXka) then
     instance := nil
   else
   begin
@@ -4349,6 +4405,8 @@ begin
     // fill the certificate fields from the supplied CSR information
     if not fX509.LoadFromCsr(Csr) then
       RaiseErrorGenerate('LoadFromCsr');
+    if not X509KeyMatches(fX509, AlgoXka) then
+      RaiseErrorGenerate('LoadFromCsr: unexpected key algorithm');
     fX509.Signed.Generate(ExpireDays, ValidDays);
     // (self-)sign this certificate
     if auth = self then
@@ -4391,9 +4449,7 @@ begin
           fX509 := TX509.Create;
           // as with OpenSSL, an EdDSA or ML-DSA key requires its own factory
           if fX509.LoadFromPem(Saved) and
-             ((fX509.Signed.SubjectPublicKeyAlgorithm = AlgoXka) or
-              ([XKA_TO_CAA[fX509.Signed.SubjectPublicKeyAlgorithm],
-                XKA_TO_CAA[AlgoXka]] * CAA_PURESIGNATURE = [])) then
+             X509KeyMatches(fX509, AlgoXka) then
             result := true
           else
             FreeAndNil(fX509);
@@ -4479,6 +4535,7 @@ procedure TCryptCertX509.Sign(const Authority: ICryptCert);
 var
   a: TCryptCert;
   u: TCryptCertUsage;
+  xsa: TXSignatureAlgorithm;
 begin
   EnsureCanWrite('Sign');
   if Assigned(Authority) and
@@ -4486,6 +4543,9 @@ begin
   begin
     // validate usage
     a := Authority.Instance; // may be self
+    xsa := CAA_TO_XSA[a.AsymAlgo]; // the issuer actually signs the certificate
+    if xsa = xsaNone then
+      RaiseError('Sign: unsupported % Authority algorithm', [a]);
     u := cuKeyCertSign;
     if a = self then
       u := GetFirstUsage(GetUsage(nil)) // any usage to let Sign() pass below
@@ -4498,11 +4558,11 @@ begin
       fX509.Signed.Extension[xeAuthorityKeyIdentifier] := a.GetSubjectKey;
     // compute the digital signature
     fX509.AfterModified;
-    fX509.Signed.Signature := AlgoXsa;
+    fX509.Signed.Signature := xsa;
     fX509.fSignatureValue := a.Sign(fX509.Signed.ToDer, u);
     if fX509.fSignatureValue = '' then
       RaiseError('Sign: % Authority failed its digital signature', [a]);
-    fX509.fSignatureAlgorithm := AlgoXsa;
+    fX509.fSignatureAlgorithm := xsa;
     fX509.ComputeCachedDer;
   end
   else
@@ -4528,7 +4588,7 @@ begin
   if auth.InheritsFrom(TCryptCertX509) then
     // quickly return the ICryptCert Authority of the expected type
     result := auth
-  else
+  else if CryptCertX509[Authority.AsymAlgo] <> nil then
   try
     // create a new temporary TCryptCertX509 instance from this Authority PEM
     pem := Authority.Save(Content, '', ccfPem); // e.g. a TCryptCertAlgoOpenSsl
@@ -4965,6 +5025,7 @@ function X509Load(const Cert: RawByteString): ICryptCert;
 var
   x: TX509;
   der: RawByteString;
+  algo: TCryptCertAlgo;
 begin
   result := nil;
   der := PemToDer(Cert);
@@ -4976,7 +5037,9 @@ begin
        (x.SignatureAlgorithm <> xsaNone) and // support PEM or DER input
        (CryptCertX509[XSA_TO_CAA[x.SignatureAlgorithm]] <> nil) then
     begin
-      result := CryptCertX509[XSA_TO_CAA[x.SignatureAlgorithm]].FromHandle(x);
+      algo := CryptCertX509[X509SubjectAlgo(x)];
+      if algo <> nil then
+        result := algo.FromHandle(x);
       if result <> nil then
         x := nil;
     end;

@@ -360,7 +360,7 @@ type
   // - mormot.crypt.ecc unit implements caaES256 with native pascal
   // - mormot.crypt.rsa unit implements all caaRS256 .. caaPS512 algorithms
   // - mormot.crypt.openssl unit implements all those algorithms
-  // - our RSA wrappers generate with RSA_DEFAULT_GENERATION_BITS = 2048-bit,
+  // - our RSA wrappers generate with RSA_DEFAULT_GENERATION_BITS = 3072/2048,
   // but our units can read and manage any other size of existing certificates
   // generated e.g. by OpenSSL or our mormot.crypt.rsa unit
   TCryptAsymAlgo = (
