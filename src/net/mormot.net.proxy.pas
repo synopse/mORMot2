@@ -1482,13 +1482,16 @@ begin
 end;
 
 const
-  // the HTTP headers which should not be sent as HTTP_* variables
-  FCGI_NOHEADER: array[0..4] of PAnsiChar = (
-    'CONTENT-LENGTH:', // already sent as CONTENT_LENGTH
-    'CONTENT-TYPE:',   // already sent as CONTENT_TYPE
-    'USER-AGENT:',     // already sent as HTTP_USER_AGENT
-    'PROXY:',          // HTTP_PROXY is a setting for most applications (httpoxy)
-    nil);
+  // special CGI/FastCGI and connection-specific HTTP response headers
+  FCGI_NOHEADER =
+    'CONTENT-LENGTH:|CONTENT-TYPE:|USER-AGENT:|PROXY:|';
+  FCGI_CGIHEADER =
+    'STATUS:|CONTENT-TYPE:|CONTENT-LENGTH:|LOCATION:|CONNECTION:|' +
+    'TRANSFER-ENCODING:|KEEP-ALIVE:|PROXY-CONNECTION:|TE:|TRAILER:|' +
+    'UPGRADE:|PROXY-AUTHENTICATE:|PROXY-AUTHORIZATION:|';
+  PROXY_CGIHEADER = FCGI_CGIHEADER +
+    'HOST:|USER-AGENT:|EXPECT:|REMOTEIP:|';
+
 
 procedure TCgiParams.AddHeaders(P, PEnd: PUtf8Char);
 var
@@ -1506,7 +1509,8 @@ begin // caller ensured P <> nil
       else
         exit;  // end of input
     len := BufferLineLength(P, PEnd);
-    if IdemPPChar(P, @FCGI_NOHEADER) < 0 then
+    // check the HTTP headers which should not be sent as HTTP_* variables
+    if IdemPCharSep(P, FCGI_NOHEADER) < 0 then
     begin
       // "Name-Two: value" is sent as HTTP_NAME_TWO = value
       n := 0;
@@ -1590,9 +1594,9 @@ function CgiAppendParams(var Dest: TSynTempAdder;
 var
   name, p: PUtf8Char;
   namelen, scriptlen, i: PtrInt;
-  tmp: TSynTempBuffer; // no heap allocation for a path up to 4KB
   num: TTemp24;
   params: TCgiParams;
+  tmp: TSynTempBuffer; // no heap allocation for a path up to 4KB
 begin
   result := false;
   if (PathLen < 0) or
@@ -1627,10 +1631,10 @@ begin
     params.Env := Script <> nil;
     // the standard CGI/1.1 variables
     params.Add('GATEWAY_INTERFACE', 'CGI/1.1');
-    params.Add('SERVER_SOFTWARE', 'mORMot2');
-    params.Add('SERVER_PROTOCOL', 'HTTP/1.1');
-    params.Add('REQUEST_METHOD', Ctxt.Method);
-    params.Add('REQUEST_URI', Ctxt.Url);
+    params.Add('SERVER_SOFTWARE',   'mORMot2');
+    params.Add('SERVER_PROTOCOL',   'HTTP/1.1');
+    params.Add('REQUEST_METHOD',    Ctxt.Method);
+    params.Add('REQUEST_URI',       Ctxt.Url);
     i := PosExChar('?', Ctxt.Url);
     if i = 0 then
       i := length(Ctxt.Url);
@@ -1649,7 +1653,7 @@ begin
     end
     else
     begin
-      params.AddPath('SCRIPT_NAME', UriPrefix, name, scriptlen);
+      params.AddPath('SCRIPT_NAME',     UriPrefix, name, scriptlen);
       params.AddPath('SCRIPT_FILENAME', Root, name, scriptlen, Script);
       params.Add('DOCUMENT_ROOT', Root);
       if scriptlen < namelen then
@@ -1699,24 +1703,6 @@ begin
   result := CgiAppendParams(Dest, Ctxt, Root, UriPrefix, ServerPort, Path,
     PathLen, Wsgi, ScriptExt, nil);
 end;
-
-const
-  // special CGI and connection-specific HTTP response headers
-  FCGI_CGIHEADER: array[0..13] of PAnsiChar = (
-    'STATUS:',
-    'CONTENT-TYPE:',
-    'CONTENT-LENGTH:',
-    'LOCATION:',
-    'CONNECTION:',
-    'TRANSFER-ENCODING:',
-    'KEEP-ALIVE:',
-    'PROXY-CONNECTION:',
-    'TE:',
-    'TRAILER:',
-    'UPGRADE:',
-    'PROXY-AUTHENTICATE:',
-    'PROXY-AUTHORIZATION:',
-    nil);
 
 // parse a bounded, comma-separated list from an already validated field value
 function CgiConnectionOptions(P: PUtf8Char; Len: PtrInt;
@@ -1784,8 +1770,8 @@ var
   len, body, known: PtrInt;
   location: boolean;
   seen: set of 0..3;
-  h: TSynTempAdder; // no heap allocation up to 4KB of headers
   options: TRawUtf8List;
+  h: TSynTempAdder; // no heap allocation up to 4KB of headers
 begin
   result := false;
   Status := 0;
@@ -1837,7 +1823,7 @@ begin
       end;
       if q <> p + len then
         break;
-      known := IdemPPChar(p, @FCGI_CGIHEADER);
+      known := IdemPCharSep(p, FCGI_CGIHEADER);
       if (known >= 0) and
          (known <= 3) then
       begin
@@ -1964,18 +1950,19 @@ begin
           exit;
         inc(v);
       end;
-      case IdemPPChar(p, @FCGI_CGIHEADER) of
+      case IdemPCharSep(p, PROXY_CGIHEADER) of
         4:
           if not CgiConnectionOptions(colon + 1, p + len - colon - 1, options) then
             exit;
         1, 2, 5..12:
           ; // content type passed separately; framing is local
+        13..16:
+          if not Request then
+          begin
+            h.Add(p, len);
+            h.AddDirect(#13, #10);
+          end;
       else
-        if not Request or
-           not (IdemPChar(p, 'HOST:') or
-                IdemPChar(p, 'USER-AGENT:') or
-                IdemPChar(p, 'EXPECT:') or
-                IdemPChar(p, 'REMOTEIP:')) then
         begin
           h.Add(p, len);
           h.AddDirect(#13, #10);
@@ -3859,13 +3846,13 @@ function THttpProxyServer.OnCgi(Ctxt: THttpServerRequest;
 var
   one: THttpProxyUrl;
   p: TCgiProcess;
-  env: TSynTempAdder;
   script: TFileName;
   arg, interpreter, block: TRunArg;
   opt: TRunOptions;
+  started: boolean;
   slot: PtrInt;
   outputlimit, reserved: Int64;
-  started: boolean;
+  env: TSynTempAdder;
 
   function AtLimit: boolean;
   begin
