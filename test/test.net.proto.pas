@@ -351,6 +351,7 @@ var
   FakeTlsSocketClosed: integer;
   FakeTlsDestroyed: integer;
   FakeTlsReceiving: integer;
+  FakeTlsSending: integer;
 
 type
   // minimal INetTls to track how TCrtSocket.Close releases its TLS layer
@@ -430,7 +431,8 @@ end;
 
 function TFakeNetTls.Send(Buffer: pointer; var Length: integer): TNetResult;
 begin
-  result := nrNotImplemented;
+  LockedInc32(@FakeTlsSending);
+  result := fSocket.Send(Buffer, Length);
 end;
 
 function TFakeNetTls.ReleaseBuffers: PtrInt;
@@ -11279,6 +11281,8 @@ type
   protected
     function OnRead: TPollAsyncSocketOnReadWrite; override;
     procedure OnAfterWriteSubscribe; override;
+  public
+    procedure SetFakeTlsSocket(aSocket: TNetSocket);
   end;
   {$ifndef USE_WINIOCP}
   TPollReadPendingTest = class(TPollReadSockets)
@@ -11399,6 +11403,16 @@ end;
 procedure TAsyncRelayTestConnection.OnAfterWriteSubscribe;
 begin
   ESynLogSilent.RaiseU('unexpected protocol write subscription');
+end;
+
+procedure TAsyncRelayTestConnection.SetFakeTlsSocket(aSocket: TNetSocket);
+var
+  tls: TFakeNetTls;
+begin
+  fSocket := aSocket;
+  tls := TFakeNetTls.Create;
+  tls.fSocket := aSocket;
+  fSecure := tls;
 end;
 
 {$ifndef USE_WINIOCP}
@@ -11983,6 +11997,7 @@ const
   BUFFERED_PREFIX = 17;
 var
   relay: TAsyncRelaySlotTest;
+  frontconn, backconn: TAsyncRelayTestConnection;
   listener: TCrtSocket;
   client, front, origin, back: TNetSocket;
   addr: TNetAddr;
@@ -12002,6 +12017,14 @@ var
               Check(inner.MakeAsync = nrOk, 'relay nonblocking');
   end;
 
+  function RelayConnection(sock: TNetSocket): TAsyncRelayTestConnection;
+  begin
+    if sock = front then
+      result := frontconn
+    else
+      result := backconn;
+  end;
+
   function ReceiveSlot(d: TAsyncRelayDirection; sock: TNetSocket;
     out r: TNetResult): boolean;
   var
@@ -12012,7 +12035,8 @@ var
     if not Check(sock.WaitFor(5000, [neRead, neError]) *
         [neRead, neClosed] <> [], 'relay readable') then
       exit;
-    result := Check(relay.ReadSocket(d, sock, r, len), 'receive credit') and
+    result := Check(relay.ReadSocket(d, RelayConnection(sock), r, len),
+              'receive credit') and
               Check(r in [nrOk, nrClosed], 'relay receive') and
               Check(not relay.Aborted, 'valid receive completion');
   end;
@@ -12039,7 +12063,8 @@ var
       // Release the inspection borrow before the production send claims it.
       relay.WriteEnd(d, nrRetry, 0);
       if not Check(neWrite in dest.WaitFor(5000, [neWrite]), 'relay writable') or
-         not Check(relay.WriteSocket(d, dest, 997, r, len), 'send claim') or
+         not Check(relay.WriteSocket(d, RelayConnection(dest), 997, r, len),
+              'send claim') or
          not Check((r = nrOk) and (len > 0) and (len <= avail), 'relay send') or
          not Check(len <= length(output) - written, 'output bounds') then
         exit;
@@ -12071,12 +12096,14 @@ var
     r: TNetResult;
     len: integer;
   begin
-    result := Check(relay.WriteSocket(d, dest, ASYNC_RELAY_SLOT_SIZE, r, len),
+    result := Check(relay.WriteSocket(d, RelayConnection(dest),
+                ASYNC_RELAY_SLOT_SIZE, r, len),
                 'FIN after drained payload') and
               Check(r = nrOk, 'forward FIN') and
               CheckEqual(len, 0, 'FIN carries no payload') and
               Check(sink.RecvWait(5000, eof) = nrClosed, 'relayed EOF') and
-              Check(not relay.WriteSocket(d, dest, ASYNC_RELAY_SLOT_SIZE, r, len),
+              Check(not relay.WriteSocket(d, RelayConnection(dest),
+                ASYNC_RELAY_SLOT_SIZE, r, len),
                 'no repeated FIN');
   end;
 
@@ -12122,6 +12149,8 @@ begin
   front := nil;
   origin := nil;
   back := nil;
+  frontconn := nil;
+  backconn := nil;
   relay := nil;
   listener := TCrtSocket.Bind('127.0.0.1:0');
   try
@@ -12129,6 +12158,15 @@ begin
     if not NewPair(client, front) or
        not NewPair(origin, back) then
       exit;
+    // Exercise the same Recv/Send dispatch used by a TLS-enabled async
+    // connection. FIN stays raw here: AttachRelay still rejects TLS until
+    // INetTls can forward a proper close_notify half-close.
+    frontconn := TAsyncRelayTestConnection.Create(nil, addr);
+    backconn := TAsyncRelayTestConnection.Create(nil, addr);
+    frontconn.SetFakeTlsSocket(front);
+    backconn.SetFakeTlsSocket(back);
+    FakeTlsReceiving := 0;
+    FakeTlsSending := 0;
     SetLength(sent, ASYNC_RELAY_SLOT_SIZE + 17);
     for i := 1 to length(sent) do
       sent[i] := AnsiChar(i and $ff);
@@ -12140,7 +12178,7 @@ begin
     n := relay.ReadBegin(ardForward, p);
     if not CheckEqual(n, ASYNC_RELAY_SLOT_SIZE) then
       exit;
-    res := front.Recv(p, n);
+    res := frontconn.Recv(p, n);
     relay.ReadEnd(ardForward, res, n);
     if not Check(res = nrRetry, 'empty nonblocking receive') or
        not Check(not relay.Aborted, 'retry not fatal') then
@@ -12190,10 +12228,14 @@ begin
       exit;
     Check(relay.CanRelease, 'both directions finished');
     Check(not relay.Aborted, 'clean half-close');
+    Check(FakeTlsReceiving > 0, 'relay reads through TLS dispatch');
+    Check(FakeTlsSending > 0, 'relay writes through TLS dispatch');
     CheckEqual(relay.fSlot[ardForward].Data.Capacity, ASYNC_RELAY_SLOT_SIZE);
     CheckEqual(relay.fSlot[ardReverse].Data.Capacity, ASYNC_RELAY_SLOT_SIZE);
   finally
     relay.Free;
+    frontconn.Free;
+    backconn.Free;
     client.ShutdownAndClose({rdwr=}true);
     front.ShutdownAndClose({rdwr=}true);
     origin.ShutdownAndClose({rdwr=}true);

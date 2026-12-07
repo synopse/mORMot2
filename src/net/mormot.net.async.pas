@@ -578,14 +578,14 @@ type
     // - hand off all buffered input before enabling further socket reads
     function ReadBuffered(aDirection: TAsyncRelayDirection; aData: pointer;
       aCount: PtrInt): integer;
-    // perform one non-blocking plain TCP operation using the slot
-    // - caller keeps the socket and relay alive and holds the endpoint lock
+    // perform one non-blocking connection I/O operation using the slot
+    // - caller keeps the connection and relay alive and holds its endpoint lock
     // - false means no operation claimed; aResult is then nrRetry
-    function ReadSocket(aDirection: TAsyncRelayDirection; aSocket: TNetSocket;
+    function ReadSocket(aDirection: TAsyncRelayDirection; aConnection: TAsyncConnection;
       out aResult: TNetResult; out aRead: integer): boolean;
     // aLimit caps one send; a positive aSent is actual accepted bytes
     // - a drained EOF is forwarded by ShutdownSend, with aSent = 0
-    function WriteSocket(aDirection: TAsyncRelayDirection; aSocket: TNetSocket;
+    function WriteSocket(aDirection: TAsyncRelayDirection; aConnection: TAsyncConnection;
       aLimit: integer; out aResult: TNetResult; out aSent: integer): boolean;
     // no new operation may be claimed, but outstanding borrows stay valid
     procedure Abort;
@@ -2862,11 +2862,12 @@ begin
     sockets := aOwner.fSockets;
     if aReadReady then
     begin
-      if not ReadSocket(aDirection, source.fSocket, res, count) then
+      if not ReadSocket(aDirection, source, res, count) then
         exit; // credit is already held by a pending send
       if count <> 0 then
       begin
-        inc(source.fBytesRecv, count);
+        // TAsyncConnection.Recv() already updates fBytesRecv, including TLS
+        // accounting; only the poller-wide counters are updated here.
         inc(sockets.fReadCount);
         inc(sockets.fReadBytes, count);
       end;
@@ -3193,7 +3194,7 @@ begin
 end;
 
 function TAsyncConnectionRelay.ReadSocket(aDirection: TAsyncRelayDirection;
-  aSocket: TNetSocket; out aResult: TNetResult; out aRead: integer): boolean;
+  aConnection: TAsyncConnection; out aResult: TNetResult; out aRead: integer): boolean;
 var
   data: pointer;
   count: integer;
@@ -3206,7 +3207,7 @@ begin
     exit;
   aResult := nrFatalError;
   try
-    aResult := aSocket.Recv(data, count);
+    aResult := aConnection.Recv(data, count);
     if aResult = nrOk then
       aRead := count;
   finally
@@ -3215,8 +3216,8 @@ begin
 end;
 
 function TAsyncConnectionRelay.WriteSocket(aDirection: TAsyncRelayDirection;
-  aSocket: TNetSocket; aLimit: integer; out aResult: TNetResult;
-  out aSent: integer): boolean;
+  aConnection: TAsyncConnection; aLimit: integer;
+  out aResult: TNetResult; out aSent: integer): boolean;
 var
   data: pointer;
   count: integer;
@@ -3233,7 +3234,7 @@ begin
     count := MinPtrInt(count, aLimit);
     aResult := nrFatalError;
     try
-      aResult := aSocket.Send(data, count);
+      aResult := aConnection.Send(data, count);
       if aResult = nrOk then
         aSent := count;
     finally
@@ -3245,7 +3246,9 @@ begin
     result := true;
     aResult := nrFatalError;
     try
-      aResult := aSocket.ShutdownSend;
+      // TLS relays are still rejected by AttachRelay(): INetTls has no
+      // send-side close_notify operation for forwarding a half-close
+      aResult := aConnection.fSocket.ShutdownSend;
     finally
       FinEnd(aDirection, aResult);
     end;
@@ -3321,6 +3324,7 @@ begin
          not HasFlag(fRegistered) or not aPeer.HasFlag(fRegistered) or
          HasAnyFlag([fClosed, fWriteWait, fSeparateWLock]) or
          aPeer.HasAnyFlag([fClosed, fWriteWait, fSeparateWLock]) or
+         // TLS half-close/close_notify is not implemented by INetTls yet
          (fSecure <> nil) or (aPeer.fSecure <> nil) or
          (fWr.Len <> 0) or (aPeer.fWr.Len <> 0) or
          (fRelay <> nil) or (aPeer.fRelay <> nil) then
