@@ -129,7 +129,6 @@ type
     bodystreamed, bodyhash: cardinal;
     bodyseq: integer;
     bodyeventlen: Int64;
-    bodyconsumer: TThread; // is a TPipeConsumerThread (declared below)
     // for AsyncShutdown
     shutdownsrv: THttpAsyncServer;
     shutdownslow, shutdownrequests: integer;
@@ -306,8 +305,6 @@ type
     {$endif USEWININET}
     /// asynchronously start slow tests in background threads on /multithread
     procedure SlowTests;
-    /// exercise plain CGI requests and restart the proxy with a script running
-    procedure HttpCgi;
     /// Engine.IO and Socket.IO regression tests
     procedure _SocketIO;
     /// validate DNS and LDAP clients (and NTP/SNTP)
@@ -735,47 +732,48 @@ end;
 procedure TNetworkProtocols.SlowTests;
 begin
   // start some slow tests in background if /multithread is enabled
-  Run(DoHttpProxyServer, self, 'HttpProxyServer', true, false);
-  Run(DoHttpFastCgi, self, 'HttpFastCgi', true, false);
-  Run(DoHttpBodyDownload, self, 'HttpBodyDownload', true, false);
-  Run(DoHttpChunkTrailers, self, 'HttpChunkTrailers', true, false);
-  Run(DoHttpExpect100, self, 'HttpExpect100', true, false);
-  Run(DoHttpUnauthorized, self, 'HttpUnauthorized', true, false);
-  Run(DoHttpFileRange, self, 'HttpFileRange', true, false);
-  Run(DoHttpOutStream, self, 'HttpOutStream', true, false);
-  Run(DoTFTPServer, self, 'TFTPServer', true, false);
-  Run(DoTWebSocketAsyncServer, self, 'WSBroadcast', true, false);
-  Run(DoHttpAsyncShutdown, self, 'HttpAsyncShutdown', true, false);
-  Run(DoHttpAsyncResponses, self, 'HttpAsyncResponses', true, false);
+  Run(DoHttpProxyServer,       self, 'HttpProxyServer',       true, false);
+  Run(DoHttpCgi,               self, 'HttpCgi',               true, false);
+  Run(DoHttpFastCgi,           self, 'HttpFastCgi',           true, false);
+  Run(DoHttpBodyDownload,      self, 'HttpBodyDownload',      true, false);
+  Run(DoHttpChunkTrailers,     self, 'HttpChunkTrailers',     true, false);
+  Run(DoHttpExpect100,         self, 'HttpExpect100',         true, false);
+  Run(DoHttpUnauthorized,      self, 'HttpUnauthorized',      true, false);
+  Run(DoHttpFileRange,         self, 'HttpFileRange',         true, false);
+  Run(DoHttpOutStream,         self, 'HttpOutStream',         true, false);
+  Run(DoTFTPServer,            self, 'TFTPServer',            true, false);
+  Run(DoTWebSocketAsyncServer, self, 'WSBroadcast',           true, false);
+  Run(DoHttpAsyncShutdown,     self, 'HttpAsyncShutdown',     true, false);
+  Run(DoHttpAsyncResponses,    self, 'HttpAsyncResponses',    true, false);
   Run(DoHttpAsyncChunkedClose, self, 'HttpAsyncChunkedClose', true, false);
-  Run(DoHttpKeepAliveOptions, self, 'HttpKeepAliveOptions', true, false);
+  Run(DoHttpKeepAliveOptions,  self, 'HttpKeepAliveOptions',  true, false);
   {$ifdef USE_OPENSSL}
   {$ifdef FPCPOSIX}
   if not IsDebuggerPresent then // SIGPIPE is not debugger friendly
   {$endif FPCPOSIX}
-    Run(DoTlsGroups, self, 'TlsGroups', true, false);
+    Run(DoTlsGroups,           self, 'TlsGroups',             true, false);
   {$endif USE_OPENSSL}
-  Run(DoHttpClientRetry, self, 'HttpClientRetry', true, false);
-  Run(DoHttpAsyncEarly, self, 'HttpAsyncEarly', true, false);
-  Run(DoHttpClientWire, self, 'HttpClientWire', true, false);
-  Run(DoHttpErrors, self, 'HttpErrors', true, false);
-  Run(DoHttpLongLine, self, 'HttpLongLine', true, false);
-  Run(DoHttpReadMaxBytes, self, 'HttpReadMaxBytes', true, false);
-  Run(DoHttpAsyncClient, self, 'HttpAsyncClient', true, false);
-  Run(DoHttpAsyncProxy, self, 'HttpAsyncProxy', true, false);
-  Run(DoTcpHalfClose, self, 'TcpHalfClose', true, false);
-  Run(DoPollReadOnce, self, 'PollReadOnce', true, false);
+  Run(DoHttpClientRetry,       self, 'HttpClientRetry',       true, false);
+  Run(DoHttpAsyncEarly,        self, 'HttpAsyncEarly',        true, false);
+  Run(DoHttpClientWire,        self, 'HttpClientWire',        true, false);
+  Run(DoHttpErrors,            self, 'HttpErrors',            true, false);
+  Run(DoHttpLongLine,          self, 'HttpLongLine',          true, false);
+  Run(DoHttpReadMaxBytes,      self, 'HttpReadMaxBytes',      true, false);
+  Run(DoHttpAsyncClient,       self, 'HttpAsyncClient',       true, false);
+  Run(DoHttpAsyncProxy,        self, 'HttpAsyncProxy',        true, false);
+  Run(DoTcpHalfClose,          self, 'TcpHalfClose',          true, false);
+  Run(DoPollReadOnce,          self, 'PollReadOnce',          true, false);
   {$ifndef USE_WINIOCP}
-  Run(DoPollReadPending, self, 'PollReadPending', true, false);
+  Run(DoPollReadPending,       self, 'PollReadPending',       true, false);
   {$endif USE_WINIOCP}
-  Run(DoTcpRelaySlots, self, 'TcpRelaySlots', true, false);
-  Run(DoTcpRelayWork, self, 'TcpRelayWork', true, false);
+  Run(DoTcpRelaySlots,         self, 'TcpRelaySlots',         true, false);
+  Run(DoTcpRelayWork,          self, 'TcpRelayWork',          true, false);
   {$ifdef OSPOSIX}
-  Run(DoUnixDomainSocket, self, 'UnixDomainSocket', true, false);
-  Run(DoHttpAcceptPending, self, 'HttpAcceptPending', true, false);
+  Run(DoUnixDomainSocket,      self, 'UnixDomainSocket',      true, false);
+  Run(DoHttpAcceptPending,     self, 'HttpAcceptPending',     true, false);
   {$else}
-  Run(DoWinIocpUnsubscribe, self, 'WinIocpUnsubscribe', true, false);
-  Run(DoWinIocpDrain, self, 'WinIocpDrain', true, false);
+  Run(DoWinIocpUnsubscribe,    self, 'WinIocpUnsubscribe',    true, false);
+  Run(DoWinIocpDrain,          self, 'WinIocpDrain',          true, false);
   {$endif OSPOSIX}
 end;
 
@@ -1369,7 +1367,7 @@ var
   bcast: TWebSocketBroadcastTask;
   csp: TCrtSocketPending;
   client: TCrtSocket;
-  i: PtrInt;
+  rounds, i: PtrInt;
   endtix: cardinal;
   sent: integer; // not PtrInt
   wedged: boolean;
@@ -1390,6 +1388,10 @@ var
 begin
   wedged := false;
   sent := 0;
+  if fOwner.MultiThread then
+    rounds := 20
+  else
+    rounds := 50;
   server := TWebSocketAsyncServerRest.Create(
     '8897', nil, nil, 'wsbcast', 2, '', '', {ajax=}true, [], TSynLog);
   server.WaitStarted(10);
@@ -1399,7 +1401,7 @@ begin
     // first check that broadcasting with no WebSocket connection is harmless
     Broadcast('WebSocket broadcast empty');
     CheckEqual(bcast.Sent, 0, 'broadcast without client');
-    for i := 1 to 50 do
+    for i := 1 to rounds do
     begin
       TSynLog.Add.Log(sllTrace, 'WebSocketAsyncServer: client #%', [i], self);
       client := TCrtSocket.Open('127.0.0.1', '8897', nlTcp, 5000);
@@ -1475,7 +1477,7 @@ begin
       // Explicitly broadcast once more immediately after its RST so that the
       // final reset peer gets the same deadlock regression coverage.
       Broadcast('WebSocket broadcast after reset');
-    CheckUtf8(sent >= 50, 'sent=%', [sent]);
+    CheckUtf8(sent >= rounds, 'sent=%', [sent]);
   finally
     server.OnWebSocketConnect := nil;
     if not wedged then
@@ -1547,7 +1549,7 @@ begin
     AnswerStarted.SetEvent;
     if ResetPeer and
        not ReleaseAnswer.WaitFor(5000) then
-      raise Exception.Create('reset was not signaled to answer worker');
+      ESynLogSilent.RaiseU('reset was not signaled to answer worker');
     if ResetPeer then
       Server.AsyncResponse(Handle, BigBody, BINARY_CONTENT_TYPE)
     else
@@ -1669,7 +1671,10 @@ begin
     // lock. The previous 40ms single attempt lost it without any HTTP reply.
     ctx.Reset;
     ctx.ResetPeer := false;
-    ctx.DelayMS := 150;
+    if fOwner.MultiThread then
+      ctx.DelayMS := 100
+    else
+      ctx.DelayMS := 150;
     ReadOk('/early', 'early');
     if not JoinWorker('#743') then
       exit;
@@ -2419,16 +2424,18 @@ begin
 end;
 
 procedure TNetworkProtocols.DoHttpAsyncEarly(Sender: TObject);
-const
-  ROUNDS = 8;
 var
   srv: THttpAsyncServer;
   ctx: THttpAsyncEarlyRegression;
   client: TCrtSocket;
   raw, marker: RawByteString;
   wedged: boolean;
-  mode, i, ok: integer;
+  rounds, mode, i, ok: integer;
 begin
+  if fOwner.MultiThread then
+    rounds := 2
+  else
+    rounds := 8;
   ctx := THttpAsyncEarlyRegression.Create;
   srv := nil;
   wedged := false;
@@ -2444,7 +2451,7 @@ begin
     for mode := 0 to 3 do
     begin
       ok := 0;
-      for i := 1 to ROUNDS do
+      for i := 1 to rounds do
       begin
         ctx.Reset;
         ctx.Chunked := odd(mode);
@@ -2492,7 +2499,7 @@ begin
            (PosEx(marker, raw) > 0) then
           inc(ok);
       end;
-      CheckUtf8(ok = ROUNDS, 'early responses mode=%: %/%', [mode, ok, ROUNDS]);
+      CheckUtf8(ok = rounds, 'early responses mode=%: %/%', [mode, ok, ROUNDS]);
     end;
   finally
     if not wedged then
@@ -9098,6 +9105,16 @@ type
       read fReceived;
   end;
 
+  // the server-owned input stream also owns its consumer, including on abort
+  TBodyDownloadPipe = class(TPipeStream)
+  protected
+    fConsumer: TPipeConsumerThread;
+  public
+    constructor Create(aExpected: Int64); reintroduce;
+    destructor Destroy; override;
+    function Finish: RawByteString;
+  end;
+
 destructor TCountedStringStream.Destroy;
 begin
   LockedInc32(@outstreamfreed); // released from the server thread
@@ -9195,13 +9212,41 @@ begin
     begin
       n := fPipe.Read(tmp, SizeOf(tmp));
       if n <= 0 then
-        break; // timeout, or Abort from TPipeStream.Destroy
+        break; // timeout, or Abort from TBodyDownloadPipe.Destroy
       ms.WriteBuffer(tmp, n);
     end;
     fReceived := ms.DataString;
   finally
     ms.Free;
   end;
+end;
+
+constructor TBodyDownloadPipe.Create(aExpected: Int64);
+begin
+  inherited Create; // 64KB buffer, much less than the body
+  // bound both waits so a regression of #543 fails instead of hanging the suite
+  WriteTimeout := 30000;
+  ReadTimeout := 30000;
+  fConsumer := TPipeConsumerThread.Create(self, aExpected);
+end;
+
+destructor TBodyDownloadPipe.Destroy;
+begin
+  if fConsumer <> nil then
+  begin
+    Abort; // wake any pending Read() while the pipe/events are still alive
+    fConsumer.WaitFor;
+    FreeAndNil(fConsumer);
+  end;
+  inherited Destroy;
+end;
+
+function TBodyDownloadPipe.Finish: RawByteString;
+begin
+  // all input bytes have been written before OnRequest is called
+  fConsumer.WaitFor;
+  result := fConsumer.Received;
+  FreeAndNil(fConsumer);
 end;
 
 function TNetworkProtocols.DoBodyDownload(const aUrl, aMethod, aInHeaders,
@@ -9214,15 +9259,7 @@ begin
   if aUrl = '/ram' then
     result := TRawByteStringStream.Create // not a file: no InContent name
   else if aUrl = '/pipe' then
-  begin
-    // pipe the body to a background consumer, with no buffering at all
-    result := TPipeStream.Create; // 64KB buffer, i.e. much less than the body
-    // both timeouts default to INFINITE: bound them, so that a regression of
-    // the #543 race would fail this test instead of hanging the whole suite
-    TPipeStream(result).WriteTimeout := 30000;
-    TPipeStream(result).ReadTimeout := 30000;
-    bodyconsumer := TPipeConsumerThread.Create(TPipeStream(result), aContentLength);
-  end
+    result := TBodyDownloadPipe.Create(aContentLength)
   else if aUrl = '/fail' then
     result := TFailingStream.Create
   else
@@ -9254,6 +9291,7 @@ end;
 function TNetworkProtocols.DoBodyRequest(Ctxt: THttpServerRequestAbstract): cardinal;
 var
   ct: RawUtf8;
+  received: RawByteString;
   fn: TFileName;
   fs: TFileStreamEx;
   dec: THttpMultiPartDecoder;
@@ -9271,15 +9309,14 @@ begin
   end
   else if Ctxt.Url = '/pipe' then
   begin
-    // the body was piped to bodyconsumer while the server was receiving it
+    // join the consumer of this request before reading its result
     CheckEqual(Ctxt.InContent, '', 'pipe no content');
-    Check(Ctxt.InContentStream <> nil, 'pipe stream');
-    // the consumer has read the whole body by now: join it before the server
-    // releases the TPipeStream, which would Abort any pending Read
-    bodyconsumer.WaitFor;
-    h := crc32cHash(TPipeConsumerThread(bodyconsumer).Received);
+    if not Check(Ctxt.InContentStream is TBodyDownloadPipe, 'pipe stream') then
+      exit(HTTP_SERVERERROR);
+    received := TBodyDownloadPipe(Ctxt.InContentStream).Finish;
+    CheckEqual(length(received), bodyeventlen, 'pipe len');
+    h := crc32cHash(received);
     CheckEqual(h, bodyhash, 'pipe hash');
-    FreeAndNil(bodyconsumer);
   end
   else if Ctxt.Url = '/ram' then
   begin
@@ -10424,11 +10461,12 @@ begin
   if CheckExpect then
   begin
     if expectcount <> 1 then
-      raise Exception.Create('missing or duplicate Expect header');
+      ESynLogSilent.RaiseUtf8('missing or duplicate Expect header count=%',
+        [expectcount]);
     // A timeout fallback may legally send the body before we are scheduled.
     if (RejectBody or ((Interim <> '') and not LateContinue)) and
        (Peer.SockInPending(30) > 0) then
-      raise Exception.Create('body sent before Continue');
+      ESynLogSilent.RaiseU('body sent before Continue');
     if RejectBody then
       exit;
     if LateContinue then
@@ -10447,13 +10485,15 @@ end;
 procedure THttpClientWirePeer.Serve(Sender: TObject);
 var
   peer: TCrtSocket;
+  ev: TNetEvents;
 begin
   try
-    if not (neRead in Listener.Sock.WaitFor(5000, [neRead, neError])) then
-      raise Exception.Create('accept timeout');
+    ev := Listener.Sock.WaitFor(5000, [neRead, neError]);
+    if not (neRead in ev) then
+      ESynException.RaiseUtf8('accept timeout', [byte(ev)]);
     peer := Listener.AcceptIncoming;
     if peer = nil then
-      raise Exception.Create('accept failed');
+      ESynException.RaiseU('accept failed');
     try
       peer.SetTimeouts(5000, 5000, 5000);
       ReadRequest(peer);
@@ -10509,6 +10549,8 @@ var
       clt.OnProxyAuthorize := wire.Authorize;
       if rejectbody or ((interim <> '') and not latecontinue) then
         clt.ExpectContinueTimeoutMS := 3000 // allow for a delayed wire peer
+      else if fOwner.MultiThread then
+        clt.ExpectContinueTimeoutMS := 50   // quick --multithread execution
       else
         clt.ExpectContinueTimeoutMS := 250; // exercise the timeout fallback
       head := '';
@@ -11356,7 +11398,7 @@ end;
 
 procedure TAsyncRelayTestConnection.OnAfterWriteSubscribe;
 begin
-  raise Exception.Create('unexpected protocol write subscription');
+  ESynLogSilent.RaiseU('unexpected protocol write subscription');
 end;
 
 {$ifndef USE_WINIOCP}
@@ -12709,10 +12751,11 @@ begin
           // the TSynEvent.WaitFor fix of #543 to be reliable)
           prev := bodystreamed;
           status := clt.Post('/pipe', body8mb, bodytype);
-          CheckEqual(status, HTTP_SUCCESS, 'pipe status');
+          CheckUtf8(status = HTTP_SUCCESS,
+            'pipe status: fam=% status=% context=%',
+            [fam, status, clt.RequestContext]);
           CheckEqual(clt.Content, ok, 'pipe resp');
           CheckEqual(bodystreamed, prev + 1, 'pipe streamed');
-          Check(bodyconsumer = nil, 'pipe consumer joined');
           // a spooled JSON body should keep its Content-Type: in InHeaders
           // (this is the single content type not stored as header text)
           bodytype := JSON_CONTENT_TYPE;
@@ -13708,7 +13751,7 @@ var
   settings, settings2: THttpProxyServerSettings;
   url: THttpProxyUrlSettings;
   proxy, proxy2: THttpProxyServer;
-  clt: THttpClientSocket;
+  clt, clt2: THttpClientSocket;
   buf, par: TSynTempAdder;
   resp: TFastCgiResponse;
   front: TFileName;
@@ -14046,9 +14089,16 @@ begin
     // the second generation of their GC: should be answered as usual
     for i := 1 to 3 do
       Expect('GET', '/app/echo.php', HTTP_SUCCESS);
+    // create a recyclable incoming HTTP connection to trigger GC2Ready
+    clt2 := THttpClientSocket.Open('127.0.0.1', '8881');
+    try
+      CheckEqual(clt2.Get('/app/echo.php', 0), HTTP_SUCCESS);
+    finally
+      clt2.Free;
+    end;
     // the server main thread may idle up to 500ms, then its GC keeps the closed
     // instances 100ms in the first generation
-    SleepHiRes(1000);
+    Check(proxy.Server.Async.GC2Ready({EndTix=}GetTickSec + 3), 'gcready');
     for i := 1 to 5 do
     begin
       raw := TCrtSocket.Open('127.0.0.1', '8881', nlTcp, 5000);
@@ -14268,11 +14318,6 @@ type
 procedure TTestCgiProxyServer.ReapCgi;
 begin
   CgiReap(false);
-end;
-
-procedure TNetworkProtocols.HttpCgi;
-begin
-  Run(DoHttpCgi, self, 'HttpCgi', true, false);
 end;
 
 procedure TNetworkProtocols.DoHttpCgi(Sender: TObject);

@@ -634,10 +634,10 @@ type
       aIDObfuscationKey: RawUtf8 = ''; aIDObfuscationKeyNewKdf: integer = 0);
       reintroduce;
     /// generate a private/public keys pair for this algorithm in PEM text format
-    // - the new key will have RSA_DEFAULT_GENERATION_BITS, i.e. 2048-bit
+    // - the new key will have RSA_DEFAULT_GENERATION_BITS, i.e. 3072/2048
     class procedure GenerateKeys(out PrivateKey, PublicKey: RawUtf8);
     /// generate a private/public keys pair for this algorithm in raw DER format
-    // - the new key will have RSA_DEFAULT_GENERATION_BITS, i.e. 2048-bit
+    // - the new key will have RSA_DEFAULT_GENERATION_BITS, i.e. 3072/2048
     class procedure GenerateBinaryKeys(out PrivateKey, PublicKey: RawByteString);
     /// wrapper around OpenSslSupports() function
     class function IsAvailable: boolean; override;
@@ -742,7 +742,7 @@ function ToText(u: TX509Usages): ShortString; overload;
 // - assigned to mormot.core.secure X509Parse() redirection by RegisterOpenSsl
 function OpenSslX509Parse(const Cert: RawByteString; out Info: TX509Parsed): boolean;
 
-/// globally override default RSA_DEFAULT_GENERATION_BITS = 2048 for OpenSSL
+/// globally override default RSA_DEFAULT_GENERATION_BITS = 3072/2048 for OpenSSL
 // - set at runtime after RegisterOpenSsl - expects bits = 2048/3072/4096/7680/8192
 // - updates global CAA_BITSORCURVE[] and existing CryptAsymOpenSsl[] classes
 procedure OpenSslDefaultRsaBits(bits: integer);

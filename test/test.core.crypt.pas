@@ -4552,12 +4552,79 @@ var
   fmt: TCryptCertFormat;
   n, s: RawByteString;
   cv: TCryptCertValidity;
+
+  procedure CheckMixed(LeafAlgo: TCryptCertAlgo; const Issuer: ICryptCert);
+  var
+    leaf, loaded, wrong: ICryptCert;
+    x: TX509;
+    data, sig, der, csr: RawByteString;
+    priv: RawUtf8;
+    expected: TCryptAsymAlgo;
+  begin
+    if LeafAlgo = nil then
+      exit;
+    leaf := LeafAlgo.New;
+    if CheckFailed(leaf.Generate([cuDigitalSignature], 'leaf.test', Issuer) <> nil,
+         'mixed generate') then
+      exit;
+    Check(TX509(leaf.Handle).SignatureAlgorithm = CAA_TO_XSA[Issuer.AsymAlgo],
+      'mixed issuer algorithm');
+    Check(leaf.Verify(Issuer) = cvValidSigned, 'mixed chain');
+    data := RandomAnsi7(100);
+    sig := leaf.Sign(data);
+    Check(sig <> '');
+    Check(leaf.Verify(sig, data) = cvValidSigned, 'mixed leaf');
+    der := leaf.Save(cccCertOnly, '', ccfBinary);
+    loaded := LeafAlgo.New;
+    Check(loaded.Load(der), 'mixed explicit load');
+    Check(loaded.Verify(sig, data) = cvValidSigned, 'mixed explicit verify');
+    expected := XKA_TO_CAA[TX509(leaf.Handle).Signed.SubjectPublicKeyAlgorithm];
+    loaded := X509Load(der);
+    if not CheckFailed(loaded <> nil, 'mixed X509Load') then
+    begin
+      Check(loaded.CertAlgo = CryptCertX509[expected], 'mixed subject factory');
+      Check(loaded.Verify(Issuer) = cvValidSigned, 'mixed loaded chain');
+      if LeafAlgo.AsymAlgo = expected then
+        Check(loaded.Verify(sig, data) = cvValidSigned, 'mixed loaded leaf');
+      Check(loaded.SetPrivateKey(leaf.GetPrivateKey), 'mixed setpriv');
+      sig := loaded.Sign(data);
+      Check(sig <> '');
+      Check(loaded.Verify(sig, data) = cvValidSigned, 'mixed loaded sign');
+    end;
+    x := TX509.Create;
+    try
+      Check(x.LoadFromDer(der), 'mixed raw load');
+      if LeafAlgo.AsymAlgo = expected then
+        Check(x.Verify(pointer(sig), pointer(data), length(sig), length(data)) =
+          cvValidSigned, 'mixed raw verify');
+      wrong := Issuer.CertAlgo.FromHandle(x);
+      if wrong <> nil then
+        x := nil; // FromHandle took ownership
+      Check(wrong = nil, 'mixed wrong handle');
+    finally
+      x.Free;
+    end;
+    priv := '';
+    csr := LeafAlgo.CreateSelfSignedCsr('csr.test', '', priv, [cuDigitalSignature]);
+    Check(csr <> '', 'mixed csr');
+    wrong := Issuer.CertAlgo.New;
+    Check(wrong.GenerateFromCsr(csr, Issuer) = nil, 'mixed wrong csr');
+    Check(wrong.IsVoid);
+    loaded := LeafAlgo.GenerateFromCsr(csr, Issuer);
+    if not CheckFailed(loaded <> nil, 'mixed signed csr') then
+      Check(loaded.Verify(Issuer) = cvValidSigned, 'mixed csr chain');
+  end;
+
 begin
-  crt := CryptCertOpenSsl[Cert.AsymAlgo];
-  crt2 := CryptCertOpenSsl[Other];
-  if (crt = nil) or
-     (crt2 = nil) or
-     (Cert.CertAlgo <> crt) then
+  // OpenSSL and mormot.crypt.x509 factories follow the same rules
+  crt := Cert.CertAlgo;
+  if crt = CryptCertOpenSsl[Cert.AsymAlgo] then
+    crt2 := CryptCertOpenSsl[Other]
+  else if crt = CryptCertX509[Cert.AsymAlgo] then
+    crt2 := CryptCertX509[Other]
+  else
+    crt2 := nil;
+  if crt2 = nil then
     exit;
   // both factories refuse to load the keys of each other
   ca := crt2.New;
@@ -4584,6 +4651,14 @@ begin
     Check(not c.HasPrivateSecret);
   end;
   // a certificate signed by an authority of another algorithm
+  if crt = CryptCertX509[Cert.AsymAlgo] then
+  begin
+    CheckMixed(crt, ca);
+    CheckMixed(crt2, Cert);
+    if Cert.AsymAlgo = caaEdDSA then
+      CheckMixed(CryptCertX509[caaRS384], Cert); // explicit RSA digest selection
+    exit;
+  end;
   c := crt.New;
   c.Generate([cuDigitalSignature], 'leaf.test', ca);
   Check(c.Verify(ca) = cvValidSigned, 'chain');
@@ -5030,9 +5105,13 @@ begin
   if caa in CAA_MLDSA then
   begin
     // e.g. '192 id-ml-dsa-65' and 'ML-DSA-65' from a key with no legacy NID
-    Check(PosEx(LowerCase(CAA_JWT[caa]), c1.GetSignatureInfo) > 0, 'siginfo');
+    Check(PosEx(LowerCase(CAA_JWT[caa]),
+      LowerCase(c1.GetSignatureInfo)) > 0, 'siginfo');
     Check(X509Parse(c1.Save(cccCertOnly, '', ccfBinary), nfo), 'parse');
     CheckEqual(nfo.PubAlg, CAA_JWT[caa], 'pubalg');
+    c2 := X509Load(c1.Save(cccCertOnly, '', ccfBinary));
+    if not CheckFailed(c2 <> nil, 'x509load') then
+      Check(c2.CertAlgo = CryptCertX509[caa], 'x509load algo');
     // a factory rejects the keys of another algorithm with no digest
     if caa = caaMlDsa87 then
       CatalogRunCertMismatch(c1, caaMlDsa44)
@@ -5040,6 +5119,8 @@ begin
       CatalogRunCertMismatch(c1, succ(caa));
     CatalogRunCertMismatch(c1, caaEdDSA);
   end;
+  if caa in CAA_PURESIGNATURE then
+    CatalogRunCertMismatch(c1, caaES256); // or with a digest - also for EdDSA
   Check(c1.HasPrivateSecret);
   jwt := c1.JwtCompute([], {iss=}'myself', {sub=}'me', '', 0, 10);
   check(jwt <> '');
@@ -5881,7 +5962,7 @@ begin
     if CheckFailed(c <> nil, 'TimeOut') then
       exit;
     CheckEqual(c.ModulusBits, RSA_DEFAULT_GENERATION_BITS);
-    CheckEqual(c.ModulusLen, 256);
+    CheckEqual(c.ModulusLen, c.ModulusBits shr 3);
     CheckEqual(c.E^.ToText, '65537');
     Check(c.HasPublicKey);
     Check(c.HasPrivateKey);
@@ -5905,7 +5986,7 @@ begin
   try
     Check(c.LoadFromPrivateKeyDer(bin));
     CheckEqual(c.ModulusBits, RSA_DEFAULT_GENERATION_BITS);
-    CheckEqual(c.ModulusLen, 256);
+    CheckEqual(c.ModulusLen, c.ModulusBits shr 3);
     Check(c.HasPublicKey);
     Check(c.HasPrivateKey);
     Check(c.CheckPrivateKey);
@@ -6800,7 +6881,7 @@ begin
   c := TRsaPss.Create;
   try
     Check(c.LoadFromPrivateKeyDer(bin));
-    CheckEqual(c.ModulusBits, RSA_DEFAULT_GENERATION_BITS);
+    CheckEqual(c.ModulusBits, 2048);
     CheckEqual(c.ModulusLen, 256);
     Check(c.HasPublicKey);
     Check(c.HasPrivateKey);
@@ -6958,6 +7039,95 @@ const
     'UqhIpuXWiH56MA4GA1UdDwEB/wQEAwIACTAKBggqhkjOPQQDAgNHADBEAiBjF6yE'#13#10 +
     '8RGaxA2/76crXcE2yFGHVnGRZ7nHnjQ3HhKo+QIgC9qDDLqZIgbMs0HJLAvq0Esl'#13#10 +
     '1WSxhg3UDJ/5+nXcrO0='#13#10 +
+    '-----END CERTIFICATE-----'#13#10;
+
+  // ML-DSA-44 CA generated by the openssl 3.5 command line tool
+  _selfsignedmldsa44_pem =
+    '-----BEGIN CERTIFICATE-----'#13#10 +
+    'MIIPkjCCBgigAwIBAgICQCEwCwYJYIZIAWUDBAMRMCkxJzAlBgNVBAMMHnN5bm9w'#13#10 +
+    'c2UuaW5mbyBNTC1EU0EtNDQgdGVzdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMTIw'#13#10 +
+    'MDEwMTAwMDAwMFowKTEnMCUGA1UEAwwec3lub3BzZS5pbmZvIE1MLURTQS00NCB0'#13#10 +
+    'ZXN0IENBMIIFMjALBglghkgBZQMEAxEDggUhAAc/srISL4k69UsDL1PnzzX7Y9Pc'#13#10 +
+    'nWK9ft3w67p2JQKo3sRrmZfJOsVa8xzLdDAH2zJXfhIXPpugWvmXKln6NurZ6RWK'#13#10 +
+    '5FL+I2y/VefL607TdPnvnyAzpMAerwhG0wJlEFKCAxfE3ck7BH7WLreiFz25JB7n'#13#10 +
+    'UQQY5TWSdkD4Fov+5vKQkol5onoExQwgwuve2SsAiq350VSDxCraoWILBNfcV+T/'#13#10 +
+    'mJbMqwUBNbJMQjcvmSgF8RwKrmmsekdH7T86manc5EOsd9MhTKVvCZ4xzoWpCtbc'#13#10 +
+    'EhXLcZJfEV4zUsbBdPRm0qYPZKZqKgqKJDkTl509R2eyROffUo2YGtU3I9sd8xRq'#13#10 +
+    'OZSFDyyOALq9uHT8UrJusFP5X9U7pc4KESVpJRiKNcbXwpZ+/NRIJfggk5Ghr/PR'#13#10 +
+    'BKxtzKVlznKG1MGpnndVHZUPdmT7IT1oDrA+fFzna1YfoYhEjIHFchda8mCIYrhN'#13#10 +
+    'CrXiTnGKEbtGCl8RpSmbGmjn+TeTt8uGTjJisJSHV2UE4KGodSplFGjmFmqw+EVW'#13#10 +
+    '9OtEUt9/E+sMJry5AnWpeX7+gHu5ZIEebkH++hwMfY9ILvV/hD2bIaQ68fA6Bhq7'#13#10 +
+    '7BqfZUERKyWRZ7etY6mubPhvksZBD10zacz4RgNag2hWKZfJQDLMDWnuUCMDWpuw'#13#10 +
+    'P+bHZlKAzHy8PP7iW/E46Bz7SwyEH3kaouLwMF+G1ddkFKnF+D/zyT6AdL+z92/K'#13#10 +
+    'MXaqcJFLGRdPQkr+2Zcg6j3Uly9M0p2RSZiqnDeMTUjaIIdpt5/MiHLx6X2kya7g'#13#10 +
+    '1tUPgLh9OQYsgkgXHsf8pxqDjRdW0Yqsao1tGL5a8cgAfU6iy9MOUOvQvK2IRCQU'#13#10 +
+    'y0dmN6oH01zRsJ9uhc/smmMcrkDKeaUYEHeDJ2gNzdurhwyFBW4ufjCcr49FTQzo'#13#10 +
+    'M+u/9HxW53JHPewnBgZvs9snsRsxcLZlJwMcy5Npe5mDDbpEiikwO9F9G47Z1Vbl'#13#10 +
+    'DZMNDs8111B1CnmL7tBqFYZ4AaKsaFhxR1MoY8dbUNxUcHcBwHjGyEd9JYivHJV1'#13#10 +
+    'Evwj7OCkyM3qseV+MGSlEUvlzwI3GBqWiNnzcMZFYLXw53qeKBsH5suzj5gsv9xQ'#13#10 +
+    'zgfmb+NY5vAkyEZ7gWUZbIj/QjiBeK2dbXOaA7bSNrAwVNYFS2cYC3ohGiRQ6/vs'#13#10 +
+    '2xmX89EsXVTKbquaQ/o1IRm5nDtIh5OQBYDlwgwk+G9q3cIWWBos4/vof56+5k2a'#13#10 +
+    'j7xb+T+9mqPKcHfoGwwHyaomCAep7cUPnhATxDjtNJ2JRH+BUN3J/9xzYHqinMkA'#13#10 +
+    'MSvazIUydbvFR+j9yqkL+p8y99+T2yLQb/cP1pL+2k3l2j7aifqpF9HFd11d1gQ4'#13#10 +
+    '/YA6byT9xildDGrZPVqzMaBiJkwnezuVzQUa0vO7h966xDVvNKU3GIy04bATDyvq'#13#10 +
+    '4taC833WGkS0+oFcEGThCZJHMv6ifnPfMQVMi94ufWrzH5osX9mOYdbraeDtx9Zl'#13#10 +
+    'jZYBodbJMLe6NBs2g5y8ElEE8QG5okoZRMMUFPKySc2pzIeePiGxNgOjRzNuRCcP'#13#10 +
+    'mQPVmZI3MZ1eGKVjLUaDAK59EMjnLJeFHdx+wKj/bXBqO+UEyysf/WUwJiGg6s6m'#13#10 +
+    'vpMkIrbHNukqrzx4Kp9TcvQkr5T0TcdIteiCCKTWtgeREiajosMFFbfPpwP2y3b5'#13#10 +
+    'tWKO/cwgOVtS8Hg9bWUtTUJutp5pcZ9NrPpSk6o0SMEm69gcEYrqfWNulVmjQjBA'#13#10 +
+    'MA8GA1UdEwEB/wQFMAMBAf8wHQYDVR0OBBYEFHG/zYMeCLSjTdfST6kZ3HAwAmBo'#13#10 +
+    'MA4GA1UdDwEB/wQEAwIBhjALBglghkgBZQMEAxEDggl1AFXG0D0b/ooFSP0N0yH5'#13#10 +
+    'oNykqFHRxzVdzg4PlbfwZ63FNsmGiKG2Mp9u/g1pQ5qhywsUycTSydLJvOkKeajr'#13#10 +
+    'p9PV2M5KJw9NhZRieCoiTRzEb1KcltoqrhyP9zyAVo94CZ+Qvqr8ZHR27I7HEJoO'#13#10 +
+    'LJUe8+kSM/0IrXv+/GpotqeBcxXSWrqHgXqfx0IptimoZ4Kh9NOyhwNGAhEZ9Yod'#13#10 +
+    'URv/zVdQLh2I86ScBCr8gO0Nf0fR3a7BUilGNzaQEp4C6lxoOEMEikXKFD70IN4m'#13#10 +
+    'TEQqB4u0hXNTyWgdFjOdnJt5aSt+zuTGvY34R7wzKFk8vUC7k15tvrelhY+Cu1my'#13#10 +
+    '2bHO9vVRs84qn4dS5baoEbmRKPWDkHSNQzWJTeVsiZh1wsck5bFhLInBg605qA2j'#13#10 +
+    '303lKsymHogZYkxDbFzLMyTSCAZJGCpfbtKDN0NTG/5lETw4XItE7zRJI7vDd3Yx'#13#10 +
+    'uYttfeluQmzKHA0JI7RN8g0YuiOKz74LsUCPOvdyv35wGae/WyfK3gtU0p/u0Q9t'#13#10 +
+    '+fbXBeO+ehxXoCjN1hQA/Gmxvalj0mQDgytlm/4WsPFgLaiWFtAFiufGM3CFZ59L'#13#10 +
+    'POjkLvtsWRrxx4g6lYWmLtovL5U5MKHixvfhBE3BMux9eExf8by+tG3mdB80t9En'#13#10 +
+    'KKk9YeVjh1+fwd7K2jrLhrGWIqz088wR4JCn4prtSY0iCi0wTJthRG1P0yTdza7H'#13#10 +
+    'pqOis1ySue9TCQwsv1+Kuc6EtKPRgNlUudQLM9MghJH6vprKQzkAjIjrTiZ+8+CG'#13#10 +
+    'NQiCXmY62Y0ioU/vD4vI5D6YmYnAzwOBUUcvU2WDwlcAy+oPQ56oclt9/xiMVCLW'#13#10 +
+    '1bJYSNOgtihVU5EALlz1j3lDmLX12VTzGnD0Pxp5UyX/5uROMa4QVwOrCq7wq/2Z'#13#10 +
+    'qBg7tBsUm9Kp6fXALzxaoSE7Lj+1zxnbRoLNLU59YmTiP23aKjLUM0mGPbiiyHOy'#13#10 +
+    'dyR+dtDWPpaSc6HJ8LnfIsh1vWsgqLjv+sTy/m8prWIYlWg4PnI34kJD0wn8N80W'#13#10 +
+    'vEWnJR4TX+NZDsrRfLJRQmmCJ8FVVMk1Hv/vOsOJN3LLH+reK7uRCyWZ5RHmkrRp'#13#10 +
+    'V8wsHoX/xJGujzfi9uLbmKbqOG+0TMhCbHECVUjUP2BqZT9lGJY56lkORxiOoRfZ'#13#10 +
+    '256v3DZiPDq7oioNtQz4HXsz0emUwctps7YzL+8dcRv2gnbwJy+rLzCcNP7gUG1e'#13#10 +
+    'hCOEtZVVGCFQ0JjhKWZIC890CRSam5Z5za3Qoo41OM8QZvNjgiEuxeVcptf6IZoq'#13#10 +
+    'e5fNP8x6NeWuXOUuqYLW6Zlm0oHmkXJp1bedH+FmeBikXNWiV9rzud0qEFPwC98I'#13#10 +
+    'q5P2xAVt6O/9Cy6gefThFG6226molrdXx3kHqmUjwkZ9YQgaOT1Oh44wIJp9e72G'#13#10 +
+    'Hevpa0x64d9Eo48s4F0Nykyv4UQavLKyVwvjx4hfnDc7toc8pz18PKpPp5OoDMI9'#13#10 +
+    'ahUnovPDDR79gJBHNK34oKIcsbvT8kB3y7OReMTk+VhJaNHaVWq3soRGIZjLMf9X'#13#10 +
+    'USHp7JEe9TNWTBAX4dJkg0PY96ZQ0R/p8LHG7LhENKgVVyNgetkM594hE/M+9g8/'#13#10 +
+    'VqC/xrOSW/vF4X1RAhtkHaBcEA1mAleo3BjNxmuUu/O+byHhfGLBdKKkxrOtlGck'#13#10 +
+    'VkFIurWUnGzATBL6LP3oQNBm+e3xgQkiedf+yGxG3f8xxcg3wcJ5RZ7j85kZXgXT'#13#10 +
+    'vAM/QGGkkZB4EzfD+Fa+Sem8FOfWdGyV7krtkZOkgg/RXLyBPtMgyIF7zzilmA4Q'#13#10 +
+    'Tvxc/1pB5DePakBvvCXCqaDwOpOG94qYbVyfYf59iAvOm9O0W9wEid76sNZ93Bw+'#13#10 +
+    'PD+0L8avv68el1MLCQ8W25acAfoaevKZBOOO50HBH9JAT36QtTP67Ttrg1gUhSr7'#13#10 +
+    'sqwITbiYmDffVE5bzDGifVg6VVHqXmocvo/HFoXZfkPkCUsMH6W8s3SG4cZ46vma'#13#10 +
+    'yQ5reASITqQbxApR0bSYo+yGajnV6TwJUJe3peHiNH59Ke3JIkJvXhp0C9rQPz16'#13#10 +
+    'oE81anLy4PQEm5simeXUnIqMMU9tRtcaw2dH51PdvOpDMGOrtNXX1JQbxSREJOQi'#13#10 +
+    'M/4M0WFTmgN5atvjJg0Gxk5OzeyAUnMfe9j3ExZhnpo8K4NAEM3bat/Eq4Ifx9ec'#13#10 +
+    'JhIkxO1NQ7xln/FTLOKrJ+z8x3J2UG9+nkzOHAHkSdVb8BREy8YxviJDm43Ceijb'#13#10 +
+    '8AzbYBVwEV3ANWiHHObtOfwMgMaMdo9Es8RrR8CpJmb679Is+lxOmPR11grvOovO'#13#10 +
+    'fUDJ8V6q1mKI9MclcmpRjIEhSY37PPcKt+Q9M2ydgephdhBtp9x8eNROQPfv6dgG'#13#10 +
+    'VkzvKO+kh0dZ/tav/0xTveyrdctyngMN3ZxlhES5jLuYHBNrn0o+euhHhrfROS8M'#13#10 +
+    '8cV+qSLQniRtr2i1y7gxASgTgb+bXtTq72wBa9nLzlyWHDlRB8jei4eCs3GC7/tu'#13#10 +
+    'B5DIFl+z3jX1ChhLg2PJw4E/BNkR/ROi6qGDjh89M7O4estAQK6cjHsfe/Bf2adK'#13#10 +
+    'Xs3Zsa5z3BUIzbSzZJmTCLvbvP5JbQhZbm3ejZMK/wwzMoFr7V212CEtC/RjU9or'#13#10 +
+    'BTyx8llWyfnVgxa+XR8FbY7ldb+VCfxZ/2T3fr/vfmekqwopw0S8EEeH5QPCvjyt'#13#10 +
+    'RBKX5us9K+AnbSq9ylR+e3/3LGSgZO/j/LqRF5nrgnw1yPPn6qNH4/HZCnoyFCjU'#13#10 +
+    'EnOxh/ZNlLNWoB/z1GvucG5M1hY1IysjWm26Elrf4fpryFLHkzqgBGElOA7DRwDR'#13#10 +
+    '/DCDOiuZQ8QlMUNemVyf3Jr6OhY9G27e4kBc3pg/J/OZNWueL094XwNjTOHzanHJ'#13#10 +
+    'aNtoHvIVKzD5vC63LKM2/TmYwtdkBoRbkzDmhuyiu9JtVlXcHkJzbbKVU5bqPdG0'#13#10 +
+    '0ofkIj+FD8IrpJQF3e45WbD5ETBvFgJv/U1OwYleu9TrxCqje+3BgSj6rz8o5Et9'#13#10 +
+    '7cu7NbZTIbeyx3tfC0RNNkgSQoIeMc5belHnZQWLATs/voYh7qDNHOqnps31sdKa'#13#10 +
+    'ZVYPwvmFrodGuXm8iZ5AO8vKDBssNUBBS3R4irjAxMzn6OrxGElca3iLl6Kqt72+'#13#10 +
+    'xMzX6fY1V15kkqvP4+T9AhIZJikzQE5XsMHDyurs7fsAAAAAAAAAAAAAAAAAAAAA'#13#10 +
+    'AAASIy0+'#13#10 +
     '-----END CERTIFICATE-----'#13#10;
 
   _crl_pem = // from http://crl3.digicert.com/CloudflareIncECCCA-3.crl
@@ -7469,6 +7639,35 @@ begin
     'mixed 384 params');
   if CryptPublicKey[ckaEcc384] = nil then
     CheckEqual(cc.Encrypt('test'), '', 'mixed 384 encrypt');
+  // a ML-DSA certificate is always parsed, but its key needs OpenSSL 3.5+
+  x := TX509.Create;
+  try
+    Check(x.LoadFromPem(_selfsignedmldsa44_pem), 'mldsa44 pem');
+    Check(x.SignatureAlgorithm = xsaMlDsa44);
+    Check(x.Signed.SubjectPublicKeyAlgorithm = xkaMlDsa44);
+    cc := X509Load(_selfsignedmldsa44_pem);
+    if CryptCertX509[caaMlDsa44] = nil then
+    begin
+      Check(x.PublicKey = nil, 'no mldsa44 key');
+      Check(x.Verify = cvInvalidSignature, 'no mldsa44 verify');
+      Check(cc = nil, 'no mldsa44 load');
+    end
+    else
+    begin
+      Check(x.Verify = cvValidSelfSigned, 'verify mldsa44');
+      if CheckFailed(cc <> nil, 'load mldsa44') then
+        exit;
+      Check(cc.CertAlgo = CryptCertX509[caaMlDsa44]);
+      Check(cc.Verify(nil) = cvValidSelfSigned, 'load verify mldsa44');
+    end;
+    // RFC 9881 forbids even NULL parameters in AlgorithmIdentifier.
+    Check(not x.LoadFromDer(Asn(ASN1_SEQ, [
+      x.Signed.ToDer,
+      Asn(ASN1_SEQ, [AsnOid(pointer(CKA_OID[ckaMlDsa44])), ASN1_NULL_VALUE]),
+      AsnBitStr(x.SignatureValue)])), 'mldsa44 NULL parameters');
+  finally
+    x.Free;
+  end;
   // validate our X.509 CRL class
   crl := TX509Crl.Create;
   try
