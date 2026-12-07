@@ -192,6 +192,8 @@ type
     {$endif OSPOSIX}
     /// validate THttpServerGeneric.OnBodyDownload streamed body upload
     procedure DoHttpBodyDownload(Sender: TObject);
+    /// validate strict framing headers and bounded fixed-length body spans
+    procedure DoHttpBodySpans(Sender: TObject);
     /// validate chunked bodies with trailer fields and pipelined requests
     procedure DoHttpChunkTrailers(Sender: TObject);
     /// validate THttpAsyncServer "Expect: 100-continue" interim response
@@ -738,6 +740,7 @@ begin
   Run(DoHttpCgi,               self, 'HttpCgi',               true, false);
   Run(DoHttpFastCgi,           self, 'HttpFastCgi',           true, false);
   Run(DoHttpBodyDownload,      self, 'HttpBodyDownload',      true, false);
+  Run(DoHttpBodySpans,         self, 'HttpBodySpans',         true, false);
   Run(DoHttpChunkTrailers,     self, 'HttpChunkTrailers',     true, false);
   Run(DoHttpExpect100,         self, 'HttpExpect100',         true, false);
   Run(DoHttpUnauthorized,      self, 'HttpUnauthorized',      true, false);
@@ -12674,6 +12677,175 @@ begin
     end;
   finally
     srv.Free;
+  end;
+end;
+
+procedure TNetworkProtocols.DoHttpBodySpans(Sender: TObject);
+const
+  FIRST = 'POST /first HTTP/1.1'#13#10'Host: localhost'#13#10;
+  HEAD = FIRST + 'Content-Length:7'#13#10'Content-Encoding: gzip'#13#10#13#10;
+  BODY = #31#8#0'abc'#127; // opaque representation bytes, not a decoded entity
+  NEXT = 'GET /next HTTP/1.1'#13#10'Host: localhost'#13#10#13#10;
+  BAD: array[0..13] of RawUtf8 = (
+    'Content-Length:'#13#10,
+    'Content-Length: +7'#13#10,
+    'Content-Length: -1'#13#10,
+    'Content-Length: 7x'#13#10,
+    'Content-Length: 7, 7'#13#10,
+    'Content-Length: 9223372036854775808'#13#10,
+    'Content-Length: 7'#13#10'Content-Length: 8'#13#10,
+    'Content-Length: 7'#13#10'Content-Length: 7'#13#10,
+    'Content-Length: 7'#13#10'Transfer-Encoding: chunked'#13#10,
+    'Transfer-Encoding: chunked'#13#10'Content-Length: 7'#13#10,
+    'Transfer-Encoding: gzip, chunked'#13#10,
+    'Transfer-Encoding: chunked'#13#10'Transfer-Encoding: chunked'#13#10,
+    'Content-Length : 7'#13#10,
+    'X-Invalid: '#0'abc'#13#10);
+var
+  ctx: THttpRequestContext;
+  st: TProcessParseLine;
+  input, output, part: RawUtf8;
+  saved: PUtf8Char;
+  split, extra, remaining, credit, step, i: PtrInt;
+  progress: THttpBodyReadResult;
+  status: integer;
+  stream: TMemoryStream;
+
+  procedure Init(const data: RawUtf8; strict: boolean);
+  begin
+    ctx.Reset;
+    ctx.State := hrsGetCommand;
+    if strict then
+      ctx.Options := [hroHeadersUnfiltered, hroStrictFramingHeaders];
+    input := data;
+    st.P := UniqueRawUtf8(input);
+    st.Len := length(input);
+  end;
+
+begin
+  FillCharFast(ctx, SizeOf(ctx), 0);
+  ctx.ResetZero;
+  try
+    // vary the split across both the headers and body (and the next message)
+    for split := 0 to length(HEAD + BODY + NEXT) do
+    begin
+      Init(HEAD + BODY + NEXT, true);
+      extra := st.Len - split;
+      st.Len := split;
+      if not ctx.ProcessRead(st, false) then
+      begin
+        inc(st.Len, extra);
+        extra := 0;
+        Check(ctx.ProcessRead(st, false), 'fragmented headers');
+      end;
+      if not Check(ctx.State = hrsGetBodyContentLengthFirst, 'body state') then
+        continue;
+      ctx.ParseHeaderFinalize;
+      CheckEqual(ctx.ContentLength, length(BODY));
+      CheckEqual(ctx.HeaderGetValue('CONTENT-ENCODING'), 'gzip');
+      saved := st.P;
+      remaining := st.Len;
+      progress := ctx.ProcessReadBodySpan(st, 0);
+      Check(progress in [hbrNeedInput, hbrNeedOutput], 'zero credit');
+      Check((st.P = saved) and (st.Line = nil) and (st.LineLen = 0));
+      CheckEqual(st.Len, remaining);
+      output := '';
+      credit := 1 + split mod 5;
+      for step := 0 to length(BODY) + 1 do
+      begin
+        saved := st.P;
+        remaining := st.Len;
+        progress := ctx.ProcessReadBodySpan(st, credit);
+        Check((st.LineLen >= 0) and (st.LineLen <= credit));
+        CheckEqual(remaining - st.Len, st.LineLen);
+        if st.LineLen <> 0 then
+        begin
+          Check(st.Line = saved);
+          FastSetString(part, st.Line, st.LineLen);
+          Append(output, part);
+        end;
+        if progress = hbrComplete then
+          break;
+        if progress = hbrNeedInput then
+        begin
+          if not Check(extra <> 0, 'remaining input') then
+            break;
+          inc(st.Len, extra);
+          extra := 0;
+        end
+        else if not Check(progress = hbrNeedOutput, 'bounded progress') then
+          break;
+      end;
+      Check(progress = hbrComplete, 'body complete');
+      CheckEqual(output, BODY, 'opaque bytes');
+      Check(ctx.Content = '', 'no whole-body allocation');
+      Check(ctx.ContentStream = nil);
+      inc(st.Len, extra);
+      CheckEqual(st.Len, length(NEXT), 'next message length');
+      if st.Len = length(NEXT) then
+        CheckEqual(CompareBuf(NEXT, st.P, st.Len), 0, 'next message bytes');
+      Check(ctx.State = hrsWaitProcessing);
+    end;
+    for i := 0 to high(BAD) do
+    begin
+      Init(FIRST + BAD[i] + #13#10, true);
+      Check(ctx.ProcessRead(st, false), 'reject header');
+      Check(ctx.State = hrsErrorRejected, 'invalid framing');
+    end;
+    Init(FIRST + 'cOnTeNt-LeNgTh:'#9' 0007 '#9#13#10#13#10, true);
+    Check(ctx.ProcessRead(st, false));
+    CheckEqual(ctx.ContentLength, 7, 'case and OWS');
+    Init(FIRST + 'Content-Length: 0'#13#10#13#10 + NEXT, true);
+    Check(ctx.ProcessRead(st, false) and (ctx.State = hrsWaitProcessing));
+    ctx.ParseHeaderFinalize;
+    Check(ctx.ProcessReadBodySpan(st, 0) = hbrComplete);
+    CheckEqual(st.Len, length(NEXT));
+    Init(FIRST + 'Content-Length: 9223372036854775807'#13#10#13#10 + BODY, true);
+    Check(ctx.ProcessRead(st, false));
+    CheckEqual(ctx.ContentLength, High(Int64), 'large declared body');
+    ctx.ParseHeaderFinalize;
+    Check(ctx.ProcessReadBodySpan(st, length(BODY)) = hbrNeedInput,
+      'incomplete large body is not complete at EOF');
+    Check(ctx.Content = '');
+    CheckEqual(st.Len, 0);
+    Init('HTTP/1.1 206 Partial Content'#13#10'Content-Length: 7'#13#10 +
+      'Content-Encoding: br'#13#10#13#10 + BODY + NEXT, true);
+    Check(ctx.ProcessRead(st, false));
+    Check(ctx.ParseResponse(status));
+    CheckEqual(status, HTTP_PARTIALCONTENT);
+    ctx.ParseHeaderFinalize;
+    CheckEqual(ctx.HeaderGetValue('CONTENT-ENCODING'), 'br');
+    Check(ctx.ProcessReadBodySpan(st, length(BODY)) = hbrComplete);
+    CheckEqual(st.LineLen, length(BODY));
+    if st.LineLen = length(BODY) then
+      CheckEqual(CompareBuf(BODY, st.Line, st.LineLen), 0);
+    CheckEqual(st.Len, length(NEXT));
+    Init(FIRST + 'Transfer-Encoding:'#9'ChUnKeD'#13#10#13#10, true);
+    Check(ctx.ProcessRead(st, false) and (ctx.State = hrsGetBodyChunkedHexFirst));
+    ctx.ParseHeaderFinalize;
+    Check(ctx.ProcessReadBodySpan(st, 1) = hbrInvalid, 'chunking is not a span yet');
+    // legacy memory and stream paths still receive the same bytes and suffix
+    Init(FIRST + 'Content-Length: 7'#13#10#13#10 + BODY + NEXT, false);
+    Check(ctx.ProcessRead(st, false));
+    Check(ctx.ProcessRead(st, false) and (ctx.State = hrsWaitProcessing));
+    CheckEqual(RawUtf8(ctx.Content), BODY);
+    CheckEqual(st.Len, length(NEXT));
+    Init(FIRST + 'Content-Length: 7'#13#10#13#10 + BODY + NEXT, false);
+    Check(ctx.ProcessRead(st, false));
+    stream := TMemoryStream.Create;
+    try
+      ctx.ContentStream := stream;
+      Check(ctx.ProcessRead(st, false) and (ctx.State = hrsWaitProcessing));
+      CheckEqual(stream.Size, length(BODY));
+      if stream.Size = length(BODY) then
+        CheckEqual(CompareBuf(BODY, stream.Memory, length(BODY)), 0);
+      CheckEqual(st.Len, length(NEXT));
+    finally
+      ctx.ContentStream := nil;
+      stream.Free;
+    end;
+  finally
+    ctx.Reset;
   end;
 end;
 

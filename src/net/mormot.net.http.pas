@@ -333,10 +333,24 @@ type
   // - hroHeadersUnfiltered will store all headers in memory, even the most common
   // - hroHeadersSanitize will ensure that no #0 appear in any header line
   // - hroDiscardBody marks a server-owned sink for a pending 401 rejection
+  // - hroStrictFramingHeaders checks field syntax and unambiguous length/coding
+  // before the async parser chooses the body state; intended for proxy exchanges
   THttpRequestOptions = set of (
     hroHeadersUnfiltered,
     hroHeadersSanitize,
-    hroDiscardBody);
+    hroDiscardBody,
+    hroStrictFramingHeaders);
+
+  /// progress of bounded fixed-length body consumption
+  // - hbrNeedInput: more source bytes are needed
+  // - hbrNeedOutput: input remains but the supplied output credit is exhausted
+  // - hbrComplete: the message body ended, possibly with an input suffix
+  // - hbrInvalid: invalid arguments, state or unsupported body framing
+  THttpBodyReadResult = (
+    hbrNeedInput,
+    hbrNeedOutput,
+    hbrComplete,
+    hbrInvalid);
 
   /// map the presence of some HTTP headers for THttpRequestContext.HeaderFlags
   // - separated from THttpRequestResponseFlags so that they would both be stored
@@ -416,6 +430,14 @@ type
     function ProcessParseLine(var st: TProcessParseLine): boolean;
       {$ifdef HASINLINE} inline; {$endif}
     function DoProcessParseLine(var st: TProcessParseLine; Len: PtrInt): boolean;
+    function ParseStrictFramingHeader(P: PUtf8Char; PLen: PtrInt;
+      out Header: THttpHeader): boolean;
+    function ReadBodySize(var st: TProcessParseLine): PtrInt;
+      {$ifdef HASINLINE} inline; {$endif}
+    procedure AdvanceReadBody(var st: TProcessParseLine);
+      {$ifdef HASINLINE} inline; {$endif}
+    function FinishFixedBody: boolean;
+      {$ifdef HASINLINE} inline; {$endif}
     function DoProcessReadBody(var st: TProcessParseLine): boolean;
     function ParseHttp(P: PUtf8Char): boolean;
       {$ifdef HASINLINE} inline; {$endif}
@@ -611,6 +633,20 @@ type
     // input is needed
     function ProcessRead(var st: TProcessParseLine;
       returnOnStateChange: boolean): boolean;
+    /// consume at most MaxSize bytes of a fixed-length HTTP body without copying
+    // - call after ProcessRead stopped at the header boundary and after
+    // ParseHeaderFinalize, with hroStrictFramingHeaders set before header intake
+    // - caller reserves output credit before calling and must consume/copy the
+    // returned st.Line/st.LineLen span before changing the underlying input buffer
+    // - st.P/st.Len advance by exactly st.LineLen; zero credit consumes nothing
+    // - a non-empty span is valid also on hbrComplete or hbrNeedOutput
+    // - after selecting this mode, do not call the ordinary body ProcessRead
+    // path for this message; no Content or ContentStream is populated here
+    // - caller determines no-body response semantics (HEAD/204/304) and must
+    // treat EOF before hbrComplete as failure; EOF-delimited/chunked bodies
+    // are not supported by this method
+    function ProcessReadBodySpan(var st: TProcessParseLine;
+      MaxSize: PtrInt): THttpBodyReadResult;
     /// read up to MaxSize bytes from ContentStream or fContentPos into Dest
     function ProcessBody(var Dest: TRawByteStringBuffer;
       MaxSize: PtrInt): THttpRequestProcessBody; overload;
@@ -3263,19 +3299,94 @@ begin
   result := HTTP_RANGENOTSATISFIABLE;
 end;
 
+function THttpRequestContext.ParseStrictFramingHeader(P: PUtf8Char;
+  PLen: PtrInt; out Header: THttpHeader): boolean;
+var
+  colon, v, e, q: PUtf8Char;
+  len: Int64;
+  digit: integer;
+begin
+  result := false;
+  if PLen <= 0 then
+    exit;
+  colon := PosChar(P, PLen, ':');
+  if (colon = nil) or
+     not HttpTokenValid(P, colon - P) then
+    exit;
+  v := colon + 1;
+  e := P + PLen;
+  q := v;
+  while q < e do
+  begin
+    if ((q^ < ' ') and (q^ <> #9)) or (q^ = #127) then
+      exit;
+    inc(q);
+  end;
+  while (v < e) and (v^ in [' ', #9]) do
+    inc(v);
+  while (e > v) and (e[-1] in [' ', #9]) do
+    dec(e);
+  // match the exact field names, independently of the fast legacy classifier
+  if (colon - P = 14) and IdemPChar(P, 'CONTENT-LENGTH:') then
+  begin
+    Header := hhContentLength;
+    if (ContentLength >= 0) or (hfTransferChunked in HeaderFlags) or (v = e) then
+      exit; // reject duplicate lengths, including equal values, and CL + TE
+    len := 0;
+    while v < e do
+    begin
+      if not (v^ in ['0' .. '9']) then
+        exit;
+      digit := ord(v^) - ord('0');
+      if len > (High(Int64) - digit) div 10 then
+        exit;
+      len := len * 10 + digit;
+      inc(v);
+    end;
+    ContentLength := len;
+  end
+  else if (colon - P = 17) and IdemPChar(P, 'TRANSFER-ENCODING:') then
+  begin
+    Header := hhTransferEncoding;
+    if (ContentLength >= 0) or (hfTransferChunked in HeaderFlags) or
+       (e - v <> 7) or not IdemPChar(v, 'CHUNKED') then
+      exit; // only a single chunked coding is supported
+    include(HeaderFlags, hfTransferChunked);
+  end
+  else
+  begin
+    Header := KnownHttpHeader(P);
+    if Header in [hhContentLength, hhTransferEncoding] then
+      Header := hhUnknown; // no approximate match for framing fields
+  end;
+  result := true;
+end;
+
 procedure THttpRequestContext.ParseHeader(P: PUtf8Char; PLen: PtrInt;
   HeadersUnFiltered: boolean);
 var
   P1, P2: PUtf8Char;
+  header: THttpHeader;
 begin
   if P = nil then
     exit; // avoid unexpected GPF in case of wrong usage
   P2 := P;
-  case KnownHttpHeader(P) of // FPC will generate jmp table here
+  if hroStrictFramingHeaders in Options then
+  begin
+    if not ParseStrictFramingHeader(P, PLen, header) then
+    begin
+      State := hrsErrorRejected;
+      exit;
+    end;
+  end
+  else
+    header := KnownHttpHeader(P);
+  case header of // FPC will generate jmp table here
     hhContentLength:
       begin
         // 'CONTENT-LENGTH:'
-        ContentLength := GetInt64(P + 16);
+        if not (hroStrictFramingHeaders in Options) then
+          ContentLength := GetInt64(P + 16);
         if not HeadersUnFiltered then
           exit;
       end;
@@ -3474,7 +3585,12 @@ begin
           exit;
       end;
     hhTransferEncoding:
-      if (PCardinal(P + 18)^ or $20202020 =
+      if hroStrictFramingHeaders in Options then
+      begin
+        if not HeadersUnFiltered then
+          exit;
+      end
+      else if (PCardinal(P + 18)^ or $20202020 =
           ord(' ') + ord('c') shl 8 + ord('h') shl 16 + ord('u') shl 24) and
          (PCardinal(P + 22)^ or $20202020 =
           ord('n') + ord('k') shl 8 + ord('e') shl 16 + ord('d') shl 24) then
@@ -3792,12 +3908,33 @@ begin
   end;
 end;
 
-function THttpRequestContext.DoProcessReadBody(var st: TProcessParseLine): boolean;
+function THttpRequestContext.ReadBodySize(var st: TProcessParseLine): PtrInt;
 begin
   if st.Len < fContentLeft then
-    st.LineLen := st.Len
+    result := st.Len
   else
-    st.LineLen := fContentLeft;
+    result := fContentLeft;
+end;
+
+procedure THttpRequestContext.AdvanceReadBody(var st: TProcessParseLine);
+begin
+  inc(st.P, st.LineLen); // consume the body bytes (e.g. for pipelining)
+  dec(st.Len, st.LineLen);
+  dec(fContentLeft, st.LineLen);
+end;
+
+function THttpRequestContext.FinishFixedBody: boolean;
+begin
+  result := fContentLeft = 0;
+  if result then
+    State := hrsWaitProcessing // notice: st.Len<>0 if pipelining
+  else
+    State := hrsGetBodyContentLengthNext;
+end;
+
+function THttpRequestContext.DoProcessReadBody(var st: TProcessParseLine): boolean;
+begin
+  st.LineLen := ReadBodySize(st);
   if ContentStream = nil then
   begin
     if Content = '' then // we need to allocate the result memory buffer
@@ -3824,10 +3961,51 @@ begin
         exit;
       end;
     end;
-  inc(st.P, st.LineLen); // consume the body bytes (e.g. for pipelining)
-  dec(st.Len, st.LineLen);
-  dec(fContentLeft, st.LineLen);
+  AdvanceReadBody(st);
   result := true;
+end;
+
+function THttpRequestContext.ProcessReadBodySpan(var st: TProcessParseLine;
+  MaxSize: PtrInt): THttpBodyReadResult;
+begin
+  st.Line := nil;
+  st.LineLen := 0;
+  result := hbrInvalid;
+  if (MaxSize < 0) or (st.Len < 0) or
+     ((st.Len <> 0) and (st.P = nil)) or
+     not (hroStrictFramingHeaders in Options) or
+     not (nfHeadersParsed in HeaderFlags) or
+     (hfTransferChunked in HeaderFlags) or
+     (ContentStream <> nil) or (Content <> '') then
+    exit;
+  if State = hrsWaitProcessing then
+  begin
+    // the caller already established that this message has no further body
+    result := hbrComplete;
+    exit;
+  end;
+  if not (State in [hrsGetBodyContentLengthFirst, hrsGetBodyContentLengthNext]) or
+     (ContentLength <= 0) then
+    exit;
+  if State = hrsGetBodyContentLengthFirst then
+    fContentLeft := ContentLength;
+  if fContentLeft <= 0 then
+    exit;
+  result := hbrNeedInput;
+  if st.Len = 0 then
+    exit;
+  result := hbrNeedOutput;
+  if MaxSize = 0 then
+    exit;
+  st.Line := st.P;
+  st.LineLen := ReadBodySize(st);
+  if st.LineLen > MaxSize then
+    st.LineLen := MaxSize;
+  AdvanceReadBody(st);
+  if FinishFixedBody then
+    result := hbrComplete
+  else if st.Len = 0 then
+    result := hbrNeedInput;
 end;
 
 function THttpRequestContext.ProcessRead(
@@ -3961,10 +4139,7 @@ begin
             fContentLeft := ContentLength;
           if not DoProcessReadBody(st) then
             break; // hrsErrorPayloadTooLarge or hrsErrorContentStreamWrite
-          State := hrsGetBodyContentLengthNext;
-          if fContentLeft = 0 then     // reached end of Content-Length body
-            State := hrsWaitProcessing // notice: st.Len<>0 if pipelining
-          else
+          if not FinishFixedBody then
             exit; // not enough input
         end;
     else
