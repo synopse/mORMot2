@@ -105,7 +105,7 @@ These choices improve performance without changing the modular exponentiation id
 
 **Why these choices work together:**
 
-1. `FillRandomTrusted` attempts a system random source and additionally combines checked hardware RDRAND on supported Intel/AMD CPUs. If the system source reports failure but checked RDRAND is available, an instance CSPRNG fill precedes the RDRAND XOR; if neither permitted source combination is available, the method returns empty and RSA prime generation raises instead of proceeding with an untrusted seed.
+1. `FillRandomTrusted` attempts a system random source and additionally combines startup-tested hardware RDRAND on supported Intel/AMD CPUs. If the system source reports failure but `cfRAND` is set, an instance CSPRNG fill precedes the RDRAND XOR; if the system source fails and RDRAND is unavailable, the method returns empty and RSA prime generation raises. Individual RDRAND instruction success flags are not checked.
 2. `AFDiffusion` spreads input material across the candidate representation; `XorStrongRandom` contributes additional CSPRNG bytes and preserves the odd/high-bit candidate constraints.
 3. Candidate incrementing avoids reinitializing a full-width seed on every trial, an established optimization for probabilistic prime searches (HAC §4.5). The randomized Miller–Rabin test is still applied to the candidate that passes the cheap filters.
 4. Timeouts and repeat/rejection conditions prevent a generator from silently accepting unsuitable factors.
@@ -148,7 +148,7 @@ The optional Lucas test discussed in FIPS Appendix B.3/C is not implemented as p
 
 The instance `Drbg` property accepts any `TAesPrngAbstract`; in ordinary use, `TRsa.GetDrbg` initializes `fDrbg` to `TAesPrng.Main`. `TRsa.Generate` performs that initialization before launching the prime worker, which uses `Owner.fDrbg` directly. This stateful initialization is intentional and important to the worker contract.
 
-The **initial prime seed** has a stronger external-source policy than routine witness sampling: `FillRandomTrusted(bytes)` combines a successful system request with checked RDRAND where available, or uses the library CSPRNG plus checked RDRAND when the OS source fails. If neither acceptable condition is satisfied, key generation stops. This source selection is already part of the default RSA generation algorithm; callers need not supply extra entropy themselves.
+The **initial prime seed** has a stronger external-source policy than routine witness sampling: `FillRandomTrusted(bytes)` combines successful system entropy acquisition with startup-tested RDRAND where available, or uses the library CSPRNG plus RDRAND when the OS source fails and `cfRAND` is set. If the OS source fails and RDRAND is unavailable, key generation stops. This source selection is already part of the default RSA generation algorithm; callers need not supply extra entropy themselves.
 
 **Subsequent operations** use the normal `TAesPrngAbstract.FillRandom` CSPRNG interface for probabilistic witnesses and candidate mixing. This is appropriate because Miller–Rabin requires fresh uniformly sampled witnesses, not repeated operating-system calls for every witness. Custom `Drbg` injection is primarily for testing or explicit application policy. See [`TAesPrng.md`](TAesPrng.md) for the distinct guarantees of `FillRandom`, `FillSystemRandom`, `TSystemPrng`, and `FillRandomTrusted`.
 

@@ -124,17 +124,17 @@ Setting `SeedAfterBytes = 0` disables periodic automatic reseeding, but the firs
 
 ### 4.1 The OS source and three useful API contracts
 
-`FillSystemRandom(Buffer, Len, AllowBlocking)` integrates native entropy providers. On Windows, it tries `ProcessPrng` where available and Windows system-generator fallbacks. On POSIX, it uses the available `getrandom` or device-based facilities and can optionally use blocking sources. The helper **returns `true` when the system request succeeds** and `false` when it falls back to the noncryptographic L'Ecuyer buffer-filling path. On some POSIX systems, requests larger than the native read limit have their OS-provided prefix expanded by a diffusion function; thus successful acquisition should not be described as one independent OS request per returned byte.
+`FillSystemRandom(Buffer, Len, AllowBlocking)` integrates native entropy providers. On Windows, it tries `ProcessPrng` and system-generator fallbacks. On POSIX, it acquires at most 256 bytes from `getrandom()` or `/dev/urandom`, or 16 bytes from the permitted `/dev/random` fallback; any remaining bytes are non-cryptographic L'Ecuyer padding. A `true` result means the bounded OS acquisition succeeded, not that every output byte is OS-generated or cryptographically unpredictable. A `false` result indicates OS-source failure and a non-cryptographic fallback buffer. `AllowBlocking=true` permits the `/dev/random` fallback; even with `false`, initial OS seeding may block.
 
 mORMot provides distinct behavior at the caller level:
 
 | API | Source policy and failure behavior | Intended use |
 | --- | --- | --- |
 | `TAesPrng.Main.FillRandom` / `TAesPrng.Fill` | Fast, internally seeded AES-counter CSPRNG. First use automatically seeds the instance; later output is local and periodically reseeded. | **Default general-purpose cryptographic random bytes**. |
-| `TSystemPrng.FillRandom` | Requests `FillSystemRandom` and **raises on OS-source failure** instead of treating the fallback buffer as a successful system result. | Direct OS-source random data. |
-| `GetEntropy(..., gesSystemOnly / gesSystemOnlyMayBlock)` | Calls `FillSystemRandom` and **raises if that call reports failure**; does not mix the SHAKE stream. | Explicit direct system randomness with optional blocking. |
+| `TSystemPrng.FillRandom` / `rnd-system` / `rnd-systemblocking` | Wrap `FillSystemRandom`, inheriting its bounded acquisition and padding behavior; raise on OS-source failure. | System entropy material. |
+| `GetEntropy(..., gesSystemOnly / gesSystemOnlyMayBlock)` | Wraps `FillSystemRandom` with the same limits and padding; raises on failure and does not mix the SHAKE stream. | System entropy material, optionally permitting the blocking fallback. |
 | `GetEntropy(..., gesSystemFast / gesSystemFull)` | Mixes system-oriented output with SHAKE256 output derived from process, OS and optional provider state, and an evolving entropy chain. | Normal conditioned seeding; `gesSystemFast` is the default. |
-| `FillRandomTrusted(Len)` | Combines OS randomness and checked hardware RDRAND where available; if OS acquisition fails but checked RDRAND is available, fills first from this instance's CSPRNG and then XORs RDRAND; returns `''` if neither permitted source combination is available. | Initial secret material, particularly RSA prime generation. |
+| `FillRandomTrusted(Len)` | Combines OS entropy material and startup-tested RDRAND where available; if OS acquisition fails and `cfRAND` is set, fills first from this instance's CSPRNG and then XORs RDRAND; returns `''` if OS acquisition fails and `cfRAND` is unavailable. | Initial secret material, particularly RSA prime generation. |
 
 This split is intentional. **Routine random generation need not contact the OS for every call**, while security-critical initial key generation can demand the trusted-source combination without exposing extra configuration to the caller.
 
@@ -146,8 +146,8 @@ This split is intentional. **Routine random generation need not contact the OS f
 | --- | --- | --- |
 | `gesSystemFast` | System-oriented bytes XORed with SHAKE256-conditioned framework/chain output | **Default**: a good balance of entropy diversity and reseed speed. |
 | `gesSystemFull` | As above, with additional `XorOSEntropy` collection | Extra input diversity when its cost is acceptable. |
-| `gesSystemOnly` | Direct system request; failure reported | Explicit operating-system trust boundary. |
-| `gesSystemOnlyMayBlock` | Direct system request permitting blocking; failure reported | Callers prioritizing OS acquisition over responsiveness. |
+| `gesSystemOnly` | Bounded system acquisition with possible POSIX padding; failure reported | System entropy material without further conditioning. |
+| `gesSystemOnlyMayBlock` | As above, permitting the blocking device fallback | Callers prioritizing OS acquisition over responsiveness. |
 | `gesUserOnly` | SHAKE256 expansion from framework state and the global entropy chain; may indirectly use OS entropy, but skips the initial output-length system fill | Specialized mode rather than the normal default. |
 
 `TAesPrng.Seed` requests **64 bytes** from the selected mode, a small and practical system-source request. Its `fSeedEntropySource` defaults to `gesSystemFast`. For normal use, **do not change this property**.
@@ -215,7 +215,7 @@ Likewise, **prediction resistance** should not be claimed without fresh unpredic
 ### 5.3 Operational limits, without unusual application tuning
 
 - **Normal operation:** default `gesSystemFast` seeding draws on the supported OS and mORMot framework state. Applications do not need to collect additional entropy or select a particular AES key size.
-- **Explicit OS failure behavior:** `TSystemPrng` and the direct `gesSystemOnly` modes raise on failure. `FillRandomTrusted` has its documented alternative checked-RDRAND/CSPRNG source combination and returns empty if no acceptable combination exists; RSA rejects that empty result.
+- **Explicit OS failure behavior:** `TSystemPrng` and the direct `gesSystemOnly` modes raise on failure. `FillRandomTrusted` has its documented alternative startup-tested RDRAND/CSPRNG source combination and returns empty if the OS source fails and RDRAND is unavailable; RSA rejects that empty result.
 - **Process cloning/snapshots:** a copied process state could contain the same AES key and counter. Reseed in forked or restored instances before using them independently in protocols requiring unique randomness. This is a runtime operational consideration, not a reason to change ordinary generator defaults.
 - **Live settings and custom implementations:** configure newly constructed generators before concurrent use; a custom `TAesPrngAbstract` instance must preserve CSPRNG and thread-safety expectations.
 - **Memory exposure:** wiping AES and seed temporaries reduces remnants but, as with other native cryptography, does not protect against arbitrary memory-reading malware or every core dump.
@@ -233,7 +233,7 @@ TAesPrng.Fill(@buffer, SizeOf(buffer));
 
 `FillRandomHex`, `FillRandomBytes`, `FillGuid`, `Random64`, `RandomDouble`, `RandomExt`, `RandomPassword`, and `RandomSalt` are convenience wrappers. `XorRandom` combines CSPRNG bytes with an existing buffer, a useful operation for mixing independent material or hardening an already initialized random candidate. The abstract generator interface is shared by the native, system and optional provider implementations.
 
-For fresh external-source combinations, `FillRandomTrusted(Len)` has a different, explicit contract and is intentionally used by RSA prime generation. It attempts the system source; when `cfRAND` is available, it XORs RDRAND into the buffer. If the system request fails on a supported RDRAND machine, the buffer is initialized by `FillRandom` first. A checked hardware source is therefore supplementary when the OS works and forms a combined fallback with the CSPRNG when it does not. When that acceptable path is unavailable, it returns `''`.
+For fresh external-source combinations, `FillRandomTrusted(Len)` is intentionally used by RSA prime generation. It attempts the system source; when `cfRAND` is available, it XORs RDRAND into the buffer. At startup, the framework checks two RDRAND output values and disables the feature on equality or an instruction exception; individual instruction success flags are not checked. If the system request fails on a supported RDRAND machine, the buffer is initialized by `FillRandom` first. RDRAND is supplementary when the OS works and forms a combined fallback with the CSPRNG when it does not. When neither source is available, the method returns `''`.
 
 `RdRand32` mixes complete 32-bit words. Any final 1–3 bytes of `FillRandomTrusted` remain populated by the initial system/CSPRNG fill; RSA's prime-candidate buffers are multiples of four. No application-level PRNG tuning is required to obtain this behavior.
 
@@ -315,7 +315,7 @@ The review checked algorithm-level invariants and API behavior in source. It doe
 | SHAKE256 empty-input reference | Compare independent Python `hashlib.shake_256(b'').digest(32)` with the public FIPS 202 reference output | Matched. This independently checks the known vector, **not** the Pascal SHAKE implementation. |
 | Counter reservation arithmetic | Independent 12,000-request model with randomized lengths and ceiling-to-block allocation, totaling 6,125,348 blocks | Sequential reservation ranges had no overlap in the model. This verifies the arithmetic concept, **not** the full concurrent Pascal implementation or AES assembly. |
 | `Random32(max)` mapping | Analyze `floor(x * max / 2^32)` and bucket cardinalities for 32-bit uniform `x` | Exact uniformity only when `max` divides `2^32`; otherwise one-count bucket differences. |
-| Entropy-source contracts | Trace `FillSystemRandom` Boolean status through direct modes, `TSystemPrng`, `FillRandomTrusted` and default conditioned seeding | Direct-system callers raise on failure; trusted seeding accepts its documented OS or checked-RDRAND/CSPRNG combination; the normal mixed mode is intentionally distinct. |
+| Entropy-source contracts | Trace `FillSystemRandom` Boolean status through direct modes, `TSystemPrng`, `FillRandomTrusted` and default conditioned seeding | Direct-system callers raise on failure; trusted seeding accepts its documented OS or startup-tested RDRAND/CSPRNG combination; the normal mixed mode is intentionally distinct. |
 | Reseed/backtracking boundary | Inspect whether the AES key changes after each request or only on `Seed` | It changes on `Seed`, so SP 800-90A-style per-request backtracking claims would be unsupported. |
 
 **No Free Pascal/Delphi build or test execution was performed during this source-based review**, and no successful CI run was independently verified. Neither the independent mathematical models nor the existing test sources constitute a formal cryptographic security proof.
@@ -346,8 +346,8 @@ The assessment is organized by what the code actually guarantees for ordinary us
 | AES-128 without hardware AES / AES-256 with hardware AES | Both standard AES key sizes; hardware-adaptive speed | Fixed 256-bit-key policy is a specialized configuration decision, not required for normal use. |
 | Default reseeding at 256 MiB | Limits practical key lifetime and mixes subsequent entropy; automatic first-use seed | Compromise of the live key can expose earlier stream blocks from the same key epoch; no per-call backtracking promise. |
 | Small-request locking, bulk counter reservation | Low overhead and parallel throughput; counters allocated while locked | Maintain disjoint ranges in all code paths and ensure reseed coordination. |
-| `FillRandomTrusted` for RSA initial seeds | Explicit external-source acceptance, checked RDRAND mixing, CSPRNG fallback with checked hardware, empty-result failure | Do not reinterpret its contract as requiring *only* OS randomness. |
-| Direct `TSystemPrng` and system-only modes | Native system-source integration, explicit failure reporting | For applications that specifically require direct OS randomness, use this dedicated interface. |
+| `FillRandomTrusted` for RSA initial seeds | Explicit external-source acceptance, startup-tested RDRAND mixing, CSPRNG fallback with available hardware, empty-result failure | Do not reinterpret its contract as requiring *only* OS randomness. |
+| Direct `TSystemPrng` and system-only modes | Bounded system entropy acquisition with possible POSIX padding, explicit failure reporting | Use `TAesPrng.Fill()` for general-purpose cryptographic output. |
 | Nonzero-byte rejection sampling | Generates PKCS#1 type-2 padding bytes from `[1..255]` without substitution bias | Keep rejection-based sampling for strict uniform-value requirements. |
 | Convenience ranges and helpers | Efficient `Random32(max)` multiply-high mapping, string/hex/UUID utilities | Exact uniformity for arbitrary ranges requires a separate rejection sampler; the mapping has only one-count bucket imbalance. |
 
@@ -361,7 +361,7 @@ The reviewed design is **appropriate for an everyday CSPRNG under the standard a
 | Key/random bytes in a normal mORMot application | `TAesPrng.Fill` or `TAesPrng.Main.FillRandom` | **None** |
 | Fresh seed for native RSA key generation | `TRsa.GenerateNew` (internally uses `FillRandomTrusted`) | **None** beyond choosing a key size if required. |
 | Exactly nonzero cryptographic octets | `FillRandomNotZero` on a `TAesPrngAbstract` instance | None. |
-| Direct OS random output and explicit OS-error reporting | `TSystemPrng.Main.FillRandom` or `GetEntropy(..., gesSystemOnly...)` | Only select if this API contract is specifically needed. |
+| System entropy material and explicit OS-error reporting | `TSystemPrng.Main.FillRandom` or `GetEntropy(..., gesSystemOnly...)` | Inherits `FillSystemRandom` limits and possible non-cryptographic padding. |
 | Extra OS/process collection on reseeds | `gesSystemFull` for a privately owned `TAesPrng` instance | Optional and generally unnecessary. |
 | Deterministic test vectors / alternative provider | Inject an appropriate custom `TAesPrngAbstract` or local test-specific instance | Test/deployment-specific only. |
 
