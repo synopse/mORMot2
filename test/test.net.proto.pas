@@ -12235,11 +12235,24 @@ begin
   Ctxt.OutContentType := BINARY_CONTENT_TYPE;
   if r.Server = First then
     Ctxt.OutContent := 'first'
+  else if PosEx('/base/', Ctxt.Url) = 1 then
+  begin
+    // exercise AddAsyncProxy route rewriting, method/body forwarding and headers
+    Ctxt.OutContent := Ctxt.InContent;
+    Ctxt.OutCustomHeaders := 'X-Origin-Request: ' + Ctxt.Method + ' ' + Ctxt.Url;
+    if GetHeader(Ctxt.InHeaders, 'HOST', value) then
+      Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders + #13#10 +
+        'X-Origin-Host: ' + value;
+    if GetHeader(Ctxt.InHeaders, 'X-ROUTE', value) then
+      Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders + #13#10 +
+        'X-Origin-Route: ' + value;
+  end
   else if Ctxt.Url = '/limit' then
     Ctxt.OutContent := 'too large'
   else
     Ctxt.OutContent := Ctxt.InContent;
-  if GetHeader(Ctxt.InHeaders, 'X-ROUTE', value) then
+  if (PosEx('/base/', Ctxt.Url) <> 1) and
+     GetHeader(Ctxt.InHeaders, 'X-ROUTE', value) then
     Ctxt.OutCustomHeaders := 'X-Origin: ' + value;
   if GetHeader(Ctxt.InHeaders, 'X-LOCAL', value) then
     Ctxt.OutContent := 'leaked connection option';
@@ -12250,7 +12263,10 @@ procedure TNetworkProtocols.DoHttpAsyncProxy(Sender: TObject);
 var
   env: TAsyncHttpProxyTest;
   client: THttpClientSocket;
+  settings: THttpProxyServerSettings;
+  proxy: THttpProxyServer;
   payload: RawByteString;
+  uri: RawUtf8;
   addr: TNetAddr;
   refused: TNetSocket;
 
@@ -12264,6 +12280,8 @@ var
 begin
   env := TAsyncHttpProxyTest.Create;
   client := nil;
+  settings := nil;
+  proxy := nil;
   refused := nil;
   try
     if not Check(addr.SetFrom('127.0.0.1', '0', nlTcp) = nrOk) then
@@ -12274,7 +12292,7 @@ begin
       exit;
     env.RefusedPort := UInt32ToUtf8(addr.Port);
     env.First := Start('proxy-first');
-    env.Second := Start('proxy-second');
+    env.Second := Start('proxy-second', [hsoHeadersUnfiltered]);
     env.Front := Start('proxy-front', [hsoHeadersUnfiltered]);
     client := THttpClientSocket.Open('127.0.0.1', env.Front.Async.Server.Port);
     if not Check(client <> nil) then
@@ -12289,8 +12307,65 @@ begin
     CheckEqual(client.Get('/limit', 5000), HTTP_BADGATEWAY, 'oversized response');
     CheckEqual(client.Get('/refused', 5000), HTTP_BADGATEWAY);
     CheckEqual(env.Front.Async.Accepted, 1, 'same frontend connection for all routes');
+    // exercise the AddAsyncProxy public route through THttpProxyServer
+    client.Free;
+    client := nil;
+    settings := THttpProxyServerSettings.Create;
+    settings.Server.Port := '0';
+    settings.Server.ThreadCount := 2;
+    uri := 'http://127.0.0.1:' + env.Second.Async.Server.Port + '/base';
+    settings.AddAsyncProxy(uri, 'api');
+    settings.AddAsyncProxy('http://127.0.0.1:' + env.RefusedPort, 'down');
+    proxy := THttpProxyServer.Create(settings);
+    proxy.Start;
+    client := THttpClientSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port);
+    if not Check(client <> nil, 'routed proxy client') then
+      exit;
+    CheckEqual(client.Get('/api/get?key=one', 5000, 'X-Route: forwarded'), HTTP_SUCCESS);
+    CheckEqual(client.Content, '', 'routed GET empty body');
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-REQUEST'),
+      'GET /base/get?key=one', 'routed request line');
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-ROUTE'), 'forwarded',
+      'routed end-to-end header');
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-HOST'),
+      '127.0.0.1:' + env.Second.Async.Server.Port, 'upstream Host');
+    payload := RandomWinAnsi(128 shl 10) + #0;
+    CheckEqual(client.Post('/api/post?q=two', payload, BINARY_CONTENT_TYPE, 5000),
+      HTTP_SUCCESS);
+    CheckEqual(client.Content, payload, 'routed POST binary body');
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-REQUEST'),
+      'POST /base/post?q=two', 'routed POST method/path');
+    CheckEqual(client.Request('/api/put?q=three', 'PUT', 5000, '', payload,
+      BINARY_CONTENT_TYPE), HTTP_SUCCESS);
+    CheckEqual(client.Content, payload, 'routed PUT binary body');
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-REQUEST'),
+      'PUT /base/put?q=three', 'routed PUT method/path');
+    CheckEqual(client.Request('/api/patch?q=patch', 'PATCH', 5000, '', payload,
+      BINARY_CONTENT_TYPE), HTTP_SUCCESS);
+    CheckEqual(client.Content, payload, 'routed PATCH binary body');
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-REQUEST'),
+      'PATCH /base/patch?q=patch', 'routed PATCH method/path');
+    CheckEqual(client.Request('/api/delete?q=four', 'DELETE', 5000, '', '', ''),
+      HTTP_SUCCESS);
+    CheckEqual(client.Content, '', 'routed DELETE empty body');
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-REQUEST'),
+      'DELETE /base/delete?q=four', 'routed DELETE method/path');
+    CheckEqual(client.Request('/api/options?q=five', 'OPTIONS', 5000, '', '', ''),
+      HTTP_SUCCESS);
+    CheckEqual(client.Content, '', 'routed OPTIONS empty body');
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-REQUEST'),
+      'OPTIONS /base/options?q=five', 'routed OPTIONS method/path');
+    CheckEqual(client.Head('/api/head?q=six', 5000), HTTP_SUCCESS);
+    CheckEqual(client.Content, '', 'routed HEAD has no body');
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-REQUEST'),
+      'HEAD /base/head?q=six', 'routed HEAD method/path');
+    CheckEqual(client.Get('/down/failure', 5000), HTTP_BADGATEWAY,
+      'routed upstream failure');
+    CheckEqual(proxy.Server.Async.Accepted, 1, 'one frontend keep-alive connection');
   finally
     client.Free;
+    proxy.Free;
+    settings.Free;
     env.Front.Free;
     env.Second.Free;
     env.First.Free;
