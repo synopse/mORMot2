@@ -473,6 +473,12 @@ type
 
   {$M-}
 
+{$ifndef CPUINTEL}
+const // should be defined in public section for proper inlining on Delphi
+  ASYNC_CAS_FLAGS = [fRegistered, fInGC, fWriteWait, fClosed
+    {$ifndef USE_WINIOCP} , fSubRead, fSubWrite {$endif USE_WINIOCP}];
+{$endif CPUINTEL}
+
 function ToText(so: TPollAsyncSocketOnReadWrite): PShortString; overload;
 
 
@@ -1462,12 +1468,6 @@ implementation
 { ******************** Low-Level Non-blocking Connections }
 
 { TPollAsyncConnection }
-
-{$ifndef CPUINTEL}
-const
-  ASYNC_CAS_FLAGS = [fRegistered, fInGC, fWriteWait, fClosed
-    {$ifndef USE_WINIOCP} , fSubRead, fSubWrite {$endif USE_WINIOCP}];
-{$endif CPUINTEL}
 
 type
   // the pending dial owns the frontend until connect completion: it is never

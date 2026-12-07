@@ -4567,7 +4567,7 @@ type
     // - if aSql is '', the statement should have been prepared, reset and bound
     // if necessary - if aSql <> '' then the statement would be closed internally
     // - returns the number of data rows added to JSON (excluding the headers)
-    // in the integer variable mapped by aResultCount (if any)
+    // in the PtrInt (not integer!) variable mapped by aResultCount (if any)
     // - by default, won't write more than 512MB of JSON, to avoid EOutOfMemory
     // - if any error occurs, ESqlite3Exception is catched and '' is returned
     function ExecuteJson(aDB: TSqlite3DB; const aSql: RawUtf8;
@@ -8453,6 +8453,8 @@ var
   Stream: TRawByteStringStream;
   RowCount: PtrInt;
 begin
+  if aResultCount <> nil then
+    aResultCount^ := 0;
   Stream := TRawByteStringStream.Create;
   try
     try
