@@ -222,7 +222,7 @@ type
       read fTerminated;
   end;
 
-/// forward a buffered GET or POST from an existing THttpAsyncServer handler
+/// forward a buffered HTTP request from an existing THttpAsyncServer handler
 // - return this status from OnRequest; Upstream is the complete routed URI
 // - hsoHeadersUnfiltered allows forwarding end-to-end request fields; otherwise
 // only explicit UpstreamHeaders are sent. Non-empty UpstreamHeaders override them
@@ -865,7 +865,7 @@ type
   THttpProxyUrlSettings = class(TSynAutoCreateFields)
   protected
     fUrl, fSource: RawUtf8;
-    fDisabled: boolean;
+    fDisabled, fAsyncProxy: boolean;
     fOptions: THttpProxyUrlOptions;
     fMethods: TUriRouterMethods;
     fCacheControlMaxAgeSec: integer;
@@ -1121,6 +1121,12 @@ type
       RaiseExceptionOnNonExistingFolder: ESynExceptionClass = nil): THttpProxyUrlSettings;
     /// create a THttpProxyUrlSettings definition as remote URI proxy
     function AddProxy(const remoteuri: RawUtf8; const localuri: RawUtf8 = ''): THttpProxyUrlSettings;
+    /// route HTTP requests to a remote server through the main async server
+    // - reuses THttpAsyncServer.Clients and its existing sockets/thread pool
+    // - supports GET/HEAD/POST/PUT/DELETE/OPTIONS/PATCH with buffered bodies
+    // - request/response bodies are limited to 8 MiB; upgrades are not handled
+    function AddAsyncProxy(const remoteuri: RawUtf8;
+      const localuri: RawUtf8 = ''): THttpProxyUrlSettings;
     /// create a THttpProxyUrlSettings definition as FastCGI application
     // - fcgiuri is e.g. 'fcgi://127.0.0.1:9000/var/www' for php-fpm
     // - set hpoFastCgiWsgi for Flask/WSGI (no script path is needed)
@@ -1176,6 +1182,7 @@ type
     hpsUndefined,
     hpsLocalFolder,
     hpsRemoteUri,
+    hpsAsyncProxy,
     hpsEvent,
     hpsFastCgi,
     hpsCgi);
@@ -1298,6 +1305,7 @@ type
     function OnExecute(Ctxt: THttpServerRequestAbstract): cardinal;
     function OnGetHeadLocalFolder(Ctxt: THttpServerRequest; const Uri: TUriMatchName): cardinal;
     function OnGetHeadRemoteUri(Ctxt: THttpServerRequest; var Uri: TUriMatchName): cardinal;
+    function OnAsyncProxy(Ctxt: THttpServerRequest; One: THttpProxyUrl): cardinal;
     function OnFastCgi(Ctxt: THttpServerRequest; const Uri: TUriMatchName): cardinal;
     function OnFastCgiIndex(Ctxt: THttpServerRequest; const Uri: TUriMatchName;
       One: THttpProxyUrl; var Path: TSynTempAdder): cardinal;
@@ -1963,6 +1971,8 @@ begin
             h.AddDirect(#13, #10);
           end;
       else
+        if not (Request and
+                IdemPChar(p, 'HOST:')) then
         begin
           h.Add(p, len);
           h.AddDirect(#13, #10);
@@ -2045,9 +2055,6 @@ begin
      HasControlChars(pointer(Upstream.Address), length(Upstream.Address)) or
      HasControlChars(pointer(Upstream.Server), length(Upstream.Server)) or
      (PosExChar(' ', Upstream.Address) <> 0) then
-    exit;
-  result := HTTP_NOTALLOWED;
-  if not (IsGet(Ctxt.Method) or IsPost(Ctxt.Method)) then
     exit;
   result := HTTP_NOTIMPLEMENTED;
   if (Ctxt.ConnectionHttp = nil) or
@@ -3050,6 +3057,20 @@ begin
   result := AddUrl(result);
 end;
 
+function THttpProxyServerSettings.AddAsyncProxy(
+  const remoteuri, localuri: RawUtf8): THttpProxyUrlSettings;
+begin
+  if not IsHttp(remoteuri) then
+    EHttpProxyServer.RaiseUtf8('%.AddAsyncProxy(%)', [self, remoteuri]);
+  result := CreateUrlSettings;
+  result.Url := localuri;
+  result.Source := remoteuri;
+  result.fAsyncProxy := true;
+  result.Methods := [urmGet, urmHead, urmPost, urmPut, urmDelete,
+    urmOptions, urmPatch];
+  result := AddUrl(result);
+end;
+
 function THttpProxyServerSettings.AddFastCgi(
   const fcgiuri, localuri: RawUtf8): THttpProxyUrlSettings;
 begin
@@ -3189,6 +3210,13 @@ begin
     include(hso, hsoRejectBotUserAgent);
   if psoBan40xIP in fSettings.Server.Options then
     include(hso, hsoBan40xIP);
+  // Async proxy routes need the original end-to-end request headers.
+  for i := 0 to high(fSettings.Url) do
+    if not fSettings.Url[i].Disabled and fSettings.Url[i].fAsyncProxy then
+    begin
+      include(hso, hsoHeadersUnfiltered);
+      break;
+    end;
   tls.PrivatePassword := aPrivateKeyPassword; // if not in fSettings
   if (psoHttpsSelfSigned in fSettings.Server.Options) or
      SetupTls(tls) then
@@ -3383,7 +3411,13 @@ begin
         begin
           // detects also 'http://unix:/path/to/socket.sock:/url/path'
           if one.fRemoteUri.From(s.Source) then
-            hps := hpsRemoteUri;
+            if s.fAsyncProxy then
+            begin
+              if one.fRemoteUri.Layer = nlTcp then
+                hps := hpsAsyncProxy;
+            end
+            else
+              hps := hpsRemoteUri;
         end
         else
         begin
@@ -3405,7 +3439,7 @@ begin
       fUrlOptions := fUrlOptions + s.fOptions;
       // normalize cache settings
       nfo := '';
-      if not (hps in [hpsEvent, hpsFastCgi, hpsCgi]) or
+      if (not (hps in [hpsEvent, hpsFastCgi, hpsCgi, hpsAsyncProxy])) or
          (one.fFastCgiFolder <> '') then // front controller static files
       begin
         if not (psoDisableMemCache in fSettings.Server.Options) then
@@ -3953,6 +3987,44 @@ begin
   end;
 end;
 
+function THttpProxyServer.OnAsyncProxy(Ctxt: THttpServerRequest;
+  One: THttpProxyUrl): cardinal;
+var
+  upstream: TUri;
+  suffix, query: RawUtf8;
+  p: PUtf8Char;
+  prefixlen: PtrInt;
+begin
+  result := HTTP_BADREQUEST;
+  if (Ctxt = nil) or (One = nil) then
+    exit;
+  // Remove the local route prefix while keeping the original encoded path and
+  // query string. Router validation in OnExecute already matched this prefix.
+  prefixlen := length(One.fFastCgiPrefix);
+  suffix := copy(Ctxt.Url, prefixlen + 1, maxInt);
+  p := PosChar(pointer(suffix), '?');
+  query := '';
+  if p <> nil then
+  begin
+    query := copy(suffix, p - pointer(suffix) + 1, maxInt);
+    SetLength(suffix, p - pointer(suffix));
+  end;
+  upstream := One.fRemoteUri;
+  if suffix <> '' then
+  begin
+    if suffix[1] = '/' then
+      delete(suffix, 1, 1);
+    if suffix <> '' then
+    begin
+      if upstream.Address <> '' then
+        AppendIfNone(upstream.Address, '/');
+      Append(upstream.Address, suffix);
+    end;
+  end;
+  Append(upstream.Address, query);
+  result := HttpAsyncProxyRequest(Ctxt, upstream, '', 8 * 1024 * 1024);
+end;
+
 function THttpProxyServer.OnExecute(Ctxt: THttpServerRequestAbstract): cardinal;
 var
   one: THttpProxyUrl;
@@ -3991,6 +4063,8 @@ begin
       result := OnFastCgi(THttpServerRequest(Ctxt), uri);
     hpsCgi:
       result := OnCgi(THttpServerRequest(Ctxt), uri);
+    hpsAsyncProxy:
+      result := OnAsyncProxy(THttpServerRequest(Ctxt), one);
   else
     case met of
       urmGet,
