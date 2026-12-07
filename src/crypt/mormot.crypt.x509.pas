@@ -134,7 +134,7 @@ type
   /// supported X.509 Signature Algorithms
   // - implement RSA, RSA-PSS and ECC-256 asymmetric algorithms using our units
   // - ECC-384, ECC-512, EdDSA and ML-DSA are available if mormot.crypt.openssl
-  // is set - the later with OpenSSL 3.5+
+  // is set - the latter with OpenSSL 3.5+
   // - for safety, any unsafe algorithms (e.g. MD5 or SHA-1) are not defined
   TXSignatureAlgorithm = (
     xsaNone,
