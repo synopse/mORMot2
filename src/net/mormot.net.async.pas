@@ -1806,18 +1806,23 @@ begin
 end;
 
 function TPollReadSockets.UnsetPending(tag: TPollSocketTag): boolean;
+var
+  c: TPollAsyncConnection;
 begin
   result := false;
-  if tag <> 0 then
+  c := pointer(tag);
+  if c <> nil then
     // same paranoid logic than TPollAsyncConnection IsDangling() + TryLock()
     if // avoid dangling pointer
-       (TPollAsyncConnection(tag).fHandle <> 0) and
-       // another atpReadPending thread may currently own this connection
-       // (occurs if PollForPendingEvents was called in between)
-       (not TPollAsyncConnection(tag).fRWSafe[0].IsLocked) then
+       (c.fHandle <> 0) and
+       // relay's one-shot read subscriptions can't afford any retry
+       (c.HasFlagFast(fRelayActive) or
+        // another atpReadPending thread may currently own this connection
+        // (occurs if PollForPendingEvents was called in between)
+        not c.fRWSafe[0].IsLocked) then
     begin
-      if TPollAsyncConnection(tag).HasFlagFast(fReadPending) then
-        TPollAsyncConnection(tag).ClearFlag(fReadPending);
+      if c.HasFlagFast(fReadPending) then
+        c.ClearFlag(fReadPending);
       // AddOnePending may have queued this event without setting fReadPending
       result := true;
     end;
