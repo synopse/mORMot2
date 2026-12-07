@@ -218,10 +218,11 @@ type
   /// exception raised by TAlgoCompress classes
   EAlgoCompress = class(ESynException);
 
-  /// define the implementation used by TAlgoCompress.Decompress()
+  /// decompression policy used by TAlgoCompress.Decompress()
+  // - aclNormal checks CRCs and uses bounded decompression
+  // - aclNoCrcFast is for trusted content only (no CRC nor bounds guarantee)
   TAlgoCompressLoad = (
     aclNormal,
-    aclSafeSlow,
     aclNoCrcFast);
 
   /// abstract low-level parent class for generic compression/decompression algorithms
@@ -596,9 +597,12 @@ const
   SYNLZTRIG: array[boolean] of integer = (
     100, maxInt);
 
-  /// used e.g. as when ALGO_SAFE[SafeDecompression] for TAlgoCompress.Decompress
+  /// backward source compatibility: normal decompression is now bounded
+  aclSafeSlow = aclNormal;
+
+  /// legacy SafeDecompression flag: always use bounded decoding with CRCs
   ALGO_SAFE: array[boolean] of TAlgoCompressLoad = (
-    aclNormal, aclSafeSlow);
+    aclNormal, aclNormal);
 
   // the current reserved AlgoID raw values
   COMPRESS_STORED      = #0;
@@ -5798,7 +5802,8 @@ begin
     end;
     if stored then
       MoveFast(S^, D^, head.CompressedSize)
-    else if (AlgoDecompress(S, head.CompressedSize, D) <> head.UnCompressedSize) or
+    else if (AlgoDecompressPartial(S, head.CompressedSize, D,
+               head.UnCompressedSize, head.UnCompressedSize) <> head.UnCompressedSize) or
        (AlgoHash(ForceHash32, D, head.UnCompressedSize) <> head.UncompressedHash) then
       break; // invalid decompression
     if D = pointer({%H-}tmpd) then
@@ -5959,25 +5964,28 @@ function TAlgoCompress.DecompressBody(Comp, Plain: PAnsiChar;
   CompLen, PlainLen: integer; Load: TAlgoCompressLoad): boolean;
 begin
   result := false;
-  if PlainLen <= 0 then
+  if (Comp = nil) or
+     (CompLen <= 9) or
+     (Plain = nil) or
+     (PlainLen <= 0) then
     exit;
   if Comp[4] = COMPRESS_STORED then
-    MoveFast(Comp[9], Plain[0], PlainLen)
-  else if Comp[4] = AnsiChar(AlgoID) then
-    case Load of
-      aclNormal:
-        if (AlgoDecompress(Comp + 9, CompLen - 9, Plain) <> PlainLen) or
-           (AlgoHash(0, Plain, PlainLen) <> PCardinal(Comp)^) then
-          exit;
-      aclSafeSlow:
-        if (AlgoDecompressPartial(Comp + 9, CompLen - 9,
-            Plain, PlainLen, PlainLen) <> PlainLen) or
-           (AlgoHash(0, Plain, PlainLen) <> PCardinal(Comp)^) then
-          exit;
-      aclNoCrcFast:
-        if AlgoDecompress(Comp + 9, CompLen - 9, Plain) <> PlainLen then
-          exit;
-    end;
+  begin
+    if PlainLen <> CompLen - 9 then
+      exit;
+    MoveFast(Comp[9], Plain[0], PlainLen);
+  end
+  else if Comp[4] <> AnsiChar(AlgoID) then
+    exit
+  else if Load = aclNoCrcFast then
+  begin
+    if AlgoDecompress(Comp + 9, CompLen - 9, Plain) <> PlainLen then
+      exit;
+  end
+  else if (AlgoDecompressPartial(Comp + 9, CompLen - 9,
+              Plain, PlainLen, PlainLen) <> PlainLen) or
+          (AlgoHash(0, Plain, PlainLen) <> PCardinal(Comp)^) then
+    exit;
   result := true;
 end;
 
@@ -6022,6 +6030,12 @@ end;
 function TAlgoSynLZ.AlgoDecompressPartial(Comp: pointer; CompLen: integer;
   Partial: pointer; PartialLen, PartialLenMax: integer): integer;
 begin
+  result := 0;
+  if (Comp = nil) or
+     (Partial = nil) or
+     (PartialLen <= 0) or
+     (PartialLen > PartialLenMax) then
+    exit;
   result := SynLZdecompress1partial(Comp, CompLen, Partial, PartialLen);
 end;
 

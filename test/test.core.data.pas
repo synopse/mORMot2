@@ -15147,6 +15147,7 @@ procedure TTestCoreCompression._TAlgoCompress(Sender: TObject);
       s2 := algo.Compress(s);
       Check(s2 <> '');
       Check(algo.Decompress(s2) = t);
+      Check(algo.Decompress(s2, aclSafeSlow) = t);
     end;
     s2 := algo.Decompress(algo.Compress(Raw10K));
     checkUtf8(s2 = Raw10k, 'uncompressible%', [algo]);
@@ -15170,6 +15171,7 @@ procedure TTestCoreCompression._TAlgoCompress(Sender: TObject);
       s2 := algo.Decompress(t, aclNoCrcFast);
       inc(timedecomp, timer.StopInMicroSec);
       Check(s2 = s, algo.ClassName);
+      Check(algo.Decompress(t) = s, algo.ClassName);
       if (log <> '') and
          (s2 <> s) then
         FileFromString(s2, WorkDir + 'bigTest' + algo.ClassName + '.log');
