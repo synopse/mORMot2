@@ -2720,17 +2720,22 @@ begin
 end;
 
 function LinuxGetRandom(buf: pointer; len: PtrInt): boolean;
+var
+  n: PtrInt;
 begin
   result := false;
-  if not (fLinuxGetRandomFailed in _F0) then // KernelRevision checked at startup
-    if do_syscall(syscall_nr_getrandom, TSysParam(buf), len, 0) = len then
-    begin
-      if len >= SizeOf(SystemEntropy.LiveFeed) then
-        crcblock(@SystemEntropy.LiveFeed, buf); // quickly shuffle live state
-      result := true; // "man getrandom" states to read up to 256 bytes per call
-    end
-    else if fpgeterrno = ESysENOSYS then
-      include(_F0, fLinuxGetRandomFailed); // won't retry on syscall failure
+  if fLinuxGetRandomFailed in _F0 then // KernelRevision checked at startup
+    exit;
+  n := do_syscall(syscall_nr_getrandom, TSysParam(buf), len, 0);
+  if n = len then
+  begin
+    if len >= SizeOf(SystemEntropy.LiveFeed) then
+      crcblock(@SystemEntropy.LiveFeed, buf); // quickly shuffle live state
+    result := true; // "man getrandom" states to read up to 256 bytes per call
+  end
+  else if (n < 0) and
+          (fpgeterrno = ESysENOSYS) then
+    include(_F0, fLinuxGetRandomFailed); // won't retry on missing syscall
 end;
 {$else}
 function LinuxSetProcessName(const NewName: RawUtf8): boolean;
