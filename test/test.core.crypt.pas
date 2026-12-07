@@ -5108,7 +5108,11 @@ begin
     Check(PosEx(LowerCase(CAA_JWT[caa]),
       LowerCase(c1.GetSignatureInfo)) > 0, 'siginfo');
     Check(X509Parse(c1.Save(cccCertOnly, '', ccfBinary), nfo), 'parse');
-    CheckEqual(nfo.PubAlg, CAA_JWT[caa], 'pubalg');
+    // 'ML-DSA-65' from OpenSSL 3.5+, '15616-bit ML-DSA-65' from mormot.crypt.x509
+    // with no OpenSSL, or '' from an older OpenSSL which does not know this key
+    if (CryptCertOpenSsl[caa] <> nil) or
+       not OpenSslIsAvailable then
+      Check(PosEx(CAA_JWT[caa], nfo.PubAlg) > 0, 'pubalg');
     c2 := X509Load(c1.Save(cccCertOnly, '', ccfBinary));
     if not CheckFailed(c2 <> nil, 'x509load') then
       Check(c2.CertAlgo = CryptCertX509[caa], 'x509load algo');
