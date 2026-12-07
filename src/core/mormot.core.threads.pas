@@ -5635,12 +5635,18 @@ end;
 
 destructor TBackgroundPipeStream.Destroy;
 begin
-  inherited Destroy; // Abort first to ensure thread finishes
-  if not Assigned(fThread) then
-    exit;
-  fThread.TerminateAndWaitFinished;
-  fThread.Free;
+  if fThread <> nil then
+    fThread.Terminate; // notify thread termination flag first
+  Abort;               // release any blocking Read() or Write()
+  if fThread <> nil then
+  begin
+    fThread.TerminateAndWaitFinished;
+    fThread.Free;      // ensure actual OS thread termination
+    fThread := nil;
+  end;
+  inherited Destroy;   // safe to release the pipe synchronization events
 end;
+
 
 end.
 
