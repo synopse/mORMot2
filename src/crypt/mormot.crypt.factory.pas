@@ -713,15 +713,19 @@ type
     ccmIssuedBy);
 
 const
-  /// our units generate RSA keypairs with 2048-bit by default
-  // - anything lower than 2048-bit is unsafe and should not be used
-  // - 2048-bit is today's norm, creating 112-bit of security
-  // - 3072-bit is supposed to be supported up to 2030, with 128-bit of security
+  /// our units generate RSA keypairs with 3072-bit by default
+  // - 2048-bit provides 112-bit of security on slow pure pascal targets
+  // - 3072-bit provides 128-bit of security and is the new default when we
+  // supply some faster asm low-level routines (Intel and FPC aarch64)
   // - 4096-bit has no security advantage, just slower process
-  // - 7680-bit or 8192-bit are highly impractical (e.g. generation can be more
-  // than 30 secs) and offers only 192-bit of security
+  // - 7680-bit or 8192-bit are highly impractical (e.g. generation can be
+  // within minutes) and offers only 192-bit of security
   // - see also OpenSslDefaultRsaBits() and RSA_INTERNAL_DEFAULT_GENERATION_BITS
+  {$ifdef ASMINTELARM64}
+  RSA_DEFAULT_GENERATION_BITS = 3072;
+  {$else}
   RSA_DEFAULT_GENERATION_BITS = 2048;
+  {$endif ASMINTELARM64}
 
   /// the JWT algorithm names according to our known asymmetric algorithms
   // - as implemented e.g. by mormot.crypt.jwt
