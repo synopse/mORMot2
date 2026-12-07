@@ -129,7 +129,6 @@ type
     bodystreamed, bodyhash: cardinal;
     bodyseq: integer;
     bodyeventlen: Int64;
-    bodyconsumer: TThread; // is a TPipeConsumerThread (declared below)
     // for AsyncShutdown
     shutdownsrv: THttpAsyncServer;
     shutdownslow, shutdownrequests: integer;
@@ -9106,6 +9105,16 @@ type
       read fReceived;
   end;
 
+  // the server-owned input stream also owns its consumer, including on abort
+  TBodyDownloadPipe = class(TPipeStream)
+  protected
+    fConsumer: TPipeConsumerThread;
+  public
+    constructor Create(aExpected: Int64); reintroduce;
+    destructor Destroy; override;
+    function Finish: RawByteString;
+  end;
+
 destructor TCountedStringStream.Destroy;
 begin
   LockedInc32(@outstreamfreed); // released from the server thread
@@ -9203,13 +9212,41 @@ begin
     begin
       n := fPipe.Read(tmp, SizeOf(tmp));
       if n <= 0 then
-        break; // timeout, or Abort from TPipeStream.Destroy
+        break; // timeout, or Abort from TBodyDownloadPipe.Destroy
       ms.WriteBuffer(tmp, n);
     end;
     fReceived := ms.DataString;
   finally
     ms.Free;
   end;
+end;
+
+constructor TBodyDownloadPipe.Create(aExpected: Int64);
+begin
+  inherited Create; // 64KB buffer, much less than the body
+  // bound both waits so a regression of #543 fails instead of hanging the suite
+  WriteTimeout := 30000;
+  ReadTimeout := 30000;
+  fConsumer := TPipeConsumerThread.Create(self, aExpected);
+end;
+
+destructor TBodyDownloadPipe.Destroy;
+begin
+  if fConsumer <> nil then
+  begin
+    Abort; // wake any pending Read() while the pipe/events are still alive
+    fConsumer.WaitFor;
+    FreeAndNil(fConsumer);
+  end;
+  inherited Destroy;
+end;
+
+function TBodyDownloadPipe.Finish: RawByteString;
+begin
+  // all input bytes have been written before OnRequest is called
+  fConsumer.WaitFor;
+  result := fConsumer.Received;
+  FreeAndNil(fConsumer);
 end;
 
 function TNetworkProtocols.DoBodyDownload(const aUrl, aMethod, aInHeaders,
@@ -9222,15 +9259,7 @@ begin
   if aUrl = '/ram' then
     result := TRawByteStringStream.Create // not a file: no InContent name
   else if aUrl = '/pipe' then
-  begin
-    // pipe the body to a background consumer, with no buffering at all
-    result := TPipeStream.Create; // 64KB buffer, i.e. much less than the body
-    // both timeouts default to INFINITE: bound them, so that a regression of
-    // the #543 race would fail this test instead of hanging the whole suite
-    TPipeStream(result).WriteTimeout := 30000;
-    TPipeStream(result).ReadTimeout := 30000;
-    bodyconsumer := TPipeConsumerThread.Create(TPipeStream(result), aContentLength);
-  end
+    result := TBodyDownloadPipe.Create(aContentLength)
   else if aUrl = '/fail' then
     result := TFailingStream.Create
   else
@@ -9262,6 +9291,7 @@ end;
 function TNetworkProtocols.DoBodyRequest(Ctxt: THttpServerRequestAbstract): cardinal;
 var
   ct: RawUtf8;
+  received: RawByteString;
   fn: TFileName;
   fs: TFileStreamEx;
   dec: THttpMultiPartDecoder;
@@ -9279,15 +9309,14 @@ begin
   end
   else if Ctxt.Url = '/pipe' then
   begin
-    // the body was piped to bodyconsumer while the server was receiving it
+    // join the consumer of this request before reading its result
     CheckEqual(Ctxt.InContent, '', 'pipe no content');
-    Check(Ctxt.InContentStream <> nil, 'pipe stream');
-    // the consumer has read the whole body by now: join it before the server
-    // releases the TPipeStream, which would Abort any pending Read
-    bodyconsumer.WaitFor;
-    h := crc32cHash(TPipeConsumerThread(bodyconsumer).Received);
+    if not Check(Ctxt.InContentStream is TBodyDownloadPipe, 'pipe stream') then
+      exit(HTTP_SERVERERROR);
+    received := TBodyDownloadPipe(Ctxt.InContentStream).Finish;
+    CheckEqual(length(received), bodyeventlen, 'pipe len');
+    h := crc32cHash(received);
     CheckEqual(h, bodyhash, 'pipe hash');
-    FreeAndNil(bodyconsumer);
   end
   else if Ctxt.Url = '/ram' then
   begin
@@ -12722,10 +12751,11 @@ begin
           // the TSynEvent.WaitFor fix of #543 to be reliable)
           prev := bodystreamed;
           status := clt.Post('/pipe', body8mb, bodytype);
-          CheckEqual(status, HTTP_SUCCESS, 'pipe status');
+          CheckUtf8(status = HTTP_SUCCESS,
+            'pipe status: fam=% status=% context=%',
+            [fam, status, clt.RequestContext]);
           CheckEqual(clt.Content, ok, 'pipe resp');
           CheckEqual(bodystreamed, prev + 1, 'pipe streamed');
-          Check(bodyconsumer = nil, 'pipe consumer joined');
           // a spooled JSON body should keep its Content-Type: in InHeaders
           // (this is the single content type not stored as header text)
           bodytype := JSON_CONTENT_TYPE;
