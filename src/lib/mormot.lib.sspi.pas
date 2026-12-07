@@ -1530,18 +1530,175 @@ type
     procedure Done;
   end;
 
+type
+  // define CNG primitives handles as abstract pointers
+  BCRYPT_HANDLE     = pointer;
+  BCRYPT_ALG_HANDLE = type BCRYPT_HANDLE;
+  BCRYPT_KEY_HANDLE = type BCRYPT_HANDLE;
+
+  /// the FIPS 204 ML-DSA and FIPS 203 ML-KEM parameter sets of Windows 11 CNG
+  // - kept local to mormot.lib.sspi to avoid any mormot.crypt dependency
+  // - in the same order than ckaMlDsa44 .. ckaMlKem1024 in mormot.crypt.factory
+  TBcryptMlAlgo = (
+    bmaMlDsa44,
+    bmaMlDsa65,
+    bmaMlDsa87,
+    bmaMlKem512,
+    bmaMlKem768,
+    bmaMlKem1024);
+
+  /// the key material stored in a ML-DSA or ML-KEM CNG key blob
+  // - bmbPublic is the FIPS 204 public key or FIPS 203 encapsulation key
+  // - bmbPrivate is the FIPS 204 private key or FIPS 203 decapsulation key
+  // - bmbSeed is the 32-byte ML-DSA or 64-byte ML-KEM (d || z) private seed
+  TBcryptMlBlob = (
+    bmbPublic,
+    bmbPrivate,
+    bmbSeed);
+
+  /// header of BCRYPT_PQDSA_KEY_BLOB and BCRYPT_MLKEM_KEY_BLOB
+  // - followed by the parameter set as UTF-16 text with its ending #0,
+  // then by the raw key material, with no padding between them
+  TBcryptMlKeyBlob = record
+    dwMagic: cardinal;
+    cbParameterSet: cardinal;
+    cbKey: cardinal;
+  end;
+  PBcryptMlKeyBlob = ^TBcryptMlKeyBlob;
+
+const
+  /// BCrypt ML-DSA and ML-KEM algorithm identifiers, indexed by "is ML-KEM"
+  BCRYPT_ML_ALGORITHM: array[boolean] of PWideChar = (
+    'ML-DSA', 'ML-KEM');
+  /// BCrypt ML-DSA and ML-KEM "ParameterSetName" property values
+  BCRYPT_ML_PARAMETERSET: array[TBcryptMlAlgo] of PWideChar = (
+    '44', '65', '87', '512', '768', '1024');
+  /// BCrypt ML-DSA and ML-KEM key blob types, indexed by "is ML-KEM"
+  BCRYPT_ML_BLOB: array[boolean, TBcryptMlBlob] of PWideChar = (
+    ('PQDSAPUBLICBLOB', 'PQDSAPRIVATEBLOB', 'PQDSAPRIVATESEEDBLOB'),
+    ('MLKEMPUBLICBLOB', 'MLKEMPRIVATEBLOB', 'MLKEMPRIVATESEEDBLOB'));
+  /// BCrypt ML-DSA and ML-KEM key blob magic numbers, indexed by "is ML-KEM"
+  BCRYPT_ML_MAGIC: array[boolean, TBcryptMlBlob] of cardinal = (
+    ($4b505344, $4b535344, $53535344),  // 'DSPK' 'DSSK' 'DSSS'
+    ($504b4c4d, $524b4c4d, $534b4c4d)); // 'MLKP' 'MLKR' 'MLKS'
+  /// size in bytes of a ML-DSA signature or of a ML-KEM encapsulation
+  BCRYPT_ML_SIZE: array[TBcryptMlAlgo] of word = (
+    2420, 3309, 4627, 768, 1088, 1568);
+  /// size in bytes of the shared secret of any ML-KEM parameter set
+  BCRYPT_MLKEM_SECRET = 32;
+
+type
+  /// dynamically loaded CNG primitives API (unavailable on Windows XP)
+  // - don't use TWinBCrypt.Create but global WinBCrypt factory function instead
+  // - only defines what ML-DSA and ML-KEM need, as added to Windows 11 24H2
+  TWinBCrypt = class(TSynLibrary)
+  protected
+    fMl: array[boolean] of BCRYPT_ALG_HANDLE; // cached ML-DSA / ML-KEM providers
+  public
+    /// load a CNG algorithm provider
+    // - returns STATUS_SUCCESS (0) on success, or a NTSTATUS error code
+    // - the returned handle should be released by CloseAlgorithmProvider()
+    OpenAlgorithmProvider: function(var phAlgorithm: BCRYPT_ALG_HANDLE;
+      pszAlgId, pszImplementation: PWideChar; dwFlags: cardinal): integer; stdcall;
+    /// release a CNG algorithm provider
+    CloseAlgorithmProvider: function(hAlgorithm: BCRYPT_ALG_HANDLE;
+      dwFlags: cardinal): integer; stdcall;
+    /// create an empty key pair
+    // - call SetProperty() as needed, then FinalizeKeyPair() before using the key
+    GenerateKeyPair: function(hAlgorithm: BCRYPT_ALG_HANDLE;
+      var phKey: BCRYPT_KEY_HANDLE; dwLength, dwFlags: cardinal): integer; stdcall;
+    /// set a property on a CNG algorithm provider or key
+    SetProperty: function(hObject: BCRYPT_HANDLE; pszProperty: PWideChar;
+      pbInput: pointer; cbInput, dwFlags: cardinal): integer; stdcall;
+    /// compute the key pair created by GenerateKeyPair()
+    FinalizeKeyPair: function(hKey: BCRYPT_KEY_HANDLE;
+      dwFlags: cardinal): integer; stdcall;
+    /// import a public key or a key pair from a key blob
+    // - the returned key should be released by DestroyKey()
+    ImportKeyPair: function(hAlgorithm: BCRYPT_ALG_HANDLE;
+      hImportKey: BCRYPT_KEY_HANDLE; pszBlobType: PWideChar;
+      var phKey: BCRYPT_KEY_HANDLE; pbInput: pointer;
+      cbInput, dwFlags: cardinal): integer; stdcall;
+    /// export a key into a key blob
+    // - pbOutput = nil returns the expected size in pcbResult
+    ExportKey: function(hKey, hExportKey: BCRYPT_KEY_HANDLE;
+      pszBlobType: PWideChar; pbOutput: pointer; cbOutput: cardinal;
+      var pcbResult: cardinal; dwFlags: cardinal): integer; stdcall;
+    /// release a CNG key
+    DestroyKey: function(hKey: BCRYPT_KEY_HANDLE): integer; stdcall;
+    /// create a signature - of the message itself for ML-DSA
+    SignHash: function(hKey: BCRYPT_KEY_HANDLE; pPaddingInfo, pbInput: pointer;
+      cbInput: cardinal; pbOutput: pointer; cbOutput: cardinal;
+      var pcbResult: cardinal; dwFlags: cardinal): integer; stdcall;
+    /// verify a signature - of the message itself for ML-DSA
+    VerifySignature: function(hKey: BCRYPT_KEY_HANDLE;
+      pPaddingInfo, pbHash: pointer; cbHash: cardinal; pbSignature: pointer;
+      cbSignature, dwFlags: cardinal): integer; stdcall;
+    /// generate a shared secret and its encapsulation for a public key
+    // - may be nil before Windows 11 24H2
+    Encapsulate: function(hKey: BCRYPT_KEY_HANDLE; pbSecretKey: pointer;
+      cbSecretKey: cardinal; var pcbSecretKey: cardinal; pbCipherText: pointer;
+      cbCipherText: cardinal; var pcbCipherText: cardinal;
+      dwFlags: cardinal): integer; stdcall;
+    /// retrieve a shared secret from its encapsulation with a private key
+    // - may be nil before Windows 11 24H2
+    Decapsulate: function(hKey: BCRYPT_KEY_HANDLE; pbCipherText: pointer;
+      cbCipherText: cardinal; pbSecretKey: pointer; cbSecretKey: cardinal;
+      var pcbSecretKey: cardinal; dwFlags: cardinal): integer; stdcall;
+  public
+    /// release the cached algorithm providers and the library
+    destructor Destroy; override;
+    /// check if this Windows version knows ML-DSA or ML-KEM
+    function MlAvailable(Kem: boolean): boolean;
+      {$ifdef HASINLINE} inline; {$endif}
+    /// generate a new ML-DSA or ML-KEM key pair
+    // - returns nil on error, or a key to be released by DestroyKey()
+    function MlGenerate(Algo: TBcryptMlAlgo): BCRYPT_KEY_HANDLE;
+    /// import a ML-DSA or ML-KEM key from its raw key material
+    // - returns nil on error, e.g. if KeyLen does not match this parameter set,
+    // or a key to be released by DestroyKey()
+    function MlImport(Algo: TBcryptMlAlgo; Blob: TBcryptMlBlob;
+      Key: pointer; KeyLen: PtrInt): BCRYPT_KEY_HANDLE;
+    /// export the raw key material of a ML-DSA or ML-KEM key
+    // - returns '' on error, e.g. for the bmbSeed of a key imported as bmbPrivate
+    function MlExport(hKey: BCRYPT_KEY_HANDLE; Algo: TBcryptMlAlgo;
+      Blob: TBcryptMlBlob): RawByteString;
+    /// sign a message using pure ML-DSA with an empty context
+    // - returns '' on error
+    function MlSign(hKey: BCRYPT_KEY_HANDLE; Algo: TBcryptMlAlgo;
+      Msg: pointer; MsgLen: PtrInt): RawByteString;
+    /// generate a ML-KEM shared secret and its encapsulation for a public key
+    function MlEncapsulate(hKey: BCRYPT_KEY_HANDLE; Algo: TBcryptMlAlgo;
+      out Cipher, Secret: RawByteString): boolean;
+    /// retrieve a ML-KEM shared secret from its encapsulation
+    // - a tampered Cipher returns true with an unrelated Secret, as FIPS 203
+    function MlDecapsulate(hKey: BCRYPT_KEY_HANDLE; Cipher: pointer;
+      CipherLen: PtrInt; out Secret: RawByteString): boolean;
+  end;
+
 
 /// factory for late binding access to the Cryptography Next Generation (CNG) API
 // - on XP may return nil for the functions so you may need to call NCrypt.Exists
 function NCrypt: TNCrypt;
   {$ifdef HASINLINE} inline; {$endif}
 
+/// factory for late binding access to the CNG primitives API of bcrypt.dll
+// - is named WinBCrypt because BCrypt is a password hash in mormot.crypt.core
+// - on XP may return nil for the functions: call e.g. WinBCrypt.MlAvailable()
+function WinBCrypt: TWinBCrypt;
+  {$ifdef HASINLINE} inline; {$endif}
+
 var
   /// global variable used when inlining NCrypt wrapper function
   _NCrypt: TNCrypt;
+  /// global variable used when inlining WinBCrypt wrapper function
+  _WinBCrypt: TWinBCrypt;
 
 /// function used when inlining NCrypt wrapper function
 function InitializeNCrypt: TNCrypt;
+
+/// function used when inlining WinBCrypt wrapper function
+function InitializeWinBCrypt: TWinBCrypt;
 
 
 implementation
@@ -3158,6 +3315,210 @@ begin
 end;
 
 
+{ TWinBCrypt }
+
+destructor TWinBCrypt.Destroy;
+var
+  kem: boolean;
+begin
+  for kem := false to true do
+    if fMl[kem] <> nil then
+      CloseAlgorithmProvider(fMl[kem], 0);
+  inherited Destroy;
+end;
+
+function TWinBCrypt.MlAvailable(Kem: boolean): boolean;
+begin
+  result := fMl[Kem] <> nil;
+end;
+
+function TWinBCrypt.MlGenerate(Algo: TBcryptMlAlgo): BCRYPT_KEY_HANDLE;
+var
+  alg: BCRYPT_ALG_HANDLE;
+  ps: PWideChar;
+begin
+  result := nil;
+  alg := fMl[Algo >= bmaMlKem512];
+  if alg = nil then
+    exit;
+  ps := BCRYPT_ML_PARAMETERSET[Algo];
+  if GenerateKeyPair(alg, result, 0, 0) = 0 then
+    if (SetProperty(result, 'ParameterSetName',
+          ps, (StrLenW(ps) + 1) * 2, 0) = 0) and // UTF-16 with its ending #0
+       (FinalizeKeyPair(result, 0) = 0) then
+      exit
+    else
+      DestroyKey(result);
+  result := nil;
+end;
+
+function TWinBCrypt.MlImport(Algo: TBcryptMlAlgo; Blob: TBcryptMlBlob;
+  Key: pointer; KeyLen: PtrInt): BCRYPT_KEY_HANDLE;
+var
+  kem: boolean;
+  ps: PWideChar;
+  pslen: PtrInt;
+  h: PBcryptMlKeyBlob;
+  tmp: TSynTempBuffer;
+begin
+  result := nil;
+  kem := Algo >= bmaMlKem512;
+  if (fMl[kem] = nil) or
+     (Key = nil) or
+     (KeyLen <= 0) then
+    exit;
+  ps := BCRYPT_ML_PARAMETERSET[Algo];
+  pslen := (StrLenW(ps) + 1) * 2;
+  h := tmp.Init(SizeOf(h^) + pslen + KeyLen); // header + parameter set + key
+  h^.dwMagic := BCRYPT_ML_MAGIC[kem, Blob];
+  h^.cbParameterSet := pslen;
+  h^.cbKey := KeyLen;
+  inc(h);
+  MoveFast(ps^, h^, pslen);
+  MoveFast(Key^, PByteArray(h)[pslen], KeyLen);
+  if ImportKeyPair(fMl[kem], nil, BCRYPT_ML_BLOB[kem, Blob],
+       result, tmp.buf, tmp.len, 0) <> 0 then
+    result := nil; // e.g. KeyLen does not match this parameter set
+  if Blob <> bmbPublic then
+    FillCharFast(tmp.buf^, tmp.len, 0); // anti-forensic
+  tmp.Done;
+end;
+
+function TWinBCrypt.MlExport(hKey: BCRYPT_KEY_HANDLE; Algo: TBcryptMlAlgo;
+  Blob: TBcryptMlBlob): RawByteString;
+var
+  typ: PWideChar;
+  len: cardinal;
+  h: PBcryptMlKeyBlob;
+  tmp: TSynTempBuffer;
+begin
+  FastAssignNew(result);
+  typ := BCRYPT_ML_BLOB[Algo >= bmaMlKem512, Blob];
+  len := 0;
+  if (hKey = nil) or
+     (ExportKey(hKey, nil, typ, nil, 0, len, 0) <> 0) or
+     (len <= SizeOf(h^)) then
+    exit;
+  h := tmp.Init(len);
+  if (ExportKey(hKey, nil, typ, h, len, len, 0) = 0) and
+     (len = SizeOf(h^) + h^.cbParameterSet + h^.cbKey) then
+    FastSetRawByteString(result,
+      @PByteArray(h)[SizeOf(h^) + h^.cbParameterSet], h^.cbKey);
+  if Blob <> bmbPublic then
+    FillCharFast(tmp.buf^, tmp.len, 0); // anti-forensic
+  tmp.Done;
+end;
+
+function TWinBCrypt.MlSign(hKey: BCRYPT_KEY_HANDLE; Algo: TBcryptMlAlgo;
+  Msg: pointer; MsgLen: PtrInt): RawByteString;
+var
+  len, outlen: cardinal;
+begin
+  FastAssignNew(result);
+  if hKey = nil then
+    exit;
+  // no size query: FIPS 204 signatures have a fixed size
+  len := BCRYPT_ML_SIZE[Algo];
+  pointer(result) := FastNewString(len);
+  outlen := 0;
+  // no padding info is pure ML-DSA with an empty context, as X.509 or JWT
+  if (SignHash(hKey, nil, Msg, MsgLen, pointer(result), len, outlen, 0) <> 0) or
+     (outlen <> len) then
+    FastAssignNew(result);
+end;
+
+function TWinBCrypt.MlEncapsulate(hKey: BCRYPT_KEY_HANDLE; Algo: TBcryptMlAlgo;
+  out Cipher, Secret: RawByteString): boolean;
+var
+  clen, slen: cardinal;
+begin
+  result := false;
+  if (hKey = nil) or
+     not Assigned(Encapsulate) then
+    exit;
+  // no size query: FIPS 203 encapsulations and secrets have a fixed size
+  clen := BCRYPT_ML_SIZE[Algo];
+  slen := BCRYPT_MLKEM_SECRET;
+  pointer(Cipher) := FastNewString(clen);
+  pointer(Secret) := FastNewString(slen);
+  result := (Encapsulate(hKey, pointer(Secret), slen, slen,
+               pointer(Cipher), clen, clen, 0) = 0) and
+            (clen = BCRYPT_ML_SIZE[Algo]) and
+            (slen = BCRYPT_MLKEM_SECRET);
+  if result then
+    exit;
+  FillZero(Secret);
+  FastAssignNew(Cipher);
+end;
+
+function TWinBCrypt.MlDecapsulate(hKey: BCRYPT_KEY_HANDLE; Cipher: pointer;
+  CipherLen: PtrInt; out Secret: RawByteString): boolean;
+var
+  slen: cardinal;
+begin
+  result := false;
+  if (hKey = nil) or
+     not Assigned(Decapsulate) then
+    exit;
+  slen := BCRYPT_MLKEM_SECRET;
+  pointer(Secret) := FastNewString(slen);
+  result := (Decapsulate(hKey, Cipher, CipherLen,
+               pointer(Secret), slen, slen, 0) = 0) and
+            (slen = BCRYPT_MLKEM_SECRET);
+  if result then
+    exit;
+  FillZero(Secret);
+end;
+
+var
+  _WinBCryptSafe: TLightLock;
+
+function WinBCrypt: TWinBCrypt;
+begin
+  result := _WinBCrypt;
+  if result = nil then
+    result := InitializeWinBCrypt; // delayed thread-safe loading
+end;
+
+const
+  BCRYPT_NAMES: array[0 .. 12] of PAnsiChar = (
+    'OpenAlgorithmProvider',
+    'CloseAlgorithmProvider',
+    'GenerateKeyPair',
+    'SetProperty',
+    'FinalizeKeyPair',
+    'ImportKeyPair',
+    'ExportKey',
+    'DestroyKey',
+    'SignHash',
+    'VerifySignature',
+    '?Encapsulate', // Windows 11 24H2+ APIs
+    '?Decapsulate',
+    nil);
+
+function InitializeWinBCrypt: TWinBCrypt;
+var
+  kem: boolean;
+begin
+  _WinBCryptSafe.Lock;
+  result := _WinBCrypt;
+  if result = nil then
+  begin
+    result := TWinBCrypt.Create;
+    if not (wsWeakCng in WindowsSpecs) and // Wine only implements stubs
+       result.TryLoadResolve(['bcrypt.dll'], 'BCrypt', @BCRYPT_NAMES,
+         @@result.OpenAlgorithmProvider) then
+      // asking for an algorithm is the only way to know if it is supported
+      for kem := false to Assigned(result.Encapsulate) and // ML-KEM own API
+                          Assigned(result.Decapsulate) do
+        if result.OpenAlgorithmProvider(result.fMl[kem],
+             BCRYPT_ML_ALGORITHM[kem], nil, 0) <> 0 then
+          result.fMl[kem] := nil;
+    _WinBCrypt := result; // should be set last
+  end;
+  _WinBCryptSafe.UnLock;
+end;
+
 
 { TWinCertCngKey }
 
@@ -3223,6 +3584,7 @@ initialization
 
 finalization
   _NCrypt.Free;
+  _WinBCrypt.Free;
 
 {$endif OSPOSIX}
 
