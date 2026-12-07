@@ -6044,13 +6044,26 @@ end;
 function TAlgoCompressWithNoDestLen.AlgoDecompressPartial(Comp: pointer;
   CompLen: integer; Partial: pointer; PartialLen, PartialLenMax: integer): integer;
 var
-  start: PAnsiChar;
+  src, last: PByte;
+  n: cardinal;
 begin
-  start := Comp;
-  result := FromVarUInt32(PByte(Comp));
-  if PartialLenMax > result then
-    PartialLenMax := result;
-  result := RawProcess(Comp, Partial, CompLen + (start - Comp),
+  result := 0;
+  if (Comp = nil) or
+     (CompLen <= 0) or
+     (Partial = nil) or
+     (PartialLen <= 0) or
+     (PartialLenMax < PartialLen) then
+    exit;
+  last := PByte(PAnsiChar(Comp) + CompLen);
+  src := FromVarUInt32Safe(PByte(Comp), last, n);
+  if (src = nil) or
+     (src = last) or
+     (n < cardinal(PartialLen)) or
+     (n > cardinal(MaxInt)) then
+    exit;
+  if PartialLenMax > integer(n) then
+    PartialLenMax := integer(n);
+  result := RawProcess(src, Partial, PAnsiChar(last) - PAnsiChar(src),
     PartialLen, PartialLenMax, doUncompressPartial);
 end;
 
@@ -6101,20 +6114,40 @@ begin
       end;
     doUncompressPartial:
       begin
+        result := 0;
+        if (src = nil) or
+           (dst = nil) or
+           (srcLen < 3) or
+           (dstLen <= 0) or
+           (dstMax < dstLen) then
+          exit;
         rle := PByte(src)^;
         inc(PByte(src));
         dec(srcLen);
-        if rle <> 0 then
-        begin
-          // process full SynLZ with partial RLE pass (not optimal, but works)
-          tmp.Init(SynLZdecompressdestlen(src));
-          rle := SynLZdecompress1(src, srcLen, tmp.buf);
-          result := RleUnCompressPartial(tmp.buf, dst, rle, dstLen);
-          tmp.Done;
-        end
-        else
+        if rle = 0 then
           // only SynLZ was used
-          result := SynLZDecompress1Partial(src, srcLen, dst, dstLen);
+          result := SynLZdecompress1partial(src, srcLen, dst, dstLen)
+        else if rle = 1 then
+        begin
+          // validate the two/four-byte SynLZ length before reading it
+          if (PWord(src)^ and $8000 <> 0) and
+             (srcLen < 4) then
+            exit;
+          rle := SynLZdecompressdestlen(src);
+          if rle <= 0 then
+            exit;
+          // each valid RLE token consumes at most 3 bytes per output byte:
+          // limit intermediate allocation even for a genuine prefix request
+          if dstLen <= (rle - 1) div 3 then
+            rle := dstLen * 3; // no integer overflow with the above condition
+          tmp.Init(rle);
+          try
+            if SynLZdecompress1partial(src, srcLen, tmp.buf, rle) = rle then
+              result := RleUnCompressPartial(tmp.buf, dst, rle, dstLen);
+          finally
+            tmp.Done;
+          end;
+        end;
       end;
   else
     result := 0{%H-};

@@ -12889,6 +12889,7 @@ var
   dststart: PAnsiChar;
   v, m: PtrUInt;
 begin
+  result := 0; // indicates failure
   dststart := PAnsiChar(dst);
   inc(max, PtrUInt(dst));
   while (size > 0) and
@@ -12897,7 +12898,12 @@ begin
     v := src[0];
     if v = RLE_CW then
     begin
+      // a run must have a count and a value, with a non-zero count
+      if size < 3 then
+        exit;
       v := src[1];
+      if v = 0 then
+        exit;
       m := max - PtrUInt(dst);
       if v > m then
         v := m; // compile as cmov on FPC
