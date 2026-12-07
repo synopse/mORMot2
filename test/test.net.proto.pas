@@ -2361,6 +2361,7 @@ procedure THttpAsyncEarlyRegression.Answer(Sender: TObject);
 var
   r: THttpAsyncChunkResult;
   endtix: Int64;
+  txt: RawUtf8;
 begin
   try
     if Chunked then
@@ -2380,7 +2381,8 @@ begin
       if r = acrAccepted then
       begin
         repeat
-          r := Server.AsyncResponseChunk(Handle, pointer(RawUtf8('early')), 5);
+          txt := 'early';
+          r := Server.AsyncResponseChunk(Handle, pointer(txt), length(txt));
           if r <> acrBackpressure then
             break;
           SleepHiRes(1);

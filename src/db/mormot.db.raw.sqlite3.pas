@@ -7108,8 +7108,9 @@ end;
 function DirectExplainQueryPlan(DB: TSqlite3DB; const aSql: RawUtf8): RawUtf8;
 var
   R: TSqlRequest;
-  cnt: integer;
+  cnt: PtrInt; // not Integer
 begin
+  cnt := 0;
   result := R.ExecuteJson(DB, 'explain query plan ' + aSql, true, @cnt, 4096,
     [twoForceJsonExtended, twoIgnoreDefaultInRecord]);
   if cnt = 0 then
