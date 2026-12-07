@@ -3681,7 +3681,8 @@ begin
     if not HasHeader then
       exit; // not enough input
     len64 := bswap64(header.len64);
-    if len64 > WebSocketsMaxFrameMB shl 20 then
+    if (len64 < 0) or // RFC 6455 5.2: the most significant bit must be 0
+       (len64 > Int64(WebSocketsMaxFrameMB) shl 20) then
       EWebSockets.RaiseUtf8('%.GetFrame: length = % should be < % MB',
         [process, KB(len64), WebSocketsMaxFrameMB]);
     header.payloadlen := len64;

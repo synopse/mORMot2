@@ -307,6 +307,8 @@ type
     {$endif USEWININET}
     /// asynchronously start slow tests in background threads on /multithread
     procedure SlowTests;
+    /// validate the WebSockets incoming frames length limits
+    procedure _TWebProcessInFrame;
     /// Engine.IO and Socket.IO regression tests
     procedure _SocketIO;
     /// validate DNS and LDAP clients (and NTP/SNTP)
@@ -780,6 +782,123 @@ begin
   Run(DoWinIocpUnsubscribe,    self, 'WinIocpUnsubscribe',    true, false);
   Run(DoWinIocpDrain,          self, 'WinIocpDrain',          true, false);
   {$endif OSPOSIX}
+end;
+
+type
+  /// feed TWebProcessInFrame from a memory buffer, with no socket involved
+  TWebSocketProcessMem = class(TWebSocketProcess)
+  protected
+    fInput: RawByteString;
+    fInputPos: PtrInt;
+    function ComputeContext(
+      out RequestProcess: TOnHttpServerRequest): THttpServerRequestAbstract; override;
+  public
+    function Parse(const Input: RawByteString;
+      out PayloadLen: integer): TWebProcessInFrameState;
+    function ReceiveBytes(P: PAnsiChar; count: PtrInt): integer; override;
+    function SendBytes(P: pointer; Len: PtrInt): boolean; override;
+    function CanGetFrame(TimeOut: cardinal;
+      ErrorWithoutException: PInteger): boolean; override;
+  end;
+
+function TWebSocketProcessMem.ComputeContext(
+  out RequestProcess: TOnHttpServerRequest): THttpServerRequestAbstract;
+begin
+  RequestProcess := nil;
+  result := nil;
+end;
+
+function TWebSocketProcessMem.Parse(const Input: RawByteString;
+  out PayloadLen: integer): TWebProcessInFrameState;
+var
+  f: TWebProcessInFrame;
+  frame: TWebSocketFrame;
+begin
+  fInput := Input;
+  fInputPos := 0;
+  f.Init(self, @frame);
+  try
+    result := f.Step(nil);
+  except
+    on EWebSockets do
+      result := pfsError;
+  end;
+  PayloadLen := length(frame.payload);
+end;
+
+function TWebSocketProcessMem.ReceiveBytes(P: PAnsiChar; count: PtrInt): integer;
+begin
+  // as TWebSocketAsyncProcess: return what is available, up to count bytes
+  result := MinPtrInt(length(fInput) - fInputPos, count);
+  MoveFast(PByteArray(fInput)[fInputPos], P^, result);
+  inc(fInputPos, result);
+end;
+
+function TWebSocketProcessMem.SendBytes(P: pointer; Len: PtrInt): boolean;
+begin
+  result := true;
+end;
+
+function TWebSocketProcessMem.CanGetFrame(TimeOut: cardinal;
+  ErrorWithoutException: PInteger): boolean;
+begin
+  result := fInputPos < length(fInput);
+end;
+
+// an unmasked frame header with a 16-bit or 64-bit length, then BodyLen bytes
+function WebSocketRawFrame(First: byte; Len: Int64; BodyLen: PtrInt): RawByteString;
+var
+  h: TFrameHeader;
+  n: PtrInt;
+begin
+  h.first := First;
+  if Len shr 16 = 0 then
+  begin
+    h.two := FRAME_LEN_2BYTES;
+    PWord(@h.len64)^ := bswap16(word(Len));
+    n := 4;
+  end
+  else
+  begin
+    h.two := FRAME_LEN_8BYTES;
+    h.len64 := bswap64(Len);
+    n := 10;
+  end;
+  FastNewRawByteString(result, n + BodyLen);
+  MoveFast(h, pointer(result)^, n);
+  FillCharFast(PByteArray(result)[n], BodyLen, ord('x'));
+end;
+
+procedure TNetworkProtocols._TWebProcessInFrame;
+const
+  FIN = FRAME_OPCODE_FIN;
+  BIN = ord(focBinary);
+  MB  = 1 shl 20;
+var
+  p: TWebSocketProcessMem;
+  settings: TWebSocketProcessSettings;
+  bak: PtrUInt;
+  len: integer;
+begin
+  settings.SetDefaults;
+  bak := WebSocketsMaxFrameMB;
+  p := TWebSocketProcessMem.Create(
+    TWebSocketProtocolChat.Create('', ''), nil, @settings, 'test');
+  try
+    WebSocketsMaxFrameMB := 1;
+    // single frames on both sides of the limit
+    Check(p.Parse(WebSocketRawFrame(FIN or BIN, 3, 3), len) = pfsDone);
+    CheckEqual(len, 3);
+    Check(p.Parse(WebSocketRawFrame(FIN or BIN, MB, MB), len) = pfsDone);
+    CheckEqual(len, MB);
+    Check(p.Parse(WebSocketRawFrame(FIN or BIN, MB + 1, MB + 1), len) = pfsError);
+    // RFC 6455 5.2: the most significant bit of a 64-bit length must be 0
+    Check(p.Parse(WebSocketRawFrame(FIN or BIN, Low(Int64), 0), len) = pfsError);
+    Check(p.Parse(WebSocketRawFrame(FIN or BIN, Low(Int64) + 3, 3), len) = pfsError);
+  finally
+    WebSocketsMaxFrameMB := bak;
+    p.Free;
+  end;
 end;
 
 procedure TNetworkProtocols._SocketIO;
