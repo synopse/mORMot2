@@ -1513,7 +1513,7 @@ var
   j: TJwtAbstract;
   jwt: TJwtContent;
   secret: TEccCertificateSecret;
-  tok, priv, pub: RawUtf8;
+  tok, big, priv, pub: RawUtf8;
   a: TSignAlgo;
   caa: TCryptAsymAlgo;
   {$ifdef USE_OPENSSL}
@@ -1555,6 +1555,30 @@ begin
     Check(jwt.result = jwtValid);
     check(jwt.reg[jrcSubject] = 'subject');
     check(jwt.data.U['uid'] = '{1CCA336D-A78F-4EB6-B701-1DB8E749BD1F}');
+    // JWT_MAXSIZE is the only size limit of both Compute() and Verify()
+    tok := j.Compute([], '', RawUtf8OfChar('s', 5000));
+    j.Verify(tok, jwt);
+    Check(jwt.result = jwtValid, 'payload > 4KB');
+    CheckEqual(length(jwt.reg[jrcSubject]), 5000);
+    i := 6000;
+    try
+      repeat
+        tok := j.Compute([], '', RawUtf8OfChar('s', i));
+        big := tok; // the longest token which Compute() did return
+        inc(i);
+      until i = JWT_MAXSIZE;
+    except
+      on E: Exception do
+        Check(E.InheritsFrom(EJwtException), 'oversize');
+    end;
+    Check(i < JWT_MAXSIZE, 'compute');
+    Check(length(big) <= JWT_MAXSIZE);
+    Check(length(big) >= JWT_MAXSIZE - 1); // base-64 has no length of 4n+1
+    j.Verify(big, jwt);
+    Check(jwt.result = jwtValid, 'maxsize');
+    CheckEqual(length(jwt.reg[jrcSubject]), i - 1);
+    j.Verify(big + 'AAAAA', jwt); // 43+5 chars are still a base-64 signature
+    Check(jwt.result = jwtWrongFormat, 'verify'); // not jwtInvalidSignature
   finally
     j.Free;
   end;
