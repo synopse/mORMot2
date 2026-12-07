@@ -4379,7 +4379,11 @@ begin
           EnsureCanWrite('Load');
           Clear;
           fX509 := TX509.Create;
-          if fX509.LoadFromPem(Saved) then
+          // as with OpenSSL, an EdDSA or ML-DSA key requires its own factory
+          if fX509.LoadFromPem(Saved) and
+             ((fX509.Signed.SubjectPublicKeyAlgorithm = AlgoXka) or
+              ([XKA_TO_CAA[fX509.Signed.SubjectPublicKeyAlgorithm],
+                XKA_TO_CAA[AlgoXka]] * CAA_PURESIGNATURE = [])) then
             result := true
           else
             FreeAndNil(fX509);
