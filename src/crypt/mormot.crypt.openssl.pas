@@ -726,7 +726,9 @@ type
 
 /// guess the asymmetric algorithm of this OpenSSL X.509 certificate
 // - returns nil if x is nil
-// - raise an EOpenSslCert if x has an unsupported algorithm
+// - follows its subject public key, but an RSA key keeps the digest of an
+// RSA issuer - an unknown key keeps the issuer algorithm
+// - raise an EOpenSslCert if x has an unsupported signature algorithm
 // - warning: caaES256K can not be distinguished from caaES256
 // - is defined here because TCryptAsymAlgo is from mormot.crypt.secure.pas
 // which does not fit in the low-level mormot.lib.openssl.pas unit
@@ -3756,6 +3758,8 @@ end;
 function X509Algo(x: PX509): TCryptAsymAlgo;
 var
   md: integer;
+  key: PEVP_PKEY;
+  issuer, caa: TCryptAsymAlgo;
 begin
   // NOTE: caaES256K can not be distinguished from caaES256 so marks default
   result := caaES256K;
@@ -3811,6 +3815,35 @@ begin
   end;
   if result = caaES256K then
     raise EOpenSslCert.Create('Unexpected X509Algo()');
+  // the subject key selects the algorithm, e.g. caaES256 for a P-256 key signed
+  // by a P-384 authority - but an RSA key keeps the digest of an RSA issuer
+  key := x.GetPublicKey; // nil if this OpenSSL version does not know this key
+  if key = nil then
+    exit;
+  issuer := result;
+  case EVP_PKEY_id(key) of
+    EVP_PKEY_RSA:
+      result := caaRS256;
+    EVP_PKEY_RSA_PSS:
+      result := caaPS256;
+    EVP_PKEY_EC:
+      case EVP_PKEY_bits(key) of
+        256:
+          result := caaES256;
+        384:
+          result := caaES384;
+        521:
+          result := caaES512;
+      end;
+  else
+    for caa := low(caa) to high(caa) do
+      if (caa in CAA_PURESIGNATURE) and
+         EvpKeyIsA(key, CAA_CKA[caa]) then
+        result := caa; // EdDSA or ML-DSA key with no digest
+  end;
+  if [issuer, result] <= CAA_RSA then
+    while CAA_HF[result] <> CAA_HF[issuer] do
+      inc(result); // e.g. caaRS384 for an RSA key signed with caaPS384
 end;
 
 function OpenSslLoad(const Cert: RawByteString): ICryptCert;
