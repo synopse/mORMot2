@@ -1203,11 +1203,9 @@ var
 begin
   if not fBackgroundRun.Waiting then
     exit;
+  timer.Start;
   if NotifyThreadCount then
-  begin
-    timer.Start;
     NotifyProgress(['waiting for ', Plural('thread', fBackgroundRun.Running), ':']);
-  end;
   if not fBackgroundRun.RunWait(TimeoutSec, CallSynchronize) then
     TestFailed(' error: timeout after % sec' + CRLF, [TimeoutSec])
   else if NotifyThreadCount then
