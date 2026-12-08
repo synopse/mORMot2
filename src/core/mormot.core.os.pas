@@ -4660,7 +4660,7 @@ type
       {$ifdef HASINLINE} inline; {$endif}
     /// leave an exclusive reentrant lock
     procedure UnLock;
-      {$ifdef HASINLINE} inline; {$endif}
+      {$ifdef HASSAFEINLINE} inline; {$endif}
     /// wait until any Lock in another thread is released
     // - don't wait when called from a the main re-entrant Lock thread
     procedure WaitUnlocked;

@@ -9628,7 +9628,10 @@ begin
     // join the consumer of this request before reading its result
     CheckEqual(Ctxt.InContent, '', 'pipe no content');
     if not Check(Ctxt.InContentStream is TBodyDownloadPipe, 'pipe stream') then
-      exit(HTTP_SERVERERROR);
+    begin
+      result := HTTP_SERVERERROR;
+      exit;
+    end;
     received := TBodyDownloadPipe(Ctxt.InContentStream).Finish;
     CheckEqual(length(received), bodyeventlen, 'pipe len');
     h := crc32cHash(received);
@@ -10638,8 +10641,10 @@ begin
     conn := THttpAsyncServer(req.Server).Async.ConnectionFind(req.AsyncHandle);
     if (conn = nil) or
        (conn.Socket.ShutdownSend <> nrOk) then
-      exit(HTTP_SERVERERROR);
-    exit(HTTP_ASYNCRESPONSE);
+      result := HTTP_SERVERERROR
+    else
+      result := HTTP_ASYNCRESPONSE;
+    exit;
   end;
   Ctxt.OutContent := 'ok';
   Ctxt.OutContentType := TEXT_CONTENT_TYPE;

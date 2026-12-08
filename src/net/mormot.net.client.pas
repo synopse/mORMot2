@@ -777,7 +777,7 @@ type
     /// initialize the default parameters - reset all fields to 0 / nil / ''
     procedure Clear;
     /// method used internally during process to notify Steps and OnStep()
-    procedure SetStep(Step: TWGetStep; const Context: array of const);
+    procedure SetStep(Step: TWGetStep; const ContextArgs: array of const);
     /// after Clear, instantiate and wrap THttpClientSocket.WGet
     // - would return the downloaded file name on success
     function WGet(const url: RawUtf8; const destfile: TFileName;
@@ -3762,8 +3762,8 @@ begin
   end;
 end;
 
-procedure THttpClientSocketWGet.SetStep(
-  Step: TWGetStep; const Context: array of const);
+procedure THttpClientSocketWGet.SetStep(Step: TWGetStep;
+  const ContextArgs: array of const);
 var
   txt: RawUtf8;
 begin
@@ -3771,7 +3771,7 @@ begin
   if Assigned(OnStep) or
      Assigned(LogSteps) then
   begin
-    txt := Make(Context);
+    txt := Make(ContextArgs);
     if Assigned(OnStep) then
       OnStep(Step, txt);
     if Assigned(LogSteps) then

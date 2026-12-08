@@ -725,11 +725,10 @@ type
 { ************** Register OpenSSL to our General Cryptography Catalog }
 
 /// guess the asymmetric algorithm of this OpenSSL X.509 certificate
-// - returns nil if x is nil
-// - follows its subject public key, but an RSA key keeps the digest of an
-// RSA issuer - an unknown key keeps the issuer algorithm
-// - raise an EOpenSslCert if x has an unsupported signature algorithm
-// - warning: caaES256K can not be distinguished from caaES256
+// - follows its subject public key: exact EC curve and RSA-PSS restrictions
+// - unrestricted RSA keys keep the digest of an RSA issuer, or use SHA-256
+// - if OpenSSL cannot decode the subject key, fall back to the issuer algorithm
+// - raise an EOpenSslCert if no supported algorithm can be selected
 // - is defined here because TCryptAsymAlgo is from mormot.crypt.secure.pas
 // which does not fit in the low-level mormot.lib.openssl.pas unit
 function X509Algo(x: PX509): TCryptAsymAlgo;
@@ -3483,27 +3482,33 @@ begin
   fStore := NewCertificateStore; // clear (with proper ref counting)
 end;
 
-function TCryptStoreOpenSsl.GetBySerial(const Serial: RawUtf8): ICryptCert;
+// takes ownership of x, including on failure to select a factory
+function OpenSslCertFromHandle(x: PX509): ICryptCert;
 var
-  x: PX509;
+  algo: TCryptCertAlgo;
 begin
-  x := fStore.BySerial(Serial); // makes x.Acquire
+  result := nil;
   if x = nil then
-    result := nil
-  else
-    // guess the type because the PX509 item has no ICryptCert.AsymAlgo any more
-    result := CryptCertOpenSsl[X509Algo(x)].FromHandle(x);
+    exit;
+  try
+    algo := CryptCertOpenSsl[X509Algo(x)];
+    if algo <> nil then
+      result := algo.FromHandle(x);
+    if result <> nil then
+      x := nil;
+  finally
+    x.Free;
+  end;
+end;
+
+function TCryptStoreOpenSsl.GetBySerial(const Serial: RawUtf8): ICryptCert;
+begin
+  result := OpenSslCertFromHandle(fStore.BySerial(Serial)); // makes x.Acquire
 end;
 
 function TCryptStoreOpenSsl.GetBySubjectKey(const Key: RawUtf8): ICryptCert;
-var
-  x: PX509;
 begin
-  x := fStore.BySkid(Key); // makes x.Acquire
-  if x = nil then
-    result := nil
-  else
-    result := CryptCertOpenSsl[X509Algo(x)].FromHandle(x);
+  result := OpenSslCertFromHandle(fStore.BySkid(Key)); // makes x.Acquire
 end;
 
 function ToReason(r: integer): TCryptCertRevocationReason;
@@ -3755,13 +3760,96 @@ begin
   result := ToText(TCryptCertUsages(u), {cu_text}false); // both sets do match
 end;
 
+// use the named curve OID from OpenSSL's cached certificate DER: encoding
+// the EVP_PKEY itself is much slower with the OpenSSL 3.x providers
+function X509EcAlgo(x: PX509): TCryptAsymAlgo;
+var
+  der, oid, curve: RawByteString;
+  cert, tbs, fld, alg: TAsnBuffer;
+  tag: integer;
+begin
+  der := x.ToBinary;
+  cert.Data := pointer(der);
+  cert.Len := length(der);
+  if (AsnNextBuffer(cert, fld) <> ASN1_SEQ) or
+     (AsnNextBuffer(fld, tbs) <> ASN1_SEQ) then
+    raise EOpenSslCert.Create('Invalid X509 certificate');
+  tag := AsnNextBuffer(tbs, fld);
+  if tag = ASN1_CTC0 then // optional version (absent in X.509 v1)
+    tag := AsnNextBuffer(tbs, fld);
+  if (tag = ASN1_INT) and // serialNumber
+     (AsnNextBuffer(tbs, fld) = ASN1_SEQ) and // signature
+     (AsnNextBuffer(tbs, fld) = ASN1_SEQ) and // issuer
+     (AsnNextBuffer(tbs, fld) = ASN1_SEQ) and // validity
+     (AsnNextBuffer(tbs, fld) = ASN1_SEQ) and // subject
+     (AsnNextBuffer(tbs, fld) = ASN1_SEQ) and // subjectPublicKeyInfo
+     (AsnNextBuffer(fld, alg) = ASN1_SEQ) and // AlgorithmIdentifier
+     (AsnNextBuffer(alg, @oid) = ASN1_OBJID) and
+     (AsnNextBuffer(alg, @curve) = ASN1_OBJID) then
+    case OidToCka(oid, curve) of
+      ckaEcc256:
+        result := caaES256;
+      ckaEcc384:
+        result := caaES384;
+      ckaEcc512:
+        result := caaES512;
+      ckaEcc256k:
+        result := caaES256K;
+    else
+      raise EOpenSslCert.Create('Unsupported X509 EC curve');
+    end
+  else
+    raise EOpenSslCert.Create('Unsupported X509 EC parameters');
+end;
+
+// let OpenSSL enforce the RSA-PSS subject key parameters, including the
+// digest, MGF1 digest and salt length required by our PS256/384/512 factories
+function X509PssAlgo(key: PEVP_PKEY; preferred: TCryptAsymAlgo): TCryptAsymAlgo;
+
+  function Allows(caa: TCryptAsymAlgo): boolean;
+  var
+    ctx: PEVP_MD_CTX;
+    pctx: PEVP_PKEY_CTX;
+    md: PEVP_MD;
+  begin
+    md := OpenSslGetMd(caa);
+    ctx := EVP_MD_CTX_new;
+    pctx := nil;
+    try
+      result := (ctx <> nil) and
+                (md <> nil) and
+                (EVP_DigestVerifyInit(ctx, @pctx, md, nil, key) = OPENSSLSUCCESS) and
+                (EVP_PKEY_CTX_ctrl(pctx, EVP_PKEY_RSA_PSS, -1,
+                  EVP_PKEY_CTRL_RSA_MGF1_MD, 0, md) = OPENSSLSUCCESS) and
+                (EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx,
+                  RSA_PSS_SALTLEN_DIGEST) = OPENSSLSUCCESS);
+    finally
+      EVP_MD_CTX_free(ctx);
+    end;
+    if not result then
+      ERR_clear_error; // expected when testing a restricted key
+  end;
+
+begin
+  result := preferred;
+  if Allows(result) then
+    exit;
+  for result := caaPS256 to caaPS512 do
+    if (result <> preferred) and
+       Allows(result) then
+      exit;
+  raise EOpenSslCert.Create('Unsupported X509 RSA-PSS parameters');
+end;
+
 function X509Algo(x: PX509): TCryptAsymAlgo;
 var
   md: integer;
   key: PEVP_PKEY;
   issuer, caa: TCryptAsymAlgo;
 begin
-  // NOTE: caaES256K can not be distinguished from caaES256 so marks default
+  if x = nil then
+    raise EOpenSslCert.Create('Missing X509 certificate');
+  // caaES256K is only a sentinel for the issuer signature, not the subject
   result := caaES256K;
   {
     x509-es256 = 794 672 ecdsa-with-SHA256 SHA256 id-ecPublicKey 128
@@ -3813,13 +3901,14 @@ begin
     NID_ML_DSA_87:
       result := caaMlDsa87;
   end;
-  if result = caaES256K then
-    raise EOpenSslCert.Create('Unexpected X509Algo()');
-  // the subject key selects the algorithm, e.g. caaES256 for a P-256 key signed
-  // by a P-384 authority - but an RSA key keeps the digest of an RSA issuer
+  // a supported subject does not require a supported issuer signature
   key := x.GetPublicKey; // nil if this OpenSSL version does not know this key
   if key = nil then
+  begin
+    if result = caaES256K then
+      raise EOpenSslCert.Create('Unexpected X509Algo()');
     exit;
+  end;
   issuer := result;
   case EVP_PKEY_id(key) of
     EVP_PKEY_RSA:
@@ -3827,37 +3916,35 @@ begin
     EVP_PKEY_RSA_PSS:
       result := caaPS256;
     EVP_PKEY_EC:
-      case EVP_PKEY_bits(key) of
-        256:
-          result := caaES256;
-        384:
-          result := caaES384;
-        521:
-          result := caaES512;
-      end;
+      result := X509EcAlgo(x);
   else
-    for caa := low(caa) to high(caa) do
-      if (caa in CAA_PURESIGNATURE) and
-         EvpKeyIsA(key, CAA_CKA[caa]) then
-        result := caa; // EdDSA or ML-DSA key with no digest
+    begin
+      for caa := low(caa) to high(caa) do
+        if (caa in CAA_PURESIGNATURE) and
+           EvpKeyIsA(key, CAA_CKA[caa]) then
+        begin
+          result := caa; // EdDSA or ML-DSA key with no digest
+          exit;
+        end;
+      raise EOpenSslCert.Create('Unsupported X509 subject key');
+    end;
   end;
   if [issuer, result] <= CAA_RSA then
     while CAA_HF[result] <> CAA_HF[issuer] do
       inc(result); // e.g. caaRS384 for an RSA key signed with caaPS384
+  if result in CAA_PSS then
+    result := X509PssAlgo(key, result);
 end;
 
 function OpenSslLoad(const Cert: RawByteString): ICryptCert;
 var
-  x: PX509;
   der: RawByteString;
 begin
   result := nil;
   der := PemToDer(Cert);
   if not AsnDecChunk(der) then // basic input validation
     exit;
-  x := LoadCertificate(der);
-  if x <> nil then
-    result := CryptCertOpenSsl[X509Algo(x)].FromHandle(x);
+  result := OpenSslCertFromHandle(LoadCertificate(der));
 end;
 
 function _CreateDummyCertificate(

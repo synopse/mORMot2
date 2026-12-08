@@ -4646,6 +4646,59 @@ var
   data, sig, der, csr: RawByteString;
   priv: RawUtf8;
   internal: boolean;
+
+  {$ifdef USE_OPENSSL}
+  procedure CheckRestrictedPss;
+  const
+    EVP_PKEY_CTRL_MD = 1; // EVP_PKEY_CTX_set_rsa_pss_keygen_md in OpenSSL 1.1
+  var
+    ctx: PEVP_PKEY_CTX;
+    key: PEVP_PKEY;
+    cert: PX509;
+    md: PEVP_MD;
+    restricted: ICryptCert;
+    bin, signeddata: RawByteString;
+  begin
+    ctx := EVP_PKEY_CTX_new_id(EVP_PKEY_RSA_PSS, nil);
+    if CheckFailed(ctx <> nil, 'restricted PSS ctx') then
+      exit;
+    key := nil;
+    try
+      md := OpenSslGetMd(caaPS384);
+      EOpenSsl.Check(EVP_PKEY_keygen_init(ctx));
+      EOpenSsl.Check(EVP_PKEY_CTX_ctrl(ctx, EVP_PKEY_RSA_PSS, EVP_PKEY_OP_KEYGEN,
+        EVP_PKEY_CTRL_RSA_KEYGEN_BITS, 2048, nil));
+      EOpenSsl.Check(EVP_PKEY_CTX_ctrl(ctx, EVP_PKEY_RSA_PSS, EVP_PKEY_OP_KEYGEN,
+        EVP_PKEY_CTRL_MD, 0, md));
+      EOpenSsl.Check(EVP_PKEY_CTX_ctrl(ctx, EVP_PKEY_RSA_PSS, EVP_PKEY_OP_KEYGEN,
+        EVP_PKEY_CTRL_RSA_MGF1_MD, 0, md));
+      EOpenSsl.Check(EVP_PKEY_CTX_ctrl(ctx, EVP_PKEY_RSA_PSS, EVP_PKEY_OP_KEYGEN,
+        EVP_PKEY_CTRL_RSA_PSS_SALTLEN, 48, nil));
+      EOpenSsl.Check(EVP_PKEY_keygen(ctx, @key));
+      // replace the unrestricted key of the generated ECC-issued leaf
+      cert := c.Handle;
+      EOpenSsl.Check(X509_set_pubkey(cert, key));
+      Check(cert.SetExtension(NID_subject_key_identifier, 'hash'));
+      c.Sign(Issuer);
+      bin := c.Save(cccCertOnly, '', ccfBinary);
+      restricted := OpenSslLoad(bin);
+      if CheckFailed(restricted <> nil, 'restricted PSS load') then
+        exit;
+      Check(restricted.AsymAlgo = caaPS384, 'restricted PSS algo');
+      Check(restricted.Verify(Issuer) = cvValidSigned, 'restricted PSS chain');
+      Check(restricted.SetPrivateKey(key.PrivateToDer('')), 'restricted PSS key');
+      signeddata := restricted.Sign(data);
+      Check(signeddata <> '', 'restricted PSS sign');
+      Check(restricted.Verify(signeddata, data) = cvValidSigned,
+        'restricted PSS verify');
+      Check(X509Load(bin) = nil, 'restricted PSS requires OpenSSL');
+    finally
+      key.Free;
+      EVP_PKEY_CTX_free(ctx);
+    end;
+  end;
+  {$endif USE_OPENSSL}
+
 begin
   // OpenSSL and mormot.crypt.x509 factories follow the same rules
   if Issuer.CertAlgo = CryptCertOpenSsl[Issuer.AsymAlgo] then
@@ -4701,6 +4754,10 @@ begin
     if not CheckFailed(loaded <> nil, 'mixed unknown key') then
       Check(loaded.AsymAlgo = Issuer.AsymAlgo, 'mixed unknown key algo');
   end;
+  if not internal and
+     (Issuer.AsymAlgo = caaES256) and
+     (Leaf = caaPS256) then
+    CheckRestrictedPss;
   {$endif USE_OPENSSL}
   if [Issuer.AsymAlgo, Leaf] * CAA_PURESIGNATURE = [] then
     exit; // RSA and ECC factories may still accept the keys of each other
@@ -5339,8 +5396,9 @@ procedure TTestCoreCrypto.CatalogRunCert(Context: TObject);
 const
   // RSA and ECC chains of another key or digest, as (issuer, leaf, algorithm
   // of a generic load) - an RSA key keeps the digest of an RSA issuer
-  MIXED: array[0 .. 6, 0 .. 2] of TCryptAsymAlgo = (
+  MIXED: array[0 .. 7, 0 .. 2] of TCryptAsymAlgo = (
     (caaES256, caaES384, caaES384),
+    (caaES256, caaES256K, caaES256K),
     (caaES256, caaPS256, caaPS256),
     (caaES384, caaRS384, caaRS256),
     (caaPS384, caaRS256, caaRS384),

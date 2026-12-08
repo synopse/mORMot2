@@ -1405,7 +1405,7 @@ begin
 end;
 
 function AsnNextAlgoOid(var pos: integer; const der: TAsnObject;
-  var oid, oid2: RawByteString): boolean;
+  var oid, oid2: RawByteString; subjectkey: boolean = false): boolean;
 var
   posseq: integer;
   seq: RawByteString;
@@ -1425,8 +1425,12 @@ begin
       ASN1_OBJID:
         ; // e.g. xkaEcc256 or xsaSha256Ecc256 will check oid2 = ECDSA_P256
       ASN1_SEQ:
+        // the native key representation does not retain RSA-PSS restrictions
+        if subjectkey and
+           (oid = CKA_OID[ckaRsaPss]) then
+          result := false // use OpenSSL for parameter-restricted PSS keys
         // e.g. for xsaSha256RsaPss
-        if (AsnNext(posseq, seq) <> ASN1_CTC0) or
+        else if (AsnNext(posseq, seq) <> ASN1_CTC0) or
            (AsnNext(posseq, seq) <> ASN1_SEQ) or
            (AsnNext(posseq, seq, @oid2) <> ASN1_OBJID) then
           oid2 := ''
@@ -2481,7 +2485,7 @@ begin
      not AsnNextTime(pos, der, NotAfter) or
      not Subject.FromAsnNext(pos, der) or
      (AsnNext(pos, der) <> ASN1_SEQ) or // subjectPublicKeyInfo
-     not AsnNextAlgoOid(pos, der, oid, oid2) or
+     not AsnNextAlgoOid(pos, der, oid, oid2, {subjectkey=}true) or
      not OidToXka(oid, oid2, SubjectPublicKeyAlgorithm) or
      (AsnNextRaw(pos, der, SubjectPublicKey) <> ASN1_BITSTR) then
     exit;
@@ -2855,7 +2859,7 @@ begin
      (version = '0') and
      Signed.Subject.FromAsnNext(posnfo, nfo) and
      (AsnNext(posnfo, nfo) = ASN1_SEQ) and // subjectPublicKeyInfo
-     AsnNextAlgoOid(posnfo, nfo, oid, oid2) and
+     AsnNextAlgoOid(posnfo, nfo, oid, oid2, {subjectkey=}true) and
      OidToXka(oid, oid2, Signed.SubjectPublicKeyAlgorithm) and
      (AsnNextRaw(posnfo, nfo, Signed.SubjectPublicKey) = ASN1_BITSTR) and
      AsnNextAlgoOid(pos, der, oid, oid2) and
@@ -5027,13 +5031,13 @@ begin
   x := TX509.Create;
   try
     if x.LoadFromDer(der) and
-       (x.SignatureAlgorithm <> xsaNone) and // support PEM or DER input
-       (CryptCertX509[XSA_TO_CAA[x.SignatureAlgorithm]] <> nil) then
+       (x.SignatureAlgorithm <> xsaNone) then
     begin
       algo := CryptCertX509[X509SubjectAlgo(x)];
       if algo = nil then // e.g. a P-384 key with no OpenSSL keeps the issuer
         algo := CryptCertX509[XSA_TO_CAA[x.SignatureAlgorithm]];
-      result := algo.FromHandle(x);
+      if algo <> nil then
+        result := algo.FromHandle(x);
       if result <> nil then
         x := nil;
     end;
