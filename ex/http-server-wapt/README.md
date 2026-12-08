@@ -5,6 +5,9 @@ origin. Start with [wapt-routes.example.json](wapt-routes.example.json), a
 six-route example. The full `wapt-routes.json` array from the WAPT reverse
 proxy archive can also be loaded.
 
+See the [proxy configuration guide](proxy-configuration.md) for tutorials,
+command-line usage and the complete JSON route settings reference.
+
 ## Run the sample
 
 Build from the mORMot checkout with FPC and the usual mORMot static files.
