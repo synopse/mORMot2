@@ -1821,7 +1821,7 @@ begin
   dec(signature); // constant was +1 to avoid finding it in the exe
   madeBy := ZIP_VERSION[NeedZip64];
   extFileAttr := $A0; // archive, normal (ignored by most readers)
-  fileInfo.neededVersion := madeBy;
+  fileInfo.neededVersion := ToByte(madeBy);
 end;
 
 function TFileHeader.LocateExtra(aID: word): pointer;
@@ -2885,7 +2885,7 @@ begin
     dec(lh64.Signature);
     lh64.recordsize := SizeOf(lh64) - SizeOf(lh64.signature) - SizeOf(lh64.recordsize);
     lh64.madeBy := ZIP_VERSION[{zip64=}true];
-    lh64.neededVersion := lh64.madeBy;
+    lh64.neededVersion := ToByte(lh64.madeBy);
     lh64.thisFiles := Count;
     lh64.totalFiles := Count;
     loc64.signature := LASTHEADERLOCATOR64_SIGNATURE_INC;

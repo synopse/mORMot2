@@ -13513,9 +13513,15 @@ var
       if CheckFailed(Count = aCount, 'count') then
         exit;
       for i := 0 to Count - 1 do
+      begin
+        if Entry[i].dir64 = nil then
+          CheckEqual(Entry[i].dir^.fileInfo.neededVersion, 20, 'neededVersion')
+        else
+          CheckEqual(Entry[i].dir^.fileInfo.neededVersion, 45, 'neededVersion');
         if Check(RetrieveLocalFileHeader(i, local)) then
           Check(CompareMem(@Entry[i].dir^.fileInfo, @local.fileInfo,
             SizeOf(TFileInfo) - SizeOf(Entry[i].dir^.fileInfo.extraLen)));
+      end;
       i := NameToIndex('REP1\ONE.exe');
       Check(i = 0, '0');
       FillcharFast(info, SizeOf(info), 0);
@@ -13910,6 +13916,7 @@ var
   mem: QWord;
   json, deleted: TStringDynArray;
   minim: TLastHeader; // a void .zip file is just a void last header (22 bytes)
+  last64: PLastHeader64;
 begin
   if not IsDebuggerPresent then
   begin
@@ -13981,6 +13988,13 @@ begin
       Check(GetMimeContentTypeFromMemory(pointer(S.DataString), length(S.DataString)) = mtZip);
       //FileFromString(S.DataString, FN + 'mem');
       test(TZipRead.Create(pointer(S.DataString), length(S.DataString)), 4);
+      if zip64 then
+      begin
+        last64 := pointer(PAnsiChar(pointer(S.DataString)) + length(S.DataString) -
+          SizeOf(TLastHeader) - SizeOf(TLocator64) - SizeOf(TLastHeader64));
+        CheckEqual(last64^.signature, $06064b50, 'zip64 signature');
+        CheckEqual(last64^.neededVersion, 45, 'zip64 neededVersion');
+      end;
     finally
       S.Free;
     end;
