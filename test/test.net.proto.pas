@@ -7934,6 +7934,51 @@ var
     {$endif HASINLINE}
   end;
 
+  procedure CheckCookieLookup(const Headers, Name, WireName, Expected: RawUtf8;
+    Secured: boolean);
+  var
+    cookies: THttpCookies;
+    c: PHttpCookie;
+    p: PUtf8Char;
+    value: RawUtf8;
+    len: PtrInt;
+  begin
+    cookies.ParseServer(pointer(Headers));
+    c := cookies.FindCookie(Name, Secured);
+    value := 'stale';
+    cookies.RetrieveCookie(Name, value, Secured);
+    CheckEqual(value, Expected, Headers);
+    CheckEqual(cookies.GetCookie(WireName), Expected, Headers);
+    {$ifdef HASINLINE}
+    CheckEqual(cookies.Cookie[WireName], Expected, Headers);
+    {$endif HASINLINE}
+    p := 'stale';
+    len := CookieFromHeaders(pointer(Headers), WireName, p);
+    CheckEqual(len, length(Expected), Headers);
+    CheckEqual(CookieFromHeaders(pointer(Headers), WireName), Expected, Headers);
+    if Expected = '' then
+    begin
+      Check(c = nil);
+      Check(p = nil);
+    end
+    else
+    begin
+      Check(c <> nil);
+      Check(p <> nil);
+      if c <> nil then
+      begin
+        Check(c^.ValueStart = p); // both lookups are zero-copy
+        CheckEqual(c^.ValueLen, length(Expected), Headers);
+      end;
+      if (p <> nil) and
+         (len = length(Expected)) then
+      begin
+        FastSetString(value, p, len);
+        CheckEqual(value, Expected, Headers);
+      end;
+    end;
+  end;
+
   procedure CheckServerCookies;
   var
     server: TRestServerFullMemory;
@@ -8731,6 +8776,71 @@ begin
   CheckEqual(CookieFromHeaders('Cookie:'#9#13#10'X-Other: name=value'#13#10,
     'X-Other: name'), '');
   CheckEqual(CookieFromHeaders('Cookie:'#9'name=value'#13#10, 'name'), 'value');
+  // #899: never select a cookie by the ordering of duplicate names
+  CheckCookieLookup('Cookie: sid=first; sid=second', 'sid', 'sid', '', false);
+  CheckCookieLookup('Cookie: sid=second; sid=first', 'sid', 'sid', '', false);
+  CheckCookieLookup('Cookie: sid=same; sid=same; sid=third',
+    'sid', 'sid', '', false);
+  CheckCookieLookup('Cookie: sid=same; sid=same', 'sid', 'sid', '', false);
+  CheckCookieLookup('Cookie: sid=first'#13#10'X-Other: foo'#13#10 +
+    'cOoKiE: sid=second', 'sid', 'sid', '', false);
+  CheckCookieLookup('Cookie: sid=first'#10'Cookie: sid=second'#10,
+    'sid', 'sid', '', false);
+  CheckCookieLookup('Cookie: sid=; sid=abc', 'sid', 'sid', '', false);
+  CheckCookieLookup('Cookie: sid=abc; sid=', 'sid', 'sid', '', false);
+  CheckCookieLookup('Cookie: sid='#13#10'Cookie: sid=abc',
+    'sid', 'sid', '', false);
+  CheckCookieLookup('Cookie: sid= ', 'sid', 'sid', '', false);
+  CheckCookieLookup('Cookie: sid=abc; SID=xyz; sid2=2; x=1; x=2',
+    'sid', 'sid', 'abc', false);
+  CheckCookieLookup('Cookie: sid=abc; SID=xyz', 'SID', 'SID', 'xyz', false);
+  CheckCookieLookup('Cookie: sid=abc', 'absent', 'absent', '', false);
+  CheckCookieLookup('Cookie: sid=abc', '', '', '', false);
+  CheckCookieLookup('', 'sid', 'sid', '', false);
+  CheckCookieLookup('Cookie: sid=a=b==; other=1', 'sid', 'sid', 'a=b==', false);
+  CheckCookieLookup('Cookie: sid=plain; __Secure-sid=first; __Secure-sid=second',
+    'sid', '__Secure-sid', '', true);
+  CheckCookieLookup('Cookie: __Secure-sid=first'#13#10'Cookie: __Secure-sid=second',
+    '__Secure-sid', '__Secure-sid', '', true);
+  CheckCookieLookup('Cookie: __Host-sid=first; __Host-sid=second',
+    '__Host-sid', '__Host-sid', '', true);
+  CheckCookieLookup('Cookie: sid=plain; sid=other; __Secure-sid=abc',
+    'sid', '__Secure-sid', 'abc', true);
+  CheckCookieLookup('Cookie: sid=plain; __Secure-sid=first; __Secure-sid=second',
+    'sid', 'sid', 'plain', false);
+  CheckCookieLookup('Cookie: sid=plain; __Secure-sid=abc; __secure-sid=other',
+    'sid', '__Secure-sid', 'abc', true);
+  CheckCookieLookup('Cookie: sid=plain', 'sid', '__Secure-sid', '', true);
+  // the extra scan must stay within the current header and pair boundaries
+  CheckCookieLookup('Cookie: sid=first ;'#9' sid = second '#13#10,
+    'sid', 'sid', '', false);
+  CheckCookieLookup('Cookie: sid=first'#9'; sid=second', 'sid', 'sid', '', false);
+  CheckCookieLookup('Cookie: broken; sid=first; sid=second', 'sid', 'sid', '', false);
+  CheckCookieLookup('Cookie: sid=abc; broken', 'sid', 'sid', 'abc', false);
+  CheckCookieLookup('Cookie: sid', 'sid', 'sid', '', false);
+  CheckCookieLookup('Cookie: sid=abc; '#13#10'X-Other: sid=other'#13#10,
+    'sid', 'sid', 'abc', false);
+  CheckCookieLookup('Cookie: sid=abc; '#13#10'X-Other: sid=other'#13#10,
+    'X-Other: sid', 'X-Other: sid', '', false);
+  // ParseServer() exposes only unique non-empty pairs, in original order
+  hc.ParseServer('Cookie: sid=; sid=abc');
+  CheckEqual(length(hc.Cookies), 0);
+  Check(hc.FindCookie('sid') = nil);
+  hc.ParseServer('Cookie: a=1; sid=first; b=2; x=1; sid=second'#13#10 +
+    'Cookie: x=2; sid=third; SID=ok; empty=; c=3');
+  CheckEqual(length(hc.Cookies), 4);
+  CheckEqual(NameTextBufferPair(hc.Cookies, 0), 'a');
+  CheckEqual(NameTextBufferPair(hc.Cookies, 1), 'b');
+  CheckEqual(NameTextBufferPair(hc.Cookies, 2), 'SID');
+  CheckEqual(NameTextBufferPair(hc.Cookies, 3), 'c');
+  Check(FindTextBufferPair('sid', hc.Cookies) = nil);
+  Check(FindTextBufferPair('x', hc.Cookies) = nil);
+  Check(FindTextBufferPair('empty', hc.Cookies) = nil);
+  CheckEqual(hc.GetCookie('SID'), 'ok');
+  CheckEqual(hc.GetCookie('c'), '3');
+  hc.ParseServer('Cookie: sid=abc');
+  CheckEqual(length(hc.Cookies), 1);
+  CheckEqual(hc.GetCookie('sid'), 'abc'); // no duplicate state across requests
   // validate HttpRequestLength() and HttpRequestHash()
   h := HttpRequestLength(
     'Content-Length: 100'#13#10'content-range: bytes 100-199/3083'#13#10, @l);

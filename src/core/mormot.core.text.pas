@@ -2393,7 +2393,8 @@ type
     // - note that the Head buffer should remain available and untouched during
     // all the process of this instance, since Cookies[] points to this memory
     procedure ParseServer(Head: PUtf8Char);
-    /// retrieve a cookie name/value pair in the internal storage
+    /// retrieve a unique non-empty cookie name/value pair in the internal storage
+    // - returns nil for a missing, empty or duplicate exact (case-sensitive) name
     function FindCookie(const CookieName: RawUtf8; Secured: boolean = false): PHttpCookie;
     /// retrieve a cookie value from its name
     // - should always previously check "if not ###Parsed then Parse()"
@@ -2412,6 +2413,7 @@ type
       read GetCookie; default;
     {$endif HASINLINE}
     /// direct access to the internal name/value pairs list
+    // - duplicate exact names and empty values are removed by ParseServer()
     // - you may use NameTextBufferPair/ValueTextBufferPair() to have RawUtf8
     property Cookies: TTextBufferPairDynArray
       read fCookies;
@@ -2433,7 +2435,8 @@ function CookieNameValid(const Name: RawUtf8): boolean; overload;
   {$ifdef HASINLINE} inline; {$endif}
 
 /// quickly parse a 'Cookie: Name=Value' from within HTTP headers
-// - returns the length of the found Value, or 0 if Name did not match
+// - returns the length of the unique non-empty Value, or 0 with Value=nil
+// if the exact (case-sensitive) Name is missing, empty or duplicated
 // - could be directly applied e.g. to TBinaryCookieGenerator.Validate()
 function CookieFromHeaders(Headers: PUtf8Char; const Name: RawUtf8;
   out Value: PUtf8Char): PtrInt; overload;
@@ -10848,6 +10851,38 @@ end;
 
 { THttpCookies }
 
+// parse one name=value pair within the current Cookie header only
+function NextHttpCookie(var P: PUtf8Char; var Len: PtrInt;
+  out Cookie: THttpCookie): boolean;
+var
+  v: PUtf8Char;
+  n: PtrInt;
+begin
+  result := false;
+  while (P <> nil) and
+        (Len > 0) do
+  begin
+    n := GetNextItemBufferLen(P, Len, ';', v, {trim=}true);
+    if n = 0 then
+      continue;
+    Cookie.NameLen := GetNextItemBufferLen(v, n, '=', Cookie.NameStart, true);
+    if (v = nil) or
+       (Cookie.NameLen = 0) then
+      continue; // ignore fragments without '=' or without a name
+    // already right-trimmed: keep empty values for duplicate detection
+    while (n <> 0) and
+          (v^ <= ' ') do
+    begin
+      inc(v);
+      dec(n);
+    end;
+    Cookie.ValueStart := v;
+    Cookie.ValueLen := n;
+    result := true;
+    exit;
+  end;
+end;
+
 procedure THttpCookies.Clear;
 begin
   fCookies := nil;
@@ -10855,16 +10890,17 @@ end;
 
 procedure THttpCookies.ParseServer(Head: PUtf8Char);
 var // https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cookie
-  count, plen, total: PtrInt;
+  count, plen, total, i, n: PtrInt;
   p: PUtf8Char;
   new: THttpCookie;
+  c, d, first: PTextBufferPair;
 begin
   fCookies := nil; // first Clear any previous cookie
   count := 0;
   total := 0;
+  // parse all 'Cookie: name=value; name2=value2; name3=value3' lines
   while Head <> nil do
   begin
-    // find all 'Cookie: name=value; name2=value2; name3=value3' lines
     p := FindNameValuePointer(Head, 'COOKIE:', plen);
     if p = nil then
       break;
@@ -10873,27 +10909,51 @@ begin
       ESynException.RaiseUtf8('RetrieveCookies got % cookies (>%)',
         [KB(total), KB(COOKIE_MAXSIZE_DOSATTACK)]);
     Head := GotoNextLine(p + plen);
-    if plen = 0 then
-      continue;
-    // parse each line pairs
-    repeat
-      p := GotoNextNotSpace(p);
-      new.NameLen := GetNextItemTrimedLineBuffer(p, '=', new.NameStart);
-      new.ValueLen := GetNextItemTrimedLineBuffer(p, ';', new.ValueStart);
-      if (new.NameLen = 0) or
-         (new.ValueLen = 0) then
-        continue;
+    while NextHttpCookie(p, plen, new) do
+    begin
       if count >= COOKIE_MAXCOUNT_DOSATTACK then
         ESynException.RaiseU('RetrieveCookies overflow: DOS attempt?');
       if count = length(fCookies) then
         SetLength(fCookies, NextGrow(count));
       fCookies[count] := new;
       inc(count);
-    until (p = nil) or
-          (p^ < ' '); // next 'name2=value2; ...' pair
+    end;
   end;
-  if count <> 0 then
-    DynArrayFakeLength(fCookies, count);
+  if count = 0 then
+    exit;
+  DynArrayFakeLength(fCookies, count); // needed by FindTextBufferPair()
+  // reject every occurrence of a duplicated exact name (#899)
+  // keep the first NameStart/NameLen as a marker until all pairs were checked
+  c := pointer(fCookies);
+  for i := 1 to count - 1 do
+  begin
+    inc(c);
+    first := FindTextBufferPair(c^.NameStart, c^.NameLen, pointer(fCookies));
+    if first = c then
+      continue;
+    first^.ValueLen := -1; // ValueLen=-1 is the rejection marker
+    c^.ValueLen := -1;
+  end;
+  // compact in place: only unique non-empty cookies are exposed
+  c := pointer(fCookies);
+  d := c;
+  n := 0;
+  while count > 0 do
+  begin
+    if c^.ValueLen > 0 then // -1=duplicated 0=empty
+    begin
+      if d <> c then
+        d^ := c^;
+      inc(n);
+      inc(d);
+    end;
+    inc(c);
+    dec(count);
+  end;
+  if n = 0 then
+    fCookies := nil
+  else
+    DynArrayFakeLength(fCookies, n);
 end;
 
 function THttpCookies.FindCookie(const CookieName: RawUtf8; Secured: boolean): PHttpCookie;
@@ -10967,31 +11027,36 @@ end;
 function CookieFromHeaders(Headers: PUtf8Char; const Name: RawUtf8;
   out Value: PUtf8Char): PtrInt;
 var
-  p, n: PUtf8Char;
+  p: PUtf8Char;
   plen, l: PtrInt;
+  c: THttpCookie;
 begin // same logic than THttpCookies.ParseServer above
-  if Name <> '' then
-    while Headers <> nil do
-    begin
-      p := FindNameValuePointer(Headers, 'COOKIE:', plen);
-      if p = nil then
-        break;
-      Headers := GotoNextLine(p + plen);
-      if plen = 0 then
-        continue;
-      repeat
-        p := GotoNextNotSpace(p);
-        l := GetNextItemTrimedLineBuffer(p, '=', n);
-        result := GetNextItemTrimedLineBuffer(p, ';', Value);
-        if (l = length(Name)) and
-           (result <> 0) and
-           mormot.core.base.CompareMem(n, pointer(Name), l) then
-          exit; // found the cookie and return its value
-      until (p = nil) or
-            (p^ < ' ');
-    end;
-  Value := nil;
   result := 0;
+  Value := nil;
+  l := length(Name);
+  if l = 0 then
+    exit;
+  while Headers <> nil do
+  begin
+    p := FindNameValuePointer(Headers, 'COOKIE:', plen);
+    if p = nil then
+      break;
+    Headers := GotoNextLine(p + plen);
+    while NextHttpCookie(p, plen, c) do
+      if (c.NameLen = l) and
+         mormot.core.base.CompareMem(c.NameStart, pointer(Name), l) then
+      begin
+        if (Value <> nil) or
+           (c.ValueLen = 0) then
+        begin
+          Value := nil;
+          result := 0;
+          exit; // ambiguous (i.e. duplicated) or empty cookie
+        end;
+        Value := c.ValueStart;
+        result := c.ValueLen;
+      end;
+  end;
 end;
 
 function CookieFromHeaders(Headers: PUtf8Char; const Name: RawUtf8): RawUtf8;

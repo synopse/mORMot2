@@ -3355,6 +3355,7 @@ begin
   result := false;
   if PLen <= 0 then
     exit;
+  // validate the header charset
   colon := PosChar(P, PLen, ':');
   if (colon = nil) or
      not HttpTokenValid(P, colon - P) then
