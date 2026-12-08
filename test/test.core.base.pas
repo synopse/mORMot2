@@ -8123,6 +8123,47 @@ end;
 
 procedure TTestCoreBase.Utf8Slow(Context: TObject);
 
+  {$ifdef OSPOSIX}
+  procedure IcuCaseMappingTest;
+  const
+    // U+0130 and U+00DF expand with full mapping; also test Deseret surrogates
+    LOW_SRC: array[0..6] of word = ($41, $130, $130, $d801, $dc00, $5a, $dead);
+    LOW_DST: array[0..6] of word = ($61, $69, $69, $d801, $dc28, $7a, $dead);
+    UP_SRC:  array[0..6] of word = ($61, $df, $df, $d801, $dc28, $7a, $dead);
+    UP_DST:  array[0..6] of word = ($41, $df, $df, $d801, $dc00, $5a, $dead);
+    SIGMA_SRC: array[0..1] of word = ($039f, $03a3);
+    SIGMA_DST: array[0..1] of word = ($03bf, $03c2);
+  var
+    w: array[0..6] of word;
+    s: RawUtf8;
+  begin
+    if not icu.IsAvailable then
+      exit;
+    // check the exact-fit success path (ICU returns a negative warning)
+    CheckEqual(UpperCaseUnicode('acmeZ'), 'ACMEZ');
+    CheckEqual(LowerCaseUnicode('ACMEz'), 'acmez');
+    // preserve the contextual full mapping of final sigma
+    CheckEqual(LowerCaseUnicode(RawUnicodeToUtf8(PWideChar(@SIGMA_SRC), 2)),
+      RawUnicodeToUtf8(PWideChar(@SIGMA_DST), 2), 'ICU final sigma');
+    // check the returned length, converted data and untouched trailing sentinel
+    MoveFast(LOW_SRC, w, SizeOf(w));
+    CheckEqual(Unicode_InPlaceLower(PWideChar(@w), 6), 6, 'ICU lower length');
+    Check(CompareMem(@w, @LOW_DST, SizeOf(w)), 'ICU lower buffer');
+    CheckEqual(LowerCaseUnicode(RawUnicodeToUtf8(PWideChar(@LOW_SRC), 6)),
+      RawUnicodeToUtf8(PWideChar(@LOW_DST), 6), 'ICU lower expansion');
+    MoveFast(UP_SRC, w, SizeOf(w));
+    CheckEqual(Unicode_InPlaceUpper(PWideChar(@w), 6), 6, 'ICU upper length');
+    Check(CompareMem(@w, @UP_DST, SizeOf(w)), 'ICU upper buffer');
+    CheckEqual(UpperCaseUnicode(RawUnicodeToUtf8(PWideChar(@UP_SRC), 6)),
+      RawUnicodeToUtf8(PWideChar(@UP_DST), 6), 'ICU upper expansion');
+    // force the heap-allocated temporary buffer path too
+    s := RawUtf8OfChar('a', 4096) + RawUnicodeToUtf8(PWideChar(@UP_SRC), 6);
+    CheckEqual(UpperCaseUnicode(s),
+      RawUtf8OfChar('A', 4096) + RawUnicodeToUtf8(PWideChar(@UP_DST), 6),
+      'ICU upper expansion on heap');
+  end;
+  {$endif OSPOSIX}
+
   procedure CaseFoldingTest;
   const
     _CASEFOLDINGTESTS: array[0..23] of word =
@@ -8544,6 +8585,9 @@ begin
   CheckEqual(U, '/var/');
   {$endif OSWINDOWS}
   CaseFoldingTest;
+  {$ifdef OSPOSIX}
+  IcuCaseMappingTest;
+  {$endif OSPOSIX}
   for i := 0 to high(ROWIDS) do
     Check(isRowID(ROWIDS[i]) = (i < 8));
   U := 'old1,old2,old3';

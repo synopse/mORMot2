@@ -442,7 +442,7 @@ end;
 
 procedure TIcuLibrary.DoLoad(const LibName: TFileName; Version: string);
 const
-  NAMES: array[0..13] of string = (
+  NAMES: array[0..15] of string = (
     'ucnv_open',
     'ucnv_close',
     'ucnv_reset',
@@ -456,7 +456,9 @@ const
     'u_strCaseCompare',
     'u_getDataDirectory',
     'u_setDataDirectory',
-    'u_init');
+    'u_init',
+    'u_toupper',
+    'u_tolower');
   ICU_MAX = 80; // latest ICU 78 was released 2025-10-30
   {$ifdef OSANDROID}
   // https://developer.android.com/guide/topics/resources/internationalization
@@ -959,6 +961,67 @@ begin
     end;
 end;
 
+// mimics WinAPI CharUpperBuffW/CharLowerBuffW in-place UTF-16 conversion
+procedure Unicode_InPlaceCaseUtf16(W, WEnd: pointer; Upper: boolean);
+var
+  n: PtrInt;
+  c, mapped: PtrUInt;
+begin
+  while PtrUInt(W) < PtrUInt(WEnd) do
+  begin
+    c := PWord(W)^;
+    // pure ASCII fast path
+    if c <= $7f then
+    begin
+      if Upper then
+      begin
+        if AnsiChar(c) in ['a' .. 'z'] then
+          dec(c, 32);
+      end
+      else if AnsiChar(c) in ['A' .. 'Z'] then
+        inc(c, 32);
+      PWord(W)^ := c;
+      inc(PWord(W));
+      continue;
+    end;
+    // decode UTF-16 surrogate pair
+    n := 1;
+    if (c >= $d800) and
+       (c <= $dbff) then
+    begin
+      inc(PWord(W));
+      if W = WEnd then
+        exit;
+      mapped := PWord(W)^;
+      dec(PWord(W));
+      if (mapped >= $dc00) and
+         (mapped <= $dfff) then
+      begin
+        c := $10000 + ((c - $d800) shl 10) + mapped - $dc00;
+        n := 2;
+      end;
+    end;
+    // apply single code-point mapping to keep the original WideChar count
+    if Upper then
+      mapped := icu.u_toupper(c)
+    else
+      mapped := icu.u_tolower(c);
+    // in-place re-encoding, replacing only if matching input UTF-16 encoding
+    if n = 1 then
+    begin
+      if mapped <= $ffff then
+        PWord(W)^ := mapped;
+    end
+    else if (mapped >= $10000) and
+            (mapped <= $10ffff) then
+    begin
+      dec(mapped, $10000);
+      PCardinal(W)^ := $dc00d800 + (mapped shr 10) + (mapped and $3ff) shl 16;
+    end; // keep plain input W[] if converted codepoint is not the same
+    inc(PWord(W), n);
+  end;
+end;
+
 function Unicode_InPlaceUpper(W: PWideChar; WLen: integer): integer;
 var
   err, i: SizeInt;
@@ -968,6 +1031,15 @@ begin
     // call the more accurate ICU library
     err := 0;
     result := icu.u_strToUpper(W, WLen, W, WLen, nil, err);
+    // UErrorCode is signed 32-bit: negative warnings are successful
+    if (PInteger(@err)^ > 0) or
+       (result < 0) or
+       (result > WLen) then
+    begin
+      // ICU keeps the overlapping input unchanged on overflow -> u_toupper()
+      Unicode_InPlaceCaseUtf16(W, W + WLen, {upper=}true);
+      result := WLen;
+    end;
   end
   else
   begin
@@ -988,6 +1060,14 @@ begin
     // call the accurate ICU library
     err := 0;
     result := icu.u_strToLower(W, WLen, W, WLen, nil, err);
+    if (PInteger(@err)^ > 0) or
+       (result < 0) or
+       (result > WLen) then
+    begin
+      // ICU keeps the overlapping input unchanged on overflow -> u_tolower()
+      Unicode_InPlaceCaseUtf16(W, W + WLen, {upper=}false);
+      result := WLen;
+    end;
   end
   else
   begin

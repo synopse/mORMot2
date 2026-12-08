@@ -871,7 +871,7 @@ end;
 procedure TNetworkProtocols.DoTWebProcessInFrame;
 const
   FIN = FRAME_OPCODE_FIN;
-  BIN = ord(focBinary);
+  BIN = byte(focBinary);
   MB  = 1 shl 20;
 var
   p: TWebSocketProcessMem;

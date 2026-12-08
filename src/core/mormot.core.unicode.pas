@@ -2036,6 +2036,8 @@ function IsLower(const S: RawUtf8): boolean;
 // upper-case Unicode characters
 // - will use the available API (e.g. Win32 or ICU), so may not be consistent on
 // all systems - consider UpperCaseReference() to use our Unicode 10.0 tables
+// - on POSIX, ICU uses full case mapping if it fits the UTF-16 buffer, otherwise
+// simple case mapping; without ICU only ASCII letters are converted
 // - will temporary decode S into and from UTF-16 so is likely to be slower
 function UpperCaseUnicode(const S: RawUtf8): RawUtf8;
 
@@ -2043,6 +2045,8 @@ function UpperCaseUnicode(const S: RawUtf8): RawUtf8;
 // lower-case Unicode characters
 // - will use the available API (e.g. Win32 or ICU), so may not be consistent on
 // all systems - and also slower than LowerCase/LowerCaseU versions
+// - on POSIX, ICU uses full case mapping if it fits the UTF-16 buffer, otherwise
+// simple case mapping; without ICU only ASCII letters are converted
 function LowerCaseUnicode(const S: RawUtf8): RawUtf8;
 
 /// use the RTL to convert the SynUnicode text to UpperCase

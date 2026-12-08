@@ -2364,35 +2364,35 @@ type
     /// disable whole ICU library loading and force regular RTL iconv usage
     Disabled: boolean;
     /// Initialize an ICU text converter for a given encoding
-    ucnv_open: function (converterName: PAnsiChar; var err: SizeInt): pointer; cdecl;
+    ucnv_open: function(converterName: PAnsiChar; var err: SizeInt): pointer; cdecl;
     /// finalize the ICU text converter for a given encoding
-    ucnv_close: procedure (converter: pointer); cdecl;
+    ucnv_close: procedure(converter: pointer); cdecl;
     /// reset the ICU text converter for a given encoding
-    ucnv_reset: procedure (converter: pointer); cdecl;
+    ucnv_reset: procedure(converter: pointer); cdecl;
     /// customize the ICU text converter substitute char
-    ucnv_setSubstChars: procedure (converter: pointer;
+    ucnv_setSubstChars: procedure(converter: pointer;
       subChars: PAnsiChar; len: byte; var err: SizeInt); cdecl;
     /// enable the ICU text converter fallback
-    ucnv_setFallback: procedure (cnv: pointer; usesFallback: LongBool); cdecl;
+    ucnv_setFallback: procedure(cnv: pointer; usesFallback: LongBool); cdecl;
     /// ICU text conversion from UTF-16 to a given encoding
-    ucnv_fromUChars: function (cnv: pointer; dest: PAnsiChar; destCapacity: cardinal;
+    ucnv_fromUChars: function(cnv: pointer; dest: PAnsiChar; destCapacity: cardinal;
       src: PWideChar; srcLength: cardinal; var err: SizeInt): cardinal; cdecl;
     /// ICU text conversion from a given encoding to UTF-16
-    ucnv_toUChars: function (cnv: pointer; dest: PWideChar; destCapacity: cardinal;
+    ucnv_toUChars: function(cnv: pointer; dest: PWideChar; destCapacity: cardinal;
       src: PAnsiChar; srcLength: cardinal; var err: SizeInt): cardinal; cdecl;
     /// ICU UTF-16 text conversion to uppercase
-    u_strToUpper: function (dest: PWideChar; destCapacity: cardinal;
+    u_strToUpper: function(dest: PWideChar; destCapacity: cardinal;
       src: PWideChar; srcLength: cardinal; locale: PAnsiChar;
       var err: SizeInt): cardinal; cdecl;
     /// ICU UTF-16 text conversion to lowercase
-    u_strToLower: function (dest: PWideChar; destCapacity: cardinal;
+    u_strToLower: function(dest: PWideChar; destCapacity: cardinal;
       src: PWideChar; srcLength: cardinal; locale: PAnsiChar;
       var err: SizeInt): cardinal; cdecl;
     /// ICU UTF-16 text comparison
-    u_strCompare: function (s1: PWideChar; length1: cardinal;
+    u_strCompare: function(s1: PWideChar; length1: cardinal;
       s2: PWideChar; length2: cardinal; codePointOrder: LongBool): cardinal; cdecl;
     /// ICU UTF-16 text comparison with options, e.g. for case-insensitivity
-    u_strCaseCompare: function (s1: PWideChar; length1: cardinal;
+    u_strCaseCompare: function(s1: PWideChar; length1: cardinal;
       s2: PWideChar; length2: cardinal; options: cardinal;
       var err: SizeInt): cardinal; cdecl;
     /// get the ICU data folder
@@ -2401,6 +2401,10 @@ type
     u_setDataDirectory: procedure(directory: PAnsiChar); cdecl;
     /// initialize the ICU library
     u_init: procedure(var status: SizeInt); cdecl;
+    /// ICU simple (single code point) uppercase mapping
+    u_toupper: function(c: integer): integer; cdecl;
+    /// ICU simple (single code point) lowercase mapping
+    u_tolower: function(c: integer): integer; cdecl;
     /// try to initialize a specific version of the ICU library
     // - first finalize any existing loaded instance
     // - returns true if was successfully loaded and setup
