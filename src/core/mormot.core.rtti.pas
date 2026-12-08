@@ -8662,7 +8662,7 @@ begin
     SetCase(p^.Name, pointer(p^.fOrigName), length(p^.fOrigName), NewCase);
     if NestedClasses then // recursive change case
       if p^.Value.Props.Count <> 0 then // e.g. class/record
-        p^.Value.Props.NameChangeCase(NewCase, NestedEnums)
+        p^.Value.Props.NameChangeCase(NewCase, NestedClasses, NestedEnums)
       else if p^.Value.ArrayRtti.PropsCount <> 0 then // e.g. TObjArray
         p^.Value.ArrayRtti.Props.NameChangeCase(NewCase, NestedClasses, NestedEnums);
     if NestedEnums and
@@ -9677,9 +9677,9 @@ begin
     exit;
   fCustomNames := nil;
   if (NewCase <> scNoTrim) and
-     (Cache.EnumMin = 0) and
-     ((Kind = rkEnumeration) and (Cache.Size in [1, 2])) or // up to 65536 items
-     ((Kind = rkSet) and (Cache.Size <> 0)) then            // up to 64-bit
+     (((Kind = rkEnumeration) and (Cache.EnumMin = 0) and
+       (Cache.Size in [1, 2])) or // up to 65536 items
+      ((Kind = rkSet) and (Cache.Size <> 0))) then // up to 64-bit
     Cache.EnumInfo.GetEnumNames(fCustomNames, NewCase);
   fCache.EnumCustomText := pointer(fCustomNames);
 end;

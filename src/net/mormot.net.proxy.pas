@@ -1210,7 +1210,11 @@ type
     function AddEvent(const request: TOnHttpProxyServerRequest;
       const uri: RawUtf8 = ''): THttpProxyUrlSettings;
     /// append route definitions from a JSON object or array of objects
-    // - kebab-case properties, named method/option arrays, explicit Path patterns
+    // - uses the current RTTI property names, named method/option arrays and Path patterns
+    // - applications may opt into human-friendly names at startup, e.g.
+    // ! Rtti.ByClass[THttpProxyUrlSettings].Props.NameChangeCase(scKebabCase, true, true);
+    // - nested class and enum/set RTTI is shared process-wide: choose the
+    // naming convention in your application, not in this generic unit
     // - creates each route through CreateUrlSettings and uses strict JSON
     // - on error, any routes added from this file are removed
     function AddFromFile(const FileName: TFileName): integer;
@@ -5217,6 +5221,5 @@ initialization
   Rtti.RegisterObjArray(
     TypeInfo(THttpProxyUrlSettingsObjArray), THttpProxyUrlSettings);
   {$endif HASDYNARRAYTYPE}
-  Rtti.ByClass[THttpProxyUrlSettings].Props.NameChangeCase(scKebabCase, true, true);
 
 end.

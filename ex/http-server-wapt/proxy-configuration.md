@@ -372,10 +372,33 @@ require additional OS privileges or capabilities.
 The usual format is a JSON array containing route objects. The underlying
 loader also accepts one JSON object. At least one enabled route is required.
 Use strict JSON: double-quoted property names/strings, JSON booleans,
-numbers, and arrays as shown, without comments or trailing commas. Property
-names and option flags use mORMot RTTI `scKebabCase`; HTTP method names
-are short strings. Unknown properties, methods and flags are rejected.
-Disabled entries are skipped. The old WAPT archive syntax is not accepted.
+numbers, and arrays as shown, without comments or trailing commas. In this
+sample, property names and option flags use mORMot RTTI `scKebabCase`;
+HTTP method names are short strings. Unknown properties, methods and flags
+are rejected. Disabled entries are skipped. The old WAPT archive syntax is
+not accepted.
+
+Kebab-case is an application convention, not a default of the generic
+`mormot.net.proxy` unit. Native proxy settings retain their original Pascal
+RTTI names unless the application explicitly selects another convention.
+For human-edited configuration files, choosing a consistent naming style
+at application startup is good practice. The WAPT sample opts in from
+`waptproxy.pas`:
+
+```pascal
+Rtti.ByClass[TWaptRouteSettings].Props.NameChangeCase(
+  scKebabCase, {NestedClasses=}true, {NestedEnums=}true);
+```
+
+This includes inherited route properties, nested cache settings and set
+values (e.g. `hpoNoFolderHtmlIndex` becomes `no-folder-html-index`).
+Other applications can use their own settings class (or the native
+`THttpProxyUrlSettings` class) and select their preferred convention.
+Because nested class and enum/set RTTI is shared process-wide, perform
+this registration once, before loading settings or starting worker
+threads, and keep it consistent throughout the application. Without
+this opt-in, use Pascal property names such as `StripPrefix` and
+original RTTI set names such as `hpoNoFolderHtmlIndex`.
 
 For example, the following is a minimal file containing a single public
 static route (the directory must exist):

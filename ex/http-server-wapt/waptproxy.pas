@@ -300,6 +300,8 @@ begin
 end;
 
 initialization
-  Rtti.ByClass[TWaptRouteSettings].Props.NameChangeCase(scKebabCase);
+  // Application-level JSON naming policy, including inherited properties,
+  // nested cache settings and enum/set identifiers.
+  Rtti.ByClass[TWaptRouteSettings].Props.NameChangeCase(scKebabCase, true, true);
 
 end.

@@ -14584,7 +14584,6 @@ type
 constructor TTestProxySettings.Create;
 begin
   fUrlSettingsClass := TTestProxyUrlSettings;
-  Rtti.ByClass[TTestProxyUrlSettings].Props.NameChangeCase(scKebabCase);
   inherited Create;
 end;
 
@@ -14720,32 +14719,55 @@ var
     end;
   end;
 
-  procedure CheckRouteFile;
+  procedure CheckRouteFile(KebabCase: boolean);
   var
     parsed: TTestProxySettings;
     route: THttpProxyUrlSettings;
     name: TFileName;
+    json: RawUtf8;
   begin
     name := TempDir + 'proxy-routes.json';
-    parsed := TTestProxySettings.Create;
+    parsed := nil;
     try
+      // Opt in for this test only: the native proxy must not change shared RTTI.
+      if KebabCase then
+        Rtti.ByClass[TTestProxyUrlSettings].Props.NameChangeCase(scKebabCase, true, true)
+      else
+      begin
+        Check(Rtti[TypeInfo(THttpProxyUrlOptions)].Cache.EnumCustomText = nil,
+          'native option RTTI');
+        Check(Rtti[TypeInfo(TUriRouterMethods)].Cache.EnumCustomText = nil,
+          'native method RTTI');
+      end;
+      parsed := TTestProxySettings.Create;
       Check(FileFromString('{"path":"/single","source":"' + ORIGIN + '"}', name));
       CheckEqual(parsed.AddFromFile(name), 1, 'single route object');
       route := parsed.Url[0];
-      Check(FileFromString('[{"path":"/async/*","source":"' + ORIGIN +
-        '","reverse-proxy":true,"custom-value":42,"strip-prefix":"/async",' +
-        '"methods":["get","post"],"options":["no-folder-html-index","publish-sha-256"],' +
-        '"mem-cache":{"max-size-kb":64,"timeout-sec":30}},' +
-        '{"path":"/other","source":"' + ORIGIN + '"}]', name));
+      if KebabCase then
+        json := '[{"path":"/async/*","source":"' + ORIGIN +
+          '","reverse-proxy":true,"custom-value":42,"strip-prefix":"/async",' +
+          '"methods":["get","post"],"options":["no-folder-html-index","publish-sha-256"],' +
+          '"mem-cache":{"max-size-kb":64,"timeout-sec":30}},' +
+          '{"path":"/other","source":"' + ORIGIN + '"}]'
+      else
+        json := '[{"Path":"/async/*","Source":"' + ORIGIN +
+          '","ReverseProxy":true,"CustomValue":42,"StripPrefix":"/async",' +
+          '"Methods":["urmGet","urmPost"],"Options":["hpoNoFolderHtmlIndex","hpoPublishSha256"],' +
+          '"MemCache":{"MaxSizeKB":64,"TimeoutSec":30}},' +
+          '{"Path":"/other","Source":"' + ORIGIN + '"}]';
+      Check(FileFromString(json, name));
       CheckEqual(parsed.AddFromFile(name), 2, 'route array');
       if Check(length(parsed.Url) = 3) then
       begin
         Check(parsed.Url[1].ReverseProxy, 'native JSON reverse proxy flag');
-        Check(parsed.Url[1].Methods = [urmGet, urmPost], 'short HTTP method names');
+        Check(parsed.Url[1].Methods = [urmGet, urmPost], 'HTTP method names');
         Check(parsed.Url[1].Options = [hpoNoFolderHtmlIndex, hpoPublishSha256],
-          'kebab-case option names');
+          'option names');
+        if KebabCase then
+          Check(PosEx('"options":["no-folder-html-index","publish-sha-256"]',
+            ObjectToJson(parsed.Url[1])) > 0, 'kebab-case set serialization');
         CheckEqual(parsed.Url[1].StripPrefix, '/async');
-        CheckEqual(parsed.Url[1].MemCache.MaxSizeKB, 64, 'nested kebab-case');
+        CheckEqual(parsed.Url[1].MemCache.MaxSizeKB, 64, 'nested property name');
         CheckEqual(parsed.Url[1].MemCache.TimeoutSec, 30);
         if Check(parsed.Url[1] is TTestProxyUrlSettings) then
           CheckEqual(TTestProxyUrlSettings(parsed.Url[1]).CustomValue, 42,
@@ -14784,6 +14806,8 @@ var
     finally
       parsed.Free;
       DeleteFile(name);
+      if KebabCase then
+        Rtti.ByClass[TTestProxyUrlSettings].Props.NameChangeCase(scNoTrim, true, true);
     end;
   end;
 
@@ -14859,8 +14883,8 @@ begin
     url.Disabled := true; // no FastCGI application needed here
     fn := TempDir + 'proxyfactory.json';
     try
-      if not CheckFailed(FileFromString(JsonEncode(['path', '/json/*',
-        'strip-prefix', '/json', 'source', StringToUtf8(root), 'custom-value', 42]), fn)) then
+      if not CheckFailed(FileFromString(JsonEncode(['Path', '/json/*',
+        'StripPrefix', '/json', 'Source', StringToUtf8(root), 'CustomValue', 42]), fn)) then
         CheckEqual(settings.AddFromFiles(TempDir, 'proxyfactory.json'), 1);
     finally
       DeleteFile(fn);
@@ -14874,7 +14898,9 @@ begin
     if not CheckFailed(url is TTestProxyUrlSettings) then
       CheckEqual(TTestProxyUrlSettings(url).CustomValue, 42);
     CheckEqual(url.HttpKeepAlive, 30); // inherited default
-    CheckRouteFile;
+    CheckRouteFile(false); // native RTTI defaults
+    CheckRouteFile(true);  // application-selected kebab-case
+    CheckRouteFile(false); // verify restoration of native names
     CheckLocations;
     proxy := TTestProxyServer.Create(settings);
     Check(not proxy.FactoryAssignedServer, 'before Start');

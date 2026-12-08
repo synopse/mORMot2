@@ -3251,10 +3251,9 @@ var
     finally
       t.Free;
     end;
-    // Proxy route and cache RTTI use kebab-case for both JSON and INI.
     u := '[MemCache]'#13#10 +
-         'max-size-kb = 2'#13#10 +
-         'timeout-sec = 300'#13#10 +
+         'MaxSizeKB = 2'#13#10 +
+         'TimeoutSec = 300'#13#10 +
          #13#10 +
          '[DiskCache]'#13#10 +
          'Path = /home/proxycache'#13#10 +
@@ -3262,17 +3261,17 @@ var
          '[Url-Debian]'#13#10 +
          'Methods = get,head'#13#10 +
          'Source = http://ftp.debian.org'#13#10 +
-         'http-head-cache-sec = 61'#13#10 +
-         'http-keep-alive = 31'#13#10 +
-         'http-direct-get-kb = 17'#13#10 +
-         'mem-cache.force-csv = csv'#13#10 +
+         'HttpHeadCacheSec = 61'#13#10 +
+         'HttpKeepAlive = 31'#13#10 +
+         'HttpDirectGetKB = 17'#13#10 +
+         'MemCache.ForceCsv = csv'#13#10 +
          #13#10 +
          '[Url-Ubuntu]'#13#10 +
          'Methods = get, post, "head" '#13#10 +
          'Source = http://ftp.ubuntu.org'#13#10 +
-         'http-head-cache-sec = 160'#13#10 +
-         'http-keep-alive = 130'#13#10 +
-         'http-direct-get-kb = 161'#13#10 +
+         'HttpHeadCacheSec = 160'#13#10 +
+         'HttpKeepAlive = 130'#13#10 +
+         'HttpDirectGetKB = 161'#13#10 +
          #13#10 +
          '[UrlIgnored]'#13#10 +
          'Methods = post'#13#10 +

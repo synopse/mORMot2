@@ -3,6 +3,8 @@
 `waptserver.dpr` is a foreground HTTPS frontend for an existing WAPT HTTP
 origin. Start with [wapt-routes.example.json](wapt-routes.example.json), a
 six-route example using kebab-case JSON settings and ordered path patterns.
+The sample explicitly selects this human-friendly naming convention at
+application startup; the generic proxy retains its native RTTI names.
 
 See the [proxy configuration guide](proxy-configuration.md) for tutorials,
 command-line usage and the complete JSON route settings reference.
