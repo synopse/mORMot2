@@ -212,9 +212,12 @@ type
   // TSqlDBZeosConnection is closed by the driver after "server has gone away",
   // and counting its statements to detect any reuse from the cache
   TSqlDBSQLite3ConnectionLost = class(TSqlDBSQLite3Connection)
+  protected
+    procedure CacheChanged(Sender: TObject);
   public
     Lost: boolean;
-    Created, Destroyed: integer;
+    Created, Destroyed, PublishedRefCount: integer;
+    procedure WatchCachePublication;
     function IsConnected: boolean; override;
     function NewStatement: TSqlDBStatement; override;
   end;
@@ -262,6 +265,22 @@ end;
 function TSqlDBSQLite3ConnectionPropertiesNoStatement.NewConnection: TSqlDBConnection;
 begin
   result := TSqlDBSQLite3ConnectionNoStatement.Create(self);
+end;
+
+procedure TSqlDBSQLite3ConnectionLost.WatchCachePublication;
+begin
+  PublishedRefCount := -1;
+  fCache.OnChange := CacheChanged;
+end;
+
+procedure TSqlDBSQLite3ConnectionLost.CacheChanged(Sender: TObject);
+var
+  cache: TRawUtf8List;
+begin
+  cache := TRawUtf8List(Sender);
+  if cache.Count <> 0 then
+    PublishedRefCount :=
+      TSqlDBStatement(cache.Objects[cache.Count - 1]).RefCount;
 end;
 
 function TSqlDBSQLite3ConnectionLost.IsConnected: boolean;
@@ -931,6 +950,39 @@ var
   i, n: integer;
   ids: array[0..3] of TID;
   res: TIDDynArray;
+
+  procedure TestReconnect;
+  const
+    SQL = 'select 1 from rdb$database';
+  var
+    conn: TSqlDBZeosConnection;
+    st: ISqlDBStatement;
+    direct: boolean;
+  begin
+    conn := Props.ThreadSafeConnection as TSqlDBZeosConnection;
+    conn.ClearStatementCache;
+    for direct := false to true do
+    begin
+      st := conn.NewStatementPrepared(SQL, true, true);
+      Check(scOnClient in st.Instance.Cache, 'Zeos cached');
+      conn.Database.Close; // driver closes without mORMot Disconnect
+      Check(not conn.Connected, 'Zeos driver closed');
+      if direct then
+        conn.Connect
+      else
+        with conn.NewStatement do
+          Free;
+      Check(conn.Connected, 'Zeos reconnected');
+      Check(not (scOnClient in st.Instance.Cache), 'Zeos stale cache cleared');
+      st := nil; // old statement may no longer be executable
+      st := conn.NewStatementPrepared(SQL, true, true);
+      st.ExecutePrepared;
+      Check(st.Step, 'Zeos fresh statement');
+      CheckEqual(st.ColumnInt(0), 1, 'Zeos fresh value');
+      st := nil;
+    end;
+  end;
+
 begin
   if not FileExists(FIREBIRDEMBEDDEDDLL) then
     exit;
@@ -1015,6 +1067,7 @@ begin
             Client.Free;
             Http.Free;
           end;
+          TestReconnect; // no more concurrent HTTP requests
         finally
           Server.Free;
         end;
@@ -1504,7 +1557,13 @@ begin
         CheckEqual(held.ColumnInt(0), 11, 'held value');
         held := nil;
         CheckEqual(conn.Destroyed, 3, 'held released by its owner');
+        // AddObject() notifies before the cache acquires its own reference:
+        // the caller must already hold one to prevent concurrent reuse/free.
+        conn.WatchCachePublication;
+        CheckEqual(Run('select ?*1', 6), 5, 'published');
+        Check(conn.PublishedRefCount > 0, 'caller reference before publication');
       finally
+        held := nil;
         conn.Free;
       end;
     end;

@@ -875,6 +875,8 @@ begin
       log.Log(sllTrace, 'Connect to % % for % at %:%',
         [Protocol, Database, HostName, Port]);
   try
+    if fDatabase.IsClosed then
+      ClearStatementCache; // invalidate old statements before any reconnection
     fDatabase.Open;
     if log <> nil then
       log.log(sllDB, 'Connected to % using % %', [fProperties.ServerName,

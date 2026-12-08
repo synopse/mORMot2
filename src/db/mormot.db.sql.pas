@@ -7639,6 +7639,7 @@ var
         if iscacheable then
           include(stmt.fCache, scPossible);
         stmt.Prepare(aSql, ExpectResults);
+        result := stmt; // acquire our reference before publishing to the cache
         if tocache then
         begin
           fCacheSafe.Lock; // protect fCache access
@@ -7661,7 +7662,6 @@ var
             fCacheSafe.UnLock;
           end;
         end;
-        result := stmt;
       finally
         InternalProcess(speNonActive);
       end;
@@ -7677,7 +7677,8 @@ var
           SynDBLog.Add.LogLines(sllSQL, pointer(cachedsql), self, '--');
         end;
         {$endif SYNDB_SILENCE}
-        stmt.Free;
+        if result = nil then
+          stmt.Free; // no interface reference acquired if Prepare failed
         result := nil;
         ExceptionUtf8(E, fErrorMessage);
         fErrorException := PPointer(E)^;
