@@ -2219,6 +2219,7 @@ function AsnSafeOct(const Content: array of TAsnObject): TAsnObject;
 procedure AsnAdd(var Data: TAsnObject; const Buffer: TAsnObject; AsnType: integer);
 
 /// decode the len of a ASN.1 binary item from a TAsnObject instance
+// - returns high(cardinal) without changing Start on an invalid length header
 function AsnDecLen(var Start: integer; const Buffer: TAsnObject): cardinal;
   {$ifdef HASINLINE} inline; {$endif}
 
@@ -2286,6 +2287,11 @@ type
 // - returns the ASN.1 value type, and pointers to the ASN.1 raw value itself
 // - this function is the fastest way to parse some ASN.1 content
 function AsnNextBuffer(var Input, Value: TAsnBuffer): integer; overload;
+
+/// like AsnNextBuffer(), but also enforce definite, minimal DER lengths
+// - constructed values are consumed in full: use nested TAsnBuffer instances
+// - BIT STRING unused bits are still skipped, as in AsnNextBuffer()
+function AsnNextDer(var Input, Value: TAsnBuffer): integer;
 
 /// parse the next ASN.1 value using TAsnBuffer as input/output into UTF-8 text
 // - same logic than SetAsnText() but into Value with no memory alloc
@@ -7073,15 +7079,27 @@ end;
 function AsnDecLen(var Start: integer; const Buffer: TAsnObject): cardinal;
 var
   p: PByteArray;
+  len, n: integer;
 begin
-  p := @PByteArray(Buffer)[Start - 1];
-  result := p^[0];
-  inc(Start);
-  if result <= $7f then             // most common case
+  result := high(cardinal);
+  len := length(Buffer);
+  if (Start <= 0) or
+     (Start > len) then
     exit;
-  result := result and $7f;         // $8x means x bytes of length
-  inc(Start, result);
-  result := bswapN(@p^[1], result); // efficiently inlined
+  p := @PByteArray(Buffer)[Start - 1];
+  n := p^[0];
+  if n <= $7f then             // most common case
+  begin
+    result := n;
+    inc(Start);
+    exit;
+  end;
+  n := n and $7f;              // $8x means x bytes of length
+  if (n > SizeOf(result)) or
+     (n > len - Start) then
+    exit; // truncated or wider than cardinal
+  result := bswapN(@p^[1], n); // preserve historical BER $80 handling
+  inc(Start, n + 1);
 end;
 
 function AsnEncInt(Value: Int64): TAsnObject;
@@ -7471,19 +7489,22 @@ end;
 function AsnDecHeader(var Pos: integer; const Buffer: TAsnObject;
   out AsnType, AsnSize: integer): boolean;
 var
-  vtype, len: integer;
+  vtype, len, p: integer;
+  size: cardinal;
 begin
   result := false;
   len := length(Buffer);
-  if Pos > len then
+  if (Pos <= 0) or
+     (Pos >= len) then // at least tag and length
     exit;
   vtype := ord(Buffer[Pos]);
-  inc(Pos);
-  AsnSize := AsnDecLen(Pos, Buffer);
-  dec(len, Pos - 1); // remaining bytes after this header
-  if (len < 0) or
-     (cardinal(AsnSize) > cardinal(len)) then
-    exit; // avoid overflow - also with a negative AsnSize
+  p := Pos + 1;
+  size := AsnDecLen(p, Buffer);
+  if (size > cardinal(len - (p - 1))) or
+     ((vtype = ASN1_BITSTR) and (size = 0)) then
+    exit; // no signed overflow or missing BIT STRING unused-bits byte
+  Pos := p;
+  AsnSize := size;
   AsnType := vtype;
   result := true;
 end;
@@ -7552,9 +7573,10 @@ var
 begin // very optimized code
   result := ASN1_NULL;
   ilen := Input.Len;
-  dec(ilen, 2);
-  if ilen < 0 then
+  if (ilen < 2) or
+     (Input.Data = nil) then
     exit;
+  dec(ilen, 2);
   p := Input.Data;   // inlined AsnDecHeader()
   vlen := p[1];
   p := @p[2];
@@ -7563,9 +7585,10 @@ begin // very optimized code
     vlen := vlen and $7f;
     if vlen <> 0 then
     begin
+      if (vlen > SizeOf(n)) or
+         (vlen > ilen) then
+        exit; // truncated or wider than PtrInt
       dec(ilen, vlen);
-      if ilen < 0 then
-        exit;
       n := p[0];     // inlined bswapN()
       repeat
         p := @p[1];
@@ -7578,20 +7601,44 @@ begin // very optimized code
       vlen := n;
     end;
   end;
-  if PtrUInt(vlen) > PtrUInt(ilen) then
-    exit; // avoid overflow - also with a negative vlen
+  if (PtrUInt(vlen) > PtrUInt(ilen)) or
+     ((PByte(Input.Data)^ = ASN1_BITSTR) and
+      (vlen = 0)) then
+    exit; // avoid overflow or missing BIT STRING unused-bits byte
   dec(ilen, vlen);
   result := PByte(Input.Data)^; // return ASN.1 type on success
   Input.Data := @p[vlen];
   Input.Len := ilen;
-  if (result = ASN1_BITSTR) and
-     (vlen <> 0) then
+  if result = ASN1_BITSTR then
   begin
     p := @p[1];      // ignore bit length
     dec(vlen);
   end;
   Value.Data := p;
   Value.Len := vlen;
+end;
+
+function AsnNextDer(var Input, Value: TAsnBuffer): integer;
+var
+  p: PByteArray;
+  n: PtrInt;
+begin
+  result := ASN1_NULL;
+  if (Input.Len < 2) or
+     (Input.Data = nil) then
+    exit;
+  p := Input.Data;
+  if p[1] > $7f then
+  begin
+    n := p[1] and $7f;
+    if (n = 0) or
+       (n > SizeOf(PtrInt)) or
+       (n > Input.Len - 2) or
+       (p[2] = 0) or
+       ((n = 1) and (p[2] < $80)) then
+      exit; // DER requires a definite length encoded in the fewest bytes
+  end;
+  result := AsnNextBuffer(Input, Value);
 end;
 
 function AsnNextBufferUtf8(var Input, Value: TAsnBuffer;
@@ -7629,7 +7676,8 @@ var
   p: PtrInt;
   input: TAsnBuffer;
 begin
-  if Buffer = '' then
+  if (Pos <= 0) or
+     (Pos > length(Buffer)) then
     result := ASN1_NULL
   else
   begin

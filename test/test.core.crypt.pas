@@ -50,6 +50,7 @@ type
       out HA0: THash512Rec): TAuthServerResult;
     procedure CatalogRunAsym(Context: TObject);
     procedure CatalogKem(cka: TCryptKeyAlgo);
+    procedure CatalogPqcDer;
     procedure CatalogCross(cka: TCryptKeyAlgo;
       priv1: TCryptPrivateKeyClass; pub1: TCryptPublicKeyClass;
       priv2: TCryptPrivateKeyClass; pub2: TCryptPublicKeyClass);
@@ -4970,6 +4971,64 @@ begin
   CheckEqual(BinToHex(s2), _mlkem512k);
 end;
 
+procedure TTestCoreCrypto.CatalogPqcDer;
+var
+  cka: TCryptKeyAlgo;
+  pub, priv, raw, seed, choice, oid, alg, bits, oct: RawByteString;
+  pos, typ, siz: integer;
+begin
+  // container parsing should work even without any PQC provider
+  raw := RandomAnsi7(1312); // exercise long-form DER lengths
+  for cka := ckaMlDsa44 to ckaMlKem1024 do
+  begin
+    if cka in CKA_MLKEM then
+      seed := RandomAnsi7(MLKEM_SEEDSIZE)
+    else
+      seed := RandomAnsi7(MLDSA_SEEDSIZE);
+    choice := Asn(ASN1_CTX0, [seed]);
+    oid := AsnOid(pointer(CKA_OID[cka]));
+    alg := CkaToSeq(cka);
+    oct := AsnOctStr(choice);
+    bits := Asn(ASN1_BITSTR, [raw]);
+    pub := X509PubKeyToDer(cka, raw);
+    priv := Asn(ASN1_SEQ, [Asn(0), alg, oct]);
+    Check(SeqToEccPubKey(cka, pub) = raw, 'pqc spki');
+    Check(SeqToEccPrivKey(cka, priv) = choice, 'pqc pkcs8');
+    // no fields outside their declared outer or AlgorithmIdentifier sequence
+    Check(SeqToEccPubKey(cka, #48#0 + alg + bits) = '', 'spki outer');
+    Check(SeqToEccPubKey(cka, Asn(ASN1_SEQ, [#48#0, oid, bits])) = '',
+      'spki short alg');
+    Check(SeqToEccPubKey(cka, Asn(ASN1_SEQ, [Asn(ASN1_SEQ, [oid, bits])])) = '',
+      'spki long alg');
+    Check(SeqToEccPrivKey(cka, #48#0 + Asn(0) + alg + oct) = '', 'pkcs8 outer');
+    Check(SeqToEccPrivKey(cka, Asn(ASN1_SEQ, [Asn(0), #48#0, oid, oct])) = '',
+      'pkcs8 short alg');
+    Check(SeqToEccPrivKey(cka, Asn(ASN1_SEQ, [Asn(0),
+      Asn(ASN1_SEQ, [oid, oct])])) = '', 'pkcs8 long alg');
+    Check(SeqToEccPubKey(cka, pub + #0) = '', 'spki trailing');
+    Check(SeqToEccPrivKey(cka, priv + #0) = '', 'pkcs8 trailing');
+    // PQC AlgorithmIdentifier parameters MUST be absent
+    Check(SeqToEccPubKey(cka, Asn(ASN1_SEQ, [
+      Asn(ASN1_SEQ, [oid, #5#0]), bits])) = '', 'spki params');
+    Check(SeqToEccPrivKey(cka, Asn(ASN1_SEQ, [Asn(0),
+      Asn(ASN1_SEQ, [oid, #5#0]), oct])) = '', 'pkcs8 params');
+    // exact DER version, definite and minimal lengths
+    Check(SeqToEccPrivKey(cka, Asn(ASN1_SEQ, [#2#0, alg, oct])) = '',
+      'empty version');
+    Check(SeqToEccPrivKey(cka, Asn(ASN1_SEQ, [#2#2#0#0, alg, oct])) = '',
+      'nonminimal version');
+    Check(SeqToEccPrivKey(cka, HexToBin('3080') + Asn(0) + alg + oct + #0#0) = '',
+      'indefinite pkcs8');
+    Check(SeqToEccPrivKey(cka, HexToBin('3081') + AnsiChar(length(priv) - 2) +
+      copy(priv, 3, MaxInt)) = '', 'nonminimal pkcs8');
+    pos := 1;
+    if CheckFailed(AsnDecHeader(pos, bits, typ, siz), 'bit header') then
+      exit;
+    bits[pos] := #1; // non-zero unused bits in a raw public key
+    Check(SeqToEccPubKey(cka, Asn(ASN1_SEQ, [alg, bits])) = '', 'unused bits');
+  end;
+end;
+
 procedure TTestCoreCrypto.CatalogCross(cka: TCryptKeyAlgo;
   priv1: TCryptPrivateKeyClass; pub1: TCryptPublicKeyClass;
   priv2: TCryptPrivateKeyClass; pub2: TCryptPublicKeyClass);
@@ -5043,6 +5102,10 @@ var
   pk: ICryptPublicKey;
   pub, der, seed, both, c, s, s2: RawByteString;
   caa: TCryptAsymAlgo;
+  asy: TCryptAsym;
+  {$ifdef CPU64}
+  badlen: PtrInt;
+  {$endif CPU64}
 
   function Pkcs8(const choice, attributes: RawByteString): RawByteString;
   begin
@@ -5076,6 +5139,7 @@ begin
   sk := TCryptPrivateKeyCngMl.Create;
   pub := sk.Generate(cka);
   CheckEqual(length(pub), ML_PUB[cka], 'pubsize');
+  caa := low(MLDSA_PRIVSIZE);
   if cka in CKA_MLKEM then
   begin
     CheckEqual(MLKEM_PRIVSIZE[cka], ML_PRIV[cka]);
@@ -5083,7 +5147,6 @@ begin
   end
   else
   begin
-    caa := low(MLDSA_PRIVSIZE);
     while CAA_CKA[caa] <> cka do
       inc(caa);
     CheckEqual(MLDSA_PRIVSIZE[caa], ML_PRIV[cka]);
@@ -5109,6 +5172,7 @@ begin
   delete(seed, 1, 2); // trim its ASN.1 header
   Bad(Pkcs8(Asn(ASN1_CTX0, [copy(seed, 2, MaxInt)]), ''), 'seed-1');
   Bad(Pkcs8(Asn(ASN1_CTX0, [seed + #0]), ''), 'seed+1');
+  Bad(Pkcs8(HexToBin('8081') + AnsiChar(length(seed)) + seed, ''), 'seed nonminimal');
   Bad(Pkcs8(Asn(ASN1_CTX0, [seed]) + ASN_NULL, ''), 'seed field');
   Bad(Pkcs8(Asn(ASN1_CTX0, [seed]), HexToBin('a000')), 'attributes');
   Bad(Pkcs8(Asn(ASN1_OCTSTR, [RandomAnsi7(ML_PRIV[cka] - 1)]), ''), 'priv-1');
@@ -5163,6 +5227,23 @@ begin
     Check(sk.Sign(caa, pointer(pub), -1) = '', 'sign len');
     Check(not pk.Verify(caa, pointer(pub), pointer(s), -1, length(s)), 'data len');
     Check(not pk.Verify(caa, pointer(pub), pointer(s), length(pub), -1), 'sig len');
+    Check(sk.Sign(caa, nil, 1) = '', 'nil sign data');
+    Check(not pk.Verify(caa, nil, pointer(s), 1, length(s)), 'nil verify data');
+    Check(not pk.Verify(caa, pointer(pub), nil, length(pub), length(s)), 'nil sig');
+    asy := mormot.crypt.factory.Asym(CAA_JWT[caa] + '-cng');
+    if not CheckFailed(asy <> nil, 'cng asym') then
+    begin
+      Check(not asy.Sign(nil, pointer(pub), -1, der, s2, ''), 'asym sign len');
+      Check(s2 = '', 'asym no sig');
+      Check(not asy.Verify(nil, pointer(pub), -1, pub, s), 'asym verify len');
+      {$ifdef CPU64}
+      // this would narrow to length(pub), i.e. a valid message, on Win64
+      badlen := PtrInt(Int64(high(cardinal)) + 1) + length(pub);
+      Check(not asy.Sign(nil, pointer(pub), badlen, der, s2, ''), 'asym big sign');
+      Check(s2 = '', 'asym no big sig');
+      Check(not asy.Verify(nil, pointer(pub), badlen, pub, s), 'asym big verify');
+      {$endif CPU64}
+    end;
   except
     Check(false, 'len'); // and never raises any exception
   end;
@@ -5175,6 +5256,8 @@ var
   pub: array[ckaMlDsa44 .. ckaMlKem1024] of TCryptPublicKeyClass;
   priv: array[ckaMlDsa44 .. ckaMlKem1024] of TCryptPrivateKeyClass;
   sk: ICryptPrivateKey;
+  caa: TCryptAsymAlgo;
+  asy: TCryptAsym;
 begin
   overridden := [];
   for cka := low(pub) to high(pub) do
@@ -5219,8 +5302,14 @@ begin
       begin
         CatalogKem(cka);
         if cka in CKA_MLDSA then
-          CatalogRunAsym(CryptAsym[
-            TCryptAsymAlgo(ord(caaMlDsa44) + ord(cka) - ord(ckaMlDsa44))]);
+        begin
+          caa := low(MLDSA_SIGSIZE);
+          while CAA_CKA[caa] <> cka do
+            inc(caa);
+          asy := mormot.crypt.factory.Asym(CAA_JWT[caa] + '-cng');
+          if not CheckFailed(asy <> nil, 'cng asym') then
+            CatalogRunAsym(asy);
+        end;
       end;
   finally
     for cka := low(pub) to high(pub) do
@@ -5798,6 +5887,7 @@ var
  end;
 
 begin
+  CatalogPqcDer;
   // validate AesAlgoNameEncode / TAesMode
   FillZero(key);
   for k := 0 to 2 do

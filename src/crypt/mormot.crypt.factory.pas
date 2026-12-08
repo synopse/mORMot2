@@ -5076,6 +5076,43 @@ begin
   FillZero(oct);
 end;
 
+// the PQC key formats have an exact AlgorithmIdentifier and no extra fields
+function PqcKeyFromDer(cka: TCryptKeyAlgo; const seq: RawByteString;
+  privatekey: boolean): RawByteString;
+var
+  inp, outer, alg, key: TAsnBuffer;
+  oid: RawByteString;
+begin
+  FastAssignNew(result);
+  inp.Data := pointer(seq);
+  inp.Len := length(seq);
+  if (AsnNextDer(inp, outer) <> ASN1_SEQ) or
+     (inp.Len <> 0) then
+    exit;
+  if privatekey and
+     ((AsnNextDer(outer, key) <> ASN1_INT) or
+      (key.Len <> 1) or
+      (PByte(key.Data)^ <> 0)) then // PKCS#8 version 0
+    exit;
+  if AsnNextDer(outer, alg) <> ASN1_SEQ then
+    exit;
+  oid := AsnOid(pointer(CKA_OID[cka]));
+  if (alg.Len <> length(oid)) or
+     not CompareMem(alg.Data, pointer(oid), alg.Len) then
+    exit; // exactly the OID TLV, with no parameters
+  if privatekey then
+  begin
+    if AsnNextDer(outer, key) <> ASN1_OCTSTR then
+      exit;
+  end
+  else if (AsnNextDer(outer, key) <> ASN1_BITSTR) or
+          (key.Len = 0) or
+          (PByte(PtrUInt(key.Data) - 1)^ <> 0) then
+    exit; // the raw public key is octet-aligned
+  if outer.Len = 0 then // no attributes nor trailing fields
+    FastSetRawByteString(result, key.Data, key.Len);
+end;
+
 function SeqToEccPrivKey(cka: TCryptKeyAlgo; const seq: RawByteString;
   rfcpub: PRawByteString): RawByteString;
 var
@@ -5086,6 +5123,11 @@ begin
   FastAssignNew(result);
   if rfcpub <> nil then
     rfcpub^ := '';
+  if cka in CKA_MLDSA + CKA_MLKEM then
+  begin
+    result := PqcKeyFromDer(cka, seq, {privatekey=}true);
+    exit;
+  end;
   // initial sequence decoding
   pos := 1;
   if AsnNext(pos, seq) <> ASN1_SEQ then
@@ -5112,13 +5154,8 @@ begin
                  (AsnNextBuffer(pos, seq, oct) = ASN1_OCTSTR) and
                  (AsnNextBuffer(oct, @key) = ASN1_OCTSTR) then
                 result := key;
-            ckaMlDsa44 .. ckaMlKem1024: // seed and/or key, as from OpenSSL 3.5
-              if (oid = CKA_OID[cka]) and
-                 (AsnNextRaw(pos, seq, key) = ASN1_OCTSTR) and
-                 (pos > length(seq)) then // no attributes nor any other field
-                result := key;
           else
-            exit; // this function is dedicated to ECC and post-quantum keys
+            exit; // this function is dedicated to ECC
           end;
       1: // RFC 5915 EC key pair alternate format
         if (cka in CKA_ECC) and
@@ -5148,7 +5185,12 @@ var
   pos: integer;
 begin
   FastAssignNew(result);
-  // PKCS#8 sequence decoding
+  if cka in CKA_MLDSA + CKA_MLKEM then
+  begin
+    result := PqcKeyFromDer(cka, seq, {privatekey=}false);
+    exit;
+  end;
+  // SubjectPublicKeyInfo sequence decoding
   pos := 1;
   if (AsnNext(pos, seq) <> ASN1_SEQ) or
      (AsnNext(pos, seq) <> ASN1_SEQ) or // algorithm
@@ -5160,17 +5202,14 @@ begin
       if (oid <> ASN1_OID_X962_PUBLICKEY) or
          (AsnNext(pos, seq, @oid) <> ASN1_OBJID) then
         exit;
-    ckaEdDSA,
-    ckaMlDsa44 .. ckaMlKem1024:
+    ckaEdDSA:
       ; // a single OID with no parameter
   else
     exit; // this function is dedicated to ECC: use X509PubKeyFromDer() instead
   end;
   if oid = CKA_OID[cka] then
     // public key raw binary extraction
-    if (AsnNextRaw(pos, seq, result) <> ASN1_BITSTR) or
-       ((cka in CKA_MLDSA + CKA_MLKEM) and
-        (pos <= length(seq))) then // those have no other field
+    if AsnNextRaw(pos, seq, result) <> ASN1_BITSTR then
       FastAssignNew(result);
 end;
 

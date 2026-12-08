@@ -794,10 +794,13 @@ begin
   else
     for caa := low(MLDSA_PUBSIZE) to high(MLDSA_PUBSIZE) do
       if CAA_CKA[caa] = cka then
+      begin
         if blob = cmbPublic then
           result := MLDSA_PUBSIZE[caa]
         else
           result := MLDSA_PRIVSIZE[caa];
+        break;
+      end;
 end;
 
 function CngMlParamSet(cka: TCryptKeyAlgo; out len: PtrInt): PWideChar;
@@ -845,28 +848,33 @@ begin
   result := nil;
   kem := cka in CKA_MLKEM;
   if (CngMlProvider[kem] = nil) or
+     (key = nil) or
      (keylen <> CngMlSize(cka, blob)) then // exact size before any allocation
     exit;
   ps := CngMlParamSet(cka, pslen);
   h := tmp.Init(SizeOf(h^) + pslen + keylen); // header + parameter set + key
-  h^.dwMagic := CNGML_MAGIC[kem, blob];
-  h^.cbParameterSet := pslen;
-  h^.cbKey := keylen;
-  inc(h);
-  MoveFast(ps^, h^, pslen);
-  MoveFast(key^, PByteArray(h)[pslen], keylen);
-  if WinBCrypt.ImportKeyPair(CngMlProvider[kem], nil, CNGML_BLOB[kem, blob],
-       result, tmp.buf, tmp.len, 0) <> 0 then
-    result := nil;
-  if blob <> cmbPublic then
-    FillCharFast(tmp.buf^, tmp.len, 0); // anti-forensic
-  tmp.Done;
+  try
+    h^.dwMagic := CNGML_MAGIC[kem, blob];
+    h^.cbParameterSet := pslen;
+    h^.cbKey := keylen;
+    inc(h);
+    MoveFast(ps^, h^, pslen);
+    MoveFast(key^, PByteArray(h)[pslen], keylen);
+    if WinBCrypt.ImportKeyPair(CngMlProvider[kem], nil, CNGML_BLOB[kem, blob],
+         result, tmp.buf, tmp.len, 0) <> 0 then
+      result := nil;
+  finally
+    if blob <> cmbPublic then
+      FillCharFast(tmp.buf^, tmp.len, 0); // anti-forensic
+    tmp.Done;
+  end;
 end;
 
 function CngMlExport(key: BCRYPT_KEY_HANDLE; cka: TCryptKeyAlgo;
   blob: TCngMlBlob): RawByteString;
 var
-  typ: PWideChar;
+  kem: boolean;
+  typ, ps: PWideChar;
   keylen, pslen: PtrInt;
   len: cardinal;
   h: PCngMlKeyBlob;
@@ -876,19 +884,28 @@ begin
   FastAssignNew(result);
   if key = nil then
     exit;
-  typ := CNGML_BLOB[cka in CKA_MLKEM, blob];
+  kem := cka in CKA_MLKEM;
+  typ := CNGML_BLOB[kem, blob];
   keylen := CngMlSize(cka, blob);
-  CngMlParamSet(cka, pslen);
+  ps := CngMlParamSet(cka, pslen);
   len := 0;
   if (WinBCrypt.ExportKey(key, nil, typ, nil, 0, len, 0) <> 0) or
      (len <> cardinal(SizeOf(h^) + pslen + keylen)) then // before allocation
     exit;
   h := tmp.Init(len);
-  if WinBCrypt.ExportKey(key, nil, typ, h, len, len, 0) = 0 then
-    FastSetRawByteString(result, @PByteArray(h)[SizeOf(h^) + pslen], keylen);
-  if blob <> cmbPublic then
-    FillCharFast(tmp.buf^, tmp.len, 0); // anti-forensic
-  tmp.Done;
+  try
+    if (WinBCrypt.ExportKey(key, nil, typ, h, len, len, 0) = 0) and
+       (len = cardinal(tmp.len)) and
+       (h^.dwMagic = CNGML_MAGIC[kem, blob]) and
+       (h^.cbParameterSet = cardinal(pslen)) and
+       (h^.cbKey = cardinal(keylen)) and
+       CompareMem(@PByteArray(h)[SizeOf(h^)], ps, pslen) then
+      FastSetRawByteString(result, @PByteArray(h)[SizeOf(h^) + pslen], keylen);
+  finally
+    if blob <> cmbPublic then
+      FillCharFast(tmp.buf^, tmp.len, 0); // anti-forensic
+    tmp.Done;
+  end;
 end;
 
 
@@ -926,9 +943,13 @@ function TCryptPublicKeyCngMl.Verify(Algorithm: TCryptAsymAlgo;
 begin
   // no padding info is pure ML-DSA with an empty context, as X.509 or JWT
   result := (self <> nil) and
+            (fKey <> nil) and
+            (Algorithm in CAA_MLDSA) and
             (CAA_CKA[Algorithm] = fKeyAlgo) and // ML-DSA with this key size
             (DataLen >= 0) and // those are 32-bit unsigned values for Windows
-            (SigLen > 0) and
+            ((DataLen = 0) or (Data <> nil)) and
+            (Sig <> nil) and
+            (SigLen = MLDSA_SIGSIZE[Algorithm]) and
             (WinBCrypt.VerifySignature(
                fKey, nil, Data, DataLen, Sig, SigLen, 0) = 0);
 end;
@@ -951,18 +972,25 @@ var
 begin
   result := false;
   if (self = nil) or
+     (fKey = nil) or
      not (fKeyAlgo in CKA_MLKEM) then
     exit;
   // no size query: FIPS 203 encapsulations and secrets have a fixed size
   clen := MLKEM_CIPHERSIZE[fKeyAlgo];
   slen := MLKEM_SECRETSIZE;
-  result := WinBCrypt.Encapsulate(fKey,
-              FastNewRawByteString(Secret, slen), slen, slen,
-              FastNewRawByteString(Cipher, clen), clen, clen, 0) = 0;
-  if result then
-    exit;
-  FillZero(Secret);
-  FastAssignNew(Cipher);
+  try
+    result := (WinBCrypt.Encapsulate(fKey,
+                 FastNewRawByteString(Secret, slen), slen, slen,
+                 FastNewRawByteString(Cipher, clen), clen, clen, 0) = 0) and
+              (slen = MLKEM_SECRETSIZE) and
+              (clen = MLKEM_CIPHERSIZE[fKeyAlgo]);
+  finally
+    if not result then
+    begin
+      FillZero(Secret);
+      FastAssignNew(Cipher);
+    end;
+  end;
 end;
 
 
@@ -985,43 +1013,52 @@ begin
   if (fKey <> nil) or
      not (algo in CKA_CNGML) then
     exit;
-  bin := PemToDer(der);
-  choice := SeqToEccPrivKey(algo, bin); // check the OID of this algorithm
-  inp.Data := pointer(choice);
-  inp.Len := length(choice);
-  typ := AsnNextBuffer(inp, key);
-  if inp.Len = 0 then // a single CHOICE - CngMlImport() checks its exact size
-    case typ of
-      ASN1_CTX0:   // seed
-        fKey := CngMlImport(algo, cmbSeed, key.Data, key.Len);
-      ASN1_OCTSTR: // expandedKey
-        fKey := CngMlImport(algo, cmbPrivate, key.Data, key.Len);
-      ASN1_SEQ:    // both, as saved by OpenSSL: they should be consistent
-        if (AsnNextBuffer(key, seed) = ASN1_OCTSTR) and
-           (seed.Len = CngMlSize(algo, cmbSeed)) and
-           (AsnNextBuffer(key, exp) = ASN1_OCTSTR) and
-           (exp.Len = CngMlSize(algo, cmbPrivate)) and
-           (key.Len = 0) then
-        begin
-          fKey := CngMlImport(algo, cmbSeed, seed.Data, seed.Len);
-          raw := CngMlExport(fKey, algo, cmbPrivate);
-          if (raw = '') or
-             not IsEqual(pointer(raw)^, exp.Data^, exp.Len) then // constant-time
-            CngMlFree(fKey);
-          FillZero(raw);
-        end;
+  try
+    bin := PemToDer(der);
+    choice := SeqToEccPrivKey(algo, bin); // check the OID of this algorithm
+    inp.Data := pointer(choice);
+    inp.Len := length(choice);
+    typ := AsnNextDer(inp, key);
+    if inp.Len = 0 then // a single CHOICE - CngMlImport() checks its exact size
+      case typ of
+        ASN1_CTX0:   // seed
+          fKey := CngMlImport(algo, cmbSeed, key.Data, key.Len);
+        ASN1_OCTSTR: // expandedKey
+          fKey := CngMlImport(algo, cmbPrivate, key.Data, key.Len);
+        ASN1_SEQ:    // both, as saved by OpenSSL: they should be consistent
+          if (AsnNextDer(key, seed) = ASN1_OCTSTR) and
+             (seed.Len = CngMlSize(algo, cmbSeed)) and
+             (AsnNextDer(key, exp) = ASN1_OCTSTR) and
+             (exp.Len = CngMlSize(algo, cmbPrivate)) and
+             (key.Len = 0) then
+          begin
+            fKey := CngMlImport(algo, cmbSeed, seed.Data, seed.Len);
+            raw := CngMlExport(fKey, algo, cmbPrivate);
+            if (raw = '') or
+               not IsEqual(pointer(raw)^, exp.Data^, exp.Len) then // constant-time
+              CngMlFree(fKey);
+            FillZero(raw);
+          end;
+      end;
+    // an associated public key should match this private key
+    if (fKey <> nil) and
+       (pub <> nil) then
+    begin
+      raw := CngMlExport(fKey, algo, cmbPublic);
+      if (raw = '') or
+         (PClass(pub)^ <> TCryptPublicKeyCngMl) or
+         (pub.KeyAlgo <> algo) or
+         (raw <> CngMlExport(TCryptPublicKeyCngMl(pub).fKey, algo, cmbPublic)) then
+        CngMlFree(fKey);
     end;
-  // an associated public key should match this private key
-  if (fKey <> nil) and
-     (pub <> nil) and
-     ((PClass(pub)^ <> TCryptPublicKeyCngMl) or
-      (pub.KeyAlgo <> algo) or
-      (CngMlExport(fKey, algo, cmbPublic) <>
-       CngMlExport(TCryptPublicKeyCngMl(pub).fKey, algo, cmbPublic))) then
-    CngMlFree(fKey);
-  FillZero(choice);
-  FillZero(bin);
-  result := fKey <> nil;
+    result := fKey <> nil;
+  finally
+    if not result then
+      CngMlFree(fKey);
+    FillZero(raw);
+    FillZero(choice);
+    FillZero(bin);
+  end;
 end;
 
 function TCryptPrivateKeyCngMl.Generate(Algorithm: TCryptAsymAlgo): RawByteString;
@@ -1037,11 +1074,14 @@ begin
      not (Algorithm in CKA_CNGML) then
     exit;
   fKey := CngMlGenerate(Algorithm);
-  result := CngMlExport(fKey, Algorithm, cmbPublic);
-  if result = '' then
-    CngMlFree(fKey) // no key is kept if its public key can not be returned
-  else
-    fKeyAlgo := Algorithm;
+  try
+    result := CngMlExport(fKey, Algorithm, cmbPublic);
+    if result <> '' then
+      fKeyAlgo := Algorithm;
+  finally
+    if fKeyAlgo = ckaNone then
+      CngMlFree(fKey); // no key is kept if its public key can not be returned
+  end;
 end;
 
 function TCryptPrivateKeyCngMl.ToDer: RawByteString;
@@ -1053,28 +1093,32 @@ begin
   if (self = nil) or
      (fKey = nil) then
     exit;
-  // the seed is what FIPS 204 / FIPS 203 compute the keys from
-  typ := ASN1_CTX0;
-  key := CngMlExport(fKey, fKeyAlgo, cmbSeed);
-  if key = '' then
-  begin
-    // this key was loaded with no seed
-    typ := ASN1_OCTSTR;
-    key := CngMlExport(fKey, fKeyAlgo, cmbPrivate);
+  try
+    // the seed is what FIPS 204 / FIPS 203 compute the keys from
+    typ := ASN1_CTX0;
+    key := CngMlExport(fKey, fKeyAlgo, cmbSeed);
     if key = '' then
-      exit;
+    begin
+      // this key was loaded with no seed
+      typ := ASN1_OCTSTR;
+      key := CngMlExport(fKey, fKeyAlgo, cmbPrivate);
+      if key = '' then
+        exit;
+    end;
+    // PKCS#8 PrivateKeyInfo with the private key CHOICE, as OpenSSL 3.5
+    oct := Asn(typ, [key]);
+    FillZero(key);
+    key := AsnOctStr(oct);
+    FillZero(oct);
+    result := Asn(ASN1_SEQ, [
+                Asn(0), // version
+                CkaToSeq(fKeyAlgo),
+                key
+              ]);
+  finally
+    FillZero(key);
+    FillZero(oct);
   end;
-  // PKCS#8 PrivateKeyInfo with the private key CHOICE, as OpenSSL 3.5
-  oct := Asn(typ, [key]);
-  FillZero(key);
-  key := AsnOctStr(oct);
-  FillZero(oct);
-  result := Asn(ASN1_SEQ, [
-              Asn(0), // version
-              CkaToSeq(fKeyAlgo),
-              key
-            ]);
-  FillZero(key);
 end;
 
 function TCryptPrivateKeyCngMl.ToSubjectPublicKey: RawByteString;
@@ -1093,14 +1137,18 @@ var
 begin
   FastAssignNew(result);
   if (self = nil) or
+     (fKey = nil) or
+     not (Algorithm in CAA_MLDSA) or
      (CAA_CKA[Algorithm] <> fKeyAlgo) or // ML-DSA with this key size
-     (DataLen < 0) then // is a 32-bit unsigned value for Windows
+     (DataLen < 0) or // is a 32-bit unsigned value for Windows
+     ((DataLen <> 0) and (Data = nil)) then
     exit;
   // no size query: FIPS 204 signatures have a fixed size
   len := MLDSA_SIGSIZE[Algorithm];
   // no padding info is pure ML-DSA with an empty context, as X.509 or JWT
-  if WinBCrypt.SignHash(fKey, nil, Data, DataLen,
-       FastNewRawByteString(result, len), len, len, 0) <> 0 then
+  if (WinBCrypt.SignHash(fKey, nil, Data, DataLen,
+        FastNewRawByteString(result, len), len, len, 0) <> 0) or
+     (len <> MLDSA_SIGSIZE[Algorithm]) then
     FastAssignNew(result);
 end;
 
@@ -1117,14 +1165,20 @@ var
 begin
   result := false;
   if (self = nil) or
-     not (fKeyAlgo in CKA_MLKEM) then
+     (fKey = nil) or
+     not (fKeyAlgo in CKA_MLKEM) or
+     (length(Cipher) <> MLKEM_CIPHERSIZE[fKeyAlgo]) then
     exit;
   // a tampered Cipher returns true with an unrelated Secret, as FIPS 203
   slen := MLKEM_SECRETSIZE;
-  result := WinBCrypt.Decapsulate(fKey, pointer(Cipher), length(Cipher),
-              FastNewRawByteString(Secret, slen), slen, slen, 0) = 0;
-  if not result then
-    FillZero(Secret);
+  try
+    result := (WinBCrypt.Decapsulate(fKey, pointer(Cipher), length(Cipher),
+                 FastNewRawByteString(Secret, slen), slen, slen, 0) = 0) and
+              (slen = MLKEM_SECRETSIZE);
+  finally
+    if not result then
+      FillZero(Secret);
+  end;
 end;
 
 
@@ -1175,8 +1229,11 @@ begin
   pub := key.Generate(fCaa);
   if pub = '' then
     exit;
-  pub := X509PubKeyToDer(CAA_CKA[fCaa], pub);
   priv := key.ToDer;
+  if priv = '' then
+    FastAssignNew(pub)
+  else
+    pub := X509PubKeyToDer(CAA_CKA[fCaa], pub);
 end;
 
 function TCryptAsymCngMl.Sign(hasher: TCryptHasher; msg: pointer;
@@ -1185,9 +1242,14 @@ function TCryptAsymCngMl.Sign(hasher: TCryptHasher; msg: pointer;
 var
   key: ICryptPrivateKey;
 begin
+  result := false;
+  FastAssignNew(sig);
+  if (PtrUInt(msglen) > PtrUInt(high(integer))) or
+     ((msglen <> 0) and (msg = nil)) then
+    exit; // do not narrow an out-of-range PtrInt on Win64
   key := TCryptPrivateKeyCngMl.Create; // hasher is ignored: pure signature
   if key.Load(CAA_CKA[fCaa], nil, priv, privpwd) then
-    sig := key.Sign(fCaa, msg, msglen);
+    sig := key.Sign(fCaa, msg, integer(msglen));
   result := sig <> '';
 end;
 
@@ -1196,9 +1258,14 @@ function TCryptAsymCngMl.Verify(hasher: TCryptHasher; msg: pointer;
 var
   key: ICryptPublicKey;
 begin
+  result := false;
+  if (PtrUInt(msglen) > PtrUInt(high(integer))) or
+     ((msglen <> 0) and (msg = nil)) or
+     (length(sig) <> MLDSA_SIGSIZE[fCaa]) then
+    exit;
   key := TCryptPublicKeyCngMl.Create;
   result := key.Load(CAA_CKA[fCaa], pub) and
-            key.Verify(fCaa, msg, pointer(sig), msglen, length(sig));
+            key.Verify(fCaa, msg, pointer(sig), integer(msglen), length(sig));
 end;
 
 

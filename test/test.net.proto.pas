@@ -2862,11 +2862,14 @@ var
   endtix: cardinal;
   start: Int64;
   ap: integer;
-  av: TAsnBuffer;
+  av, ai: TAsnBuffer;
+  ar: RawByteString;
 const
   ASN_NULL = mormot.core.os.security.ASN1_NULL; // not the OpenSSL type
-  ASN_BADLEN: array[0 .. 2] of RawUtf8 = (
-    '0484fffffffa', '0488fffffffffffffffa', '04847ffffffa');
+  ASN_BADLEN: array[0 .. 8] of RawUtf8 = (
+    '0484fffffffa', '0488fffffffffffffffa', '04847ffffffa',
+    '04', '0482', '048201', '0485010000000161',
+    '048901000000000000000161', '0300');
 begin
   // validate NTP/SNTP client using NTP_DEFAULT_SERVER = time.google.com
   if not Executable.Command.Get('ntp', ntp) then
@@ -3265,14 +3268,41 @@ begin
   CheckEqual(AsnNextBuffer(ap, o, av), ASN1_OCTSTR);
   CheckEqual(ap, 6);
   CheckEqual(av.Len, 3);
+  ai.Data := pointer(o);
+  ai.Len := length(o);
+  CheckEqual(AsnNextDer(ai, av), ASN1_OCTSTR);
+  CheckEqual(ai.Len, 0);
+  // BER long-form length is accepted by the generic decoder, not DER
+  o := HexToBin('048103616263');
+  ap := 1;
+  CheckEqual(AsnNext(ap, o), ASN1_OCTSTR);
+  ai.Data := pointer(o);
+  ai.Len := length(o);
+  CheckEqual(AsnNextDer(ai, av), ASN_NULL);
+  CheckEqual(ai.Len, length(o));
+  // invalid initial positions must not access the buffer
+  ap := 0;
+  CheckEqual(AsnNext(ap, o), ASN_NULL);
+  CheckEqual(ap, 0);
+  Check(AsnDecLen(ap, o) = high(cardinal));
+  CheckEqual(ap, 0);
+  ap := -1;
+  CheckEqual(AsnNextBuffer(ap, o, av), ASN_NULL);
+  CheckEqual(ap, -1);
   for i := 0 to high(ASN_BADLEN) do
   begin
-    // a length above the buffer size is no negative value
+    // truncated or overflowing lengths, and a missing BIT STRING header byte
     o := HexToBin(ASN_BADLEN[i]);
     ap := 1;
     CheckEqual(AsnNext(ap, o), ASN_NULL, ASN_BADLEN[i]);
+    CheckEqual(ap, 1, ASN_BADLEN[i]);
     ap := 1;
     CheckEqual(AsnNextBuffer(ap, o, av), ASN_NULL, ASN_BADLEN[i]);
+    CheckEqual(ap, 1, ASN_BADLEN[i]);
+    ap := 1;
+    CheckEqual(AsnNextRaw(ap, o, ar), ASN_NULL, ASN_BADLEN[i]);
+    CheckEqual(ap, 1, ASN_BADLEN[i]);
+    CheckUtf8(ar = '', ASN_BADLEN[i]);
   end;
   // validate LDAP attributes definitions
   n := 0;
