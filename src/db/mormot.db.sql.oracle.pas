@@ -134,15 +134,21 @@ type
     property IgnoreORA01453OnStartTransaction: boolean
       read fIgnoreORA01453OnStartTransaction write fIgnoreORA01453OnStartTransaction;
     /// bind ftUtf8 parameters with the SQLCS_NCHAR charset form
-    // - by default (bnNever, as set by DefaultBindTextAsNChar), text parameters
-    // are bound with the implicit
+    // - by default (bnNever), text parameters are bound with the implicit
     // database charset, so characters which are not part of a single-byte
     // database charset (e.g. Cyrillic with EE8MSWIN1250) are replaced by '?' by
     // the server, even when stored in NVARCHAR2/NCLOB columns - which are always
     // able to store them
     // - bnWhenNeeded will bind text as SQLCS_NCHAR only if the database charset
-    // retrieved at connection is not UTF-8 (AL32UTF8 or UTF8)
+    // is not UTF-8 (AL32UTF8 or UTF8), or if it could not be retrieved from the
+    // database at connection (NLS_LANG fallback)
     // - bnAlways will always bind text as SQLCS_NCHAR
+    // - WARNING: NCHAR-bound text compared to a VARCHAR2/CHAR column makes Oracle
+    // convert the column side (SYS_OP_C2C), which may prevent the use of a
+    // regular index on that column and slow down the query: only enable it if
+    // text parameters are mostly written to NVARCHAR2/NCLOB columns
+    // - array parameters of a TSqlDBOracleStatement bound as a SYS.ODCIVARCHAR2LIST
+    // collection (SQLT_NTY) are not affected by this setting
     // - the OCI environment is created as UTF-8 for both charsets, so no
     // conversion is done on the client side, and the server converts to the
     // column charset: VARCHAR2/CHAR columns of a single-byte database will
@@ -162,6 +168,8 @@ type
     fSession: pointer;
     fTrans: pointer;
     fOCICharSet: cardinal;
+    // false if fOCICharSet comes from the NLS_LANG fallback, not from the DB
+    fOCICharSetFromDb: boolean;
     // computed at connection from Props.BindTextAsNChar and fOCICharSet
     fBindTextAsNChar: boolean;
     fType_numList: pointer;
@@ -382,14 +390,6 @@ type
     function UpdateCount: integer; override;
   end;
 
-var
-  /// the BindTextAsNChar value used by any new TSqlDBOracleConnectionProperties
-  // - is bnNever by default, to keep the previous behavior
-  // - set it once at startup to apply the setting to all instances, including
-  // the ones created from a definition (e.g. by
-  // TSqlDBConnectionProperties.CreateFromJson), which can not set properties
-  DefaultBindTextAsNChar: TSqlDBOracleBindTextAsNChar = bnNever;
-
 implementation
 
 uses
@@ -429,7 +429,6 @@ begin
   fBlobPrefetchSize := 4096;
   fRowsPrefetchSize := 128 * 1024;
   fStatementCacheSize := 30; // default is 20
-  fBindTextAsNChar := DefaultBindTextAsNChar;
   fInternalBufferSize := 128 * 1024; // 128 KB
   fEnvironmentInitializationMode := OCI_EVENTS or OCI_THREADED or OCI_OBJECT;
 end;
@@ -579,7 +578,10 @@ begin
             'SELECT NLS_CHARSET_ID(PROPERTY_VALUE) FROM DATABASE_PROPERTIES' +
             ' WHERE PROPERTY_NAME=''NLS_CHARACTERSET''', true);
           if Step then
-            fOCICharSet := ColumnInt(0)
+          begin
+            fOCICharSet := ColumnInt(0);
+            fOCICharSetFromDb := true;
+          end
           else
             fOCICharSet := CodePageToCharSetID(fEnv, 0); // from NLS_LANG
         except
@@ -593,8 +595,9 @@ begin
     end;
     fBindTextAsNChar := (Props.BindTextAsNChar = bnAlways) or
       ((Props.BindTextAsNChar = bnWhenNeeded) and
-       (fOCICharSet <> OCI_AL32UTF8) and
-       (fOCICharSet <> OCI_UTF8));
+       (not fOCICharSetFromDb or // unknown DB charset: be safe
+        ((fOCICharSet <> OCI_AL32UTF8) and
+         (fOCICharSet <> OCI_UTF8))));
     if Props.UseWallet then
       msg := 'using Oracle Wallet'
     else
