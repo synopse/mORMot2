@@ -15,19 +15,14 @@ uses
   mormot.net.proxy;
 
 type
-  TWaptLocationKind = (wlSegment, wlExact, wlPrefix, wlPrefixNoGlob, wlGlob, wlGlobI);
-
   /// application settings added to the native proxy's routing and ACL settings
   TWaptRouteSettings = class(THttpProxyUrlSettings)
   protected
-    fLocationMatch: RawUtf8;
-    fLocationPatterns: TRawUtf8DynArray;
-    fLocationOrder, fReturnStatus: integer;
+    fReturnStatus: integer;
     fMaxRequestBytes: Int64;
-    fStaticRoot, fExactMatch, fServeFile: boolean;
+    fExactMatch, fServeFile: boolean;
     fForwardSslAuth, fWebSocket, fAllowRange: boolean;
     fAdditionalResponseHeaders: RawUtf8;
-    fKind: TWaptLocationKind;
     function AuthorizeRequest(Ctxt: THttpServerRequestAbstract): cardinal;
     procedure ForwardIdentity(Ctxt: THttpServerRequest; var Headers: RawUtf8);
     procedure ResponseHeaders(const Method, Url: RawUtf8; Status: integer;
@@ -38,12 +33,7 @@ type
   public
     constructor Create; override;
   published
-    property LocationMatch: RawUtf8 read fLocationMatch write fLocationMatch;
-    property LocationPatterns: TRawUtf8DynArray
-      read fLocationPatterns write fLocationPatterns;
-    property LocationOrder: integer read fLocationOrder write fLocationOrder;
     property ReverseProxy: boolean read fAsyncProxy write fAsyncProxy;
-    property StaticRoot: boolean read fStaticRoot write fStaticRoot;
     property ExactMatch: boolean read fExactMatch write fExactMatch;
     property ServeFile: boolean read fServeFile write fServeFile;
     property ForwardSslAuth: boolean read fForwardSslAuth write fForwardSslAuth;
@@ -65,28 +55,10 @@ type
     procedure LoadRoutes(const FileName: TFileName);
   end;
 
-  /// compiled WAPT location with a native router for request execution
-  TWaptLocation = class
-  public
-    Settings: TWaptRouteSettings;
-    Path: RawUtf8;
-    Matcher: TMatchs;
-    Router: TUriRouter;
-    destructor Destroy; override;
-  end;
-
   TWaptProxyServer = class(THttpProxyServer)
   protected
-    fLocations: array of TWaptLocation;
-    procedure BuildRoutes(Router: TUriRouter); override;
     procedure SetServer(var Options: THttpServerOptions); override;
-    function OnEarlyRequest(Ctxt: THttpServerRequestAbstract): cardinal; override;
-    function DispatchRequest(Ctxt: THttpServerRequestAbstract): cardinal;
-    function DispatchEarly(Ctxt: THttpServerRequestAbstract): cardinal;
-    function Dispatch(Ctxt: THttpServerRequestAbstract; Early: boolean): cardinal;
-    function SelectLocation(const Path: RawUtf8; Met: TUriRouterMethod): TWaptLocation;
-  public
-    destructor Destroy; override;
+    function OnExecute(Ctxt: THttpServerRequestAbstract): cardinal; override;
   end;
 
 implementation
@@ -94,7 +66,6 @@ implementation
 uses
   mormot.core.text,
   mormot.core.unicode,
-  mormot.core.buffers,
   mormot.core.variants,
   mormot.crypt.core,
   mormot.net.sock,
@@ -103,9 +74,6 @@ uses
   , mormot.lib.openssl11
   {$endif USE_OPENSSL}
   ;
-
-const
-  ALL_METHODS: TUriRouterMethods = [low(TUriRouterMethod) .. high(TUriRouterMethod)];
 
 procedure AddHeaders(var Dest: RawUtf8; const Headers: RawUtf8);
 begin
@@ -231,42 +199,10 @@ procedure TWaptRouteSettings.Configure;
 var
   uri: TUri;
   p, colon: PUtf8Char;
-  line, pattern, headers: RawUtf8;
-  i: PtrInt;
+  line, headers: RawUtf8;
 begin
-  if fLocationMatch = '' then
-    if fExactMatch then
-      fKind := wlExact
-    else
-      fKind := wlSegment
-  else if fLocationMatch = 'exact' then
-    fKind := wlExact
-  else if fLocationMatch = 'prefix' then
-    fKind := wlPrefix
-  else if fLocationMatch = 'prefix-no-regex' then
-    fKind := wlPrefixNoGlob
-  else if fLocationMatch = 'glob' then
-    fKind := wlGlob
-  else if fLocationMatch = 'glob-i' then
-    fKind := wlGlobI
-  else
-    EHttpProxyServer.RaiseUtf8('Unsupported WAPT location kind % for %',
-      [fLocationMatch, Url]);
-
-  if fKind in [wlGlob, wlGlobI] then
-  begin
-    if (fLocationOrder <= 0) or (fLocationPatterns = nil) then
-      EHttpProxyServer.RaiseUtf8('Missing WAPT glob pattern or order for %', [Url]);
-    for pattern in fLocationPatterns do
-    begin
-      if (pattern = '') or (pattern[1] <> '/') then
-        EHttpProxyServer.RaiseUtf8('Invalid WAPT glob %', [pattern]);
-      for i := 1 to length(pattern) do
-        if not (pattern[i] in ['a'..'z', 'A'..'Z', '0'..'9', '/', '.', '_', '-',
-                               '~', '*', '?']) then
-          EHttpProxyServer.RaiseUtf8('Invalid WAPT glob %', [pattern]);
-    end;
-  end;
+  if (LocationMatch = '') and fExactMatch then
+    LocationMatch := 'exact';
 
   if Source = '' then
     EHttpProxyServer.RaiseUtf8('Missing WAPT source for %', [Url]);
@@ -274,8 +210,7 @@ begin
   begin
     // A configured backend is independent of the client-supplied Host header.
     if not uri.From(Source) or uri.Https or (uri.Layer <> nlTcp) or
-       (uri.User <> '') or (uri.Password <> '') or
-       ((fKind in [wlGlob, wlGlobI]) and not PreservePath) then
+       (uri.User <> '') or (uri.Password <> '') then
       EHttpProxyServer.RaiseUtf8('Invalid WAPT HTTP origin for %', [Url]);
     StreamFixedLength := true;
     if fForwardSslAuth then
@@ -307,7 +242,6 @@ begin
   fAdditionalResponseHeaders := headers;
   if AsyncProxy and (headers <> '') then
     OnDownstreamResponseHeaders := ResponseHeaders;
-  // Install even for public routes so selection/validation also runs at headers.
   OnAuthorize := AuthorizeRequest;
 end;
 
@@ -315,6 +249,7 @@ constructor TWaptProxySettings.Create;
 begin
   fUrlSettingsClass := TWaptRouteSettings;
   inherited Create;
+  Server.Options := Server.Options + [psoLocationRouting];
 end;
 
 function TWaptProxySettings.LoadUrlSettings(One: THttpProxyUrlSettings;
@@ -338,69 +273,6 @@ begin
     EHttpProxyServer.RaiseUtf8('No enabled WAPT routes in %', [FileName]);
 end;
 
-function NormalizeWaptPath(const Target: RawUtf8; out Path: RawUtf8): boolean;
-var
-  p, e: PUtf8Char;
-  decoded: AnsiChar;
-  len: PtrInt;
-  escaped: boolean;
-begin
-  result := false;
-  if (Target = '') or (Target[1] <> '/') or
-     HasControlChars(pointer(Target), length(Target)) or
-     (PosExChar(' ', Target) <> 0) or (PosExChar('#', Target) <> 0) or
-     (PosExChar('\', Target) <> 0) then
-    exit;
-  p := pointer(Target);
-  e := PosChar(p, '?');
-  if e = nil then
-    e := p + length(Target);
-  len := e - p;
-  escaped := false;
-  while p < e do
-  begin
-    case p^ of
-      ';':
-        exit;
-      '%':
-        begin
-          if (e - p < 3) or
-             not HexToChar(p + 1, @decoded) or
-             (decoded in [#0..#31, #127, '.', '/', '\', '%', '?', '#', ';']) then
-            exit;
-          escaped := true;
-          inc(p, 2);
-        end;
-    end;
-    inc(p);
-  end;
-  if escaped then
-    UrlDecodeVar(pointer(Target), len, Path, '+')
-  else if len = length(Target) then
-    Path := Target
-  else
-    FastSetString(Path, pointer(Target), len);
-  len := length(Path);
-  result := (PosEx('//', Path) = 0) and
-            (PosEx('/./', Path) = 0) and (PosEx('/../', Path) = 0) and
-            (copy(Path, len - 1, 2) <> '/.') and
-            (copy(Path, len - 2, 3) <> '/..');
-end;
-
-destructor TWaptLocation.Destroy;
-begin
-  Router.Free;
-  Matcher.Free;
-  inherited Destroy;
-end;
-
-destructor TWaptProxyServer.Destroy;
-begin
-  Stop; // wait for route callbacks before releasing the locations
-  ObjArrayClear(fLocations);
-  inherited Destroy;
-end;
-
 procedure TWaptProxyServer.SetServer(var Options: THttpServerOptions);
 begin
   inherited SetServer(Options);
@@ -408,159 +280,18 @@ begin
   Server.ServerKeepAliveTimeOut := 60000;
 end;
 
-procedure TWaptProxyServer.BuildRoutes(Router: TUriRouter);
+function TWaptProxyServer.OnExecute(Ctxt: THttpServerRequestAbstract): cardinal;
 var
   route: THttpProxyUrl;
-  loc, other: TWaptLocation;
-  path: RawUtf8;
-  full: boolean;
-  i: PtrInt;
+  settings: TWaptRouteSettings;
 begin
-  ObjArrayClear(fLocations);
-  for route in Url do
-  begin
-    loc := TWaptLocation.Create;
-    try
-      loc.Settings := TWaptRouteSettings(route.Settings);
-      with loc.Settings do
-      begin
-        if route.Source = hpsUndefined then
-          EHttpProxyServer.RaiseUtf8('Unusable WAPT source % for %', [Source, Url]);
-        if fKind in [wlGlob, wlGlobI] then
-          loc.Matcher := TMatchs.Create(LocationPatterns, fKind = wlGlobI)
-        else
-        begin
-          loc.Path := Url;
-          if (loc.Path = '') or (loc.Path[1] <> '/') then
-            insert('/', loc.Path, 1);
-        end;
-        if fKind = wlSegment then
-          while (length(loc.Path) > 1) and (loc.Path[length(loc.Path)] = '/') do
-            SetLength(loc.Path, length(loc.Path) - 1);
-        for other in fLocations do
-          if ((loc.Matcher <> nil) and (other.Matcher <> nil) and
-              (LocationOrder = other.Settings.LocationOrder)) or
-             ((loc.Matcher = nil) and (other.Matcher = nil) and
-              (loc.Path = other.Path) and
-              ((fKind = wlExact) = (other.Settings.fKind = wlExact))) then
-            EHttpProxyServer.RaiseUtf8('Duplicate WAPT location or order for %', [Url]);
-        full := (loc.Matcher <> nil) or StaticRoot or PreservePath or
-                (route.Source = hpsEvent);
-      end;
-      loc.Router := TUriRouter.Create(TUriTreeNode);
-      path := loc.Path;
-      if full then
-        path := '';
-      while (path <> '') and (path[length(path)] = '/') do
-        SetLength(path, length(path) - 1);
-      if path <> '' then
-        loc.Router.Run(ALL_METHODS, path, OnExecute, route);
-      loc.Router.Run(ALL_METHODS, path + '/', OnExecute, route);
-      loc.Router.Run(ALL_METHODS, path + '/*', OnExecute, route);
-      // The first glob in configuration order wins.
-      PtrArrayAdd(fLocations, loc);
-      i := high(fLocations);
-      while (i > 0) and
-            (fLocations[i - 1].Settings.LocationOrder > loc.Settings.LocationOrder) do
-      begin
-        fLocations[i] := fLocations[i - 1];
-        dec(i);
-      end;
-      fLocations[i] := loc;
-      loc := nil;
-    finally
-      loc.Free;
-    end;
-  end;
-  Router.Run(ALL_METHODS, '/', DispatchRequest);
-  Router.Run(ALL_METHODS, '/*', DispatchRequest);
-end;
-
-function TWaptProxyServer.SelectLocation(const Path: RawUtf8;
-  Met: TUriRouterMethod): TWaptLocation;
-var
-  loc, prefix: TWaptLocation;
-  prefixlen: PtrInt;
-begin
-  prefix := nil;
-  for loc in fLocations do
-    case loc.Settings.fKind of
-      wlExact:
-        if Path = loc.Path then
-        begin
-          result := loc;
-          exit;
-        end;
-      wlPrefix, wlPrefixNoGlob, wlSegment:
-        begin
-          prefixlen := length(loc.Path);
-          if (length(Path) >= prefixlen) and
-             ((prefix = nil) or (prefixlen > length(prefix.Path))) and
-             CompareMem(pointer(Path), pointer(loc.Path), prefixlen) and
-             ((loc.Settings.fKind <> wlSegment) or
-              ((Met in loc.Settings.Methods) and
-               ((loc.Path = '/') or (length(Path) = prefixlen) or
-                (Path[prefixlen + 1] = '/')))) then
-            prefix := loc;
-        end;
-    end;
-  result := prefix;
-  if (prefix <> nil) and (prefix.Settings.fKind = wlPrefixNoGlob) then
+  result := inherited OnExecute(Ctxt);
+  route := Ctxt.RouteOpaque;
+  if (result = 0) or (route = nil) or not (route.Settings is TWaptRouteSettings) then
     exit;
-  for loc in fLocations do
-    if (loc.Matcher <> nil) and (loc.Matcher.Match(Path) >= 0) then
-    begin
-      result := loc;
-      exit;
-    end;
-end;
-
-function TWaptProxyServer.Dispatch(Ctxt: THttpServerRequestAbstract;
-  Early: boolean): cardinal;
-var
-  path: RawUtf8;
-  met: TUriRouterMethod;
-  loc: TWaptLocation;
-begin
-  result := HTTP_BADREQUEST;
-  if not NormalizeWaptPath(Ctxt.Url, path) then
-    exit;
-  result := HTTP_NOTALLOWED;
-  if not UriMethod(Ctxt.Method, met) then
-    exit;
-  result := HTTP_NOTFOUND;
-  loc := SelectLocation(path, met);
-  if loc = nil then
-    exit;
-  result := HTTP_NOTALLOWED;
-  if not (met in loc.Settings.Methods) then
-    exit;
-  if Early then
-    result := loc.Router.Process(Ctxt, OnExecute, OnEarlyExecute)
-  else
-  begin
-    result := loc.Router.Process(Ctxt);
-    if result = 0 then
-      result := HTTP_NOTFOUND
-    else if not loc.Settings.AsyncProxy and
-            (loc.Settings.AdditionalResponseHeaders <> '') then
-      Ctxt.SetOutCustomHeader([loc.Settings.AdditionalResponseHeaders]);
-  end;
-end;
-
-function TWaptProxyServer.DispatchEarly(Ctxt: THttpServerRequestAbstract): cardinal;
-begin
-  result := Dispatch(Ctxt, true);
-end;
-
-function TWaptProxyServer.DispatchRequest(Ctxt: THttpServerRequestAbstract): cardinal;
-begin
-  result := Dispatch(Ctxt, false);
-end;
-
-function TWaptProxyServer.OnEarlyRequest(Ctxt: THttpServerRequestAbstract): cardinal;
-begin
-  result := Server.Router.Process(Ctxt, DispatchRequest, DispatchEarly);
+  settings := TWaptRouteSettings(route.Settings);
+  if not settings.AsyncProxy and (settings.AdditionalResponseHeaders <> '') then
+    Ctxt.SetOutCustomHeader([settings.AdditionalResponseHeaders]);
 end;
 
 end.

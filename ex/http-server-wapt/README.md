@@ -24,10 +24,10 @@ anonymous requests to explicitly public locations. Locations require a
 verified certificate by default. An untrusted certificate fails the TLS
 handshake.
 
-Location precedence follows the archive. Exact locations win first. If the
+The example uses the location router in `THttpProxyServer`. Exact locations win first. If the
 longest matching prefix is marked `prefix-no-regex`, it wins over globs.
-Otherwise globs are evaluated by `LocationOrder` before using that prefix. A disallowed
-method is rejected on the selected location. Static roots use the full
+Otherwise globs are evaluated by `LocationOrder` before using that prefix.
+A disallowed method is rejected on the selected location. Static roots use the full
 relative path, while aliases remove the selected prefix. Reverse routes
 use native streaming and the built-in HTTP upgrade path. The original
 `/wapt-host/Packages` denial takes precedence over the repository glob.

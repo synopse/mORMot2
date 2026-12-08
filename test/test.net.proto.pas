@@ -14521,6 +14521,8 @@ type
   public
     Created: integer;
     constructor Create; override;
+    function ShowLocation(Ctxt: THttpServerRequestAbstract; const Uri: TUriMatchName;
+      Met: TUriRouterMethod; Route: THttpProxyUrl): cardinal;
   end;
 
   TTestProxyHttpServer = class(THttpAsyncServer);
@@ -14544,6 +14546,14 @@ function TTestProxySettings.CreateUrlSettings: THttpProxyUrlSettings;
 begin
   inc(Created);
   result := inherited CreateUrlSettings;
+end;
+
+function TTestProxySettings.ShowLocation(Ctxt: THttpServerRequestAbstract;
+  const Uri: TUriMatchName; Met: TUriRouterMethod; Route: THttpProxyUrl): cardinal;
+begin
+  Ctxt.OutContent := Route.Settings.Url;
+  Ctxt.OutContentType := TEXT_CONTENT_TYPE;
+  result := HTTP_SUCCESS;
 end;
 
 constructor TTestProxyServer.Create(aSettings: THttpProxyServerSettings);
@@ -14580,6 +14590,68 @@ var
   gets, i: integer;
   endtix: Int64;
   found: boolean;
+
+  procedure CheckLocations;
+  var
+    rules: TTestProxySettings;
+    route: THttpProxyUrlSettings;
+    server: THttpProxyServer;
+    client: THttpClientSocket;
+    raw: THttpSocket;
+    reply: RawUtf8;
+  begin
+    rules := TTestProxySettings.Create;
+    server := nil;
+    client := nil;
+    raw := nil;
+    try
+      rules.Server.Port := '127.0.0.1:0';
+      rules.Server.ThreadCount := 2;
+      rules.AddEvent(rules.ShowLocation, '/').Methods := [urmGet, urmPost];
+      rules.AddEvent(rules.ShowLocation, '/api/exact').LocationMatch := 'exact';
+      rules.AddEvent(rules.ShowLocation, '/api/safe/').LocationMatch := 'prefix-no-regex';
+      rules.AddEvent(rules.ShowLocation, '/api/safe/deeper/').LocationMatch := 'prefix';
+      route := rules.AddEvent(rules.ShowLocation, 'api-fallback');
+      route.LocationMatch := 'glob';
+      route.LocationPatterns := CsvToRawUtf8DynArray('/api/*');
+      route.LocationOrder := 20;
+      route := rules.AddEvent(rules.ShowLocation, 'api-file');
+      route.LocationMatch := 'glob-i';
+      route.LocationPatterns := CsvToRawUtf8DynArray('/api/*.json');
+      route.LocationOrder := 10;
+      server := THttpProxyServer.Create(rules);
+      server.Start;
+      client := THttpClientSocket.Open('127.0.0.1', server.Server.Async.Server.Port);
+      if not Check(client <> nil, 'location test connection') then
+        exit;
+      CheckEqual(client.Get('/api/%65xact?x=1', 5000), HTTP_SUCCESS);
+      CheckEqual(client.Content, '/api/exact', 'exact location wins over a glob');
+      CheckEqual(client.Get('/api/safe/a.JSON', 5000), HTTP_SUCCESS);
+      CheckEqual(client.Content, '/api/safe/', 'protected prefix wins over a glob');
+      CheckEqual(client.Get('/api/safe/deeper/a.JSON', 5000), HTTP_SUCCESS);
+      CheckEqual(client.Content, 'api-file', 'longest prefix and ordered case-insensitive glob');
+      CheckEqual(client.Get('/api/other', 5000), HTTP_SUCCESS);
+      CheckEqual(client.Content, 'api-fallback', 'first matching glob');
+      CheckEqual(client.Get('/other', 5000), HTTP_SUCCESS);
+      CheckEqual(client.Content, '/', 'segment fallback');
+      CheckEqual(client.Get('/api/%2e%2e/exact', 5000), HTTP_BADREQUEST);
+      // The selected exact rule must reject POST before acknowledging its body.
+      raw := THttpSocket.Open('127.0.0.1', server.Server.Async.Server.Port);
+      if Check(raw <> nil) then
+      begin
+        raw.CreateSockIn;
+        raw.SndLow('POST /api/exact HTTP/1.1'#13#10'Host: localhost'#13#10 +
+          'Content-Length: 42'#13#10'Expect: 100-continue'#13#10#13#10);
+        raw.SockRecvLn(reply);
+        Check(PosEx(' 405 ', reply) > 0, 'location method denial before 100 Continue');
+      end;
+    finally
+      raw.Free;
+      client.Free;
+      server.Free;
+      rules.Free;
+    end;
+  end;
 
   procedure CheckRouteFile;
   var
@@ -14709,6 +14781,7 @@ begin
       CheckEqual(TTestProxyUrlSettings(url).CustomValue, 42);
     CheckEqual(url.HttpKeepAlive, 30); // inherited default
     CheckRouteFile;
+    CheckLocations;
     proxy := TTestProxyServer.Create(settings);
     Check(not proxy.FactoryAssignedServer, 'before Start');
     proxy.Start;
