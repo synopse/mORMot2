@@ -3300,10 +3300,12 @@ begin
   result := false;
   Port := QUACK_DEFAULT_PORT;
   s := TrimU(Uri);
-  if IdemPChar(pointer(s), 'QUACK://') then
-    delete(s, 1, 8)
-  else if IdemPChar(pointer(s), 'QUACK:') then
-    delete(s, 1, 6);
+  case IdemPCharSep(pointer(s), 'QUACK://|QUACK:|') of
+    0:
+      delete(s, 1, 8);
+    1:
+      delete(s, 1, 6);
+  end;
   ports := '';
   if (s <> '') and
      (s[1] = '[') then

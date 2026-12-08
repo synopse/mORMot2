@@ -3595,8 +3595,7 @@ begin
   end;
   if TServiceFactoryServer(Service).ResultAsXMLObjectIfAcceptOnlyXML and
      FindNameValue(Call^.InHead, 'ACCEPT:', fTemp) and
-     (IdemPChar(pointer(fTemp), 'APPLICATION/XML') or
-      IdemPChar(pointer(fTemp), 'TEXT/XML')) then
+     (IdemPCharSep(pointer(fTemp), 'APPLICATION/XML|TEXT/XML|') >= 0) then
     ForceServiceResultAsXMLObject := true;
   try
     InternalExecuteSoaByInterfaceComputeResult;

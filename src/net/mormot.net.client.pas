@@ -6853,10 +6853,13 @@ begin
   while P <> nil do
   begin
     s := GetNextLine(P, P);
-    if IdemPChar(pointer(s), 'ACCEPT-ENCODING:') then
-      TrimCopy(s, 17, 100, AcceptEncoding)
-    else if IdemPChar(pointer(s), 'CONTENT-ENCODING:') then
-      TrimCopy(s, 18, 100, Encoding);
+    case IdemPCharSep(pointer(s),
+        'ACCEPT-ENCODING:|CONTENT-ENCODING:|') of
+      0:
+        TrimCopy(s, 17, 100, AcceptEncoding);
+      1:
+        TrimCopy(s, 18, 100, Encoding);
+    end;
   end;
   Data := fOut.Data;
 end;

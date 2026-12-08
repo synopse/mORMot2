@@ -1631,8 +1631,7 @@ begin
     // notify BEFORE deletion
     for i := 0 to high(IDs) do
       InternalUpdateEvent(oeDelete, TableModelIndex, IDs[i], '', nil, nil);
-    if IdemPChar(pointer(SqlWhere), 'LIMIT ') or
-       IdemPChar(pointer(SqlWhere), 'ORDER BY ') then
+    if IdemPCharSep(pointer(SqlWhere), 'LIMIT |ORDER BY |') >= 0 then
       // LIMIT is not handled by SQLite3 when built from amalgamation
       // see http://www.sqlite.org/compile.html#enable_update_delete_limit
       sql := Int64DynArrayToCsv(pointer(IDs), length(IDs), 'RowID IN (', ')')

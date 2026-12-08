@@ -1745,6 +1745,7 @@ var
   item: PUtf8Char;
   n: PtrInt;
   name: RawUtf8;
+  idem: TIdemPropNameUSameLen;
 begin
   result := false;
   while (P <> nil) and
@@ -1755,17 +1756,29 @@ begin
       continue; // RFC 9110 list recipients ignore empty elements
     if not HttpTokenValid(item, n) then
       exit;
-    FastSetString(name, item, n);
-    // These are CGI metadata or necessary body metadata, never connection options.
-    // Reject instead of applying them first and silently dropping them later.
-    if IdemPropNameU(name, 'Status') or
-       IdemPropNameU(name, 'Content-Type') or
-       IdemPropNameU(name, 'Content-Length') or
-       IdemPropNameU(name, 'Location') or
-       IdemPropNameU(name, 'Content-Encoding') then
-      exit;
+    // these are CGI metadata or necessary body metadata, never connection options:
+    // reject instead of applying them first and silently dropping them later
+    idem := @IdemPropNameUSameLenNotNull;
+    case n of
+      6:
+        if idem(PUtf8Char('Status'), item, n) then
+          exit;
+      8:
+        if idem(PUtf8Char('Location'), item, n) then
+          exit;
+      12:
+        if idem(PUtf8Char('Content-Type'), item, n) then
+          exit;
+      14:
+        if idem(PUtf8Char('Content-Length'), item, n) then
+          exit;
+      16:
+        if idem(PUtf8Char('Content-Encoding'), item, n) then
+          exit;
+    end;
     if Options = nil then
       Options := TRawUtf8List.CreateEx([fNoDuplicate]); // case-insensitive hash
+    FastSetString(name, item, n);
     Options.Add(name);
   end;
   result := true;
@@ -1913,7 +1926,7 @@ begin
         Status := HTTP_SUCCESS;
     if body < 0 then
       exit;
-    // Connection can nominate a field before or after its own header line.
+    // connection can nominate a field before or after its own header line
     CgiRemoveConnectionHeaders(h, options);
     if h.Store.added <> 0 then // = h.Size
       dec(h.Store.added, 2);   // no CRLF after the last header
@@ -1965,7 +1978,7 @@ type
 
 threadvar
   // StartRequest may report a setup failure inline while OnRequest owns the
-  // frontend lock. In this case OnRequest itself returns the gateway error.
+  // frontend lock: in this case OnRequest itself returns the gateway error
   StartingExchange: THttpBufferedProxyExchange;
 
 function ProxyHeaders(const Source: RawUtf8; Request: boolean;
@@ -2086,7 +2099,7 @@ begin
   except
     exit;
   end;
-  // Validate again after edits. Reject reserved fields and representation changes.
+  // validate again after edits: reject reserved fields and representation changes
   result := (length(edited) <= MaxBytes) and
             ProxyHeaders(edited, Request, Headers, Streaming, false, @afterEncoding) and
             (Headers = edited) and
@@ -3360,7 +3373,7 @@ begin
     include(hso, hsoRejectBotUserAgent);
   if psoBan40xIP in fSettings.Server.Options then
     include(hso, hsoBan40xIP);
-  // Async proxy routes need the original end-to-end request headers.
+  // async proxy routes need the original end-to-end request headers
   for i := 0 to high(fSettings.Url) do
     if not fSettings.Url[i].Disabled and fSettings.Url[i].fAsyncProxy then
     begin
@@ -3463,7 +3476,7 @@ begin
     with fLog.Enter('Stop %', [fServer], self) do
     begin
       fServer.Shutdown;
-      // Stop both kinds of responders before freeing their HTTP server.
+      // stop both kinds of responders before freeing their HTTP server
       CgiReap({stop=}true);
       for i := 0 to high(fUrl) do
         if fUrl[i].fFastCgi <> nil then
@@ -4171,42 +4184,40 @@ function THttpProxyServer.OnAsyncProxy(Ctxt: THttpServerRequest;
   One: THttpProxyUrl; Early: boolean): cardinal;
 var
   upstream: TUri;
-  suffix, query, headers: RawUtf8;
+  headers: RawUtf8;
   exchange: THttpProxyExchange;
-  p: PUtf8Char;
+  p, q, e: PUtf8Char;
   prefixlen: PtrInt;
 begin
   result := HTTP_BADREQUEST;
   if (Ctxt = nil) or
      (One = nil) then
     exit;
-  // Remove the local route prefix while keeping the original encoded path and
-  // query string. Router validation in OnExecute already matched this prefix.
-  prefixlen := length(One.fFastCgiPrefix);
-  suffix := copy(Ctxt.Url, prefixlen + 1, maxInt);
-  p := PosChar(pointer(suffix), '?');
-  query := '';
-  if p <> nil then
-  begin
-    query := copy(suffix, p - pointer(suffix) + 1, maxInt);
-    SetLength(suffix, p - pointer(suffix));
-  end;
+  // remove the local route prefix while keeping the original encoded path and
+  // query string: router validation in OnExecute already matched this prefix
   upstream := One.fRemoteUri;
-  if suffix <> '' then
+  prefixlen := length(One.fFastCgiPrefix);
+  if prefixlen < length(Ctxt.Url) then
   begin
-    if suffix[1] = '/' then
-      delete(suffix, 1, 1);
-    if suffix <> '' then
+    p := PUtf8Char(pointer(Ctxt.Url)) + prefixlen;
+    e := PUtf8Char(pointer(Ctxt.Url)) + length(Ctxt.Url);
+    q := PosChar(p, '?');
+    if q = nil then
+      q := e;
+    if (p < q) and
+       (p^ = '/') then
+      inc(p);
+    if p < q then
     begin
       if upstream.Address <> '' then
         AppendIfNone(upstream.Address, '/');
-      Append(upstream.Address, suffix);
+      Append(upstream.Address, p, q - p);
     end;
+    Append(upstream.Address, q, e - q);
   end;
-  Append(upstream.Address, query);
   if not Early then
   begin
-    // Chunked messages and the old explicit helper retain buffered behavior.
+    // chunked messages and the old explicit helper retain buffered behavior
     result := BufferedProxyRequest(Ctxt, upstream, '', 8 * 1024 * 1024, One.Settings);
     exit;
   end;
@@ -4225,8 +4236,8 @@ begin
     exchange.Policy.Url := Ctxt.Url;
     exchange.Policy.Response := One.Settings.OnDownstreamResponseHeaders;
   end;
-  // Start consumes the initial reference. Route URI/address are copied before
-  // the backend is published; no route object is retained by the exchange.
+  // start consumes the initial reference: route URI/address are copied before
+  // the backend is published; no route object is retained by the exchange
   result := exchange.Start(THttpAsyncServerConnection(Ctxt.Connection),
     upstream, One.fProxyAddr, headers);
 end;

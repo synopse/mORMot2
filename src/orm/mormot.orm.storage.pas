@@ -2618,10 +2618,15 @@ begin
     exit;
   end;
   P := GotoNextNotSpace(P);
-  if not IdemPChar(P, 'WHERE ') then
-  begin
-    if IdemPChar(P, 'LIMIT ') then
-      result := true;
+  case IdemPCharSep(P, 'WHERE |LIMIT |') of
+    0:
+      ;
+    1:
+      begin
+        result := true;
+        exit;
+      end;
+  else
     exit;
   end;
   P := GotoNextNotSpace(P + 6);
