@@ -212,6 +212,7 @@ type
     procedure DoHttpOutStream(Sender: TObject);
     /// validate TWebSocketAsyncServer.WebSocketBroadcast with closing peers
     procedure DoTWebSocketAsyncServer(Sender: TObject);
+    procedure DoTWebProcessInFrame;
     /// validate that THttpAsyncServer shutdown does close all its connections
     procedure DoHttpAsyncShutdown(Sender: TObject);
     /// async responses produced before Request() returned, with several threads
@@ -307,8 +308,6 @@ type
     {$endif USEWININET}
     /// asynchronously start slow tests in background threads on /multithread
     procedure SlowTests;
-    /// validate the WebSockets incoming frames length limits
-    procedure _TWebProcessInFrame;
     /// Engine.IO and Socket.IO regression tests
     procedure _SocketIO;
     /// validate DNS and LDAP clients (and NTP/SNTP)
@@ -869,7 +868,7 @@ begin
   FillCharFast(PByteArray(result)[n], BodyLen, ord('x'));
 end;
 
-procedure TNetworkProtocols._TWebProcessInFrame;
+procedure TNetworkProtocols.DoTWebProcessInFrame;
 const
   FIN = FRAME_OPCODE_FIN;
   BIN = ord(focBinary);
@@ -1519,6 +1518,7 @@ var
   end;
 
 begin
+  DoTWebProcessInFrame;
   wedged := false;
   sent := 0;
   if fOwner.MultiThread then
@@ -12642,16 +12642,16 @@ var
       'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=='#13#10#13#10;
     HEAD = 'HTTP/1.1 101 Switching Protocols'#13#10'Connection: Upgrade'#13#10;
     ACCEPT = 'Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=';
-    SERVER_FRAME: RawByteString = #$81#2'hi';
-    CLIENT_FRAME: RawByteString = #$81#$82#1#2#3#4'ik';
   var
     c: THttpSocket;
     peer: TNetSocket;
     remote: TNetAddr;
     part, request, reply: RawByteString;
-    line: RawUtf8;
+    line, SERVER_FRAME, CLIENT_FRAME: RawUtf8;
   begin
     peer := nil;
+    SERVER_FRAME := mormot.core.text.HexToBin('81026869');
+    CLIENT_FRAME := mormot.core.text.HexToBin('818201020304696B');
     c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port,
       nlTcp, 5000, UseTls, TlsContext);
     try
@@ -12669,10 +12669,7 @@ var
       until PosEx(#13#10#13#10, request) <> 0;
       Check(PosEx('Connection: Upgrade'#13#10'Upgrade: websocket'#13#10, request) <> 0);
       if MatchProtocol then
-      begin
-        reply := HEAD + 'Upgrade: websocket'#13#10 + ACCEPT + #13#10#13#10;
-        Append(reply, SERVER_FRAME);
-      end
+        reply := HEAD + 'Upgrade: websocket'#13#10 + ACCEPT + #13#10#13#10 + SERVER_FRAME
       else
         reply := HEAD + 'Upgrade: other'#13#10#13#10;
       if not Check(peer.SendAll(pointer(reply), length(reply)) = nrOk) then
