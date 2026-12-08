@@ -1,0 +1,60 @@
+[
+  {
+    "Url": "/ping",
+    "LocationMatch": "exact",
+    "Methods": ["urmGet", "urmHead"],
+    "Source": "http://127.0.0.1:8080",
+    "AsyncProxy": true,
+    "PreservePath": true,
+    "RequireClientCertificate": false,
+    "ForwardSslAuth": true
+  },
+  {
+    "Url": "/static/",
+    "LocationMatch": "prefix",
+    "Methods": ["urmGet", "urmHead"],
+    "Source": "./wapt-static",
+    "RequireClientCertificate": false,
+    "Options": ["hpoNoFolderHtmlIndex"]
+  },
+  {
+    "Url": "/wapt-host/Packages",
+    "LocationMatch": "prefix-no-regex",
+    "Methods": ["urmGet", "urmHead", "urmPost", "urmPut", "urmDelete", "urmPatch", "urmOptions"],
+    "Source": "return:",
+    "ReturnStatus": 403,
+    "RequireClientCertificate": false
+  },
+  {
+    "Url": "host-repository",
+    "LocationMatch": "glob",
+    "LocationPatterns": ["/wapt-host/*"],
+    "LocationOrder": 10,
+    "Methods": ["urmGet", "urmHead"],
+    "Source": "./wapt-repository",
+    "StaticRoot": true,
+    "RequireClientCertificate": true,
+    "Options": ["hpoNoFolderHtmlIndex"]
+  },
+  {
+    "Url": "/socket.io",
+    "LocationMatch": "prefix",
+    "Methods": ["urmGet", "urmPost", "urmOptions"],
+    "Source": "http://127.0.0.1:8080",
+    "AsyncProxy": true,
+    "PreservePath": true,
+    "RequireClientCertificate": true,
+    "ForwardSslAuth": true,
+    "WebSocket": true
+  },
+  {
+    "Url": "/",
+    "LocationMatch": "prefix",
+    "Methods": ["urmGet", "urmHead", "urmPost", "urmPut", "urmDelete", "urmPatch", "urmOptions"],
+    "Source": "http://127.0.0.1:8080",
+    "AsyncProxy": true,
+    "PreservePath": true,
+    "RequireClientCertificate": true,
+    "ForwardSslAuth": true
+  }
+]
