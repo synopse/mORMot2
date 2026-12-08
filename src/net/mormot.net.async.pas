@@ -1529,11 +1529,11 @@ type
   protected
     fProgressSec, fTimeoutSec: cardinal; // guarded by fSafe after attachment
     fRequestLength: Int64;
-    fConnected, fBackendClosed, fTimedOut: boolean; // published under fSafe
-    fArmed: array[TAsyncRelayDirection] of boolean; // writer-owned state
-    fRequestDone, fResponseDone, fFinalStarted, fCloseFront: boolean;
-    fChunkedResponse: boolean;
-    fHttp10, fStopUpload, fFrontFinished, fBackFinished: boolean;
+    fSharedFlags: set of (fConnected, fBackendClosed, fTimedOut); // under fSafe
+    // writer-owned state after attachment: never mix with fSharedFlags
+    fFlags: set of (fRequestDone, fResponseDone, fFinalStarted, fCloseFront,
+      fChunkedResponse, fHttp10, fStopUpload, fFrontFinished, fBackFinished);
+    fArmed: set of TAsyncRelayDirection;
     fHead: RawUtf8;
     fHeadOffset: PtrInt;
     fStatus: integer;
@@ -7602,14 +7602,17 @@ begin
       fTimeoutSec := 30;
     fProgressSec := Front.fOwner.fLastOperationSec;
     fRequestLength := Front.fHttp.ContentLength;
-    fRequestDone := fRequestLength <= 0;
-    fHttp10 := rfHttp10 in Front.fHttp.ResponseFlags;
-    fCloseFront := fHttp10 or
-                   (hfConnectionClose in Front.fHttp.HeaderFlags) or
-                   (Front.fKeepAliveMaxSec = 0) or
-                   (Front.fOwner.fLastOperationSec > Front.fKeepAliveMaxSec);
+    fFlags := []; // initialize before publishing the exchange
+    if fRequestLength <= 0 then
+      include(fFlags, fRequestDone);
+    if rfHttp10 in Front.fHttp.ResponseFlags then
+      fFlags := fFlags + [fHttp10, fCloseFront]
+    else if (hfConnectionClose in Front.fHttp.HeaderFlags) or
+            (Front.fKeepAliveMaxSec = 0) or
+            (Front.fOwner.fLastOperationSec > Front.fKeepAliveMaxSec) then
+      include(fFlags, fCloseFront);
     if (hfExpect100 in Front.fHttp.HeaderFlags) and
-       not fRequestDone then
+       not (fRequestDone in fFlags) then
       fHead := HTTP_CONTINUE_RESPONSE;
     // any earlier response must precede the claimed request
     if not Front.PrepareExchange then
@@ -7641,7 +7644,7 @@ begin
     if res <> nrOk then
     begin
       fSafe.Lock;
-      fBackendClosed := true;
+      include(fSharedFlags, fBackendClosed);
       fSafe.UnLock;
       if not Front.fOwner.QueueRelayWork(self, [arwClose]) then
         Abort;
@@ -7666,10 +7669,10 @@ var
 begin
   fSafe.Lock;
   expired := (not fAborted) and
-             (not fTimedOut) and
+             (not (fTimedOut in fSharedFlags)) and
              (integer(nowsec - fProgressSec) >= integer(fTimeoutSec));
   if expired then
-    fTimedOut := true; // writer decides whether a final HTTP status is still safe
+    include(fSharedFlags, fTimedOut); // writer decides whether a final HTTP status is still safe
   fSafe.UnLock;
   if expired and
      not fWorkOwner.QueueRelayWork(self, [arwClose]) then
@@ -7683,7 +7686,7 @@ begin
   else
   begin
     fSafe.Lock;
-    fBackendClosed := true;
+    include(fSharedFlags, fBackendClosed);
     fSafe.UnLock;
   end;
   result := aConnection.fOwner.QueueRelayWork(self, [arwClose]);
@@ -7694,7 +7697,7 @@ end;
 function THttpAsyncExchange.ClientHeadersSent(c: THttpAsyncClientConnection): boolean;
 begin
   fSafe.Lock;
-  fConnected := true;
+  include(fSharedFlags, fConnected);
   fProgressSec := fWorkOwner.fLastOperationSec;
   fSafe.UnLock;
   result := c.fOwner.QueueRelayWork(self, [arwForwardArm, arwReverseArm]);
@@ -7715,7 +7718,7 @@ var
   mode: TPollSocketsSubscribeMode;
 begin
   result := true;
-  if fArmed[d] then
+  if d in fArmed then
     exit;
   mode := psmReadOnce;
   {$ifdef USE_WINIOCP}
@@ -7724,11 +7727,11 @@ begin
   if c.HasFlagFast(fSubRead) then
   {$endif USE_WINIOCP}
     mode := psmReadRearm;
-  fArmed[d] := true;
+  include(fArmed, d);
   result := c.fOwner.fSockets.SetReadInterest('http exchange', c, mode);
   if not result then
   begin
-    fArmed[d] := false;
+    exclude(fArmed, d);
     EndpointClosed(c);
   end;
 end;
@@ -7739,7 +7742,7 @@ var
   head: TRawByteStringBuffer;
 begin
   head.Reset;
-  if fHttp10 then
+  if fHttp10 in fFlags then
     head.AppendShort('HTTP/1.0 ')
   else
     head.AppendShort('HTTP/1.1 ');
@@ -7755,19 +7758,18 @@ begin
   if not Interim then
   begin
     fStatus := Status;
-    if fChunkedResponse and
-       not fHttp10 then
+    if fFlags * [fChunkedResponse, fHttp10] = [fChunkedResponse] then
       head.AppendShort('Transfer-Encoding: chunked'#13#10)
     else if (Length >= 0) and
-         not fChunkedResponse then
+            not (fChunkedResponse in fFlags) then
     begin
       head.AppendShort('Content-Length: ');
       head.Append(Length);
       head.AppendCRLF;
     end;
-    if fCloseFront then
+    if fCloseFront in fFlags then
       head.AppendShort('Connection: close'#13#10);
-    fFinalStarted := true; // do not emit a second final status after queuing this
+    include(fFlags, fFinalStarted); // do not emit a second final status after queuing this
   end;
   head.AppendCRLF;
   head.AsText(fHead);
@@ -7776,15 +7778,13 @@ end;
 
 procedure THttpAsyncExchange.GatewayError(Status: integer);
 begin
-  if fFinalStarted or
+  if (fFinalStarted in fFlags) or
      (fHeadOffset <> 0) then
   begin
     Abort; // never insert a new status within a final or partial interim header
     exit;
   end;
-  fStopUpload := true;
-  fCloseFront := true;
-  fResponseDone := true;
+  fFlags := fFlags + [fStopUpload, fCloseFront, fResponseDone];
   MakeHead(Status, 0, '');
 end;
 
@@ -7863,27 +7863,33 @@ begin
     else
       len := 0; // 205 has no payload
   end;
-  fChunkedResponse := (not noBody) and
-                      (hfTransferChunked in c.fHttp.HeaderFlags);
-  if fChunkedResponse then
+  if (not noBody) and
+     (hfTransferChunked in c.fHttp.HeaderFlags) then
   begin
-    if fHttp10 then
-      fCloseFront := true; // decoded payload is delimited by close
+    include(fFlags, fChunkedResponse);
+    if fHttp10 in fFlags then
+      include(fFlags, fCloseFront); // decoded payload is delimited by close
   end
-  else if (not noBody) and
-          (len < 0) then
-    exit;
-  if not fRequestDone or
+  else
+  begin
+    exclude(fFlags, fChunkedResponse);
+    if (not noBody) and
+       (len < 0) then
+      exit;
+  end;
+  if not (fRequestDone in fFlags) or
      not SlotEmpty(ardForward) then
   begin
     // - upstream may finish before the upload. Stop granting source credit
     // - closing this frontend prevents any unsent entity bytes becoming a request
-    fStopUpload := true;
-    fCloseFront := true;
+    fFlags := fFlags + [fStopUpload, fCloseFront];
   end;
-  fResponseDone := noBody or
-                   ((len = 0) and
-                    not fChunkedResponse);
+  if noBody or
+     ((len = 0) and
+      not (fChunkedResponse in fFlags)) then
+    include(fFlags, fResponseDone)
+  else
+    exclude(fFlags, fResponseDone);
   MakeHead(status, len, headers);
   result := fWorkOwner.QueueRelayWork(self, [arwReverseArm]);
 end;
@@ -7907,16 +7913,14 @@ begin
   st.P := c.fRd.Buffer;
   st.Len := c.fRd.Len;
   if (d = ardReverse) and
-     fChunkedResponse and
-     not fHttp10 then
+     (fFlags * [fChunkedResponse, fHttp10] = [fChunkedResponse]) then
     dec(credit, 8); // four hex digits and two CRLFs
   progress := c.fHttp.ProcessReadBodySpan(st, credit);
   n := st.LineLen;
   if progress = hbrInvalid then
     n := 0
   else if (d = ardReverse) and
-          fChunkedResponse and
-          not fHttp10 then
+          (fFlags * [fChunkedResponse, fHttp10] = [fChunkedResponse]) then
   begin
     p := data;
     if n > 0 then
@@ -7948,9 +7952,9 @@ begin
     exit;
   if progress = hbrComplete then
     if d = ardForward then
-      fRequestDone := true
+      include(fFlags, fRequestDone)
     else
-      fResponseDone := true;
+      include(fFlags, fResponseDone);
   result := true;
   if n > 0 then
     result := fWorkOwner.QueueRelayWork(self, RELAY_WRITE_WORK[d]);
@@ -7998,21 +8002,19 @@ var
   begin
     result := not Aborted and SlotEmpty(d) and
       (((d = ardForward) and
-        (not fRequestDone) and
-        (not fStopUpload)) or
+        (fFlags * [fRequestDone, fStopUpload] = [])) or
        ((d = ardReverse) and
-        (not fResponseDone) and
+        not (fResponseDone in fFlags) and
         (fHead = '')));
   end;
 
 begin
   if ReadReady then
-    fArmed[d] := false; // consume the actual one-shot readiness
+    exclude(fArmed, d); // consume the actual one-shot readiness
   if not NeedInput then
     exit;
   fSafe.Lock;
-  connected := fConnected and
-               not fBackendClosed;
+  connected := fSharedFlags * [fConnected, fBackendClosed] = [fConnected];
   fSafe.UnLock;
   if not connected then
     exit;
@@ -8042,7 +8044,8 @@ begin
     if yielded or
        not NeedInput then
       exit;
-    if not ReadReady and fArmed[d] then
+    if (not ReadReady) and
+       (d in fArmed) then
       exit; // the outstanding notification owns the next read
     received := ReadHttpInput(c, ReadReady);
     case received of
@@ -8076,16 +8079,17 @@ var
   pc: TPollAsyncConnection;
   deferred: boolean;
 begin
-  if fBackFinished then
+  if fBackFinished in fFlags then
     exit;
   c := fWorkOwner.TryLockRelayEndpoint(self, ardReverse, [arwClose], deferred);
   if c = nil then
   begin
-    fBackFinished := not deferred;
+    if not deferred then
+      include(fFlags, fBackFinished);
     exit;
   end;
   try
-    fBackFinished := true;
+    include(fFlags, fBackFinished);
     c.DetachRelay(false); // successful finite HTTP exchange is not TCP FIN
     pc := c;
     fWorkOwner.fSockets.CloseConnection(pc, 'http upstream complete');
@@ -8101,16 +8105,17 @@ var
   pc: TPollAsyncConnection;
   deferred: boolean;
 begin
-  if fFrontFinished then
+  if fFrontFinished in fFlags then
     exit;
   c := fWorkOwner.TryLockRelayEndpoint(self, ardForward, [arwReverseArm], deferred);
   if c = nil then
   begin
-    fFrontFinished := not deferred;
+    if not deferred then
+      include(fFlags, fFrontFinished);
     exit;
   end;
   try
-    fFrontFinished := true;
+    include(fFlags, fFrontFinished);
     front.fRespStatus := fStatus;
     front.fHttp.State := hrsResponseDone;
     if front.ClearFlag(fProcessing) then
@@ -8118,7 +8123,7 @@ begin
     if Assigned(front.fServer.OnAfterResponse) then
       front.DoAfterResponse;
     c.DetachRelay(false);
-    if not fCloseFront and
+    if not (fCloseFront in fFlags) and
        not c.IsClosed then
     begin
       front.fHttp.Reset;
@@ -8143,40 +8148,40 @@ begin
   try
     if not Aborted then
     begin
-      if fFrontFinished then
+      if fFrontFinished in fFlags then
       begin
         CloseBackend;
         exit;
       end;
       fSafe.Lock;
-      connected := fConnected;
-      backendClosed := fBackendClosed;
-      timedOut := fTimedOut and
+      connected := fConnected in fSharedFlags;
+      backendClosed := fBackendClosed in fSharedFlags;
+      timedOut := (fTimedOut in fSharedFlags) and
         (integer(aOwner.fLastOperationSec - fProgressSec) >= integer(fTimeoutSec));
-      fTimedOut := false;
+      exclude(fSharedFlags, fTimedOut);
       if timedOut then
         // give a generated 504 its own bounded write-drain interval
         fProgressSec := aOwner.fLastOperationSec;
       fSafe.UnLock;
       if timedOut then
-        if (not fFinalStarted) and
+        if not (fFinalStarted in fFlags) and
            (fHeadOffset = 0) and
            (not connected or
-            fRequestDone or
+            (fRequestDone in fFlags) or
             not SlotEmpty(ardForward)) then
         begin
           // upstream connect/header/write inactivity before final commitment
           GatewayError(HTTP_GATEWAYTIMEOUT);
           backendClosed := true;
           fSafe.Lock;
-          fBackendClosed := true;
+          include(fSharedFlags, fBackendClosed);
           fSafe.UnLock;
           CloseBackend;
         end
         else
           Abort; // downstream/upload inactivity, or a committed final response
       if backendClosed and
-         not fResponseDone and
+         not (fResponseDone in fFlags) and
          (fHeadOffset = 0) then
         GatewayError;
       if (not Aborted) and
@@ -8184,25 +8189,25 @@ begin
       begin
         // read response before granting more upload credit (early final reply)
         if arwReverseRead in aWork then
-          fArmed[ardReverse] := false;
+          exclude(fArmed, ardReverse);
         if fHead <> '' then
           PumpHead
-        else if not fResponseDone and
+        else if not (fResponseDone in fFlags) and
            (aWork * [arwReverseRead, arwReverseArm] <> []) then
           PumpRead(ardReverse, arwReverseRead in aWork);
         if fHead <> '' then
           PumpHead;
-        if not fStopUpload and
+        if not (fStopUpload in fFlags) and
            (aWork * [arwForwardRead, arwForwardArm] <> []) then
           PumpRead(ardForward, arwForwardRead in aWork);
         if not Aborted then
         begin
           if arwReverseWrite in aWork then
             SendPending(aOwner, ardReverse);
-          if (not fStopUpload) and
+          if not (fStopUpload in fFlags) and
              (arwForwardWrite in aWork) then
             SendPending(aOwner, ardForward);
-          if fResponseDone and
+          if (fResponseDone in fFlags) and
              (fHead = '') and
              SlotEmpty(ardReverse) then
           begin
