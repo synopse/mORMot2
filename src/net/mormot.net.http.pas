@@ -2342,8 +2342,8 @@ begin
           ord('e') + ord('n') shl 8 + ord('t') shl 16 + ord('-') shl 24 then
         case PCardinal(P + 8)^ or mask_lower of
           ord('l') + ord('e') shl 8 + ord('n') shl 16 + ord('g') shl 24:
-            if PCardinal(P + 12)^ or mask_lower =
-              ord('t') + ord('h') shl 8 + ord(':') shl 16 + ord(' ') shl 24 then
+            if PCardinal(P + 12)^ or $ff002020 =
+               ord('t') + ord('h') shl 8 + ord(':') shl 16 + $ff000000 then
             // 'CONTENT-LENGTH:'
             result := hhContentLength;
           ord('t') + ord('y') shl 8 + ord('p') shl 16 + ord('e') shl 24:
@@ -2361,12 +2361,12 @@ begin
     ord('h') + ord('o') shl 8 + ord('s') shl 16 + ord('t') shl 24:
       if P[4] = ':' then
         result := hhHost;
-    // 'CONNECTION: '
+    // 'CONNECTION:'
     ord('c') + ord('o') shl 8 + ord('n') shl 16 + ord('n') shl 24:
       if (PCardinal(P + 4)^ or mask_lower =
           ord('e') + ord('c') shl 8 + ord('t') shl 16 + ord('i') shl 24) and
-        (PCardinal(P + 8)^ or mask_lower =
-          ord('o') + ord('n') shl 8 + ord(':') shl 16 + ord(' ') shl 24) then
+        (PCardinal(P + 8)^ or $ff002020 =
+          ord('o') + ord('n') shl 8 + ord(':') shl 16 + $ff000000) then
         // connection: close/upgrade/keep-alive
         result := hhConnection;
     // 'ACCEPT-ENCODING:' or 'ACCEPT-RANGES: BYTES'
@@ -2379,20 +2379,30 @@ begin
               ord('i') + ord('n') shl 8 + ord('g') shl 16 + ord(':') shl 24) then
             result := hhAcceptEncoding;
         ord('p') + ord('t') shl 8 + ord('-') shl 16 + ord('r') shl 24:
-          if (PCardinal(P + 8)^ or mask_lower =
-              ord('a') + ord('n') shl 8 + ord('g') shl 16 + ord('e') shl 24) and
-             (PCardinal(P + 12)^ or mask_lower =
-              ord('s') + ord(':') shl 8 + ord(' ') shl 16 + ord('b') shl 24) and
-             (PCardinal(P + 16)^ or mask_lower =
-              ord('y') + ord('t') shl 8 + ord('e') shl 16 + ord('s') shl 24) then
-            result := hhAcceptRangeBytes;
+          if PCardinal(P + 8)^ or mask_lower =
+              ord('a') + ord('n') shl 8 + ord('g') shl 16 + ord('e') shl 24 then
+            if (PCardinal(P + 12)^ or $20000020 =
+                ord('s') + ord(':') shl 8 + ord(' ') shl 16 + ord('b') shl 24) and
+               (PCardinal(P + 16)^ or mask_lower =
+                ord('y') + ord('t') shl 8 + ord('e') shl 16 + ord('s') shl 24) then
+              result := hhAcceptRangeBytes
+            else if PWord(P + 12)^ or $0020 = ord('s') + ord(':') shl 8 then
+            begin
+              inc(P, 14);
+              while P^ in [' ', #9] do
+                inc(P);
+              if (PCardinal(P)^ or mask_lower =
+                  ord('b') + ord('y') shl 8 + ord('t') shl 16 + ord('e') shl 24) and
+                 (ord(P[4]) or $20 = ord('s')) then
+                result := hhAcceptRangeBytes;
+            end;
       end;
     // 'USER-AGENT:'
     ord('u') + ord('s') shl 8 + ord('e') shl 16 + ord('r') shl 24:
       if (PCardinal(P + 4)^ or mask_lower =
           ord('-') + ord('a') shl 8 + ord('g') shl 16 + ord('e') shl 24) and
-         (PCardinal(P + 8)^ or mask_lower =
-          ord('n') + ord('t') shl 8 + ord(':') shl 16 + ord(' ') shl 24) then
+         (PCardinal(P + 8)^ or $ff002020 =
+          ord('n') + ord('t') shl 8 + ord(':') shl 16 + $ff000000) then
         result := hhUserAgent;
     // 'SERVER-INTERNALSTATE:'
     ord('s') + ord('e') shl 8 + ord('r') shl 16 + ord('v') shl 24:
@@ -2406,16 +2416,26 @@ begin
           ord('t') + ord('a') shl 8 + ord('t') shl 16 + ord('e') shl 24) and
          (P[20] = ':') then
         result := hhServerInternalState
-      else if PCardinal(P + 4)^ or mask_lower =
-               ord('e') + ord('r') shl 8 + ord(':') shl 16 + ord(' ') shl 24 then
+      else if PCardinal(P + 4)^ or $ff002020 =
+               ord('e') + ord('r') shl 8 + ord(':') shl 16 + $ff000000 then
         result := hhServer;
     // 'EXPECT: 100-CONTINUE'
     ord('e') + ord('x') shl 8 + ord('p') shl 16 + ord('e') shl 24:
-      if (PCardinal(P + 4)^ or mask_lower =
+      if (PCardinal(P + 4)^ or $00002020 =
           ord('c') + ord('t') shl 8 + ord(':') shl 16 + ord(' ') shl 24) and
          (PCardinal(P + 8)^ =
           ord('1') + ord('0') shl 8 + ord('0') shl 16 + ord('-') shl 24) then
-      result := hhExpect100;
+        result := hhExpect100
+      else if PCardinal(P + 4)^ or $ff002020 =
+               ord('c') + ord('t') shl 8 + ord(':') shl 16 + $ff000000 then
+      begin
+        inc(P, 7);
+        while P^ in [' ', #9] do
+          inc(P);
+        if PCardinal(P)^ =
+            ord('1') + ord('0') shl 8 + ord('0') shl 16 + ord('-') shl 24 then
+          result := hhExpect100;
+      end;
     // 'AUTHORIZATION:'
     ord('a') + ord('u') shl 8 + ord('t') shl 16 + ord('h') shl 24:
       if (PCardinal(P + 4)^ or mask_lower =
@@ -2425,12 +2445,22 @@ begin
         result := hhAuthorization;
     // 'RANGE: BYTES='
     ord('r') + ord('a') shl 8 + ord('n') shl 16 + ord('g') shl 24:
-      if (PCardinal(P + 4)^ or mask_lower =
+      if (PCardinal(P + 4)^ or $20000020 =
           ord('e') + ord(':') shl 8 + ord(' ') shl 16 + ord('b') shl 24) and
          (PCardinal(P + 8)^ or mask_lower =
           ord('y') + ord('t') shl 8 + ord('e') shl 16 + ord('s') shl 24) and
          (P[12] = '=') then
-        result := hhRangeBytes;
+        result := hhRangeBytes
+      else if PWord(P + 4)^ or $0020 = ord('e') + ord(':') shl 8 then
+      begin
+        inc(P, 6);
+        while P^ in [' ', #9] do
+          inc(P);
+        if (PCardinal(P)^ or mask_lower =
+            ord('b') + ord('y') shl 8 + ord('t') shl 16 + ord('e') shl 24) and
+           (PWord(P + 4)^ or $0020 = ord('s') + ord('=') shl 8) then
+          result := hhRangeBytes;
+      end;
     // 'UPGRADE:'
     ord('u') + ord('p') shl 8 + ord('g') shl 16 + ord('r') shl 24:
       if PCardinal(P + 4)^ or mask_lower =
