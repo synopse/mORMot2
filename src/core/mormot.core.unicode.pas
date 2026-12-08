@@ -1851,7 +1851,7 @@ function UpperCopy255W(dest: PAnsiChar; const source: SynUnicode): PAnsiChar; ov
 function UpperCopy255W(dest: PAnsiChar; source: PWideChar; L: PtrInt): PAnsiChar; overload;
 
 /// copy raw buffers src^ into dest^ with ASCII 7-bit upper case conversion
-function UpperCopyBuffer(dest, src: PAnsiChar; n: PtrInt; up: PNormTable = nil): PAnsiChar;
+procedure UpperCopyBuffer(dest, src: PAnsiChar; n: PtrInt; up: PNormTable = nil);
 
 /// copy source into dest^ with ASCII 7-bit upper case conversion
 // - returns final dest pointer
@@ -8297,7 +8297,7 @@ begin
   result := dest;
 end;
 
-function UpperCopyBuffer(dest, src: PAnsiChar; n: PtrInt; up: PNormTable): PAnsiChar;
+procedure UpperCopyBuffer(dest, src: PAnsiChar; n: PtrInt; up: PNormTable);
 begin
   if up = nil then
     up := @NormToUpperAnsi7;

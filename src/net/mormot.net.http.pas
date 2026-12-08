@@ -3397,7 +3397,7 @@ begin
       begin
         // 'CONTENT-LENGTH:'
         if not (hroStrictFramingHeaders in Options) then
-          ContentLength := GetInt64(P + 16);
+          ContentLength := GetInt64(P + 15);
         if not HeadersUnFiltered then
           exit;
       end;
@@ -3459,7 +3459,7 @@ begin
     hhConnection: // connection: close/upgrade/keep-alive
       begin
         // 'CONNECTION: '
-        inc(P, 12);
+        P := GotoNextNotSpace(P + 11);
         case PCardinal(P)^ or $20202020 of
           ord('c') + ord('l') shl 8 + ord('o') shl 16 + ord('s') shl 24:
             begin
@@ -3532,13 +3532,14 @@ begin
     hhAuthorization:
       begin
         include(HeaderFlags, hfHasAuthorization);
-        if (PCardinal(P + 12)^ or $20202020 =
-          ord('n') + ord(':') shl 8 + ord(' ') shl 16 + ord('b') shl 24) and
-           (PCardinal(P + 16)^ or $20202020 =
-          ord('e') + ord('a') shl 8 + ord('r') shl 16 + ord('e') shl 24) and
-           (PWord(P + 20)^ or $2020 = ord('r') + ord(' ') shl 8) then
+        P := GotoNextNotSpace(P + 14);
+        if (PCardinal(P)^ or $20202020 =
+              ord('b') + ord('e') shl 8 + ord('a') shl 16 + ord('r') shl 24) and
+           (PWord(P + 4)^ or $2020 =
+              ord('e') + ord('r') shl 8) and
+           (P[6] = ' ') then
           // 'AUTHORIZATION: BEARER '
-          GetTrimmed(P + 22, P2, PLen, BearerToken, {nointern=}true);
+          GetTrimmed(P + 7, P2, PLen, BearerToken, {nointern=}true);
         // always allow FindNameValue(..., HEADER_BEARER_UPPER, ...) search
       end;
     hhRangeBytes:
@@ -3547,7 +3548,7 @@ begin
       else
       begin
         // 'RANGE: BYTES='
-        P1 := GotoNextNotSpace(P + 13); // use pointer on stack
+        P1 := GotoNextNotSpace(GotoNextNotSpace(P + 6) + 6);
         if P1^ in ['0' ..'9'] then      // only positive offset, as http.sys
         begin
           RangeOffset := GetNextRange(P1);
@@ -3601,15 +3602,19 @@ begin
         if not HeadersUnFiltered then
           exit;
       end
-      else if (PCardinal(P + 18)^ or $20202020 =
-          ord(' ') + ord('c') shl 8 + ord('h') shl 16 + ord('u') shl 24) and
-         (PCardinal(P + 22)^ or $20202020 =
-          ord('n') + ord('k') shl 8 + ord('e') shl 16 + ord('d') shl 24) then
+      else
       begin
-        // 'TRANSFER-ENCODING: CHUNKED'
-        include(HeaderFlags, hfTransferChunked);
-        if not HeadersUnFiltered then
-          exit;
+        P := GotoNextNotSpace(P + 18);
+        if (PCardinal(P)^ or $20202020 =
+              ord('c') + ord('h') shl 8 + ord('u') shl 16 + ord('n') shl 24) and
+           (PCardinal(P + 3)^ or $20202020 =
+                ord('n') + ord('k') shl 8 + ord('e') shl 16 + ord('d') shl 24) then
+        begin
+          // 'TRANSFER-ENCODING: CHUNKED'
+          include(HeaderFlags, hfTransferChunked);
+          if not HeadersUnFiltered then
+            exit;
+        end;
       end;
     hhLastModified:
       // 'LAST-MODIFIED: Sat, 10 Feb 2024 10:10:38 GMT'
