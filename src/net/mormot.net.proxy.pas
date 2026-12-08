@@ -1745,9 +1745,9 @@ type
   {$else}
   TCgiConnectionHeaders = object
   {$endif USERECORDWITHMETHODS}
-  private
-    fOptions: TSynTempAdder; // uppercase NAME: entries separated by #10
   public
+    Upgrade, Close: boolean;
+    Headers: TSynTempAdder; // uppercase NAME: entries separated by #10
     procedure Init;
     procedure Done;
     function Parse(P: PUtf8Char; Len: PtrInt): boolean;
@@ -1756,12 +1756,14 @@ type
 
 procedure TCgiConnectionHeaders.Init;
 begin
-  fOptions.Init;
+  Upgrade := false;
+  Close := false;
+  Headers.Store.Init;
 end;
 
 procedure TCgiConnectionHeaders.Done;
 begin
-  fOptions.Store.Done;
+  Headers.Store.Done;
 end;
 
 // parse a bounded, comma-separated list from an already validated field value
@@ -1780,11 +1782,15 @@ begin
       continue;
     if not HttpTokenValid(item, n) then
       exit;
-    // these are CGI metadata or necessary body metadata, never connection options
+    // filter CGI metadata or necessary body metadata
     test := nil;
     case n of // fast per-length O(1) lookup
+      5:
+       test := 'Close';
       6:
         test := 'Status';
+      7:
+        test := 'Upgrade';
       8:
         test := 'Location';
       12:
@@ -1796,9 +1802,16 @@ begin
     end;
     if (test <> nil) and
        IdemPropNameUSameLenNotNull(test, item, n) then
-      exit;
+      case n of
+        5:
+         Close := true;
+        7:
+         Upgrade := true;
+      else
+        exit; // those are never connection options: reject
+      end;
     // store the uppercase name with its colon and a non-token separator
-    dest := fOptions.Add(n + 2);
+    dest := Headers.Add(n + 2);
     UpperCopyBuffer(pointer(dest), pointer(item), n);
     dest[n] := ':';
     dest[n + 1] := #10;
@@ -1811,17 +1824,17 @@ procedure TCgiConnectionHeaders.Remove(var H: TSynTempAdder);
 var
   p, e, next, dest: PUtf8Char;
 begin
-  if (fOptions.Size = 0) or
+  if (Headers.Size = 0) or
      (H.Size = 0) then
     exit;
-  PByte(fOptions.Prepare(1))^ := 0; // #0 terminator for IdemPCharSep
+  PByte(Headers.Prepare(1))^ := 0; // #0 terminator for IdemPCharSep
   p := H.Buffer;
   e := p + H.Size;
   dest := p;
   while p < e do
   begin
     next := PosChar(p, e - p, #13) + 2; // each stored line ends in CRLF
-    if IdemPCharSep(p, fOptions.Buffer, #10) < 0 then
+    if IdemPCharSep(p, Headers.Buffer, #10) < 0 then
     begin
       if dest <> p then
         MoveFast(p^, dest^, next - p);
@@ -1973,7 +1986,8 @@ begin
 end;
 
 type
-  TProxyHeaderFlags = set of (phRequest, phStreaming, phStripIdentity, phEncoding);
+  TProxyHeaderFlags = set of (
+    phRequest, phStreaming, phStripIdentity, phEncoding, phUpgrade);
 
   // one header processing context: filter, optionally edit, then validate again
   // - kept by an exchange for its response policy, or on the stack for startup
@@ -1987,7 +2001,7 @@ type
     function Filter(const Source: RawUtf8; var Dest: RawUtf8;
       Flags: TProxyHeaderFlags): boolean;
   public
-    Method, Url, Headers: RawUtf8;
+    Method, Url, Headers, Upgrade: RawUtf8;
     MaxHeaderBytes, Status: integer;
     Event: TOnHttpProxyHeaders;
     procedure InitEvent(Ctxt: THttpServerRequest; aEvent: TOnHttpProxyHeaders);
@@ -2094,8 +2108,19 @@ begin
           keep := not (phStreaming in Flags); // CGI Status is not a forwarded HTTP field
         1:
           keep := phStreaming in Flags; // otherwise content type is passed separately
-        2, 5..12:
+        2, 5..9, 11..12:
           ; // framing/hop-by-hop fields are generated per hop
+        10:
+          if phUpgrade in Flags then
+          begin
+            if Upgrade <> '' then
+              exit; // exactly one protocol selection
+            FastSetString(Upgrade, colon + 1, p + len - colon - 1);
+            Upgrade := TrimU(Upgrade);
+            if (Upgrade = '') or
+               not HttpTokenValid(pointer(Upgrade), length(Upgrade)) then
+              exit;
+          end;
         4:
           if not connection.Parse(colon + 1, p + len - colon - 1) then
             exit;
@@ -2127,6 +2152,13 @@ begin
       end;
       p := next;
     end;
+    if (phUpgrade in Flags) and
+       ((Upgrade <> '') <> connection.Upgrade) then
+      exit;
+    if (phUpgrade in Flags) and
+       (Upgrade <> '') and
+       connection.Close then
+      exit;
     connection.Remove(h);
     if h.Size > 0 then
       FastSetString(Dest, h.Buffer, h.Size - 2);
@@ -2152,6 +2184,7 @@ function TProxyHeaderContext.Route(const Source: RawUtf8;
 begin
   result := false;
   Headers := '';
+  Upgrade := '';
   if length(Source) > MaxHeaderBytes then
     exit;
   if not Assigned(Event) then
@@ -2170,7 +2203,7 @@ begin
     end;
     // validate again after edits: reject reserved fields and representation changes
     result := (length(fEdited) <= MaxHeaderBytes) and
-              Filter(fEdited, Headers, Flags + [phEncoding]) and
+              Filter(fEdited, Headers, (Flags - [phUpgrade]) + [phEncoding]) and
               (Headers = fEdited) and
               (fBeforeEncoding = fEncoding);
   finally
@@ -2197,11 +2230,23 @@ begin
      not Http.ParseResponse(Status, 100) then
     exit;
   if (Status < HTTP_SUCCESS) and
-     not (Status in [100, 103]) then
-    exit; // live 101 handoff is a separate patch
+     not (Status in [100, 101, 103]) then
+    exit;
   Http.ParseHeaderFinalize;
   Policy.Status := Status;
-  result := Policy.Route(Http.Headers, [phStreaming]);
+  if Status = 101 then
+  begin
+    if (fUpgrade = '') or
+       not IdemPChar(pointer(Http.CommandUri), 'HTTP/1.1 ') or
+       not Policy.Route(Http.Headers, [phStreaming, phUpgrade]) or
+       (length(Policy.Upgrade) <> length(fUpgrade)) or
+       not IdemPropNameUSameLenNotNull(pointer(fUpgrade), pointer(Policy.Upgrade),
+         length(fUpgrade)) then
+      exit;
+    result := true;
+  end
+  else
+    result := Policy.Route(Http.Headers, [phStreaming]);
   Headers := Policy.Headers;
   Policy.Headers := '';
 end;
@@ -2342,14 +2387,14 @@ begin
   Head.MaxHeaderBytes := Server.HeadersMaximumSize;
   Head.Status := 0;
   Head.InitEvent(Ctxt, Settings.OnUpstreamRequestHeaders);
-  if not Head.Route(Ctxt.InHeaders, [phRequest, phStreaming]) then
+  if not Head.Route(Ctxt.InHeaders, [phRequest, phStreaming, phUpgrade]) then
     exit;
   exchange := THttpProxyExchange.Create;
   exchange.Policy.MaxHeaderBytes := Server.HeadersMaximumSize;
   exchange.Policy.InitEvent(Ctxt, Settings.OnDownstreamResponseHeaders);
   // Start consumes the initial reference: no route object is retained
   result := exchange.Start(THttpAsyncServerConnection(Ctxt.Connection),
-    Remote, Addr, Head.Headers);
+    Remote, Addr, Head.Headers, Head.Upgrade);
 end;
 
 function TAsyncProxyRequest.StartRoute(One: THttpProxyUrl; Early: boolean): cardinal;
@@ -4360,10 +4405,10 @@ var
 begin
   front := THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection);
   result := HTTP_NOTIMPLEMENTED;
-  if hfConnectionUpgrade in front.Http.HeaderFlags then
-    exit;
   if hfTransferChunked in front.Http.HeaderFlags then
-    if THttpProxyUrl(Ctxt.RouteOpaque).fRemoteUri.Layer = nlUnix then
+    if hfConnectionUpgrade in front.Http.HeaderFlags then
+      result := HTTP_BADREQUEST
+    else if THttpProxyUrl(Ctxt.RouteOpaque).fRemoteUri.Layer = nlUnix then
       exit // buffered client only dials TCP: explicitly unsupported
     else
       result := 0 // use existing buffered path until chunk spans are implemented

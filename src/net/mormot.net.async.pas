@@ -1539,9 +1539,10 @@ type
     fSharedFlags: set of (fConnected, fBackendClosed, fTimedOut); // under fSafe
     // writer-owned state after attachment: never mix with fSharedFlags
     fFlags: set of (fRequestDone, fResponseDone, fFinalStarted, fCloseFront,
-      fChunkedResponse, fHttp10, fStopUpload, fFrontFinished, fBackFinished);
+      fChunkedResponse, fHttp10, fStopUpload, fFrontFinished, fBackFinished, fUpgraded);
     fArmed: set of TAsyncRelayDirection;
     fHead: RawUtf8;
+    fUpgrade: RawUtf8; // immutable after Start
     fHeadOffset: PtrInt;
     fStatus: integer;
     procedure CheckIdle(nowsec: cardinal);
@@ -1571,7 +1572,8 @@ type
     // - Start retains references for the endpoints and queue; creator calls Free
     // only through Release, via Start's finally block
     function Start(Front: THttpAsyncServerConnection; var Url: TUri;
-      const Addr: TNetAddr; const Headers: RawUtf8): cardinal;
+      const Addr: TNetAddr; const Headers: RawUtf8;
+      const Upgrade: RawUtf8 = ''): cardinal;
   end;
 
 const
@@ -6531,6 +6533,9 @@ begin
             'Host: ', fHttp.Host, #13#10]);
           if exchange = nil then
             fHttp.Head.AppendShort('Connection: Keep-Alive'#13#10)
+          else if exchange.fUpgrade <> '' then
+            fHttp.Head.Append(['Connection: Upgrade'#13#10'Upgrade: ',
+              exchange.fUpgrade, #13#10])
           else
             fHttp.Head.AppendShort('Connection: close'#13#10);
           if fHttp.Headers <> '' then
@@ -7591,7 +7596,7 @@ begin
 end;
 
 function THttpAsyncExchange.Start(Front: THttpAsyncServerConnection;
-  var Url: TUri; const Addr: TNetAddr; const Headers: RawUtf8): cardinal;
+  var Url: TUri; const Addr: TNetAddr; const Headers, Upgrade: RawUtf8): cardinal;
 var
   res: TNetResult;
 begin
@@ -7600,7 +7605,12 @@ begin
     if (Front = nil) or
        not (Front.fHttp.State in [hrsGetBodyContentLengthFirst, hrsWaitProcessing]) or
        (hfTransferChunked in Front.fHttp.HeaderFlags) or
-       (hfConnectionUpgrade in Front.fHttp.HeaderFlags) or
+       ((Upgrade = '') and (hfConnectionUpgrade in Front.fHttp.HeaderFlags)) or
+       ((Upgrade <> '') and
+        (not HttpTokenValid(pointer(Upgrade), length(Upgrade)) or
+         (Front.fHttp.ContentLength > 0) or
+         (rfHttp10 in Front.fHttp.ResponseFlags) or
+         (hfExpect100 in Front.fHttp.HeaderFlags))) or
        not (nfHeadersParsed in Front.fHttp.HeaderFlags) or
        not (hroStrictFramingHeaders in Front.fHttp.Options) then
     begin
@@ -7611,13 +7621,15 @@ begin
     if fTimeoutSec = 0 then
       fTimeoutSec := 30;
     fProgressSec := Front.fOwner.fLastOperationSec;
+    fUpgrade := Upgrade;
     fRequestLength := Front.fHttp.ContentLength;
     fFlags := []; // initialize before publishing the exchange
     if fRequestLength <= 0 then
       include(fFlags, fRequestDone);
     if rfHttp10 in Front.fHttp.ResponseFlags then
       fFlags := fFlags + [fHttp10, fCloseFront]
-    else if (hfConnectionClose in Front.fHttp.HeaderFlags) or
+    else if (Upgrade <> '') or
+            (hfConnectionClose in Front.fHttp.HeaderFlags) or
             (Front.fKeepAliveMaxSec = 0) or
             (Front.fOwner.fLastOperationSec > Front.fKeepAliveMaxSec) then
       include(fFlags, fCloseFront);
@@ -7758,7 +7770,10 @@ begin
     head.AppendShort('HTTP/1.1 ');
   head.Append999(Status);
   head.Append(' ');
-  head.Append(mormot.core.text.StatusCodeToText(Status)^);
+  if Status = 101 then
+    head.AppendShort('Switching Protocols')
+  else
+    head.Append(mormot.core.text.StatusCodeToText(Status)^);
   head.AppendCRLF;
   if Headers <> '' then
   begin
@@ -7777,7 +7792,9 @@ begin
       head.Append(Length);
       head.AppendCRLF;
     end;
-    if fCloseFront in fFlags then
+    if fUpgraded in fFlags then
+      head.Append(['Connection: Upgrade'#13#10'Upgrade: ', fUpgrade, #13#10])
+    else if fCloseFront in fFlags then
       head.AppendShort('Connection: close'#13#10);
     include(fFlags, fFinalStarted); // do not emit a second final status after queuing this
   end;
@@ -7836,6 +7853,18 @@ begin
   if not ResponseHeaders(c.fHttp, status, headers) then
     exit;
   c.fResponseStatus := status;
+  if status = 101 then
+  begin
+    if (fUpgrade = '') or
+       (c.fHttp.ContentLength >= 0) or
+       (hfTransferChunked in c.fHttp.HeaderFlags) then
+      exit;
+    include(fFlags, fUpgraded);
+    MakeHead(status, -1, headers);
+    Yielded := true;
+    result := fWorkOwner.QueueRelayWork(self, [arwForwardArm, arwReverseArm]);
+    exit;
+  end;
   if status < HTTP_SUCCESS then
   begin
     // 100 is handled locally; 103 may be forwarded without a body
@@ -7999,8 +8028,21 @@ var
   work: TAsyncRelayWork;
 
   function Parse: boolean;
+  var
+    n: PtrInt;
   begin
     yielded := false;
+    if fUpgraded in fFlags then
+    begin
+      n := ReadBuffered(d, h.fRd.Buffer, h.fRd.Len);
+      result := not Aborted;
+      if n <> 0 then
+      begin
+        h.fRd.Remove(n);
+        result := fWorkOwner.QueueRelayWork(self, RELAY_WRITE_WORK[d]);
+      end;
+      exit;
+    end;
     if (d = ardReverse) and
        not (nfHeadersParsed in h.fHttp.HeaderFlags) then
       result := ReadHeaders(THttpAsyncClientConnection(h), yielded)
@@ -8012,7 +8054,7 @@ var
   begin
     result := not Aborted and SlotEmpty(d) and
       (((d = ardForward) and
-        (fFlags * [fRequestDone, fStopUpload] = [])) or
+        ((fUpgraded in fFlags) or (fFlags * [fRequestDone, fStopUpload] = []))) or
        ((d = ardReverse) and
         not (fResponseDone in fFlags) and
         (fHead = '')));

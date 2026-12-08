@@ -12505,6 +12505,74 @@ var
     end;
   end;
 
+  procedure CheckUpgrade(UseTls: boolean; TlsContext: PNetTlsContext;
+    MatchProtocol: boolean);
+  const
+    REQUEST_ = 'GET /wire/ws HTTP/1.1'#13#10'Host: localhost'#13#10 +
+      'Connection: keep-alive, Upgrade'#13#10'Upgrade: websocket'#13#10 +
+      'Sec-WebSocket-Version: 13'#13#10 +
+      'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=='#13#10#13#10;
+    HEAD = 'HTTP/1.1 101 Switching Protocols'#13#10'Connection: Upgrade'#13#10;
+    ACCEPT = 'Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=';
+    SERVER_FRAME: RawByteString = #$81#2'hi';
+    CLIENT_FRAME: RawByteString = #$81#$82#1#2#3#4'ik';
+  var
+    c: THttpSocket;
+    peer: TNetSocket;
+    remote: TNetAddr;
+    part, request, reply: RawByteString;
+    line: RawUtf8;
+  begin
+    peer := nil;
+    c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port,
+      nlTcp, 5000, UseTls, TlsContext);
+    try
+      if not Check(c <> nil) then
+        exit;
+      c.CreateSockIn;
+      c.SndLow(REQUEST_);
+      if not Check(neRead in listener.Sock.WaitFor(5000, [neRead])) or
+         not Check(listener.Sock.Accept(peer, remote, false) = nrOk) then
+        exit;
+      repeat
+        if not Check(peer.RecvWait(5000, part) = nrOk) then
+          exit;
+        request := request + part;
+      until PosEx(#13#10#13#10, request) <> 0;
+      Check(PosEx('Connection: Upgrade'#13#10'Upgrade: websocket'#13#10, request) <> 0);
+      if MatchProtocol then
+        reply := HEAD + 'Upgrade: websocket'#13#10 + ACCEPT + #13#10#13#10 + SERVER_FRAME
+      else
+        reply := HEAD + 'Upgrade: other'#13#10#13#10;
+      if not Check(peer.SendAll(pointer(reply), length(reply)) = nrOk) then
+        exit;
+      c.SockRecvLn(line);
+      if not MatchProtocol then
+      begin
+        Check(PosEx(' 502 ', line) > 0, 'mismatched upgrade rejected');
+        exit;
+      end;
+      if not Check(PosEx(' 101 ', line) > 0) or not Check(c.GetHeader(true)) then
+        exit;
+      CheckEqual(c.Http.HeaderGetValue('SEC-WEBSOCKET-ACCEPT'),
+        's3pPLMBiTxaQ9kYGzzhZRbK+xOo=');
+      SetLength(reply, length(SERVER_FRAME));
+      c.SockRecv(pointer(reply), length(reply));
+      CheckEqual(reply, SERVER_FRAME, 'frame following response headers');
+      c.SndLow(CLIENT_FRAME);
+      request := '';
+      repeat
+        if not Check(peer.RecvWait(5000, part) = nrOk) then
+          exit;
+        request := request + part;
+      until length(request) >= length(CLIENT_FRAME);
+      CheckEqual(request, CLIENT_FRAME, 'client frame reaches origin');
+    finally
+      peer.ShutdownAndClose(true);
+      c.Free;
+    end;
+  end;
+
   procedure CheckOrigin(Timeout: boolean; const Method: RawUtf8 = 'GET';
     const MetadataReply: RawUtf8 = ''; ExpectedLength: integer = -1;
     StallAfterHead: boolean = false; Chunked: boolean = false);
@@ -12732,6 +12800,8 @@ begin
     finally
       raw.Free;
     end;
+    CheckUpgrade(false, nil, true);
+    CheckUpgrade(false, nil, false);
     CheckOrigin(false, 'HEAD', 'HTTP/1.1 200 OK'#13#10'Content-Length: 37'#13#10#13#10, 37);
     CheckOrigin(false, 'HEAD', 'HTTP/1.1 200 OK'#13#10'Transfer-Encoding: chunked'#13#10#13#10);
     CheckOrigin(false, 'GET', 'HTTP/1.1 304 Not Modified'#13#10#13#10);
@@ -12820,6 +12890,7 @@ begin
       payload := RandomWinAnsi(128 shl 10) + #0;
       CheckEqual(client.Post('/api/tls', payload, BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
       CheckEqual(client.Content, payload, 'multiple TLS records');
+      CheckUpgrade(true, @tls, true);
     end;
     {$endif USE_OPENSSL}
   finally
