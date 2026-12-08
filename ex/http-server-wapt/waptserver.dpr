@@ -1,4 +1,4 @@
-/// Run the WAPT HTTP frontend with the original WAPT route array
+/// Run the WAPT HTTPS frontend with a JSON route array
 program waptserver;
 
 {$I ..\..\src\mormot.defines.inc}

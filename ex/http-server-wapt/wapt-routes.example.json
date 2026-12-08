@@ -1,60 +1,42 @@
 [
   {
-    "Url": "/ping",
-    "LocationMatch": "exact",
-    "Methods": ["urmGet", "urmHead"],
-    "Source": "http://127.0.0.1:8080",
-    "AsyncProxy": true,
-    "PreservePath": true,
-    "RequireClientCertificate": false,
-    "ForwardSslAuth": true
+    "path": "/ping",
+    "source": "http://127.0.0.1:8080",
+    "reverse-proxy": true,
+    "require-client-certificate": false,
+    "forward-ssl-auth": true
   },
   {
-    "Url": "/static/",
-    "LocationMatch": "prefix",
-    "Methods": ["urmGet", "urmHead"],
-    "Source": "./wapt-static",
-    "RequireClientCertificate": false,
-    "Options": ["hpoNoFolderHtmlIndex"]
+    "path": "/static/*",
+    "strip-prefix": "/static",
+    "source": "./wapt-static",
+    "require-client-certificate": false,
+    "options": ["no-folder-html-index"]
   },
   {
-    "Url": "/wapt-host/Packages",
-    "LocationMatch": "prefix-no-regex",
-    "Methods": ["urmGet", "urmHead", "urmPost", "urmPut", "urmDelete", "urmPatch", "urmOptions"],
-    "Source": "return:",
-    "ReturnStatus": 403,
-    "RequireClientCertificate": false
+    "path": "/wapt-host/Packages*",
+    "methods": ["get", "head", "post", "put", "delete", "patch", "options"],
+    "return-status": 403,
+    "require-client-certificate": false
   },
   {
-    "Url": "host-repository",
-    "LocationMatch": "glob",
-    "LocationPatterns": ["/wapt-host/*"],
-    "LocationOrder": 10,
-    "Methods": ["urmGet", "urmHead"],
-    "Source": "./wapt-repository",
-    "StaticRoot": true,
-    "RequireClientCertificate": true,
-    "Options": ["hpoNoFolderHtmlIndex"]
+    "path": "/wapt-host/*",
+    "source": "./wapt-repository",
+    "options": ["no-folder-html-index"]
   },
   {
-    "Url": "/socket.io",
-    "LocationMatch": "prefix",
-    "Methods": ["urmGet", "urmPost", "urmOptions"],
-    "Source": "http://127.0.0.1:8080",
-    "AsyncProxy": true,
-    "PreservePath": true,
-    "RequireClientCertificate": true,
-    "ForwardSslAuth": true,
-    "WebSocket": true
+    "path": "/socket.io/*",
+    "methods": ["get", "post", "options"],
+    "source": "http://127.0.0.1:8080",
+    "reverse-proxy": true,
+    "forward-ssl-auth": true,
+    "websocket": true
   },
   {
-    "Url": "/",
-    "LocationMatch": "prefix",
-    "Methods": ["urmGet", "urmHead", "urmPost", "urmPut", "urmDelete", "urmPatch", "urmOptions"],
-    "Source": "http://127.0.0.1:8080",
-    "AsyncProxy": true,
-    "PreservePath": true,
-    "RequireClientCertificate": true,
-    "ForwardSslAuth": true
+    "path": "/*",
+    "methods": ["get", "head", "post", "put", "delete", "patch", "options"],
+    "source": "http://127.0.0.1:8080",
+    "reverse-proxy": true,
+    "forward-ssl-auth": true
   }
 ]

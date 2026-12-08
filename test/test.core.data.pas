@@ -3251,9 +3251,10 @@ var
     finally
       t.Free;
     end;
+    // Proxy route and cache RTTI use kebab-case for both JSON and INI.
     u := '[MemCache]'#13#10 +
-         'MaxSizeKB = 2'#13#10 +
-         'TimeoutSec = 300'#13#10 +
+         'max-size-kb = 2'#13#10 +
+         'timeout-sec = 300'#13#10 +
          #13#10 +
          '[DiskCache]'#13#10 +
          'Path = /home/proxycache'#13#10 +
@@ -3261,17 +3262,17 @@ var
          '[Url-Debian]'#13#10 +
          'Methods = get,head'#13#10 +
          'Source = http://ftp.debian.org'#13#10 +
-         'HttpHeadCacheSec = 60'#13#10 +
-         'HttpKeepAlive = 30'#13#10 +
-         'HttpDirectGetKB = 16'#13#10 +
-         'MemCache.ForceCsv = csv'#13#10 +
+         'http-head-cache-sec = 61'#13#10 +
+         'http-keep-alive = 31'#13#10 +
+         'http-direct-get-kb = 17'#13#10 +
+         'mem-cache.force-csv = csv'#13#10 +
          #13#10 +
          '[Url-Ubuntu]'#13#10 +
          'Methods = get, post, "head" '#13#10 +
          'Source = http://ftp.ubuntu.org'#13#10 +
-         'HttpHeadCacheSec = 160'#13#10 +
-         'HttpKeepAlive = 130'#13#10 +
-         'HttpDirectGetKB = 161'#13#10 +
+         'http-head-cache-sec = 160'#13#10 +
+         'http-keep-alive = 130'#13#10 +
+         'http-direct-get-kb = 161'#13#10 +
          #13#10 +
          '[UrlIgnored]'#13#10 +
          'Methods = post'#13#10 +
@@ -3326,6 +3327,7 @@ var
         Check(ps.Server.Log.DestErrorFile = 'error1.log');
         CheckEqual(ps.Server.Log.DefaultRotateFiles, 5);
         CheckEqual(ps.MemCache.MaxSizeKB, 2);
+        CheckEqual(ps.MemCache.TimeoutSec, 300);
         Check(ps.DiskCache.Path = '/home/proxycache');
         CheckEqual(length(ps.Lines), 2);
         CheckEqual(RawUtf8ArrayToCsv(ps.Lines), 'one=1,two=2');
@@ -3333,9 +3335,9 @@ var
         begin
           Check(ps.Url[0].Methods = [urmGet, urmHead]);
           CheckEqual(ps.Url[0].Source, 'http://ftp.debian.org');
-          CheckEqual(ps.Url[0].HttpHeadCacheSec, 60);
-          CheckEqual(ps.Url[0].HttpKeepAlive, 30);
-          CheckEqual(ps.Url[0].HttpDirectGetKB, 16);
+          CheckEqual(ps.Url[0].HttpHeadCacheSec, 61);
+          CheckEqual(ps.Url[0].HttpKeepAlive, 31);
+          CheckEqual(ps.Url[0].HttpDirectGetKB, 17);
           CheckEqual(ps.Url[0].MemCache.ForceCsv, 'csv');
           Check(ps.Url[1].Methods = [urmGet, urmHead, urmPost]);
           CheckEqual(ps.Url[1].Source, 'http://ftp.ubuntu.org');

@@ -2,8 +2,7 @@
 
 `waptserver.dpr` is a foreground HTTPS frontend for an existing WAPT HTTP
 origin. Start with [wapt-routes.example.json](wapt-routes.example.json), a
-six-route example. The full `wapt-routes.json` array from the WAPT reverse
-proxy archive can also be loaded.
+six-route example using kebab-case JSON settings and ordered path patterns.
 
 See the [proxy configuration guide](proxy-configuration.md) for tutorials,
 command-line usage and the complete JSON route settings reference.
@@ -19,7 +18,7 @@ fpc -Mdelphi -Sci '-Fusrc/*' -Fisrc -Fisrc/core -Fisrc/net \
 ```
 
 The example expects a WAPT HTTP origin at `127.0.0.1:8080`. Change the
-`Source` values if your origin or repository paths differ. Relative
+`source` values if your origin or repository paths differ. Relative
 filesystem sources resolve from the working directory where you start the
 frontend. To try the static routes, create the two directories and put a
 test file in each.
@@ -42,16 +41,16 @@ Use an HTTPS server certificate and its private key for the listener.
 | --- | --- |
 | `/ping` | Exact public route. Forwards GET and HEAD to the WAPT origin with trusted frontend headers. |
 | `/static/hello.txt` | Public folder alias. The `/static/` prefix is stripped, so this serves `./wapt-static/hello.txt`. |
-| `/wapt-host/Packages` | A `prefix-no-regex` deny rule returns `403` even for a verified client. It takes precedence over the repository glob. |
-| `/wapt-host/hello.txt` | Protected repository glob. `StaticRoot` retains the full relative path, so this serves `./wapt-repository/wapt-host/hello.txt`. |
+| `/wapt-host/Packages` | The `/wapt-host/Packages*` rule returns `403` even for a verified client. It is listed before the repository glob. |
+| `/wapt-host/hello.txt` | Protected repository glob. The full relative path is retained, so this serves `./wapt-repository/wapt-host/hello.txt`. |
 | `/socket.io/` | Protected Socket.IO route. Proxies HTTP polling and allows WebSocket upgrades. |
-| Everything else | Protected `/` fallback. Forwards the original path and query string to the WAPT origin. |
+| Everything else | Protected `/*` fallback. Forwards the original path and query string to the WAPT origin. |
 
-`Source` selects the local folder, HTTP origin, or the `return:` response
-handler. `AsyncProxy` enables the native reverse proxy for an HTTP origin.
-`PreservePath` keeps the public request path when forwarding. `Methods`
-lists the allowed HTTP methods for the selected route. Both static routes
-disable generated directory listings.
+`source` selects the local folder or HTTP origin. `reverse-proxy` enables
+the native reverse proxy for an HTTP origin. `return-status` returns an
+HTTP error without a source. The full path is kept unless `strip-prefix`
+is set. `methods` lists HTTP verbs such as `get` and `post` (default GET
+and HEAD). Both static routes disable generated directory listings.
 
 For a listener certificate valid for `localhost`, these requests demonstrate
 the public alias, the protected repository, and the explicit deny. Use the CA
@@ -76,13 +75,15 @@ anonymous requests to explicitly public locations. Locations require a
 verified certificate by default. An untrusted certificate fails the TLS
 handshake.
 
-Exact locations win first. If the longest matching prefix is marked
-`prefix-no-regex`, it wins over globs. Otherwise globs are evaluated by
-ascending `LocationOrder` before falling back to that prefix. A disallowed
-method returns `405` on the selected location. Reverse routes use native
+Each `path` is an exact or glob pattern. `/ping` is exact, `/static/*`
+selects that subtree and `/*` catches every path. Prefix a pattern with
+`(?i)` for case-insensitive matching, e.g. `(?i)/wapt/*.json`. Rules are
+tried in JSON array order: put specific and deny rules before broad rules,
+and the catch-all last. A disallowed method returns `405` on the first
+matching rule, without falling through. Reverse routes use native
 streaming and the built-in HTTP upgrade path.
 
-`ForwardSslAuth` adds `X-Real-IP`, `X-Forwarded-For` and
+`forward-ssl-auth` adds `X-Real-IP`, `X-Forwarded-For` and
 `X-Forwarded-Proto` from the frontend connection. It emits
 `X-Ssl-Authenticated: NONE` for an anonymous TLS peer. A verified peer
 gets `SUCCESS`, the certificate subject DN and its SHA-1 fingerprint.
@@ -92,10 +93,8 @@ The native proxy removes incoming identity assertions before this callback.
 
 The example uses a 60-second inactivity window and enforces the route's
 request size, range and upgrade policies. The stock proxy still buffers
-incoming chunked uploads up to its native limit. The loader recognizes
-the archive's `ProxyTimeoutMS`, `StreamRequest`, `StreamResponse`,
-`MaxResponseBytes`, `WebSocketIdleSec`, `SpoolDirectory` and
-`NginxServerName` as legacy metadata. Per-route response limits and spool
-behavior are outside this port. The origin supplies the outbound `Host`
-authority. The legacy `X-Remote-IP` response header and WAPT daemon
+incoming chunked uploads up to its native limit. Per-route response
+limits, timeouts and spool behavior are outside this port. Unknown JSON
+settings are rejected; the old WAPT archive format must be converted.
+The origin supplies the outbound `Host` authority. The legacy `X-Remote-IP` response header and WAPT daemon
 integration are also outside this port.

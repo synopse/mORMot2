@@ -23,9 +23,8 @@ starting configuration.
   - [Source selection and transport](#source-selection-and-transport)
   - [File serving and cached HTTP sources](#file-serving-and-cached-http-sources)
   - [Cache objects](#cache-objects)
-  - [Route Options flags](#route-options-flags)
+  - [Route options flags](#route-options-flags)
   - [CGI and FastCGI](#cgi-and-fastcgi)
-  - [Legacy WAPT fields](#legacy-wapt-fields)
   - [Listener settings and limitations](#listener-settings-and-limitations)
 
 ## Tutorial
@@ -92,21 +91,22 @@ sample.
 
 The JSON snippets below are individual route objects: add them to the array
 or replace the corresponding sample route. Do not append a second route
-with the same location and matching mode. Separate objects with commas.
+with the same path pattern. Separate objects with commas. Put specific
+rules and deny rules before broad rules; keep the `/*` fallback last.
 
 ### 2. Serve files from a local repository
 
-To expose a public directory under `/static/`, use a prefix and an existing
-local directory as the source:
+To expose a public directory under `/static/`, use a subtree pattern and
+`strip-prefix` with an existing local directory as the source:
 
 ```json
 {
-  "Url": "/static/",
-  "LocationMatch": "prefix",
-  "Source": "./wapt-static",
-  "Methods": ["urmGet", "urmHead"],
-  "RequireClientCertificate": false,
-  "Options": ["hpoNoFolderHtmlIndex"]
+  "path": "/static/*",
+  "strip-prefix": "/static",
+  "source": "./wapt-static",
+  "methods": ["get", "head"],
+  "require-client-certificate": false,
+  "options": ["no-folder-html-index"]
 }
 ```
 
@@ -115,36 +115,30 @@ removed. Relative paths are resolved from the process working directory,
 not the location of the JSON file. Disable directory listings unless they
 are intentionally public.
 
-For a protected WAPT repository, keep the full request path with
-`StaticRoot` and use glob patterns to select locations:
+For a protected WAPT repository, keep the full request path by omitting
+`strip-prefix`:
 
 ```json
 {
-  "Url": "host-repository",
-  "LocationMatch": "glob",
-  "LocationPatterns": ["/wapt-host/*"],
-  "LocationOrder": 10,
-  "Source": "./wapt-repository",
-  "StaticRoot": true,
-  "RequireClientCertificate": true,
-  "Options": ["hpoNoFolderHtmlIndex"]
+  "path": "/wapt-host/*",
+  "source": "./wapt-repository",
+  "require-client-certificate": true,
+  "options": ["no-folder-html-index"]
 }
 ```
 
 `/wapt-host/hello.txt` maps to `./wapt-repository/wapt-host/hello.txt`.
-Here `Url` is a route identifier rather than a URL prefix. Omitted
-`Methods` defaults to GET and HEAD. Client certificate authentication is
-also enabled by default; it is written explicitly here for clarity.
+Omitted `methods` defaults to GET and HEAD. Client certificate
+authentication is also enabled by default; it is written explicitly here for clarity.
 
-For a single fixed local file instead of a folder, use `ServeFile`:
+For a single fixed local file instead of a folder, use `serve-file`:
 
 ```json
 {
-  "Url": "/downloads/notice.txt",
-  "LocationMatch": "exact",
-  "Source": "./wapt-static/hello.txt",
-  "ServeFile": true,
-  "RequireClientCertificate": false
+  "path": "/downloads/notice.txt",
+  "source": "./wapt-static/hello.txt",
+  "serve-file": true,
+  "require-client-certificate": false
 }
 ```
 
@@ -158,14 +152,12 @@ A public health check can be forwarded without a client certificate:
 
 ```json
 {
-  "Url": "/ping",
-  "LocationMatch": "exact",
-  "Methods": ["urmGet", "urmHead"],
-  "Source": "http://127.0.0.1:8080",
-  "AsyncProxy": true,
-  "PreservePath": true,
-  "RequireClientCertificate": false,
-  "ForwardSslAuth": true
+  "path": "/ping",
+  "methods": ["get", "head"],
+  "source": "http://127.0.0.1:8080",
+  "reverse-proxy": true,
+  "require-client-certificate": false,
+  "forward-ssl-auth": true
 }
 ```
 
@@ -173,37 +165,43 @@ For the rest of the WAPT application, use a protected fallback:
 
 ```json
 {
-  "Url": "/",
-  "LocationMatch": "prefix",
-  "Methods": ["urmGet", "urmHead", "urmPost", "urmPut", "urmDelete",
-              "urmPatch", "urmOptions"],
-  "Source": "http://127.0.0.1:8080",
-  "AsyncProxy": true,
-  "PreservePath": true,
-  "RequireClientCertificate": true,
-  "ForwardSslAuth": true
+  "path": "/*",
+  "methods": ["get", "head", "post", "put", "delete", "patch", "options"],
+  "source": "http://127.0.0.1:8080",
+  "reverse-proxy": true,
+  "require-client-certificate": true,
+  "forward-ssl-auth": true
 }
 ```
 
-`AsyncProxy` selects the native reverse proxy (also named `ReverseProxy`
-for compatibility with the WAPT archive). `PreservePath` forwards the full
-public request path, including any query string, under the origin's base
-path. For example, `/ping?check=1` is sent to the origin as `/ping?check=1`.
-If `PreservePath` is false, a location prefix is removed before the
-remaining path and query are appended to the origin. With `Url: "/api/"`
-and `Source: "http://127.0.0.1:8080"`, `/api/status?check=1` becomes
-`/status?check=1`.
+`reverse-proxy` selects the native reverse proxy. The full request path
+and query string are forwarded under the origin's base path by default.
+For example, `/ping?check=1` is sent to the origin as `/ping?check=1`.
+To mount an origin below a public prefix without passing that prefix on,
+set `strip-prefix` explicitly. For example:
 
-`ForwardSslAuth` sends the client identity and peer address derived from the
-frontend connection. For WAPT application routes, enable it so that the
+```json
+{
+  "path": "/api/*",
+  "strip-prefix": "/api",
+  "source": "http://127.0.0.1:8080",
+  "reverse-proxy": true
+}
+```
+
+This sends `/api/status?check=1` to the origin as `/status?check=1`.
+The client certificate is still required by default.
+
+`forward-ssl-auth` sends the client identity and peer address derived
+from the frontend connection. For WAPT application routes, enable it so that the
 origin can use the trusted WAPT identity headers. The backend should be
 reachable only by trusted components: direct access to an origin that
 trusts these headers could bypass frontend authentication.
 
 In this sample an async upstream must be plain HTTP over TCP, without
 credentials in the URL. The client-to-frontend connection remains HTTPS.
-Do not confuse `AsyncProxy: true` with the native cached HTTP source
-(`AsyncProxy: false`), which serves GET/HEAD resources rather than relaying
+Do not confuse `reverse-proxy: true` with the native cached HTTP source
+(`reverse-proxy: false`), which serves GET/HEAD resources rather than relaying
 WAPT API requests.
 
 ### 4. Restrict access and deny a location
@@ -214,15 +212,13 @@ specified management subnet (replace it with your own):
 
 ```json
 {
-  "Url": "/admin/",
-  "LocationMatch": "prefix-no-regex",
-  "Source": "http://127.0.0.1:8080",
-  "AsyncProxy": true,
-  "PreservePath": true,
-  "RequireClientCertificate": true,
-  "ForwardSslAuth": true,
-  "AllowedIPs": "127.0.0.1,192.0.2.0/24",
-  "Methods": ["urmGet", "urmHead", "urmPost"]
+  "path": "/admin/*",
+  "source": "http://127.0.0.1:8080",
+  "reverse-proxy": true,
+  "require-client-certificate": true,
+  "forward-ssl-auth": true,
+  "allowed-ips": "127.0.0.1,192.0.2.0/24",
+  "methods": ["get", "head", "post"]
 }
 ```
 
@@ -236,21 +232,23 @@ all supported methods so that every such request receives the chosen status:
 
 ```json
 {
-  "Url": "/wapt-host/Packages",
-  "LocationMatch": "prefix-no-regex",
-  "Methods": ["urmGet", "urmHead", "urmPost", "urmPut", "urmDelete",
-              "urmPatch", "urmOptions"],
-  "Source": "return:",
-  "ReturnStatus": 403,
-  "RequireClientCertificate": false
+  "path": "/wapt-host/Packages*",
+  "methods": ["get", "head", "post", "put", "delete", "patch", "options"],
+  "return-status": 403,
+  "require-client-certificate": false
 }
 ```
 
-The `prefix-no-regex` location takes precedence over repository glob rules
-when it is the longest matching prefix. `RequireClientCertificate: false`
+Put this rule before `/wapt-host/*`. Its pattern matches every path
+starting with `/wapt-host/Packages`. `require-client-certificate: false`
 allows anonymous requests to receive the same denial, instead of an earlier
-`401`. For just one path, rather than all paths starting with it, choose
-`exact` instead.
+`401`. To deny only that exact path, remove the trailing `*`.
+
+Case-insensitive matching is useful when an origin treats names without
+regard to case. For example `(?i)/wapt-host/Packages*` also blocks
+`/WAPT-HOST/packages`. The `(?i)` prefix is a configuration marker, not
+part of the request URI. Keep access rules consistent with the origin's
+case-sensitivity policy.
 
 ### 5. Enable Socket.IO and tune request handling
 
@@ -258,15 +256,13 @@ A Socket.IO location must allow HTTP polling as well as WebSocket upgrades:
 
 ```json
 {
-  "Url": "/socket.io",
-  "LocationMatch": "prefix",
-  "Methods": ["urmGet", "urmPost", "urmOptions"],
-  "Source": "http://127.0.0.1:8080",
-  "AsyncProxy": true,
-  "PreservePath": true,
-  "RequireClientCertificate": true,
-  "ForwardSslAuth": true,
-  "WebSocket": true
+  "path": "/socket.io/*",
+  "methods": ["get", "post", "options"],
+  "source": "http://127.0.0.1:8080",
+  "reverse-proxy": true,
+  "require-client-certificate": true,
+  "forward-ssl-auth": true,
+  "websocket": true
 }
 ```
 
@@ -282,55 +278,54 @@ Use a compatible Socket.IO client to test upgrades and application-level
 messages. The frontend permits the upgrade, but does not implement the
 Socket.IO protocol itself.
 
-On an async HTTP route, set `MaxRequestBytes` to bound request bodies and
-`AllowRange` to permit forwarding range requests. For example, add these
+On an async HTTP route, set `max-request-bytes` to bound request bodies and
+`allow-range` to permit forwarding range requests. For example, add these
 fields to the protected fallback from step 3:
 
 ```json
 {
-  "Url": "/",
-  "LocationMatch": "prefix",
-  "Methods": ["urmGet", "urmHead", "urmPost", "urmPut", "urmDelete",
-              "urmPatch", "urmOptions"],
-  "Source": "http://127.0.0.1:8080",
-  "AsyncProxy": true,
-  "PreservePath": true,
-  "RequireClientCertificate": true,
-  "ForwardSslAuth": true,
-  "MaxRequestBytes": 10485760,
-  "AllowRange": true
+  "path": "/*",
+  "methods": ["get", "head", "post", "put", "delete", "patch", "options"],
+  "source": "http://127.0.0.1:8080",
+  "reverse-proxy": true,
+  "require-client-certificate": true,
+  "forward-ssl-auth": true,
+  "max-request-bytes": 10485760,
+  "allow-range": true
 }
 ```
 
 The example limit is 10 MiB. An oversized body gets `413` when detected
 by the route policy (native server limits may reject it earlier). A Range
-header on an async route with `AllowRange: false` gets `501`. With
-`AllowRange: true`, the origin determines whether to return partial content.
+header on an async route with `allow-range: false` gets `501`. With
+`allow-range: true`, the origin determines whether to return partial content.
 These settings do not control local-file range handling or cached downloads.
 Chunked uploads still use the native buffered path with its own limits;
-increasing `MaxRequestBytes` does not increase those limits.
+increasing `max-request-bytes` does not increase those limits.
 
 ### 6. Add response headers
 
-Use `AdditionalResponseHeaders` for response policies such as disabling
+Use `response-headers` for response policies such as disabling
 client-side caching of a health check or adding a security header. The
 following replaces the `/ping` route from step 3:
 
 ```json
 {
-  "Url": "/ping",
-  "LocationMatch": "exact",
-  "Source": "http://127.0.0.1:8080",
-  "AsyncProxy": true,
-  "PreservePath": true,
-  "RequireClientCertificate": false,
-  "ForwardSslAuth": true,
-  "AdditionalResponseHeaders": "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff"
+  "path": "/ping",
+  "source": "http://127.0.0.1:8080",
+  "reverse-proxy": true,
+  "require-client-certificate": false,
+  "forward-ssl-auth": true,
+  "response-headers": {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff"
+  }
 }
 ```
 
-Separate header lines with JSON-escaped `\r\n` or `\n`, not commas or a
-JSON object. Only the headers listed in the reference below are accepted.
+Provide an object mapping HTTP header names to string values. Only the
+headers listed in the reference below are accepted; embedded control
+characters (including CR/LF) are rejected.
 The setting adds headers; it is not a general-purpose origin header
 replacement or removal facility. Avoid conflicting policies from the origin.
 Check the resulting headers with:
@@ -345,8 +340,8 @@ The sample implements WAPT-specific fields in
 [`waptproxy.pas`](waptproxy.pas), on top of the published properties of
 `THttpProxyUrlSettings`, `THttpProxyMem` and `THttpProxyDisk` in
 [`mormot.net.proxy.pas`](../../src/net/mormot.net.proxy.pas). The reference
-includes inherited native settings as well as WAPT archive compatibility
-fields. Availability depends on the selected source type.
+includes all published native route and WAPT-specific settings.
+Availability depends on the selected source type.
 
 ### Command line
 
@@ -377,9 +372,10 @@ require additional OS privileges or capabilities.
 The usual format is a JSON array containing route objects. The underlying
 loader also accepts one JSON object. At least one enabled route is required.
 Use strict JSON: double-quoted property names/strings, JSON booleans,
-numbers, and arrays as shown, without comments or trailing commas. Unknown
-properties are not supported; only the explicitly listed legacy WAPT
-fields are discarded by the loader. Disabled entries are skipped.
+numbers, and arrays as shown, without comments or trailing commas. Property
+names and option flags use mORMot RTTI `scKebabCase`; HTTP method names
+are short strings. Unknown properties, methods and flags are rejected.
+Disabled entries are skipped. The old WAPT archive syntax is not accepted.
 
 For example, the following is a minimal file containing a single public
 static route (the directory must exist):
@@ -387,11 +383,11 @@ static route (the directory must exist):
 ```json
 [
   {
-    "Url": "/static/",
-    "LocationMatch": "prefix",
-    "Source": "./wapt-static",
-    "RequireClientCertificate": false,
-    "Options": ["hpoNoFolderHtmlIndex"]
+    "path": "/static/*",
+    "strip-prefix": "/static",
+    "source": "./wapt-static",
+    "require-client-certificate": false,
+    "options": ["no-folder-html-index"]
   }
 ]
 ```
@@ -399,115 +395,107 @@ static route (the directory must exist):
 Use property names and enum values as listed below. An omitted setting
 retains its default; `[]` for a set means no flags or methods. Each route
 is independent. In particular, authentication, method lists and header
-policies are not inherited from the `/` fallback. Listener-wide options
+policies are not inherited from the `/*` fallback. Listener-wide options
 are not accepted as top-level configuration in this sample.
 
 ### Routing and access control
 
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
-| `Url` | String | Empty | Local route path (leading `/` recommended); empty denotes the root for segment matching. For a glob, use an identifier. |
-| `LocationMatch` | String | Empty (`segment`) | Selects the matching mode described below. |
-| `ExactMatch` | Boolean | `false` | Archive compatibility shortcut: when `true` and `LocationMatch` is empty, selects `exact`. An explicit nonempty `LocationMatch` takes precedence. |
-| `LocationPatterns` | String array | `[]` | One or more glob patterns, required for `glob` and `glob-i`. Only valid on glob locations. |
-| `LocationOrder` | Integer | `0` | Unique positive priority for a glob location; lower values are tried first. Must be zero on non-glob locations. |
-| `Methods` | Enum array | `["urmGet", "urmHead"]` | Allowed HTTP methods. Explicitly list all needed methods, including POST and OPTIONS for the relevant APIs. |
-| `RequireClientCertificate` | Boolean | `true` | Requires a verified TLS client certificate; anonymous requests receive `401`. The WAPT sample overrides the native default. |
-| `AllowedIPs` | String (CSV) | Empty | Allows all TCP peers when empty; otherwise a comma-separated list of IPv4 addresses/CIDRs or `::1` (IPv6 loopback). A nonmatching peer receives `403`. Arbitrary IPv6 ranges and hostnames are not supported. |
-| `RejectCsv` | String (CSV) | Empty | Rejects matching names/globs on the URI-decoded routed path with `403`; e.g. `"*.secret,*.tmp"`. Applies before the source handler. |
-| `Disabled` | Boolean | `false` | Skip this route when loading the file. Other locations may then match the path. |
+| `path` | String | Required | Exact or glob pattern on the normalized request path. See the table below. |
+| `strip-prefix` | String | Empty | Remove a literal leading path segment (or segments) before source dispatch. Empty retains the full request path. |
+| `methods` | String array | `["get", "head"]` | Allowed HTTP methods. Explicitly list all needed methods, including POST and OPTIONS for the relevant APIs. |
+| `require-client-certificate` | Boolean | `true` | Requires a verified TLS client certificate; anonymous requests receive `401`. The WAPT sample overrides the native default. |
+| `allowed-ips` | String (CSV) | Empty | Allows all TCP peers when empty; otherwise a comma-separated list of IPv4 addresses/CIDRs or `::1` (IPv6 loopback). A nonmatching peer receives `403`. Arbitrary IPv6 ranges and hostnames are not supported. |
+| `reject-csv` | String (CSV) | Empty | Rejects matching names/globs on the URI-decoded routed path with `403`; e.g. `"*.secret,*.tmp"`. Applies before the source handler. |
+| `disabled` | Boolean | `false` | Skip this route when loading the file. Other patterns may then match the path. |
 
-Supported `Methods` values:
+Supported `methods` values:
 
 | Value | HTTP method |
 | --- | --- |
-| `urmGet` | GET |
-| `urmHead` | HEAD |
-| `urmPost` | POST |
-| `urmPut` | PUT |
-| `urmDelete` | DELETE |
-| `urmPatch` | PATCH |
-| `urmOptions` | OPTIONS |
+| `get` | GET |
+| `head` | HEAD |
+| `post` | POST |
+| `put` | PUT |
+| `delete` | DELETE |
+| `patch` | PATCH |
+| `options` | OPTIONS |
 
 Local folders, single-file handlers and cached HTTP sources only serve GET
-and HEAD; a broader method list does not add write support. The async HTTP
-and CGI/FastCGI routes can dispatch the other configured methods. A return
-handler can deny any of the listed methods. Unsupported methods receive
-`405`.
+and HEAD; a broader method list does not add write support. The reverse
+proxy and CGI/FastCGI routes can dispatch the other configured methods.
+A return handler can deny any of the listed methods. Unsupported methods
+receive `405`.
 
-Supported `LocationMatch` values (these are strings, not Pascal enum names):
+Path patterns use the native `TMatch` glob engine, not regular expressions:
 
-| Value | Matching behavior |
+| Pattern | Matching behavior |
 | --- | --- |
-| `segment` or empty | Segment-aware prefix: `/api` matches `/api` and `/api/status`, not `/apiv2`. Only considers routes permitting the request method. |
-| `exact` | Matches exactly one path, excluding its query string. |
-| `prefix` | Selects paths by literal starting string; `/api` also selects `/apiv2`. Use `/api/` when a slash boundary is intended. |
-| `prefix-no-regex` | Like `prefix`, but skips glob evaluation if this is the longest matching prefix. Despite its archive-compatible name, the router does not evaluate regular expressions. |
-| `glob` | Case-sensitive glob match. |
-| `glob-i` | Case-insensitive glob match. |
+| `/ping` | Exactly `/ping`, without the query string. |
+| `/route/*` | `/route/` and its descendants; not `/route` or `/route2`. |
+| `/wapt-host/Packages*` | Any path starting with `/wapt-host/Packages`. |
+| `/wapt/*.json` | Paths starting with `/wapt/` and ending in `.json`. `*` can span slashes. |
+| `/file?.txt` | One byte in place of `?`, e.g. `/file1.txt`. |
+| `(?i)/wapt/*.json` | Same glob, ignoring ASCII letter case. `(?i)` also works on exact paths. |
+| `/*` | All paths, including `/`. |
 
-Glob patterns start with `/` and contain letters, digits, `/`, `.`, `_`,
-`-`, `~`, `*` (any sequence of characters) or `?` (one byte). The query
-string is excluded. Patterns and positive, unique orders are mandatory for
-glob locations. An async proxy glob requires `PreservePath: true`.
+After the optional `(?i)` marker, patterns start with `/` and contain
+letters, digits, `/`, `.`, `_`, `-`, `~`, `*` (any sequence of bytes) or
+`?` (one byte). The marker is removed at configuration time; URL decoding
+never interprets it as a directive.
 
-Location selection is independent of the order of ordinary routes in the
-file:
+The first matching rule in the array wins. Put exact paths, explicit denies
+and narrower rules before overlapping broader patterns, then `/*` last.
+There is no automatic longest-prefix or exact-match priority. Once a path
+matches, method and access checks apply to that rule: a denial or `405`
+never falls through to another rule. If no rule matches, the router
+returns `404`. Identical patterns are rejected at startup.
 
-1. An exact match wins.
-2. Find the longest matching prefix (including eligible segment locations).
-   If that prefix is `prefix-no-regex`, select it immediately.
-3. Try glob locations in ascending `LocationOrder`; the first match wins.
-4. Fall back to the longest matching prefix, or return `404` if none matches.
+When specified, `strip-prefix` must be a nonempty literal leading segment
+of the pattern
+(without wildcards or a trailing slash), matching its configured spelling.
+For example `/static` is valid for `/static/*`, but `/stat` is not. It may
+also equal an exact pattern. The prefix is removed only after selection;
+matching always uses the full normalized path. The remaining encoded
+request target and query are preserved for HTTP reverse forwarding.
 
-Explicit locations (`exact`, `prefix`, `prefix-no-regex`, `glob`, `glob-i`)
-are selected before their methods are checked: a disallowed method returns
-`405`, not a fallback to a more permissive location. The legacy `segment`
-mode differs by considering the method during selection. Use explicit
-locations for security-sensitive rules that must reserve a path regardless
-of method. Duplicate non-glob locations of the same path and exact/non-exact
-category, or duplicate glob orders, are rejected at startup.
-
-A selected prefix still has to dispatch through its route handler; for
-example, a prefix-stripping source expects a path compatible with its route
-prefix. Use a slash boundary or `PreservePath` as appropriate.
-
-The router validates the request path before selection, rejecting malformed
-or ambiguous paths (e.g. traversal segments, repeated slashes, encoded path
-separators) with `400`. Route access restrictions are checked before the
-request reaches its handler.
+The router validates the request path before selection. Malformed request
+targets or invalid percent escapes return `400`; forbidden path components
+(e.g. traversal segments, repeated slashes, encoded separators or NUL bytes)
+return `403`. An encoded dot within an ordinary filename is decoded for
+matching, including `reject-csv` checks. Dot segments remain forbidden after
+decoding. Route access restrictions are checked before the request reaches
+its handler.
 
 ### Source selection and transport
 
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
-| `Source` | String | Empty (required for enabled routes) | Existing local folder, HTTP(S) resource URL, CGI/FastCGI URI, or nonempty source for a special handler (see below). Async WAPT routes accept only plain HTTP TCP origins without URL credentials. |
-| `AsyncProxy` | Boolean | `false` | Select the native async reverse proxy for an HTTP origin instead of the cached GET/HEAD resource handler. |
-| `ReverseProxy` | Boolean | `false` | Alias for `AsyncProxy` (same underlying field). Use one name, not conflicting values for both. |
-| `StreamFixedLength` | Boolean | `false` (forced `true` on async routes) | Native streaming selector. The WAPT configuration overrides this field on every async route; setting it to `false` does not disable streaming here. |
-| `PreservePath` | Boolean | `false` | Keep the full public request path for async forwarding instead of stripping the route prefix. The query string is preserved in either case. This also affects native route path capture. |
-| `StaticRoot` | Boolean | `false` | Use the full path relative to the source directory instead of removing the location prefix. Glob routes capture the full path. |
-| `ServeFile` | Boolean | `false` | With `AsyncProxy: false`, treat `Source` as one fixed file, served on GET/HEAD. |
-| `ReturnStatus` | Integer | `0` | With `AsyncProxy: false`, return this HTTP error code instead of using a source. Nonzero values must be in `400..599`; use `Source: "return:"`. Takes precedence over `ServeFile`. |
-| `ForwardSslAuth` | Boolean | `false` | On async routes, generate trusted WAPT identity and forwarding headers from the frontend connection. |
-| `WebSocket` | Boolean | `false` | Permit WebSocket upgrades on async routes. A disallowed or non-WebSocket upgrade gets `400`. The origin must support the upgrade. |
-| `AllowRange` | Boolean | `false` | Allow Range request headers on async routes; otherwise a Range request gets `501`. Does not affect other source types. |
-| `MaxRequestBytes` | Integer (64-bit), bytes | `0` | Positive values enforce a per-route request body limit on async routes using the declared content length or buffered body length. Excess gets `413`. Zero/negative disables this extra check, not native limits. |
-| `AdditionalResponseHeaders` | String | Empty | Add approved response headers, one per line. See the allowlist below. |
+| `source` | String | Empty | Required except for a `return-status` handler. Existing local folder, HTTP(S) resource URL, CGI/FastCGI URI, or fixed file. Reverse WAPT routes accept only plain HTTP TCP origins without URL credentials. |
+| `reverse-proxy` | Boolean | `false` | Select the native reverse proxy for an HTTP origin instead of the cached GET/HEAD resource handler. |
+| `stream-fixed-length` | Boolean | `false` (forced `true` on reverse routes) | Native streaming selector. The WAPT configuration overrides this field on every reverse route; setting it to `false` does not disable streaming here. |
+| `serve-file` | Boolean | `false` | With `reverse-proxy: false`, treat `source` as one fixed file, served on GET/HEAD. |
+| `return-status` | Integer | `0` | Return an HTTP error instead of using a source. Nonzero values must be in `400..599`; cannot be combined with `source`, `serve-file` or `reverse-proxy`. |
+| `forward-ssl-auth` | Boolean | `false` | On reverse routes, generate trusted WAPT identity and forwarding headers from the frontend connection. |
+| `websocket` | Boolean | `false` | Permit WebSocket upgrades on reverse routes. A disallowed or non-WebSocket upgrade gets `400`. The origin must support the upgrade. |
+| `allow-range` | Boolean | `false` | Allow Range request headers on reverse routes; otherwise a Range request gets `501`. Does not affect other source types. |
+| `max-request-bytes` | Integer (64-bit), bytes | `0` | Positive values enforce a per-route request body limit on reverse routes using the declared content length or buffered body length. Excess gets `413`. Zero/negative disables this extra check, not native limits. |
+| `response-headers` | Object | Empty | Add approved response headers, mapping header names to string values. See the allowlist below. |
 
 Source modes:
 
 | Configuration | Handler |
 | --- | --- |
-| `AsyncProxy: true`, `Source: "http://127.0.0.1:8080"` | WAPT reverse proxy: forwards HTTP methods, supports streaming and optionally WebSocket upgrades. |
-| `AsyncProxy: false`, `Source: "./wapt-static"` | Serve files from a local folder (GET/HEAD). |
-| `AsyncProxy: false`, `Source: "https://repo.example.org/files"` | Native cached HTTP(S) resource proxy (GET/HEAD). Uses separate cache settings, not the WAPT async transport policy. |
-| `AsyncProxy: false`, `ServeFile: true`, `Source: "./notice.txt"` | Fixed file (GET/HEAD). |
-| `AsyncProxy: false`, `ReturnStatus: 403`, `Source: "return:"` | Immediate error response; method and access rules still apply. |
-| `AsyncProxy: false`, `Source: "fcgi://127.0.0.1:9000/var/www"` | Native FastCGI application (see [CGI and FastCGI](#cgi-and-fastcgi)). |
-| `AsyncProxy: false`, `Source: "cgi:///var/www/cgi-bin"` | Native CGI executable folder (see security warning below). |
+| `reverse-proxy: true`, `source: "http://127.0.0.1:8080"` | WAPT reverse proxy: forwards HTTP methods, supports streaming and optionally WebSocket upgrades. |
+| `source: "./wapt-static"` | Serve files from a local folder (GET/HEAD). |
+| `source: "https://repo.example.org/files"` | Native cached HTTP(S) resource proxy (GET/HEAD). Uses separate cache settings, not the WAPT reverse transport policy. |
+| `serve-file: true`, `source: "./notice.txt"` | Fixed file (GET/HEAD). |
+| `return-status: 403` | Immediate error response; method and access rules still apply. |
+| `source: "fcgi://127.0.0.1:9000/var/www"` | Native FastCGI application (see [CGI and FastCGI](#cgi-and-fastcgi)). |
+| `source: "cgi:///var/www/cgi-bin"` | Native CGI executable folder (see security warning below). |
 
-`ForwardSslAuth` adds the following headers to async upstream requests:
+`forward-ssl-auth` adds the following headers to async upstream requests:
 
 | Header | Value |
 | --- | --- |
@@ -520,14 +508,14 @@ Source modes:
 
 The fingerprint identifies the client for WAPT compatibility; certificate
 verification itself is performed by the TLS provider. The native async
-proxy strips incoming identity assertions even when `ForwardSslAuth` is not
+proxy strips incoming identity assertions even when `forward-ssl-auth` is not
 enabled. The outbound `Host` authority comes from the configured origin.
 
-Allowed `AdditionalResponseHeaders` names:
+Allowed `response-headers` names:
 `Cache-Control`, `Pragma`, `Strict-Transport-Security`,
 `X-Content-Type-Options`, `Content-Security-Policy`, `Referrer-Policy`,
 `X-Frame-Options`, `Permissions-Policy`. Invalid names or control
-characters in a header line fail configuration. Framing headers such as
+characters in a header value fail configuration. Framing headers such as
 `Content-Length` and `Transfer-Encoding` cannot be set here. The async
 handler adds these policies when processing upstream response headers;
 non-async routes add them to locally dispatched responses. They are not a
@@ -542,39 +530,39 @@ WAPT application requests or personalized/authenticated HTTP responses.
 
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
-| `Options` | Enum array | `[]` | Native flags listed in [Route Options flags](#route-options-flags). |
-| `CacheControlMaxAgeSec` | Integer, seconds | `0` | Add a `Cache-Control: max-age=...` policy to native file responses; zero disables this setting. This is separate from the proxy's internal caches. |
-| `HttpKeepAlive` | Integer, seconds | `30` | Keep-alive value used by the cached HTTP origin client, not the async WAPT relay's inactivity timeout. |
-| `HttpHeadCacheSec` | Integer, seconds | `60` | Memory cache lifetime for cached HTTP origin HEAD metadata; zero disables it. |
-| `HttpDirectGetKB` | Integer, KiB | `16` | Cached HTTP download threshold below which a blocking GET is used rather than a background file download. Unknown sizes or resources without a cache filename can also use direct GET. |
-| `HttpLimitPerSecond` | Integer, bytes/second | `0` | Optional rate limit for background cached HTTP origin downloads; zero disables it. Not an async reverse proxy bandwidth limit. |
-| `MemCache` | Object | Inherit | Per-route in-memory file/resource cache settings (see below). |
-| `DiskCache` | Object | Inherit | Per-route on-disk cached HTTP resource settings (see below). |
+| `options` | Enum array | `[]` | Native flags listed in [Route options flags](#route-options-flags). |
+| `cache-control-max-age-sec` | Integer, seconds | `0` | Add a `Cache-Control: max-age=...` policy to native file responses; zero disables this setting. This is separate from the proxy's internal caches. |
+| `http-keep-alive` | Integer, seconds | `30` | Keep-alive value used by the cached HTTP origin client, not the async WAPT relay's inactivity timeout. |
+| `http-head-cache-sec` | Integer, seconds | `60` | Memory cache lifetime for cached HTTP origin HEAD metadata; zero disables it. |
+| `http-direct-get-kb` | Integer, KiB | `16` | Cached HTTP download threshold below which a blocking GET is used rather than a background file download. Unknown sizes or resources without a cache filename can also use direct GET. |
+| `http-limit-per-second` | Integer, bytes/second | `0` | Optional rate limit for background cached HTTP origin downloads; zero disables it. Not an async reverse proxy bandwidth limit. |
+| `mem-cache` | Object | Inherit | Per-route in-memory file/resource cache settings (see below). |
+| `disk-cache` | Object | Inherit | Per-route on-disk cached HTTP resource settings (see below). |
 
 ### Cache objects
 
-`MemCache` and `DiskCache` are nested JSON objects, not booleans. The
+`mem-cache` and `disk-cache` are nested JSON objects, not booleans. The
 following settings belong to `THttpProxyMem` and are also published by its
 `THttpProxyDisk` subclass:
 
 | Member | Type | Default | Description |
 | --- | --- | --- | --- |
-| `MaxSizeKB` | Integer, KiB | `-1` | In-memory cache size threshold per resource (negative inherits the server default of 4 KiB; zero disables the route memory cache). Not an aggregate memory limit. See disk-cache caveat below. |
-| `TimeoutSec` | Integer, seconds | `-1` | In-memory cache lifetime (negative inherits the server default of 900 seconds; zero disables the route memory cache). For disk cache, a nonpositive value inherits the configured default of 14400 seconds. |
-| `IgnoreCsv` | String (CSV) | Empty | File names/globs excluded from native in-memory file caching, e.g. `"*.tmp,*.log"`. |
-| `ForceCsv` | String (CSV) | Empty | File names/globs eligible for in-memory file caching regardless of the size threshold. An ignore match wins. |
+| `max-size-kb` | Integer, KiB | `-1` | In-memory cache size threshold per resource (negative inherits the server default of 4 KiB; zero disables the route memory cache). Not an aggregate memory limit. See disk-cache caveat below. |
+| `timeout-sec` | Integer, seconds | `-1` | In-memory cache lifetime (negative inherits the server default of 900 seconds; zero disables the route memory cache). For disk cache, a nonpositive value inherits the configured default of 14400 seconds. |
+| `ignore-csv` | String (CSV) | Empty | File names/globs excluded from native in-memory file caching, e.g. `"*.tmp,*.log"`. |
+| `force-csv` | String (CSV) | Empty | File names/globs eligible for in-memory file caching regardless of the size threshold. An ignore match wins. |
 
-`DiskCache` additionally accepts:
+`disk-cache` additionally accepts:
 
 | Member | Type | Default | Description |
 | --- | --- | --- | --- |
-| `Path` | String | Empty | Directory for cached HTTP downloads. Empty inherits `proxycache` under the executable directory. The native proxy creates the cache directory as needed; it must be writable. |
+| `path` | String | Empty | Directory for cached HTTP downloads. Empty inherits `proxycache` under the executable directory. The native proxy creates the cache directory as needed; it must be writable. |
 
 Disk cache is only used for the native cached HTTP resource handler, not
-for local folders or async WAPT routes. Its inherited `MaxSizeKB`,
-`IgnoreCsv` and `ForceCsv` fields are accepted, but the native download
+for local folders or async WAPT routes. Its inherited `max-size-kb`,
+`ignore-csv` and `force-csv` fields are accepted, but the native download
 path does not enforce them as disk quotas or disk-cache filters. Do not
-assume `DiskCache.TimeoutSec: 0` disables disk caching. Size and protect
+assume `disk-cache: {"timeout-sec": 0}` disables disk caching. Size and protect
 cache storage separately; the same cached resource may be shared by clients.
 
 For example, a local public repository with a small memory cache and no
@@ -583,71 +571,71 @@ for your deployment):
 
 ```json
 {
-  "Url": "/static/",
-  "LocationMatch": "prefix",
-  "Source": "./wapt-static",
-  "RequireClientCertificate": false,
-  "Options": ["hpoNoFolderHtmlIndex"],
-  "CacheControlMaxAgeSec": 60,
-  "MemCache": {
-    "MaxSizeKB": 64,
-    "TimeoutSec": 60,
-    "IgnoreCsv": "*.tmp,*.log"
+  "path": "/static/*",
+  "strip-prefix": "/static",
+  "source": "./wapt-static",
+  "require-client-certificate": false,
+  "options": ["no-folder-html-index"],
+  "cache-control-max-age-sec": 60,
+  "mem-cache": {
+    "max-size-kb": 64,
+    "timeout-sec": 60,
+    "ignore-csv": "*.tmp,*.log"
   }
 }
 ```
 
-### Route Options flags
+### Route options flags
 
-Supply zero or more exact enum names in `Options`, for example
-`"Options": ["hpoNoFolderHtmlIndex", "hpoPublishSha256"]`. The default
+Supply zero or more short kebab-case flag names in `options`, for example
+`"options": ["no-folder-html-index", "publish-sha-256"]`. The default
 empty set enables none of these modifiers. These flags are inherited from
 `THttpProxyUrlOption`; they do not enable WAPT reverse-proxy authentication
 or transport policies.
 
 | Flag | Applies to | Description |
 | --- | --- | --- |
-| `hpoNoSubFolder` | Local folder, cached HTTP | Prevent access to subfolders of the routed path. |
-| `hpoNoFolderHtmlIndex` | Local folder | Disable generated HTML directory listings. |
-| `hpoDisableFolderHtmlIndexCache` | Local folder | Do not cache generated HTML directory listings. Does not disable the listings themselves. |
-| `hpoPublishMd5` | Local folder | Generate `.md5` hash resources for files. |
-| `hpoPublishSha1` | Local folder | Generate `.sha1` hash resources for files. |
-| `hpoPublishSha256` | Local folder | Generate `.sha256` hash resources for files. Prefer SHA-256 for integrity checking; these hashes are not signatures. |
-| `hpoDisable304` | Local folder, cached HTTP | Disable native conditional file responses (`304 Not Modified`). |
-| `hpoClientCacheSubFolder` | Cached HTTP | Partition cached files into subdirectories using the first hash character. |
-| `hpoClientHeadNoRefresh` | Cached HTTP | Do not refresh the HEAD cache timeout on access. |
-| `hpoClientIgnoreTlsError` | Cached HTTPS | Ignore origin TLS certificate errors. Avoid using this; it disables an important verification control. Does not affect listener/client certificate verification. |
-| `hpoClientAlllowWinApi` | Cached HTTP | Allow the native Windows API client implementation where available. The triple `l` in `Alllow` is the actual enum spelling. |
-| `hpoClientAllowRedirect` | Cached HTTP | Permit the cached HTTP client to follow origin redirects (disabled by default). |
-| `hpoClientNoCacheDirect` | Cached HTTP | Disable memory caching of directly fetched content without a disk-cache filename (e.g. dynamic pages). |
-| `hpoClientLowerCaseUri` | Cached HTTP | Convert the routed remote URI path to lowercase. |
-| `hpoClientNormalizeCaseHash` | Cached HTTP | Normalize URI case when computing the cache key; do not use for origins with case-sensitive resources unless appropriate. |
-| `hpoNoXProxyName` | Cached HTTP | Suppress the native `X-Proxy-Name` response header. |
-| `hpoNoXCache` | Cached HTTP | Remove origin cache-related headers such as `X-Cache`, `X-Served-By`, `Via` and `Age`. |
-| `hpoFastCgiWsgi` | FastCGI | Use WSGI `SCRIPT_NAME`/`PATH_INFO` mapping instead of locating a physical script. |
+| `no-sub-folder` | Local folder, cached HTTP | Prevent access to subfolders of the routed path. |
+| `no-folder-html-index` | Local folder | Disable generated HTML directory listings. |
+| `disable-folder-html-index-cache` | Local folder | Do not cache generated HTML directory listings. Does not disable the listings themselves. |
+| `publish-md-5` | Local folder | Generate `.md5` hash resources for files. |
+| `publish-sha-1` | Local folder | Generate `.sha1` hash resources for files. |
+| `publish-sha-256` | Local folder | Generate `.sha256` hash resources for files. Prefer SHA-256 for integrity checking; these hashes are not signatures. |
+| `disable-304` | Local folder, cached HTTP | Disable native conditional file responses (`304 Not Modified`). |
+| `client-cache-sub-folder` | Cached HTTP | Partition cached files into subdirectories using the first hash character. |
+| `client-head-no-refresh` | Cached HTTP | Do not refresh the HEAD cache timeout on access. |
+| `client-ignore-tls-error` | Cached HTTPS | Ignore origin TLS certificate errors. Avoid using this; it disables an important verification control. Does not affect listener/client certificate verification. |
+| `client-allow-win-api` | Cached HTTP | Allow the native Windows API client implementation where available. |
+| `client-allow-redirect` | Cached HTTP | Permit the cached HTTP client to follow origin redirects (disabled by default). |
+| `client-no-cache-direct` | Cached HTTP | Disable memory caching of directly fetched content without a disk-cache filename (e.g. dynamic pages). |
+| `client-lower-case-uri` | Cached HTTP | Convert the routed remote URI path to lowercase. |
+| `client-normalize-case-hash` | Cached HTTP | Normalize URI case when computing the cache key; do not use for origins with case-sensitive resources unless appropriate. |
+| `no-x-proxy-name` | Cached HTTP | Suppress the native `X-Proxy-Name` response header. |
+| `no-x-cache` | Cached HTTP | Remove origin cache-related headers such as `X-Cache`, `X-Served-By`, `Via` and `Age`. |
+| `fast-cgi-wsgi` | FastCGI | Use WSGI `SCRIPT_NAME`/`PATH_INFO` mapping instead of locating a physical script. |
 
 ### CGI and FastCGI
 
 These are inherited native proxy handlers, not required for WAPT. Keep
-`AsyncProxy` false for these sources. The WAPT client-certificate and route
+`reverse-proxy` false for these sources. The WAPT client-certificate and route
 ACL defaults still apply, but async WAPT header forwarding, range policy,
 body-size policy and WebSocket options do not apply to them.
 
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
-| `FastCgiTimeoutSec` | Integer, seconds | `60` | FastCGI upstream inactivity timeout; timeout gives `504`. |
-| `FastCgiIndex` | String | Empty | Optional FastCGI front controller, e.g. `"index.php"`: serves existing static files (GET/HEAD), routes scripts to FastCGI and falls back to the index script for other paths. The root must also be accessible locally. Ignored in WSGI mode. |
-| `CgiInterpreter` | String | Empty | Executable to invoke with the CGI script filename as its argument. Empty executes the script directly. |
-| `CgiExtensions` | String (CSV) | Empty | Allowlisted CGI script extensions, e.g. `"py,cgi"` (case-insensitive); empty accepts any extension. |
-| `CgiTimeoutSec` | Integer, seconds | `60` | Maximum CGI run time before a `504`; nonpositive disables this timeout. |
-| `CgiMaxProcesses` | Integer | `32` | Maximum simultaneous CGI processes per route; nonpositive resets to 32 at startup. Saturation gives `503`. |
-| `CgiMaxOutputKB` | Integer, KiB | `16384` | Limit for buffered CGI output including headers; nonpositive resets to 16384 at startup. |
+| `fast-cgi-timeout-sec` | Integer, seconds | `60` | FastCGI upstream inactivity timeout; timeout gives `504`. |
+| `fast-cgi-index` | String | Empty | Optional FastCGI front controller, e.g. `"index.php"`: serves existing static files (GET/HEAD), routes scripts to FastCGI and falls back to the index script for other paths. The root must also be accessible locally. Ignored in WSGI mode. |
+| `cgi-interpreter` | String | Empty | Executable to invoke with the CGI script filename as its argument. Empty executes the script directly. |
+| `cgi-extensions` | String (CSV) | Empty | Allowlisted CGI script extensions, e.g. `"py,cgi"` (case-insensitive); empty accepts any extension. |
+| `cgi-timeout-sec` | Integer, seconds | `60` | Maximum CGI run time before a `504`; nonpositive disables this timeout. |
+| `cgi-max-processes` | Integer | `32` | Maximum simultaneous CGI processes per route; nonpositive resets to 32 at startup. Saturation gives `503`. |
+| `cgi-max-output-kb` | Integer, KiB | `16384` | Limit for buffered CGI output including headers; nonpositive resets to 16384 at startup. |
 
-FastCGI `Source` can be e.g. `fcgi://127.0.0.1:9000/var/www` or
+FastCGI `source` can be e.g. `fcgi://127.0.0.1:9000/var/www` or
 `fcgi://unix:/run/php-fpm.sock:/var/www`. For a WSGI application, add
-`hpoFastCgiWsgi` to the route's `Options`.
+`fast-cgi-wsgi` to the route's `options`.
 
-CGI `Source` uses `cgi://` followed by an existing executable folder. CGI
+CGI `source` uses `cgi://` followed by an existing executable folder. CGI
 scripts run with the frontend's OS privileges and the handler follows
 symbolic links. Keep the executable directory and all its parents writable
 only by trusted users, separate from documents and upload directories.
@@ -655,29 +643,9 @@ Do not expose a writable repository as a CGI source. The native server-wide
 CGI limits also apply (64 concurrent processes and 262144 KiB of reserved
 CGI buffer capacity by default); this sample does not expose them in JSON.
 
-### Legacy WAPT fields
-
-The loader discards these known fields from the original WAPT reverse proxy
-archive before decoding each route. They are accepted for migration but
-have **no effect**, regardless of the value supplied.
-
-| Field | Intended archive setting | Behavior in this sample |
-| --- | --- | --- |
-| `ProxyTimeoutMS` | Per-route proxy timeout in milliseconds | Uses the sample's native inactivity window instead. |
-| `StreamRequest` | Request streaming control | The WAPT async route enables native streaming; chunked requests use buffered fallback. |
-| `StreamResponse` | Response streaming control | Native async transport determines streaming behavior. |
-| `MaxResponseBytes` | Per-route response size limit | No WAPT per-route response size limit is implemented. Native transport limits still apply. |
-| `WebSocketIdleSec` | Per-route WebSocket idle timeout | No independent per-route WebSocket timeout. |
-| `SpoolDirectory` | Directory for spooled bodies | Request/response spooling is not implemented. This is not `DiskCache.Path`. |
-| `NginxServerName` | nginx virtual host name | No nginx-style virtual host selection; locations are selected by path and method. |
-
-Unlike these ignored fields, `ReverseProxy`, `ExactMatch`, `ServeFile`,
-`ReturnStatus` and the other WAPT-specific properties listed above have
-active behavior.
-
 ### Listener settings and limitations
 
-The sample always enables location routing, requests optional client
+The sample uses ordered path routing, requests optional client
 certificates at TLS handshake time, and sets a 60-second inactivity
 window. It takes the listener address and TLS file paths from the command
 line, not from individual routes. There is no JSON setting to change
@@ -690,10 +658,12 @@ an application, see `THttpProxyServerSettings` and
 The WAPT async path forces native streaming for plain HTTP TCP upstreams.
 Fixed-length request bodies can be streamed; incoming chunked requests use
 the buffered fallback with an 8 MiB native body limit and no upgrade
-support. A route's `MaxRequestBytes` can impose an additional request
+support. A route's `max-request-bytes` can impose an additional request
 limit, but cannot override native transport constraints. The sample does
 not implement WAPT daemon integration, the legacy `X-Remote-IP` response
-header or per-route spooling and response limits.
+header, per-route spooling, per-route response limits, virtual hosts or
+per-route timeout tuning. These options from the old WAPT archive are not
+accepted as configuration fields.
 
 For diagnostics, check the exact JSON property names, source directory
 permissions, origin reachability, certificate chains, route precedence and
@@ -701,9 +671,9 @@ HTTP method list. Common HTTP outcomes:
 
 | Status | Typical cause |
 | --- | --- |
-| `400` | Invalid request path or an upgrade forbidden by the async route. |
+| `400` | Malformed request target, invalid percent escape or an upgrade forbidden by the async route. |
 | `401` | A verified client certificate is required but absent. |
-| `403` | IP allowlist, rejected resource, unsafe file path or explicit deny handler. |
+| `403` | IP allowlist, rejected resource, forbidden path components, unsafe file path or explicit deny handler. |
 | `404` | No matching route or requested resource does not exist. |
 | `405` | The method is unsupported or not allowed for the selected location/handler. |
 | `413` | Request body exceeds a configured or native limit. |

@@ -13086,6 +13086,17 @@ begin
       StreamFixedLength := true;
       OnDownstreamResponseHeaders := env.EditHeaders;
     end;
+    with settings.AddAsyncProxy(uri) do
+    begin
+      Path := '(?i)/mounted/*';
+      StripPrefix := '/mounted';
+      StreamFixedLength := true;
+    end;
+    with settings.AddAsyncProxy(uri) do
+    begin
+      Path := '/preserved/*';
+      StreamFixedLength := true;
+    end;
     listener := TCrtSocket.Bind('127.0.0.1:0');
     settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire').StreamFixedLength := true;
     settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire-buffered');
@@ -13110,6 +13121,12 @@ begin
       'routed end-to-end header');
     CheckEqual(client.HeaderGetValue('X-ORIGIN-HOST'),
       '127.0.0.1:' + env.Second.Async.Server.Port, 'upstream Host');
+    CheckEqual(client.Get('/M%6FUNTED/get?key=one', 5000), HTTP_SUCCESS);
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-REQUEST'),
+      'GET /base/get?key=one', 'strip decoded prefix but keep original query');
+    CheckEqual(client.Get('/preserved/g%65t?key=two', 5000), HTTP_SUCCESS);
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-REQUEST'),
+      'GET /base/preserved/g%65t?key=two', 'preserve encoded path and query');
     // More than the old 8 MB buffered proxy limit, in both directions.
     payload := RandomWinAnsi(9 shl 20) + #0;
     CheckEqual(client.Post('/api/large', payload, BINARY_CONTENT_TYPE, 30000),
@@ -14567,6 +14584,7 @@ type
 constructor TTestProxySettings.Create;
 begin
   fUrlSettingsClass := TTestProxyUrlSettings;
+  Rtti.ByClass[TTestProxyUrlSettings].Props.NameChangeCase(scKebabCase);
   inherited Create;
 end;
 
@@ -14578,8 +14596,16 @@ end;
 
 function TTestProxySettings.ShowLocation(Ctxt: THttpServerRequestAbstract;
   const Uri: TUriMatchName; Met: TUriRouterMethod; Route: THttpProxyUrl): cardinal;
+var
+  path: RawUtf8;
 begin
-  Ctxt.OutContent := Route.Settings.Url;
+  if Route.Settings.StripPrefix <> '' then
+  begin
+    FastSetString(path, Uri.Path.Text, Uri.Path.Len);
+    Ctxt.OutContent := path;
+  end
+  else
+    Ctxt.OutContent := Route.Settings.Path;
   Ctxt.OutContentType := TEXT_CONTENT_TYPE;
   result := HTTP_SUCCESS;
 end;
@@ -14635,34 +14661,47 @@ var
     try
       rules.Server.Port := '127.0.0.1:0';
       rules.Server.ThreadCount := 2;
-      rules.AddEvent(rules.ShowLocation, '/').Methods := [urmGet, urmPost];
-      rules.AddEvent(rules.ShowLocation, '/api/exact').LocationMatch := 'exact';
-      rules.AddEvent(rules.ShowLocation, '/api/safe/').LocationMatch := 'prefix-no-regex';
-      rules.AddEvent(rules.ShowLocation, '/api/safe/deeper/').LocationMatch := 'prefix';
-      route := rules.AddEvent(rules.ShowLocation, 'api-fallback');
-      route.LocationMatch := 'glob';
-      route.LocationPatterns := CsvToRawUtf8DynArray('/api/*');
-      route.LocationOrder := 20;
-      route := rules.AddEvent(rules.ShowLocation, 'api-file');
-      route.LocationMatch := 'glob-i';
-      route.LocationPatterns := CsvToRawUtf8DynArray('/api/*.json');
-      route.LocationOrder := 10;
+      rules.AddEvent(rules.ShowLocation).Path := '/api/exact';
+      rules.AddEvent(rules.ShowLocation).Path := '/api/safe/*';
+      rules.AddEvent(rules.ShowLocation).Path := '(?i)/api/*.json';
+      rules.AddEvent(rules.ShowLocation).Path := '/api/*';
+      route := rules.AddEvent(rules.ShowLocation);
+      route.Path := '(?i)/prefix/*';
+      route.StripPrefix := '/prefix';
+      route := rules.AddEvent(rules.ShowLocation);
+      route.Path := '/*';
+      route.Methods := [urmGet, urmPost];
       server := THttpProxyServer.Create(rules);
       server.Start;
       client := THttpClientSocket.Open('127.0.0.1', server.Server.Async.Server.Port);
       if not Check(client <> nil, 'location test connection') then
         exit;
       CheckEqual(client.Get('/api/%65xact?x=1', 5000), HTTP_SUCCESS);
-      CheckEqual(client.Content, '/api/exact', 'exact location wins over a glob');
+      CheckEqual(client.Content, '/api/exact', 'exact path and query excluded');
+      CheckEqual(client.Get('/api/exact/child', 5000), HTTP_SUCCESS);
+      CheckEqual(client.Content, '/api/*', 'exact does not match descendants');
       CheckEqual(client.Get('/api/safe/a.JSON', 5000), HTTP_SUCCESS);
-      CheckEqual(client.Content, '/api/safe/', 'protected prefix wins over a glob');
+      CheckEqual(client.Content, '/api/safe/*', 'first matching rule wins');
       CheckEqual(client.Get('/api/safe/deeper/a.JSON', 5000), HTTP_SUCCESS);
-      CheckEqual(client.Content, 'api-file', 'longest prefix and ordered case-insensitive glob');
+      CheckEqual(client.Content, '/api/safe/*', 'protected prefix wins in file order');
+      CheckEqual(client.Get('/API/other.JSON', 5000), HTTP_SUCCESS);
+      CheckEqual(client.Content, '(?i)/api/*.json', 'case-insensitive glob');
+      CheckEqual(client.Get('/API/other%2EJSON', 5000), HTTP_SUCCESS);
+      CheckEqual(client.Content, '(?i)/api/*.json', 'glob sees decoded dot');
       CheckEqual(client.Get('/api/other', 5000), HTTP_SUCCESS);
-      CheckEqual(client.Content, 'api-fallback', 'first matching glob');
-      CheckEqual(client.Get('/other', 5000), HTTP_SUCCESS);
-      CheckEqual(client.Content, '/', 'segment fallback');
-      CheckEqual(client.Get('/api/%2e%2e/exact', 5000), HTTP_BADREQUEST);
+      CheckEqual(client.Content, '/api/*', 'ordinary prefix glob');
+      CheckEqual(client.Get('/api', 5000), HTTP_SUCCESS);
+      CheckEqual(client.Content, '/*', 'prefix glob needs slash boundary');
+      CheckEqual(client.Get('/apiv2', 5000), HTTP_SUCCESS);
+      CheckEqual(client.Content, '/*', 'prefix glob does not match sibling');
+      CheckEqual(client.Get('/Pr%65fix/file?x=1', 5000), HTTP_SUCCESS);
+      CheckEqual(client.Content, 'file', 'strip encoded case-insensitive mount');
+      CheckEqual(client.Get('/', 5000), HTTP_SUCCESS);
+      CheckEqual(client.Content, '/*', 'catch-all includes root');
+      CheckEqual(client.Get('/api/%2e%2e/exact', 5000), HTTP_FORBIDDEN);
+      CheckEqual(client.Get('/api/a%2fb', 5000), HTTP_FORBIDDEN);
+      CheckEqual(client.Get('/api/a%00b', 5000), HTTP_FORBIDDEN);
+      CheckEqual(client.Get('/api/a%ZZb', 5000), HTTP_BADREQUEST);
       // The selected exact rule must reject POST before acknowledging its body.
       raw := THttpSocket.Open('127.0.0.1', server.Server.Async.Server.Port);
       if Check(raw <> nil) then
@@ -14690,22 +14729,30 @@ var
     name := TempDir + 'proxy-routes.json';
     parsed := TTestProxySettings.Create;
     try
-      Check(FileFromString('{"Url":"/single","Source":"' + ORIGIN + '"}', name));
+      Check(FileFromString('{"path":"/single","source":"' + ORIGIN + '"}', name));
       CheckEqual(parsed.AddFromFile(name), 1, 'single route object');
       route := parsed.Url[0];
-      Check(FileFromString('[{"Url":"/async","Source":"' + ORIGIN +
-        '","AsyncProxy":true,"CustomValue":42}, {"Url":"/other","Source":"' +
-        ORIGIN + '"}]', name));
+      Check(FileFromString('[{"path":"/async/*","source":"' + ORIGIN +
+        '","reverse-proxy":true,"custom-value":42,"strip-prefix":"/async",' +
+        '"methods":["get","post"],"options":["no-folder-html-index","publish-sha-256"],' +
+        '"mem-cache":{"max-size-kb":64,"timeout-sec":30}},' +
+        '{"path":"/other","source":"' + ORIGIN + '"}]', name));
       CheckEqual(parsed.AddFromFile(name), 2, 'route array');
       if Check(length(parsed.Url) = 3) then
       begin
-        Check(parsed.Url[1].AsyncProxy, 'native JSON async proxy flag');
+        Check(parsed.Url[1].ReverseProxy, 'native JSON reverse proxy flag');
+        Check(parsed.Url[1].Methods = [urmGet, urmPost], 'short HTTP method names');
+        Check(parsed.Url[1].Options = [hpoNoFolderHtmlIndex, hpoPublishSha256],
+          'kebab-case option names');
+        CheckEqual(parsed.Url[1].StripPrefix, '/async');
+        CheckEqual(parsed.Url[1].MemCache.MaxSizeKB, 64, 'nested kebab-case');
+        CheckEqual(parsed.Url[1].MemCache.TimeoutSec, 30);
         if Check(parsed.Url[1] is TTestProxyUrlSettings) then
           CheckEqual(TTestProxyUrlSettings(parsed.Url[1]).CustomValue, 42,
             'route subclass loaded through factory');
       end;
-      Check(FileFromString('[{"Url":"/rollback","Source":"' + ORIGIN +
-        '"},{"Url":"/invalid","UnknownSetting":1}]', name));
+      Check(FileFromString('[{"path":"/rollback","source":"' + ORIGIN +
+        '"},{"path":"/invalid","unknown-setting":1}]', name));
       try
         parsed.AddFromFile(name);
         Check(false, 'invalid route should raise');
@@ -14715,6 +14762,25 @@ var
       end;
       CheckEqual(length(parsed.Url), 3, 'rollback only routes from failed file');
       Check(parsed.Url[0] = route, 'keep previously loaded route');
+      Check(FileFromString('{"path":"/invalid","source":"' + ORIGIN +
+        '","methods":["gett"]}', name));
+      try
+        parsed.AddFromFile(name);
+        Check(false, 'unknown method should raise');
+      except
+        on E: EHttpProxyServer do
+          Check(PosEx('gett', StringToUtf8(E.Message)) > 0);
+      end;
+      Check(FileFromString('{"path":"/invalid","source":"' + ORIGIN +
+        '","options":["no-folder-index"]}', name));
+      try
+        parsed.AddFromFile(name);
+        Check(false, 'unknown option should raise');
+      except
+        on E: EHttpProxyServer do
+          Check(PosEx('no-folder-index', StringToUtf8(E.Message)) > 0);
+      end;
+      CheckEqual(length(parsed.Url), 3, 'bad sets never create routes');
     finally
       parsed.Free;
       DeleteFile(name);
@@ -14793,8 +14859,8 @@ begin
     url.Disabled := true; // no FastCGI application needed here
     fn := TempDir + 'proxyfactory.json';
     try
-      if not CheckFailed(FileFromString(JsonEncode(['Url', 'json',
-        'Source', StringToUtf8(root), 'CustomValue', 42]), fn)) then
+      if not CheckFailed(FileFromString(JsonEncode(['path', '/json/*',
+        'strip-prefix', '/json', 'source', StringToUtf8(root), 'custom-value', 42]), fn)) then
         CheckEqual(settings.AddFromFiles(TempDir, 'proxyfactory.json'), 1);
     finally
       DeleteFile(fn);
@@ -14804,7 +14870,7 @@ begin
     for i := 0 to high(settings.Url) do
       Check(settings.Url[i].ClassType = TTestProxyUrlSettings);
     url := settings.Url[high(settings.Url)];
-    CheckEqual(url.Url, 'json');
+    CheckEqual(url.Path, '/json/*');
     if not CheckFailed(url is TTestProxyUrlSettings) then
       CheckEqual(TTestProxyUrlSettings(url).CustomValue, 42);
     CheckEqual(url.HttpKeepAlive, 30); // inherited default
@@ -14867,6 +14933,8 @@ begin
     // local folder: RejectCsv applies to the URI-decoded resource name
     Expect('GET', '/static/hell%6F.txt', HTTP_SUCCESS);
     CheckEqual(clt.Content, HELLO, 'static encoded');
+    Expect('GET', '/static/hello%2Etxt', HTTP_SUCCESS);
+    CheckEqual(clt.Content, HELLO, 'static encoded dot');
     Expect('GET', '/static/hidden%2Esecret', HTTP_FORBIDDEN);
     Check(PosEx('secret', clt.Content) = 0, 'static rejected %2E');
     Expect('GET', '/static/hidden.secre%74', HTTP_FORBIDDEN);

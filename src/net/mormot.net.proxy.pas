@@ -35,6 +35,7 @@ uses
   mormot.core.log,
   mormot.core.rtti,
   mormot.core.json,
+  mormot.core.variants,
   mormot.core.zip,
   mormot.crypt.core,
   mormot.crypt.secure,
@@ -823,7 +824,7 @@ type
   // - hpoClientHeadNoRefresh won't refresh the HEAD timeout when a resource
   // is accessed, so that the cache is always flushed after HttpHeadCacheSec
   // - hpoClientIgnoreTlsError will ignore any HTTPS issue
-  // - hpoClientAlllowWinApi will be used for THttpProxyUrl.RemoteClientHead()
+  // - hpoClientAllowWinApi will be used for THttpProxyUrl.RemoteClientHead()
   // - hpoClientAllowRedirect enable 30x HTTP redirections (disabled by default)
   // - hpoClientNoCacheDirect disable caching of dynamic pages < HttpDirectGetKB
   // - hpoClientLowerCaseUri will force remote http://... to be in lowercase
@@ -843,7 +844,7 @@ type
     hpoClientCacheSubFolder,
     hpoClientHeadNoRefresh,
     hpoClientIgnoreTlsError,
-    hpoClientAlllowWinApi,
+    hpoClientAllowWinApi,
     hpoClientAllowRedirect,
     hpoClientNoCacheDirect,
     hpoClientLowerCaseUri,
@@ -877,20 +878,15 @@ type
   /// define one URL content / THttpProxyUrl setting for THttpProxyServer
   THttpProxyUrlSettings = class(TSynAutoCreateFields)
   protected
-    fUrl, fSource: RawUtf8;
+    fUrl, fSource, fPath, fStripPrefix, fAllowedIPs: RawUtf8;
     fDisabled, fAsyncProxy, fStreamFixedLength, fRequireClientCertificate: boolean;
-    fPreservePath, fStaticRoot: boolean;
     fOptions: THttpProxyUrlOptions;
     fMethods: TUriRouterMethods;
-    fAllowedIPs, fLocationMatch: RawUtf8;
-    fLocationPatterns: TRawUtf8DynArray;
-    fLocationOrder: integer;
     fCacheControlMaxAgeSec: integer;
     fHttpKeepAlive, fHttpHeadCacheSec, fHttpDirectGetKB, fHttpLimitPerSecond: integer;
-    fFastCgiTimeoutSec, fCgiTimeoutSec, fCgiMaxProcesses: integer;
+    fFastCgiTimeoutSec, fCgiTimeoutSec, fCgiMaxProcesses, fCgiMaxOutputKB: integer;
     fFastCgiIndex: RawUtf8;
     fCgiInterpreter, fCgiExtensions: TFileName;
-    fCgiMaxOutputKB: integer;
     fMemCache: THttpProxyMem; // owned as TSynAutoCreateFields
     fDiskCache: THttpProxyDisk;
     fRejectCsv: RawUtf8;
@@ -926,22 +922,28 @@ type
     /// optional event handler to customize outgoing HTTP proxy headers
     property OnDownstreamResponseHeaders: TOnHttpProxyHeaders
       read fOnDownstreamResponseHeaders write fOnDownstreamResponseHeaders;
+    /// segment mount used by the Pascal AddFolder/AddProxy/... helpers
+    // - not part of the JSON route syntax; use Path and StripPrefix there
+    property Url: RawUtf8
+      read fUrl write fUrl;
   published
     /// select the async HTTP reverse proxy for this HTTP(S) source
     // - enable StreamFixedLength for streaming to a plain HTTP upstream
-    property AsyncProxy: boolean
+    property ReverseProxy: boolean
       read fAsyncProxy write fAsyncProxy;
     /// opt in for plain upstreams returning fixed-length or chunked responses
     // - unknown-length or chunked origin responses will fail on this path
     property StreamFixedLength: boolean
       read fStreamFixedLength write fStreamFixedLength;
-    /// retain the full request path when forwarding to an async HTTP upstream
-    property PreservePath: boolean
-      read fPreservePath write fPreservePath;
+    /// optional literal mount to remove from a matched path before dispatch
+    // - e.g. '/static' for Path='/static/*'; otherwise keep the entire path
+    // - must be a complete leading segment of the configured pattern
+    property StripPrefix: RawUtf8
+      read fStripPrefix write fStripPrefix;
     /// comma-separated IPv4 addresses/CIDRs or ::1; empty allows all peers
     // - evaluated against the actual TCP peer, independently of HTTP headers
     // - ACL routes reserve the location for all methods; Methods still limits dispatch
-    property AllowedIPs: RawUtf8
+    property AllowedIps: RawUtf8
       read fAllowedIPs write fAllowedIPs;
     /// reject requests without a verified TLS client certificate
     property RequireClientCertificate: boolean
@@ -957,35 +959,19 @@ type
     /// refined the process of this URI definition
     property Options: THttpProxyUrlOptions
       read fOptions write fOptions;
-    /// location matching mode for this URL
-    // - values are segment (or empty), exact, prefix, prefix-no-regex, glob, glob-i
-    // - a non-empty value enables location routing for the listener
-    // - an exact match wins first; the longest matching prefix wins if marked
-    // prefix-no-regex, otherwise ordered globs precede that prefix
-    // - explicit locations are selected before checking their allowed methods
-    property LocationMatch: RawUtf8
-      read fLocationMatch write fLocationMatch;
-    /// path patterns for glob/glob-i, excluding the query string
-    // - '*' matches any sequence and '?' matches one byte; glob-i ignores case
-    property LocationPatterns: TRawUtf8DynArray
-      read fLocationPatterns write fLocationPatterns;
-    /// unique positive priority for a glob location, lowest number first
-    property LocationOrder: integer
-      read fLocationOrder write fLocationOrder;
-    /// map a local folder using the full request path instead of removing its prefix
-    property StaticRoot: boolean
-      read fStaticRoot write fStaticRoot;
-    /// the local URI prefix to route the main HTTP(S) server of this instance
-    // - with a glob LocationMatch, Url serves as a configuration identifier
-    // - a typical value is e.g. 'debian' for 'http://ftp.debian.org/debian'
-    property Url: RawUtf8
-      read fUrl write fUrl;
+    /// path pattern, excluding the query string, e.g. '/ping', '/api/*', '/*'
+    // - TMatch syntax: '*' matches any sequence, '?' matches one byte;
+    // prefix with '(?i)' for case-insensitive matching
+    // - first matching pattern in declaration order wins, before ACL/methods
+    // - cannot be combined with the Pascal Url mount
+    property Path: RawUtf8
+      read fPath write fPath;
     /// a local folder name or remote origin URL to ask
     // - if Source is a local folder (e.g. 'd:/mysite' or '/var/www/mysite'),
-    // the Url prefix chars will be removed from the client request, then used
+    // the StripPrefix (or Pascal Url mount) is removed from the request, then used
     // to locate the file to be served within this local folder
-    // - if Source is a remote URI (like http://....), the Url prefix chars will
-    // be removed from the client request, then appended to this remote URI for
+    // - if Source is a remote URI (like http://....), the resulting relative
+    // path is appended to this remote URI for
     // remote proxy with caching, which is e.g. 'http://ftp.debian.org/debian'
     // 'or http://security.debian.org/debian-security' matching Local 'debian' or
     // 'debian-security' prefixes, to compute a source remote URI
@@ -1093,7 +1079,6 @@ type
   // - psoBan40xIP will reject any IP for a few seconds after a 4xx error code
   // - psoDisableMemCache will globally disable all MemCache settings
   // - psoDisableGzip won't use runtime gzip content compression
-  // - psoLocationRouting enables location precedence even with segment-only routes
   THttpProxyServerOption = (
     psoLogVerbose,
     psoExcludeDateHeader,
@@ -1103,8 +1088,7 @@ type
     psoRejectBotUserAgent,
     psoBan40xIP,
     psoDisableMemCache,
-    psoDisableGzip,
-    psoLocationRouting);
+    psoDisableGzip);
 
   /// a set of available options for THttpProxyServerMainSettings
   THttpProxyServerOptions = set of THttpProxyServerOption;
@@ -1226,6 +1210,7 @@ type
     function AddEvent(const request: TOnHttpProxyServerRequest;
       const uri: RawUtf8 = ''): THttpProxyUrlSettings;
     /// append route definitions from a JSON object or array of objects
+    // - kebab-case properties, named method/option arrays, explicit Path patterns
     // - creates each route through CreateUrlSettings and uses strict JSON
     // - on error, any routes added from this file are removed
     function AddFromFile(const FileName: TFileName): integer;
@@ -2502,6 +2487,29 @@ begin
     Remote, Addr, Head.Headers, Head.Upgrade);
 end;
 
+// count raw bytes corresponding to a validated, decoded ASCII mount prefix
+// - never strip decoded-length bytes from an encoded request target
+function ProxyRawPrefixLength(const Target: RawUtf8; DecodedLength: PtrInt): PtrInt;
+begin
+  result := 0;
+  while DecodedLength > 0 do
+  begin
+    if (result >= length(Target)) or
+       (Target[result + 1] = '?') then
+    begin
+      result := -1;
+      exit;
+    end;
+    if Target[result + 1] = '%' then
+      inc(result, 3)
+    else
+      inc(result);
+    dec(DecodedLength);
+  end;
+  if result > length(Target) then
+    result := -1;
+end;
+
 function TAsyncProxyRequest.StartRoute(One: THttpProxyUrl; Early: boolean): cardinal;
 var
   p, q, e: PUtf8Char;
@@ -2514,10 +2522,11 @@ begin
   // remove the local route prefix while keeping the original encoded path and
   // query string: router validation in OnExecute already matched this prefix
   Remote := One.fRemoteUri;
-  if One.Settings.PreservePath then
-    prefixlen := 0
-  else
-    prefixlen := length(One.fFastCgiPrefix);
+  prefixlen := length(One.fFastCgiPrefix);
+  if One.Settings.Path <> '' then
+    prefixlen := ProxyRawPrefixLength(Ctxt.Url, prefixlen);
+  if prefixlen < 0 then
+    exit;
   if prefixlen < length(Ctxt.Url) then
   begin
     p := PUtf8Char(pointer(Ctxt.Url)) + prefixlen;
@@ -3163,7 +3172,7 @@ begin
   fOwner.fLog.Add.Log(sllTrace, 'RemoteClientHead: connect to %:%',
     [fRemoteUri.Server, fRemoteUri.Port], self);
   client := TSimpleHttpClient.Create(
-    not (hpoClientAlllowWinApi in fSettings.Options));
+    not (hpoClientAllowWinApi in fSettings.Options));
   fRemoteClient := client;
   if not (hpoClientAllowRedirect in fSettings.Options) then
     client.Options^.RedirectMax := 0; // no automatic redirection by default
@@ -3692,11 +3701,44 @@ begin
   result := AddUrl(result);
 end;
 
+procedure ValidateProxySet(const Fields: TDocVariantData; const Name: RawUtf8;
+  Info: PRttiInfo);
+var
+  i, j: PtrInt;
+  values: PDocVariantData;
+  value: RawUtf8;
+  r: TRttiCustom;
+begin
+  i := Fields.GetValueIndex(Name);
+  if i < 0 then
+    exit;
+  if not _SafeArray(Fields.Values[i], values) then
+    EHttpProxyServer.RaiseUtf8('Expected an array for "%"', [Name]);
+  r := Rtti[Info];
+  for j := 0 to values^.Count - 1 do
+  begin
+    value := VariantToUtf8(values^.Values[j]);
+    // RTTI set parser ignores unknown names; fail closed here
+    if r.GetEnumFromText(pointer(value), length(value)) < 0 then
+      EHttpProxyServer.RaiseUtf8('Unknown "%" value "%"', [Name, value]);
+  end;
+end;
+
 function THttpProxyServerSettings.LoadUrlSettings(One: THttpProxyUrlSettings;
   const Json: RawUtf8): boolean;
+var
+  fields: TDocVariantData;
 begin
+  if not fields.InitJson(Json, JSON_FAST) or
+     not fields.IsObject then
+    EHttpProxyServer.RaiseUtf8('Invalid proxy route settings', []);
+  ValidateProxySet(fields, 'methods', TypeInfo(TUriRouterMethods));
+  ValidateProxySet(fields, 'options', TypeInfo(THttpProxyUrlOptions));
   if not ObjectLoadJson(One, Json) then
     EHttpProxyServer.RaiseUtf8('Invalid proxy route settings', []);
+  if not One.Disabled and
+     (One.Path = '') then
+    EHttpProxyServer.RaiseUtf8('Missing proxy path pattern', []);
   result := true;
 end;
 
@@ -3799,14 +3841,15 @@ end;
 
 { location selection for THttpProxyServer }
 
-function NormalizeProxyLocationPath(const Target: RawUtf8; var Path: RawUtf8): boolean;
+// distinguish invalid request syntax from a well-formed but forbidden path
+function NormalizeProxyLocationPath(const Target: RawUtf8; var Path: RawUtf8): cardinal;
 var
   p, e: PUtf8Char;
   decoded: AnsiChar;
   escaped: boolean;
   len: PtrInt;
 begin
-  result := false;
+  result := HTTP_BADREQUEST;
   if (Target = '') or
      (Target[1] <> '/') or
      HasControlChars(pointer(Target), length(Target)) or
@@ -3824,13 +3867,23 @@ begin
   begin
     case p^ of
       ';':
-        exit;
+        begin
+          result := HTTP_FORBIDDEN;
+          exit;
+        end;
       '%':
         begin
           if (e - p < 3) or
-             (not HexToChar(@p[1], @decoded)) or
-             (decoded in [#0..#31, #127, '.', '/', '\', '%', '?', '#', ';']) then
+             not HexToChar(@p[1], @decoded) then
             exit;
+          // an encoded dot is valid within a filename: check for traversal
+          // segments after decoding, but never accept encoded separators,
+          // controls or another percent escape
+          if decoded in [#0..#31, #127, '/', '\', '%', '?', '#', ';'] then
+          begin
+            result := HTTP_FORBIDDEN;
+            exit;
+          end;
           escaped := true;
           inc(p, 2);
         end;
@@ -3844,22 +3897,21 @@ begin
   if escaped then
     Path := UrlDecodeName(Path); // decode only the terminated path, never the query
   len := length(Path);
-  result := (PosEx('//', Path) = 0) and
-            (PosEx('/./', Path) = 0) and
-            (PosEx('/../', Path) = 0) and
-            (copy(Path, len - 1, 2) <> '/.') and
-            (copy(Path, len - 2, 3) <> '/..');
+  if (PosEx('//', Path) <> 0) or
+     (PosEx('/./', Path) <> 0) or
+     (PosEx('/../', Path) <> 0) or
+     (copy(Path, len - 1, 2) = '/.') or
+     (copy(Path, len - 2, 3) = '/..') then
+    result := HTTP_FORBIDDEN
+  else
+    result := HTTP_SUCCESS;
 end;
 
 type
-  THttpProxyLocationKind = (
-    plSegment, plExact, plPrefix, plPrefixNoGlob, plGlob, plGlobI);
-
   THttpProxyLocation = class
   public
     Settings: THttpProxyUrlSettings;
-    Kind: THttpProxyLocationKind;
-    Path: RawUtf8;
+    Path: RawUtf8; // literal segment mount for Pascal helpers only
     Matcher: TMatchs;
     Router: TUriRouter; // supplies RouteOpaque and RouteAt for the selected route
     constructor Create(Route: THttpProxyUrl; const OnExecute: TOnHttpServerRequest);
@@ -3888,74 +3940,55 @@ const
 constructor THttpProxyLocation.Create(Route: THttpProxyUrl;
   const OnExecute: TOnHttpServerRequest);
 var
-  mode, pattern, capture: RawUtf8;
-  i, j: PtrInt;
+  pattern, prefix, capture: RawUtf8;
+  i, n: PtrInt;
+  ignorecase: boolean;
 begin
   inherited Create;
   Settings := Route.Settings;
   if Route.Source = hpsUndefined then
-    EHttpProxyServer.RaiseUtf8(
-      'Unusable source % for location %', [Settings.Source, Settings.Url]);
-  mode := Settings.LocationMatch;
-  if (mode = '') or
-     (mode = 'segment') then
-    Kind := plSegment
-  else if mode = 'exact' then
-    Kind := plExact
-  else if mode = 'prefix' then
-    Kind := plPrefix
-  else if mode = 'prefix-no-regex' then
-    Kind := plPrefixNoGlob
-  else if mode = 'glob' then
-    Kind := plGlob
-  else if mode = 'glob-i' then
-    Kind := plGlobI
-  else
-    EHttpProxyServer.RaiseUtf8(
-      'Unsupported location match % for %', [mode, Settings.Url]);
-  if Kind in [plGlob, plGlobI] then
+    EHttpProxyServer.RaiseUtf8('Unusable source % for location %',
+      [Settings.Source, Settings.Path]);
+  if Settings.Path <> '' then
   begin
-    if (Settings.LocationOrder <= 0) or
-       (Settings.LocationPatterns = nil) then
-      EHttpProxyServer.RaiseUtf8(
-        'Missing glob patterns or order for %', [Settings.Url]);
-    if (Route.Source = hpsAsyncProxy) and
-       not Settings.PreservePath then
-      EHttpProxyServer.RaiseUtf8(
-        'An async proxy glob requires PreservePath for %', [Settings.Url]);
-    for i := 0 to high(Settings.LocationPatterns) do
-    begin
-      pattern := Settings.LocationPatterns[i];
-      if (pattern = '') or
-         (pattern[1] <> '/') then
-        EHttpProxyServer.RaiseUtf8('Invalid location glob %', [pattern]);
-      for j := 1 to length(pattern) do
-        if not (pattern[j] in ['a'..'z', 'A'..'Z', '0'..'9', '/', '.', '_', '-',
-                               '~', '*', '?']) then
-          EHttpProxyServer.RaiseUtf8('Invalid location glob %', [pattern]);
-    end;
-    Matcher := TMatchs.Create(Settings.LocationPatterns, Kind = plGlobI);
+    if Settings.Url <> '' then
+      EHttpProxyServer.RaiseUtf8('Path cannot be combined with Url: %',
+        [Settings.Path]);
+    pattern := Settings.Path;
+    ignorecase := copy(pattern, 1, 4) = '(?i)';
+    if ignorecase then
+      delete(pattern, 1, 4);
+    if (pattern = '') or (pattern[1] <> '/') or
+       (PosEx('//', pattern) <> 0) or (PosEx('/./', pattern) <> 0) or
+       (PosEx('/../', pattern) <> 0) or
+       (copy(pattern, length(pattern) - 1, 2) = '/.') or
+       (copy(pattern, length(pattern) - 2, 3) = '/..') then
+      EHttpProxyServer.RaiseUtf8('Invalid path pattern %', [Settings.Path]);
+    for i := 1 to length(pattern) do
+      if not (pattern[i] in ['a'..'z', 'A'..'Z', '0'..'9', '/', '.', '_', '-',
+                             '~', '*', '?']) then
+        EHttpProxyServer.RaiseUtf8('Invalid path pattern %', [Settings.Path]);
+    prefix := Settings.StripPrefix;
+    n := length(prefix);
+    if n <> 0 then
+      if (prefix[1] <> '/') or (prefix[n] = '/') or
+         (PosExChar('*', prefix) <> 0) or (PosExChar('?', prefix) <> 0) or
+         (copy(pattern, 1, n) <> prefix) or
+         ((length(pattern) > n) and (pattern[n + 1] <> '/')) then
+        EHttpProxyServer.RaiseUtf8('Invalid strip-prefix % for %',
+          [prefix, Settings.Path]);
+    Matcher := TMatchs.Create(TRawUtf8DynArrayFrom([pattern]), ignorecase);
+    // Match on the normalized path, but dispatch from the original target.
+    capture := '';
   end
   else
   begin
-    if (Settings.LocationPatterns <> nil) or
-       (Settings.LocationOrder <> 0) then
-      EHttpProxyServer.RaiseUtf8('LocationPatterns and LocationOrder require a glob for %',
-        [Settings.Url]);
-    Path := Settings.Url;
-    if Kind = plSegment then
-      Path := Route.fFastCgiPrefix;
-    if (Path = '') or
-       (Path[1] <> '/') then
-      insert('/', Path, 1);
+    capture := Route.fFastCgiPrefix;
+    Path := capture;
+    if Path = '' then
+      Path := '/';
   end;
   Router := TUriRouter.Create(TUriTreeNode);
-  capture := Route.fFastCgiPrefix;
-  if (Matcher <> nil) or
-     Settings.StaticRoot or
-     Settings.PreservePath or
-     (Route.Source = hpsEvent) then
-    capture := '';
   if capture <> '' then
     Router.Run(LOCATION_METHODS, capture, OnExecute, Route);
   Router.Run(LOCATION_METHODS, capture + '/', OnExecute, Route);
@@ -3997,24 +4030,14 @@ begin
         other := fLocations[j];
         if ((loc.Matcher <> nil) and
             (other.Matcher <> nil) and
-            (loc.Settings.LocationOrder = other.Settings.LocationOrder)) or
+            (loc.Settings.Path = other.Settings.Path)) or
            ((loc.Matcher = nil) and
             (other.Matcher = nil) and
-            (loc.Path = other.Path) and
-            ((loc.Kind = plExact) = (other.Kind = plExact))) then
-          EHttpProxyServer.RaiseUtf8(
-            'Duplicate location or order for %', [loc.Settings.Url]);
+            (loc.Path = other.Path)) then
+          EHttpProxyServer.RaiseUtf8('Duplicate location %',
+            [loc.Settings.Path + loc.Settings.Url]);
       end;
-      PtrArrayAdd(fLocations, loc);
-      // the first glob in configuration order wins
-      j := high(fLocations);
-      while (j > 0) and
-            (fLocations[j - 1].Settings.LocationOrder > loc.Settings.LocationOrder) do
-      begin
-        fLocations[j] := fLocations[j - 1];
-        dec(j);
-      end;
-      fLocations[j] := loc;
+      PtrArrayAdd(fLocations, loc); // preserve rule declaration order
       loc := nil;
     finally
       loc.Free;
@@ -4027,48 +4050,35 @@ end;
 function THttpProxyLocationRouter.SelectLocation(const Path: RawUtf8;
   Met: TUriRouterMethod): THttpProxyLocation;
 var
-  loc, prefix: THttpProxyLocation;
-  i, prefixlen: PtrInt;
+  loc: THttpProxyLocation;
+  i, n, prefixlen: PtrInt;
 begin
-  prefix := nil;
+  result := nil;
+  prefixlen := -1;
   for i := 0 to high(fLocations) do
   begin
     loc := fLocations[i];
-    case loc.Kind of
-      plExact:
-        if Path = loc.Path then
-        begin
-          result := loc;
-          exit;
-        end;
-      plPrefix, plPrefixNoGlob, plSegment:
-        begin
-          prefixlen := length(loc.Path);
-          if (length(Path) >= prefixlen) and
-             ((prefix = nil) or
-              (prefixlen > length(prefix.Path))) and
-             CompareMem(pointer(Path), pointer(loc.Path), prefixlen) and
-             ((loc.Kind <> plSegment) or
-              ((Met in loc.Settings.Methods) and
-               ((loc.Path = '/') or
-                (length(Path) = prefixlen) or
-                (Path[prefixlen + 1] = '/')))) then
-            prefix := loc;
-        end;
-    end;
-  end;
-  result := prefix;
-  if (prefix <> nil) and
-     (prefix.Kind = plPrefixNoGlob) then
-    exit;
-  for i := 0 to high(fLocations) do
-  begin
-    loc := fLocations[i];
-    if (loc.Matcher <> nil) and
-       (loc.Matcher.Match(Path) >= 0) then
+    if loc.Matcher <> nil then
     begin
+      if loc.Matcher.Match(Path) >= 0 then
+      begin
+        result := loc;
+        exit; // explicit rules always win in declaration order
+      end;
+      continue;
+    end;
+    // keep segment mounts from the Pascal helpers as a fallback
+    n := length(loc.Path);
+    if (n > prefixlen) and (length(Path) >= n) and
+       CompareMem(pointer(Path), pointer(loc.Path), n) and
+       ((loc.Path = '/') or
+        (length(Path) = n) or
+        (Path[n + 1] = '/')) and
+       ((Met in loc.Settings.Methods) or
+        loc.Settings.HasAccessPolicy) then
+    begin
+      prefixlen := n;
       result := loc;
-      exit;
     end;
   end;
 end;
@@ -4080,8 +4090,8 @@ var
   met: TUriRouterMethod;
   loc: THttpProxyLocation;
 begin
-  result := HTTP_BADREQUEST;
-  if not NormalizeProxyLocationPath(Ctxt.Url, path) then
+  result := NormalizeProxyLocationPath(Ctxt.Url, path);
+  if result <> HTTP_SUCCESS then
     exit;
   result := HTTP_NOTALLOWED;
   if not UriMethod(Ctxt.Method, met) then
@@ -4194,21 +4204,17 @@ begin
   if psoBan40xIP in fSettings.Server.Options then
     include(hso, hsoBan40xIP);
   // async proxy routes need the original end-to-end request headers
-  if psoLocationRouting in fSettings.Server.Options then
-    include(fFlags, fLocationRouting)
-  else
-    exclude(fFlags, fLocationRouting);
+  exclude(fFlags, fLocationRouting);
   early := false;
   for i := 0 to high(fSettings.Url) do
   begin
     s := fSettings.Url[i];
     if s.Disabled then
       continue;
-    if (s.LocationMatch <> '') or
-       s.StaticRoot or
-       (s.LocationPatterns <> nil) or
-       (s.LocationOrder <> 0) then
-      include(fFlags, fLocationRouting);
+    if s.Path <> '' then
+      include(fFlags, fLocationRouting)
+    else if s.StripPrefix <> '' then
+      EHttpProxyServer.RaiseUtf8('StripPrefix requires a Path pattern', []);
     if s.HasAccessPolicy then
       early := true;
     if s.fAsyncProxy then
@@ -4514,13 +4520,18 @@ begin
             TypeInfo(TRawUtf8DynArrayDynArray), PathCaseInsensitive, SecsPerHour);
       end;
       // compute and register this URI
-      uri := s.fUrl;
-      while (uri <> '') and
-            (uri[length(uri)] = '/') do
-         SetLength(uri, length(uri) - 1);
-      if (uri <> '') and
-         (uri[1] <> '/') then
-        insert('/', uri, 1);
+      if s.Path <> '' then
+        uri := s.StripPrefix
+      else
+      begin
+        uri := s.fUrl;
+        while (uri <> '') and
+              (uri[length(uri)] = '/') do
+          SetLength(uri, length(uri) - 1);
+        if (uri <> '') and
+           (uri[1] <> '/') then
+          insert('/', uri, 1);
+      end;
       one.fFastCgiPrefix := uri;
       fLog.Add.Log(sllDebug, 'AfterServerStarted: register % URI as % from %%%',
         [uri, ToText(hps)^, s.fLocalFolder, one.fRemoteUri.URI, nfo], self);
@@ -5101,6 +5112,8 @@ var
   uri: TUriMatchName;
   met: TUriRouterMethod;
   front: THttpAsyncServerConnection;
+  p, e: PUtf8Char;
+  n: PtrInt;
 begin
   // retrieve O(1) execution context
   result := HTTP_NOTFOUND; // 404 by default
@@ -5114,8 +5127,27 @@ begin
   if not (UriMethod(Ctxt.Method, met) and
           (met in one.Settings.Methods)) then
     exit;
-  // retrieve path and resource/file name from URI
-  Ctxt.RouteAt(0, uri.Path);
+  // retrieve the resource path, keeping its original encoding
+  if one.Settings.Path = '' then
+    Ctxt.RouteAt(0, uri.Path)
+  else
+  begin
+    result := HTTP_BADREQUEST;
+    p := pointer(Ctxt.Url);
+    e := PosChar(p, '?');
+    if e = nil then
+      e := p + length(Ctxt.Url);
+    n := ProxyRawPrefixLength(Ctxt.Url, length(one.fFastCgiPrefix));
+    if (n < 0) or
+       (n > e - p) then
+      exit;
+    inc(p, n);
+    if (p < e) and
+       (p^ = '/') then
+      inc(p);
+    uri.Path.Text := p;
+    uri.Path.Len := e - p;
+  end;
   if uri.Path.Len > 512 then // obviously invalid
     exit;
   uri.ParsePath; // compute uri.Name for file-level TUriMatch
@@ -5185,5 +5217,6 @@ initialization
   Rtti.RegisterObjArray(
     TypeInfo(THttpProxyUrlSettingsObjArray), THttpProxyUrlSettings);
   {$endif HASDYNARRAYTYPE}
+  Rtti.ByClass[THttpProxyUrlSettings].Props.NameChangeCase(scKebabCase, true, true);
 
 end.
