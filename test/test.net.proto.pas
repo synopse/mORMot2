@@ -14158,6 +14158,15 @@ begin
     Expect('GET', '/static/sub/inner.txt?v=2', HTTP_SUCCESS);
     CheckEqual(clt.Content, INNER, 'static sub query');
     Expect('GET', '/static/hidden.secret?v=2', HTTP_FORBIDDEN);
+    // local folder: RejectCsv applies to the URI-decoded resource name
+    Expect('GET', '/static/hell%6F.txt', HTTP_SUCCESS);
+    CheckEqual(clt.Content, HELLO, 'static encoded');
+    Expect('GET', '/static/hidden%2Esecret', HTTP_FORBIDDEN);
+    Check(PosEx('secret', clt.Content) = 0, 'static rejected %2E');
+    Expect('GET', '/static/hidden.secre%74', HTTP_FORBIDDEN);
+    Check(PosEx('secret', clt.Content) = 0, 'static rejected %74');
+    Expect('GET', '/static/hidden.secret%00.txt', HTTP_FORBIDDEN);
+    Check(PosEx('secret', clt.Content) = 0, 'static rejected %00');
     Expect('GET', '/static/..%2Fproxyoutside.txt', HTTP_FORBIDDEN);
     Check(PosEx('outside', clt.Content) = 0, 'static outside content');
     Expect('GET', '/static/sub/..%2F..%2Fproxyoutside.txt', HTTP_FORBIDDEN);

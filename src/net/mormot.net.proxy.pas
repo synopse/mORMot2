@@ -1261,6 +1261,7 @@ type
     fProxyAddr: TNetAddr; // immutable, resolved during AfterServerStarted
     procedure SetRemoteClient;
     procedure BackgroundGet(Sender: TObject);
+    function Rejected(const uri: TUriMatchName): boolean;
   public
     /// initialize this instance
     constructor Create(aSettings: THttpProxyUrlSettings;
@@ -3256,6 +3257,24 @@ begin
   end;
 end;
 
+function THttpProxyUrl.Rejected(const uri: TUriMatchName): boolean;
+var
+  dec: TUriMatchName;
+  len: PtrInt;
+  tmp: array[0 .. 512] of AnsiChar; // OnExecute ensured uri.Path.Len <= 512
+begin
+  // match the URI-decoded path, i.e. the resource which would be accessed
+  MoveFast(uri.Path.Text^, tmp, uri.Path.Len);
+  tmp[uri.Path.Len] := #0; // as expected by DoUrlDecode()
+  len := DoUrlDecode(@tmp, @tmp, '+') - PUtf8Char(@tmp);
+  tmp[len] := #0;
+  dec.Path.Text := @tmp;
+  dec.Path.Len := len;
+  dec.ParsePath;
+  result := (StrLen(@tmp) <> len) or // a decoded #0 would truncate the name
+            fReject.Check(fSettings.RejectCsv, dec, PathCaseInsensitive);
+end;
+
 function THttpProxyUrl.ReturnFile(ctxt: THttpServerRequestAbstract;
   const hash: THash160; const filename: TFileName;
   const uri: TUriMatchName; var size: Int64; lastmod: TUnixMSTime;
@@ -4443,7 +4462,7 @@ begin
   // ensure was not marked as rejected
   result := HTTP_FORBIDDEN; // 403
   if (one.Settings.RejectCsv <> '') and
-     one.fReject.Check(one.Settings.RejectCsv, uri, PathCaseInsensitive) then
+     one.Rejected(uri) then // check the URI-decoded path
     exit;
   // actual request processing
   result := HTTP_NOTALLOWED; // 405 Method Not Allowed
