@@ -771,6 +771,10 @@ type
     OutSteps: TWGetSteps;
     /// to optionally log all SetStep() content during process
     LogSteps: TSynLogProc;
+    /// optional context for StreamRedirect instance in the OnProgress call
+    /// If empty, context is set to the UrlFile of the wget
+    Context: RawUtf8;
+
     /// initialize the default parameters - reset all fields to 0 / nil / ''
     procedure Clear;
     /// method used internally during process to notify Steps and OnStep()
@@ -4942,7 +4946,10 @@ var
   procedure RttiRequestAndFreeStream;
   begin
     // prepare TStreamRedirect context
-    stream.Context := urlfile;
+    if params.Context<>'' then
+      stream.Context := params.Context
+    else
+      stream.Context := urlfile;
     stream.OnProgress := params.OnProgress;
     stream.OnLog := OnLog;
     stream.TimeOut := params.TimeOutSec * 1000;
