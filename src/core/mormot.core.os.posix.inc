@@ -4288,6 +4288,125 @@ begin
   result := (UserTime + KernelTime) <> 0;
 end;
 
+function RetrieveProcessInfo(PID: cardinal; out KernelTime, UserTime: Int64;
+  out WorkKB, VirtualKB: cardinal): boolean;
+var
+  fn: ShortString; // avoid any memory allocation
+  tmp: TBuffer4K;
+  P: PAnsiChar;
+  i, l: PtrInt;
+begin
+  result := false;
+  KernelTime := 0;
+  UserTime := 0;
+  WorkKB := 0;
+  VirtualKB := 0;
+  if PID = 0 then
+    exit;
+  fn := '/proc/';
+  AppendShortCardinal(PID, fn);
+  AppendShort('/stat'#0, fn);
+  l := LoadProcFile(@fn[1], tmp);
+  // e.g. '1234 (my exe) S 1 1234 ...' - comm may contain spaces or ')'
+  while (l > 0) and
+        (tmp[l - 1] <> ')') do
+    dec(l);
+  if l = 0 then
+    exit;
+  P := @tmp[l];
+  // state letter is skipped by _GetNextCardinal: start from field 4=ppid
+  for i := 4 to 13 do
+    _GetNextCardinal(P); // a negative value is still parsed as one field
+  UserTime   := _GetNextCardinal(P); // 14=utime
+  KernelTime := _GetNextCardinal(P); // 15=stime
+  for i := 16 to 22 do
+    _GetNextCardinal(P);
+  VirtualKB := QWord(_GetNextCardinal(P)) shr 10;                     // 23=vsize
+  WorkKB := (QWord(_GetNextCardinal(P)) * SystemInfo.dwPageSize) shr 10; // 24=rss
+  result := true;
+end;
+
+function TProcessInfo.Init: boolean;
+var
+  krn, usr: Int64;
+  work, virt: cardinal;
+begin
+  FillCharFast(self, SizeOf(self), 0);
+  result := RetrieveProcessInfo(GetCurrentProcessId, krn, usr, work, virt);
+end;
+
+function TProcessInfo.Start: boolean;
+var
+  idl, krn, usr: Int64;
+begin
+  result := RetrieveSystemTimes(idl, krn, usr);
+  if not result then
+    exit;
+  fDiffIdle   := idl - fSysPrevIdle;
+  fDiffKernel := krn - fSysPrevKernel;
+  fDiffUser   := usr - fSysPrevUser;
+  fDiffTotal  := fDiffKernel + fDiffUser; // kernel time also includes idle time
+  dec(fDiffKernel, fDiffIdle);
+  fSysPrevIdle   := idl;
+  fSysPrevKernel := krn;
+  fSysPrevUser   := usr;
+end;
+
+function TProcessInfo.PerProcess(PID: cardinal; Now: PDateTime;
+  out Data: TSystemUseData; var PrevKernel, PrevUser: Int64): boolean;
+var
+  pkrn, pusr: Int64;
+begin
+  FillCharFast(Data, SizeOf(Data), 0);
+  result := RetrieveProcessInfo(PID, pkrn, pusr, Data.WorkKB, Data.VirtualKB);
+  if not result then
+    exit;
+  if Now <> nil then
+    Data.Timestamp := Now^;
+  if ((PrevKernel or PrevUser) <> 0) and // stime may stay at 0 on Linux
+     (fDiffTotal > 0) then
+  begin
+    Data.Kernel := ((pkrn - PrevKernel) * 100) / fDiffTotal;
+    Data.User   := ((pusr - PrevUser)   * 100) / fDiffTotal;
+  end;
+  PrevKernel := pkrn;
+  PrevUser := pusr;
+end;
+
+function TProcessInfo.PerSystem(out Idle, Kernel, User: single): boolean;
+var
+  I, K, U, S: Int64;
+begin
+  if fSysPrevKernel = 0 then
+  begin
+    // Start was never called: return the values since boot, as previously
+    result := RetrieveSystemTimes(I, K, U);
+    S := K + U; // kernel time also includes idle time
+    dec(K, I);
+  end
+  else
+  begin
+    result := true;
+    K := fDiffKernel;
+    U := fDiffUser;
+    S := fDiffTotal;
+  end;
+  result := result and
+            (S > 0);
+  if result then
+  begin
+    Kernel := {%H-}SimpleRoundTo2Digits((K * 100) / S);
+    User   := {%H-}SimpleRoundTo2Digits((U * 100) / S);
+    Idle   := 100 - Kernel - User; // ensure sum is always 100%
+  end
+  else
+  begin
+    Idle   := 0;
+    Kernel := 0;
+    User   := 0;
+  end;
+end;
+
 procedure __Fill256FromOs(out e: THash256Rec);
 var
   si: TSysInfo;
@@ -4558,6 +4677,7 @@ begin
     PosixInjectSmbiosInfo(info);
 end;
 
+{$ifdef OSBSDDARWIN}
 function RetrieveProcessInfo(PID: cardinal; out KernelTime, UserTime: Int64;
   out WorkKB, VirtualKB: cardinal): boolean;
 begin
@@ -4597,6 +4717,7 @@ begin
   Idle   := 100 - Kernel - User; // ensure sum is always 100%
   result := true;
 end; { TODO : use a diff approach for TProcessInfo.PerSystem on Linux? }
+{$endif OSBSDDARWIN}
 
 const
   // FillSystemRandom() retrieves 256 bytes max (2048-bit) from the OS API

@@ -13820,6 +13820,75 @@ procedure TTestCoreBase.Debugging;
     {$endif OSWINDOWS}
   end;
 
+  procedure ProcessCpuAndMemory;
+  var
+    pid: cardinal;
+    k1, u1, k2, u2, pk, pu: Int64;
+    work, virt: cardinal;
+    info: TProcessInfo;
+    data: TSystemUseData;
+    idl, krn, usr: single;
+    su: TSystemUse;
+
+    procedure Spin(ms: integer); // consume some user CPU time
+    var
+      start: Int64;
+    begin
+      start := GetTickCount64;
+      repeat
+      until GetTickCount64 - start >= ms;
+    end;
+
+  begin
+    pid := GetCurrentProcessId;
+    {$ifdef OSBSDDARWIN}
+    Check(not RetrieveProcessInfo(pid, k1, u1, work, virt), 'not implemented');
+    {$else}
+    Check(RetrieveProcessInfo(pid, k1, u1, work, virt), 'self');
+    Check(work > 0, 'workkb');
+    Check(virt > 0, 'virtkb');
+    {$ifdef OSLINUX}
+    Check(virt >= work, 'vsz>=rss');
+    {$endif OSLINUX}
+    Spin(100);
+    Check(RetrieveProcessInfo(pid, k2, u2, work, virt), 'self2');
+    Check(k2 + u2 > k1 + u1, 'cpu time');
+    Check(not RetrieveProcessInfo($7ffffff0, k1, u1, work, virt), 'no pid');
+    // TProcessInfo
+    Check(info.Init, 'init');
+    {$ifdef OSWINDOWS}
+    Check(not info.PerSystem(idl, krn, usr), 'no Start');
+    {$else}
+    Check(info.PerSystem(idl, krn, usr), 'since boot');
+    CheckSame(idl + krn + usr, 100, 0.01, 'sum');
+    {$endif OSWINDOWS}
+    Check(info.Start, 'start');
+    pk := 0;
+    pu := 0;
+    Check(info.PerProcess(pid, nil, data, pk, pu), 'perprocess1');
+    Check(pk + pu > 0, 'prev');
+    Spin(200);
+    Check(info.Start, 'start2');
+    Check(info.PerProcess(pid, nil, data, pk, pu), 'perprocess2');
+    Check(data.Kernel + data.User > 0, 'percent');
+    Check(data.WorkKB > 0, 'data.workkb');
+    Check(info.PerSystem(idl, krn, usr), 'persystem');
+    CheckSame(idl + krn + usr, 100, 0.01, 'sum2');
+    // TSystemUse with aProcessID=0 as current process
+    su := TSystemUse.Create(10);
+    try
+      su.OnTimerExecute(nil);
+      Spin(200);
+      su.OnTimerExecute(nil);
+      Check(su.Percent > 0, 'su.percent');
+      Check(su.KB > 0, 'su.kb');
+      CheckEqual(length(su.History), 2, 'su.history');
+    finally
+      su.Free;
+    end;
+    {$endif OSBSDDARWIN}
+  end;
+
 var
   tmp: TBuffer2K;
   dst, up: PUtf8Char;
@@ -14002,6 +14071,7 @@ begin
     40641.464653);
   // validate #910 and associates
   SystemCpuUsage;
+  ProcessCpuAndMemory;
 end;
 
 procedure TTestCoreBase._TSynNameValue;

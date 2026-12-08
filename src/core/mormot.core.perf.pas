@@ -927,7 +927,7 @@ type
     // - returns '' if the Process ID was not registered via Create/Subscribe
     // - you can customize the maximum depth, with aDepth < HistoryDepth
     // - the memory history (in MB) can be optionally returned in aDestMemoryMB
-    // - on POSIX, will call RetrieveLoadAvg function for system-wide info
+    // - on BSD and Mac, will call RetrieveLoadAvg function for system-wide info
     function HistoryText(aProcessID: integer = 0; aDepth: integer = 0;
       aDestMemoryMB: PRawUtf8 = nil): RawUtf8;
     /// returns total (Kernel+User) CPU usage percent history of the supplied process
@@ -3750,11 +3750,11 @@ begin
   SetLength(fProcess, length(aProcessID));
   for i := 0 to high(aProcessID) do
   begin
-    {$ifdef OSWINDOWS}
+    {$ifndef OSBSDDARWIN}
     if aProcessID[i] = 0 then
       fProcess[i].ID := GetCurrentProcessID
     else
-    {$endif OSWINDOWS}
+    {$endif OSBSDDARWIN}
       fProcess[i].ID := aProcessID[i];
     SetLength(fProcess[i].Data, fHistoryDepth);
   end;
@@ -3771,10 +3771,10 @@ var
 begin
   if self = nil then
     exit;
-  {$ifdef OSWINDOWS}
+  {$ifndef OSBSDDARWIN}
   if aProcessID = 0 then
     aProcessID := GetCurrentProcessID;
-  {$endif OSWINDOWS}
+  {$endif OSBSDDARWIN}
   fSafe.WriteLock;
   try
     n := length(fProcess);
@@ -3812,10 +3812,10 @@ end;
 function TSystemUse.LockedProcessIndex(aProcessID: integer): PtrInt;
 begin
   // caller should have made any fSafe lock
-  {$ifdef OSWINDOWS}
+  {$ifndef OSBSDDARWIN}
   if aProcessID = 0 then
     aProcessID := GetCurrentProcessID;
-  {$endif OSWINDOWS}
+  {$endif OSBSDDARWIN}
   if self <> nil then
     for result := 0 to high(fProcess) do
       if fProcess[result].ID = aProcessID then
