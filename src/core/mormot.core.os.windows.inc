@@ -5384,7 +5384,7 @@ begin
   if (fJob <> 0) and
      not AssignJobToProcess(fJob, pi.hProcess, 'ExternalProcess') then
     CloseValid(fJob);
-  // With roCloseChildren, never resume a child if containment failed.
+  // with roCloseChildren, never resume a child if containment failed
   created := not ((roCloseChildren in options) and (fJob = 0));
   if created then
     created := ResumeThread(pi.hThread) <> cardinal(-1);
@@ -5867,9 +5867,9 @@ begin
   end;
   if (OSVersion in [wEleven, wEleven_64]) or
      (OSVersion >= wServer2022_64) then
-    // TLS 1.3 is officially supported starting in Windows 11 and Server 2022.
-    // Enabling TLS 1.3 on earlier versions of Windows is possible through the
-    // registry, but is explictly documented as unsafe by Microsoft.
+    // TLS 1.3 is officially supported starting in Windows 11 and Server 2022:
+    // enabling TLS 1.3 on earlier versions of Windows is possible through the
+    // registry, but is explictly documented as unsafe by Microsoft
     include(WindowsSpecs, wsTls13);
   h := GetModuleHandle(ntdll); // late binding over unstable / altered API
   if h > 0 then

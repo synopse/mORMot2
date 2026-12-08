@@ -1914,7 +1914,7 @@ begin
   begin
     // exceptional shutdown timeout: do not free an OVERLAPPED still owned
     // by Winsock. Retain the active slots and AcceptEx buffer rather than
-    // risking a use-after-free; recycled slots have no outstanding I/O.
+    // risking a use-after-free; recycled slots have no outstanding I/O
     if Assigned(fOnLog) then
       fOnLog(sllError, 'Destroy: incomplete I/O drain posted=% count=%',
         [fPosted, fOne.Count], self);
@@ -2549,7 +2549,7 @@ type
     procedure AddClientCa(Cert: pointer; const Origin: ShortString); overload;
     procedure ValidateClientCertificate(Socket: TNetSocket;
       var Context: TNetTlsContext; Ctxt: PSecHandle; CallAfter: boolean;
-      out VerifiedDer: RawByteString);
+      var VerifiedDer: RawByteString);
   public
     constructor Create(Socket: TNetSocket; var Context: TNetTlsContext);
     destructor Destroy; override;
@@ -2847,9 +2847,9 @@ var
   simple: PCERT_SIMPLE_CHAIN;
   element: PCERT_CHAIN_ELEMENT;
   info: TWinCertInfo;
-  callback: TNetTlsContext;
   i, j: PtrInt;
   wasok, accepted: boolean;
+  callback: TNetTlsContext;
 begin
   VerifiedDer := '';
   peer := nil;

@@ -2840,7 +2840,7 @@ type
   /// some minimal cross-platform error values (maybe merged) as enumerate
   TSystemError = (
     seSuccess,           // No error
-    seInvalidParameter,  // EINVAL, ERROR_INVALID_PARAMETER, ERROR_INVALID_FUNCTION, etc.
+    seInvalidParameter,  // EINVAL, ERROR_INVALID_PARAMETER, ERROR_INVALID_FUNCTION, etc
     seFileNotFound,      // ENOENT, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
     seAlreadyExists,     // EEXIST, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS
     seAccessDenied,      // EACCES, EPERM, ERROR_ACCESS_DENIED
@@ -2848,8 +2848,8 @@ type
     seOutOfMemory,       // ENOMEM, ERROR_NOT_ENOUGH_MEMORY
     seInvalidHandle,     // EBADF, ERROR_INVALID_HANDLE
     sePermissionDenied,  // EPERM, ERROR_WRITE_PROTECT, ERROR_CANNOT_MAKE
-    seBusy,              // EBUSY, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, etc.
-    seIOError,           // EIO, ERROR_READ_FAULT, ERROR_WRITE_FAULT, etc.
+    seBusy,              // EBUSY, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, etc
+    seIOError,           // EIO, ERROR_READ_FAULT, ERROR_WRITE_FAULT, etc
     seDirectoryNotEmpty, // ENOTEMPTY, ERROR_DIR_NOT_EMPTY
     seNameTooLong,       // ENAMETOOLONG, ERROR_FILENAME_EXCED_RANGE
     seNotADirectory,     // ENOTDIR, ERROR_DIRECTORY
@@ -9091,7 +9091,7 @@ var
 
 procedure SynRaiseExceptObj(P: PExceptionRecord);
 begin
-  // preserve SysUtils.Exception.RaisingException(), third-party hooks, etc.
+  // preserve SysUtils.Exception.RaisingException(), third-party hooks, etc
   if Assigned(OldRaiseExceptObjProc) then
     OldRaiseExceptObjProc(P);
   if (P <> nil) and

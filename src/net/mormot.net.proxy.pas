@@ -879,6 +879,7 @@ type
   protected
     fUrl, fSource: RawUtf8;
     fDisabled, fAsyncProxy, fStreamFixedLength, fRequireClientCertificate: boolean;
+    fPreservePath: boolean;
     fOptions: THttpProxyUrlOptions;
     fMethods: TUriRouterMethods;
     fAllowedIPs: RawUtf8;
@@ -928,6 +929,9 @@ type
     // - unknown-length or chunked origin responses will fail on this path
     property StreamFixedLength: boolean
       read fStreamFixedLength write fStreamFixedLength;
+    /// retain the full request path when forwarding to an async HTTP upstream
+    property PreservePath: boolean
+      read fPreservePath write fPreservePath;
     /// comma-separated IPv4 addresses/CIDRs or ::1; empty allows all peers
     // - evaluated against the actual TCP peer, independently of HTTP headers
     // - ACL routes reserve the location for all methods; Methods still limits dispatch
@@ -1358,10 +1362,12 @@ type
     procedure BackgroundFinished(Sender: TObject);
     function SetupTls(var tls: TNetTlsContext): boolean; virtual;
     procedure AfterServerStarted; virtual;
+    /// register initialized routes before publishing the replacement router
+    procedure BuildRoutes(Router: TUriRouter); virtual;
     procedure OnIdle(Sender: TObject; NowTix: Int64);
     function OnExecute(Ctxt: THttpServerRequestAbstract): cardinal;
     function OnAsyncRoute(Ctxt: THttpServerRequestAbstract): cardinal;
-    function OnEarlyRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+    function OnEarlyRequest(Ctxt: THttpServerRequestAbstract): cardinal; virtual;
     function OnEarlyExecute(Ctxt: THttpServerRequestAbstract): cardinal;
     function ExecuteRoute(Ctxt: THttpServerRequestAbstract; Early: boolean): cardinal;
     function OnGetHeadLocalFolder(Ctxt: THttpServerRequest; const Uri: TUriMatchName): cardinal;
@@ -2399,7 +2405,8 @@ begin
     Head.MaxHeaderBytes := Server.HeadersMaximumSize;
     Head.Status := 0;
     Head.InitEvent(Ctxt, Settings.OnUpstreamRequestHeaders);
-    if not Head.Route(Ctxt.InHeaders, [phRequest], Ctxt, const? Settings.OnUpstreamRequest) then
+    if not Head.Route(Ctxt.InHeaders, [phRequest], Ctxt,
+         Settings.OnUpstreamRequest) then
       exit;
   end
   else if UpstreamHeaders <> '' then
@@ -2466,7 +2473,10 @@ begin
   // remove the local route prefix while keeping the original encoded path and
   // query string: router validation in OnExecute already matched this prefix
   Remote := One.fRemoteUri;
-  prefixlen := length(One.fFastCgiPrefix);
+  if One.Settings.PreservePath then
+    prefixlen := 0
+  else
+    prefixlen := length(One.fFastCgiPrefix);
   if prefixlen < length(Ctxt.Url) then
   begin
     p := PUtf8Char(pointer(Ctxt.Url)) + prefixlen;
@@ -3889,7 +3899,6 @@ var
   one: THttpProxyUrl;
   s: THttpProxyUrlSettings;
   hps: THttpProxySource;
-  methods: TUriRouterMethods;
   i: PtrInt;
 begin
   fSources := [];
@@ -4059,27 +4068,10 @@ begin
          (uri[1] <> '/') then
         insert('/', uri, 1);
       one.fFastCgiPrefix := uri;
-      if one.fProxyStreaming or s.HasAccessPolicy then
-      begin
-        methods := s.Methods;
-        if s.HasAccessPolicy then
-          // Do not fall through to a less specific route for an unlisted method.
-          methods := [low(TUriRouterMethod) .. high(TUriRouterMethod)];
-        if uri <> '' then
-          new.Run(methods, uri, OnAsyncRoute, one);
-        new.Run(methods, uri + '/', OnAsyncRoute, one);
-        new.Run(methods, uri + '/*', OnAsyncRoute, one);
-      end
-      else
-      begin
-        if uri <> '' then
-          new.Run(s.Methods, uri, OnExecute, one);
-        new.Run(s.Methods, uri + '/', OnExecute, one);
-        new.Run(s.Methods, uri + '/*', OnExecute, one);
-      end;
       fLog.Add.Log(sllDebug, 'AfterServerStarted: register % URI as % from %%%',
         [uri, ToText(hps)^, s.fLocalFolder, one.fRemoteUri.URI, nfo], self);
     end;
+    BuildRoutes(new);
     // 2. replace existing routes at once
     old := fServer.ReplaceRoute(new); // thread-safe
     new := nil; // is owned by fServer from now on
@@ -4087,6 +4079,43 @@ begin
       PtrArrayAdd(fGC, old); // delayed release at shutdown
   finally
     new.Free;
+  end;
+end;
+
+procedure THttpProxyServer.BuildRoutes(Router: TUriRouter);
+var
+  one: THttpProxyUrl;
+  settings: THttpProxyUrlSettings;
+  uri: RawUtf8;
+  methods: TUriRouterMethods;
+  i: PtrInt;
+begin
+  for i := 0 to high(fUrl) do
+  begin
+    one := fUrl[i];
+    if one.Source <> hpsUndefined then
+    begin
+      settings := one.Settings;
+      uri := one.fFastCgiPrefix;
+      if one.fProxyStreaming or settings.HasAccessPolicy then
+      begin
+        methods := settings.Methods;
+        if settings.HasAccessPolicy then
+          // Do not fall through to a less specific route for an unlisted method.
+          methods := [low(TUriRouterMethod) .. high(TUriRouterMethod)];
+        if uri <> '' then
+          Router.Run(methods, uri, OnAsyncRoute, one);
+        Router.Run(methods, uri + '/', OnAsyncRoute, one);
+        Router.Run(methods, uri + '/*', OnAsyncRoute, one);
+      end
+      else
+      begin
+        if uri <> '' then
+          Router.Run(settings.Methods, uri, OnExecute, one);
+        Router.Run(settings.Methods, uri + '/', OnExecute, one);
+        Router.Run(settings.Methods, uri + '/*', OnExecute, one);
+      end;
+    end;
   end;
 end;
 
