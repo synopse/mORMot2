@@ -1042,6 +1042,7 @@ var
   WebSocketsBinarySynLzThreshold: integer = 450;
 
   /// the allowed maximum size, in MB, of a WebSockets frame
+  // - also applies to the whole payload of a fragmented message
   WebSocketsMaxFrameMB: PtrUInt = 256;
 
 
@@ -3681,10 +3682,19 @@ begin
     if not HasHeader then
       exit; // not enough input
     len64 := bswap64(header.len64);
-    if len64 > WebSocketsMaxFrameMB shl 20 then
+    if (len64 < 0) or // RFC 6455 5.2: the most significant bit must be 0
+       (len64 > Int64(WebSocketsMaxFrameMB) shl 20) then
       EWebSockets.RaiseUtf8('%.GetFrame: length = % should be < % MB',
         [process, KB(len64), WebSocketsMaxFrameMB]);
     header.payloadlen := len64;
+  end;
+  if state = pfsHeaderN then
+  begin
+    // the limit also applies to the whole payload of a fragmented message
+    len64 := Int64(length(outputframe.payload)) + header.payloadlen;
+    if len64 > Int64(WebSocketsMaxFrameMB) shl 20 then
+      EWebSockets.RaiseUtf8('%.GetFrame: fragmented length = % should be < % MB',
+        [process, KB(len64), WebSocketsMaxFrameMB]);
   end;
   if header.masksize <> 0 then // = 4 for masked input
   begin
