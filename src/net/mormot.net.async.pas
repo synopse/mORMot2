@@ -1342,6 +1342,8 @@ type
     function WriteChunk(Data: pointer; Len: integer): boolean;
     procedure DoAfterResponse;
   public
+    /// verified TLS client leaf certificate in DER, or empty
+    function VerifiedClientCertificate: RawByteString;
     /// access the parsed headers during the opt-in early request callback
     property Http: THttpRequestContext
       read fHttp;
@@ -1500,7 +1502,7 @@ type
     // - for internal use e.g. in mormot.net.proxy
     procedure IdleEverySecond; virtual;
     /// opt-in header-time request claim; return 0 to use the usual HTTP path
-    // - requires hsoRelayWork and hsoHeadersUnfiltered; set before serving
+    // - set before serving; claiming an exchange also requires hsoRelayWork
     // - HTTP_ASYNCRESPONSE means an exchange owns the connection, other nonzero
     // values reject the request; this callback must never wait for the backend
     property OnEarlyRequest: TOnHttpServerRequest
@@ -6860,6 +6862,14 @@ begin
                           fServer.fServerKeepAliveTimeOutSec;
     fPipelineState := fPipelineState * [pEnabled];
   end;
+end;
+
+function THttpAsyncServerConnection.VerifiedClientCertificate: RawByteString;
+begin
+  if fSecure = nil then
+    result := ''
+  else
+    result := fSecure.VerifiedClientCertificate;
 end;
 
 function THttpAsyncServerConnection.GetConnectionOpaque: PHttpServerConnectionOpaque;

@@ -11678,6 +11678,7 @@ type
     fSsl: PSSL;
     fPeer: PX509;
     fCipherName, fServerAddress: RawUtf8;
+    fVerifiedClientCertificate: RawByteString;
     fClientSide: boolean;
     fDoSslShutdown: boolean;
     procedure CheckRes(const method: ShortString; res: integer = 0);
@@ -11701,6 +11702,7 @@ type
     function GetCipherName: RawUtf8;
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
+    function VerifiedClientCertificate: RawByteString;
     function Receive(Buffer: pointer; var Length: integer): TNetResult;
     function ReceivePending: integer;
     function Send(Buffer: pointer; var Length: integer): TNetResult;
@@ -12019,7 +12021,8 @@ begin
   cb := nil;
   if fContext^.IgnoreCertificateErrors and
      (fClientSide or
-      not fContext^.ClientCertificateAuthentication) then // support mTLS
+      not (fContext^.ClientCertificateAuthentication or
+           fContext^.ClientCertificateOptional)) then
     mode := SSL_VERIFY_NONE
   else
   begin
@@ -12037,7 +12040,8 @@ begin
         SSL_CTX_load_verify_locations(
           fCtx, pointer(fContext^.CACertificatesFile), nil));
       if (not fClientSide) and
-         fContext^.ClientCertificateAuthentication then
+         (fContext^.ClientCertificateAuthentication or
+          fContext^.ClientCertificateOptional) then
       begin
         canames := SSL_load_client_CA_file(pointer(fContext^.CACertificatesFile));
         if canames = nil then
@@ -12054,7 +12058,8 @@ begin
       CheckRes('SetupCtx add raw CA',
         ord(SSL_CTX_get_cert_store(fCtx)^.AddCertificates(trusted)));
       if (not fClientSide) and
-         fContext^.ClientCertificateAuthentication then
+         (fContext^.ClientCertificateAuthentication or
+          fContext^.ClientCertificateOptional) then
         for i := 0 to high(trusted) do
           if trusted[i] <> nil then
             CheckRes('SetupCtx add_client_CA',
@@ -12266,7 +12271,7 @@ end;
 procedure TOpenSslNetTls.AfterAccept(Socket: TNetSocket;
   const BoundContext: TNetTlsContext; LastError, CipherName: PRawUtf8);
 
-  procedure DoPeerValidateCallback;
+  procedure SaveClientCertificate;
   var
     cert: PX509;
     context: TNetTlsContext; // local transient thread-safe context
@@ -12274,23 +12279,31 @@ procedure TOpenSslNetTls.AfterAccept(Socket: TNetSocket;
   begin
     cert := fSsl.PeerCertificate; // SSL_get_peer_certificate() needs X509_free
     if cert = nil then
-      raise EOpenSslNetTls.Create(
-        'AfterAccept: missing required client certificate');
+    begin
+      if BoundContext.ClientCertificateAuthentication then
+        raise EOpenSslNetTls.Create(
+          'AfterAccept: missing required client certificate');
+      exit;
+    end;
     try
-      context := BoundContext;
-      context.PeerCert := cert;
-      context.CipherName := GetCipherName;
-      if CipherName <> nil then
-        CipherName^ := context.CipherName;
-      context.PeerIssuer := cert^.IssuerName;
-      context.PeerSubject := cert^.SubjectName;
-      context.PeerInfo := '';
-      context.LastError := '';
-      verified := fSsl.IsVerified(@context.LastError);
-      if context.WithPeerInfo or
-         not verified then
-        context.PeerInfo := cert^.PeerInfo;
-      context.OnAfterPeerValidate(Socket, @context, fSsl, cert);
+      verified := fSsl.IsVerified;
+      if Assigned(BoundContext.OnAfterPeerValidate) then
+      begin
+        context := BoundContext;
+        context.PeerCert := cert;
+        context.CipherName := GetCipherName;
+        context.PeerIssuer := cert^.IssuerName;
+        context.PeerSubject := cert^.SubjectName;
+        context.PeerInfo := '';
+        context.LastError := '';
+        if context.WithPeerInfo or not verified then
+          context.PeerInfo := cert^.PeerInfo;
+        if not verified then
+          fSsl.IsVerified(@context.LastError);
+        context.OnAfterPeerValidate(Socket, @context, fSsl, cert);
+      end;
+      if verified then
+        fVerifiedClientCertificate := cert^.ToBinary;
     finally
       cert^.Free;
     end;
@@ -12302,6 +12315,7 @@ var
 begin
   // this method is called on the Server side for each accepted client TCP socket
   fSocket := Socket;
+  fVerifiedClientCertificate := '';
   fContext := @BoundContext; // main context may be shared e.g. for TAsyncServer
   // reset output information
   fLastError := LastError;
@@ -12320,11 +12334,10 @@ begin
     // server TLS negotiation with server
     CheckProc(@SSL_accept, 'AfterAccept SSL_accept');
     fDoSslShutdown := true; // need explicit SSL_shutdown() at closing
-    // support optional OnAfterPeerValidate callback on mTLS
-    if BoundContext.ClientCertificateAuthentication and
-       Assigned(BoundContext.OnAfterPeerValidate) then
-      DoPeerValidateCallback
-    else if CipherName <> nil then
+    if BoundContext.ClientCertificateAuthentication or
+       BoundContext.ClientCertificateOptional then
+      SaveClientCertificate;
+    if CipherName <> nil then
       CipherName^ := GetCipherName;
   finally
     fLastError := nil; // main fContext is shared, but not as error state
@@ -12374,6 +12387,11 @@ begin
   if SignHashName <> nil then
     SignHashName^ := x^.GetSignatureHash;
   x^.Free;
+end;
+
+function TOpenSslNetTls.VerifiedClientCertificate: RawByteString;
+begin
+  result := fVerifiedClientCertificate;
 end;
 
 procedure TOpenSslNetTls.CleanShutdown;

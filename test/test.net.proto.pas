@@ -259,6 +259,7 @@ type
     procedure DoTcpRelayWork(Sender: TObject);
     procedure DoHttpAsyncClient(Sender: TObject);
     procedure DoHttpAsyncProxy(Sender: TObject);
+    procedure DoHttpProxyAcl(Sender: TObject);
     procedure DoHttpAsyncClientFirstRead(Sender: TPollAsyncConnection);
     function DoHttpAsyncClientOrigin(Ctxt: THttpServerRequestAbstract): cardinal;
     function DoHttpAsyncClientState(Sender: TObject; State: TOnHttpClientState;
@@ -372,6 +373,7 @@ type
     function GetCipherName: RawUtf8;
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
+    function VerifiedClientCertificate: RawByteString;
     function Receive(Buffer: pointer; var Length: integer): TNetResult; virtual;
     function ReceivePending: integer;
     function Send(Buffer: pointer; var Length: integer): TNetResult; virtual;
@@ -417,6 +419,11 @@ begin
 end;
 
 function TFakeNetTls.GetRawCert(SignHashName: PRawUtf8): RawByteString;
+begin
+  result := '';
+end;
+
+function TFakeNetTls.VerifiedClientCertificate: RawByteString;
 begin
   result := '';
 end;
@@ -767,6 +774,7 @@ begin
   Run(DoHttpReadMaxBytes,      self, 'HttpReadMaxBytes',      true, false);
   Run(DoHttpAsyncClient,       self, 'HttpAsyncClient',       true, false);
   Run(DoHttpAsyncProxy,        self, 'HttpAsyncProxy',        true, false);
+  Run(DoHttpProxyAcl,          self, 'HttpProxyAcl',          true, false);
   Run(DoTcpHalfClose,          self, 'TcpHalfClose',          true, false);
   Run(DoPollReadOnce,          self, 'PollReadOnce',          true, false);
   {$ifndef USE_WINIOCP}
@@ -13165,6 +13173,228 @@ begin
     listener.Free;
     refused.Close;
     env.Free;
+  end;
+end;
+
+type
+  THttpProxyAclTest = class
+    function Reject(Ctxt: THttpServerRequestAbstract): cardinal;
+    function Origin(Ctxt: THttpServerRequestAbstract): cardinal;
+    procedure ForwardIdentity(Ctxt: THttpServerRequest; var Headers: RawUtf8);
+  end;
+
+function THttpProxyAclTest.Reject(Ctxt: THttpServerRequestAbstract): cardinal;
+begin
+  result := HTTP_FORBIDDEN;
+end;
+
+function THttpProxyAclTest.Origin(Ctxt: THttpServerRequestAbstract): cardinal;
+var
+  value: RawUtf8;
+begin
+  Ctxt.OutContentType := TEXT_CONTENT_TYPE;
+  if GetHeader(Ctxt.InHeaders, 'SSL_CLIENT_S_DN', value) or
+     GetHeader(Ctxt.InHeaders, 'X_SSL-AUTHENTICATED', value) or
+     GetHeader(Ctxt.InHeaders, 'X-REMOTE-IP', value) or
+     GetHeader(Ctxt.InHeaders, 'CLIENT-CERT', value) then
+    Ctxt.OutContent := 'untrusted identity reached the backend'
+  else if GetHeader(Ctxt.InHeaders, 'X-SSL-CLIENT-SHA1', value) then
+    Ctxt.OutContent := value
+  else
+    Ctxt.OutContent := 'anonymous';
+  result := HTTP_SUCCESS;
+end;
+
+procedure THttpProxyAclTest.ForwardIdentity(Ctxt: THttpServerRequest;
+  var Headers: RawUtf8);
+var
+  cert: RawByteString;
+begin
+  cert := THttpAsyncServerConnection(Ctxt.Connection).VerifiedClientCertificate;
+  if cert = '' then
+    exit;
+  if Headers <> '' then
+    Append(Headers, #13#10);
+  Append(Headers, ['X-Ssl-Client-Sha1: ', Sha1(cert)]);
+end;
+
+procedure TNetworkProtocols.DoHttpProxyAcl(Sender: TObject);
+const
+  FORGED = 'X-Forwarded-For: 192.0.2.1'#13#10 +
+           'X-Ssl-Client-Sha1: forged'#13#10'X_SSL-AUTHENTICATED: SUCCESS'#13#10 +
+           'SSL_CLIENT_S_DN: forged'#13#10'X-Remote-IP: forged'#13#10 +
+           'Client-Cert: :Zm9yZ2Vk:';
+var
+  env: THttpProxyAclTest;
+  settings: THttpProxyServerSettings;
+  origin: THttpAsyncServer;
+  proxy: THttpProxyServer;
+  c: THttpClientSocket;
+  raw: THttpSocket;
+  port, target, status: RawUtf8;
+  folder, fileName: TFileName;
+  {$ifdef USE_OPENSSL}
+  algo: TCryptCertAlgo;
+  ca, serverCert, clientCert, otherCA, untrusted: ICryptCert;
+  tls: TNetTlsContext;
+  caFile, serverFile, serverKey, clientKey: TFileName;
+  code: integer;
+
+  function OpenTls(const peer: ICryptCert): THttpClientSocket;
+  begin
+    InitNetTlsContext(tls);
+    tls.IgnoreCertificateErrors := true;
+    if peer <> nil then
+    begin
+      Check(FileFromString(peer.Save(cccPrivateKeyOnly, '', ccfPem), clientKey));
+      tls.CertificateBin := peer.Save(cccCertOnly, '', ccfPem);
+      tls.PrivateKeyFile := StringToUtf8(clientKey);
+    end;
+    result := THttpClientSocket.Open('127.0.0.1', port, nlTcp, 5000, true, @tls);
+  end;
+  {$endif USE_OPENSSL}
+
+begin
+  env := nil;
+  settings := nil;
+  origin := nil;
+  proxy := nil;
+  c := nil;
+  raw := nil;
+  folder := EnsureDirectoryExists(TempDir + 'proxy-acl' + PathDelim);
+  fileName := folder + 'package.txt';
+  try
+    env := THttpProxyAclTest.Create;
+    settings := THttpProxyServerSettings.Create;
+    origin := THttpAsyncServer.Create('127.0.0.1:0', nil, nil, 'acl-origin', 2);
+    origin.OnRequest := env.Origin;
+    origin.WaitStarted;
+    target := 'http://127.0.0.1:' + origin.Async.Server.Port;
+    settings.Server.Port := '127.0.0.1:0';
+    settings.Server.ThreadCount := 2;
+    with settings.AddAsyncProxy(target, '/local') do
+      AllowedIPs := '192.0.2.0/24, 127.0.0.1/32, ::1';
+    with settings.AddAsyncProxy(target, '/denied') do
+      AllowedIPs := '192.0.2.1';
+    with settings.AddAsyncProxy(target, '/blocked') do
+      OnAuthorize := env.Reject;
+    with settings.AddAsyncProxy(target, '/public') do
+      OnUpstreamRequest := env.ForwardIdentity;
+    with settings.AddAsyncProxy(target, '/protected') do
+    begin
+      StreamFixedLength := true;
+      RequireClientCertificate := true;
+      OnUpstreamRequest := env.ForwardIdentity;
+    end;
+    Check(FileFromString('protected package', fileName));
+    settings.AddFolder(folder, '/files').RequireClientCertificate := true;
+    settings.AddAsyncProxy(target); // public fallback must not receive /files POST
+    proxy := THttpProxyServer.Create(settings);
+    proxy.Start;
+    proxy.Server.RemoteIPHeader := 'X-Forwarded-For';
+    port := proxy.Server.Async.Server.Port;
+    // A denied route must respond before the client sends its body.
+    raw := THttpSocket.Open('127.0.0.1', port, nlTcp, 5000);
+    if not Check(raw <> nil) then
+      exit;
+    raw.CreateSockIn;
+    raw.SndLow('POST /denied/upload HTTP/1.1'#13#10'Host: localhost'#13#10 +
+      'Content-Length: 100'#13#10'Expect: 100-continue'#13#10 + FORGED + #13#10#13#10);
+    raw.SockRecvLn(status);
+    Check(PosEx(' 403 ', status) > 0, 'ACL rejects before 100 Continue');
+    CheckEqual(origin.Async.Accepted, 0, 'denied before upstream dial');
+    FreeAndNil(raw);
+    c := THttpClientSocket.Open('127.0.0.1', port);
+    if not Check(c <> nil) then
+      exit;
+    CheckEqual(c.Get('/local/test', 5000), HTTP_SUCCESS, 'CIDR allows actual peer');
+    CheckEqual(c.Get('/public/test', 5000, FORGED), HTTP_SUCCESS);
+    CheckEqual(c.Content, 'anonymous', 'client identity aliases are stripped');
+    CheckEqual(c.Get('/blocked/test', 5000), HTTP_FORBIDDEN, 'callback ACL');
+    CheckEqual(c.Get('/protected/test', 5000, FORGED), HTTP_UNAUTHORIZED);
+    CheckEqual(c.Get('/files/package.txt', 5000, FORGED), HTTP_UNAUTHORIZED);
+    CheckEqual(c.Post('/files/package.txt', 'x', TEXT_CONTENT_TYPE, 5000),
+      HTTP_NOTALLOWED, 'protected route reserves unlisted methods');
+    {$ifdef USE_OPENSSL}
+    if not OpenSslIsAvailable or
+       (@NewNetTls <> @NewOpenSslNetTls) then
+      exit;
+    FreeAndNil(c);
+    FreeAndNil(proxy);
+    algo := CryptCertOpenSsl[caaES256];
+    if not Check(algo <> nil) then
+      exit;
+    ca := algo.Generate([cuCA, cuKeyCertSign], 'proxy ACL CA');
+    otherCA := algo.Generate([cuCA, cuKeyCertSign], 'untrusted proxy ACL CA');
+    serverCert := algo.Generate([cuTlsServer], 'localhost', ca);
+    clientCert := algo.Generate([cuTlsClient], 'proxy ACL agent', ca);
+    untrusted := algo.Generate([cuTlsClient], 'untrusted agent', otherCA);
+    caFile := WorkDir + 'proxy-acl-ca.pem';
+    serverFile := WorkDir + 'proxy-acl-server.pem';
+    serverKey := WorkDir + 'proxy-acl-server-key.pem';
+    clientKey := WorkDir + 'proxy-acl-client-key.pem';
+    if not Check(FileFromString(ca.Save(cccCertOnly, '', ccfPem), caFile)) or
+       not Check(FileFromString(serverCert.Save(cccCertOnly, '', ccfPem), serverFile)) or
+       not Check(FileFromString(serverCert.Save(cccPrivateKeyOnly, '', ccfPem), serverKey)) then
+      exit;
+    settings.Server.CertificateFile := serverFile;
+    settings.Server.PrivateKeyFile := serverKey;
+    settings.Server.CACertificatesFile := caFile;
+    settings.Server.OptionalClientCertificates := true;
+    proxy := THttpProxyServer.Create(settings);
+    proxy.Start;
+    port := proxy.Server.Async.Server.Port;
+    c := OpenTls(nil);
+    if not Check(c <> nil, 'optional TLS handshake without a certificate') then
+      exit;
+    CheckEqual(c.Get('/public/ping', 5000, FORGED), HTTP_SUCCESS);
+    CheckEqual(c.Content, 'anonymous');
+    CheckEqual(c.Get('/protected/socket.io', 5000,
+      'Connection: Upgrade'#13#10'Upgrade: websocket'#13#10 + FORGED),
+      HTTP_UNAUTHORIZED, 'anonymous WebSocket upgrade is denied');
+    FreeAndNil(c);
+    c := OpenTls(clientCert);
+    if not Check(c <> nil, 'verified TLS connection') then
+      exit;
+    CheckEqual(c.Get('/protected/test', 5000, FORGED), HTTP_SUCCESS);
+    CheckEqual(c.Content, Sha1(clientCert.Save(cccCertOnly, '', ccfBinary)),
+      'exact certificate identity on streaming route');
+    CheckEqual(c.Get('/public/test', 5000, FORGED), HTTP_SUCCESS);
+    CheckEqual(c.Content, Sha1(clientCert.Save(cccCertOnly, '', ccfBinary)),
+      'exact certificate identity on buffered route');
+    CheckEqual(c.Get('/files/package.txt', 5000), HTTP_SUCCESS);
+    CheckEqual(c.Content, 'protected package');
+    FreeAndNil(c);
+    code := 0;
+    try
+      c := OpenTls(untrusted);
+      if c <> nil then
+        code := c.Get('/public/test', 5000);
+    except
+      on Exception do
+        code := 0; // the TLS alert can be read after the TLS 1.3 handshake
+    end;
+    Check(code <> HTTP_SUCCESS, 'invalid certificate denied even on a public route');
+    {$endif USE_OPENSSL}
+  finally
+    c.Free;
+    raw.Free;
+    proxy.Free;
+    origin.Free;
+    settings.Free;
+    env.Free;
+    DeleteFile(fileName);
+    RemoveDir(folder);
+    {$ifdef USE_OPENSSL}
+    if clientKey <> '' then
+      DeleteFile(clientKey);
+    if serverKey <> '' then
+      DeleteFile(serverKey);
+    if serverFile <> '' then
+      DeleteFile(serverFile);
+    if caFile <> '' then
+      DeleteFile(caFile);
+    {$endif USE_OPENSSL}
   end;
 end;
 

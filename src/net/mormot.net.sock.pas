@@ -1048,6 +1048,9 @@ type
     // - on a SChannel server, sets ASC_REQ_MUTUAL_AUTH then validates the
     // supplied client certificate with the native Windows chain APIs
     ClientCertificateAuthentication: boolean;
+    /// request and verify a client certificate, but allow a client without one
+    // - server-side only; ClientCertificateAuthentication takes precedence
+    ClientCertificateOptional: boolean;
     /// input: if two-way TLS client should be verified only once on the server
     // - on OpenSSL server, set SSL_VERIFY_CLIENT_ONCE mode, i.e. do not ask for
     // a client certificate again during renegotiation or post-authentication
@@ -1247,6 +1250,9 @@ type
     /// return the low-level certificate binary content
     // - and optionally the name of its signature algorithm hash (e.g. 'SHA256')
     function GetRawCert(SignHashName: PRawUtf8 = nil): RawByteString;
+    /// the verified client leaf certificate in DER
+    // - returns empty outside a server-side connection with a verified client
+    function VerifiedClientCertificate: RawByteString;
     /// receive some data from the TLS layer
     function Receive(Buffer: pointer; var Length: integer): TNetResult;
     /// check if there are some input data within the TLS buffers
@@ -5108,7 +5114,8 @@ begin
       EventEquals(tls1.OnEachPeerVerify,    tls2.OnEachPeerVerify) and
       EventEquals(tls1.OnAfterPeerValidate, tls2.OnAfterPeerValidate)));
   { note: the following do not need to be compared AFAICT
-    - ClientCertificateAuthentication, ClientVerifyOnce and OnAcceptServerName
+    - ClientCertificateAuthentication, ClientCertificateOptional,
+      ClientVerifyOnce and OnAcceptServerName
       are server-side policy
     - OnPrivatePassword is not connection/peer related
     - ReleaseBuffers: memory policy, not peer/handshake identity }

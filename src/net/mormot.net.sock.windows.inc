@@ -2548,7 +2548,8 @@ type
     procedure AddClientCa(const Encoded: RawByteString); overload;
     procedure AddClientCa(Cert: pointer; const Origin: ShortString); overload;
     procedure ValidateClientCertificate(Socket: TNetSocket;
-      var Context: TNetTlsContext; Ctxt: PSecHandle; CallAfter: boolean);
+      var Context: TNetTlsContext; Ctxt: PSecHandle; CallAfter: boolean;
+      out VerifiedDer: RawByteString);
   public
     constructor Create(Socket: TNetSocket; var Context: TNetTlsContext);
     destructor Destroy; override;
@@ -2580,6 +2581,7 @@ type
     fServerContextRef: IInterface; // thread-safe shared sever-side credentials
     fAcceptContext: TNetTlsContext; // private mTLS policy for SEC_I_RENEGOTIATE
     fPeerInfo: TWinCertInfo;
+    fVerifiedClientCertificate: RawByteString;
     procedure ESChannelRaiseError(const ctx: ShortString; res: cardinal);
     procedure CheckOK(const ctx: ShortString; res: integer);
       {$ifdef HASINLINE} inline; {$endif}
@@ -2609,6 +2611,7 @@ type
     function GetCipherName: RawUtf8;
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
+    function VerifiedClientCertificate: RawByteString;
     function Receive(Buffer: pointer; var Length: integer): TNetResult;
     function ReceivePending: integer;
     function Send(Buffer: pointer; var Length: integer): TNetResult;
@@ -2830,7 +2833,8 @@ begin
 end;
 
 procedure TSChannelServerContext.ValidateClientCertificate(Socket: TNetSocket;
-  var Context: TNetTlsContext; Ctxt: PSecHandle; CallAfter: boolean);
+  var Context: TNetTlsContext; Ctxt: PSecHandle; CallAfter: boolean;
+  var VerifiedDer: RawByteString);
 var
   res: cardinal;
   peer: mormot.core.os.security.PCCERT_CONTEXT;
@@ -2847,15 +2851,19 @@ var
   i, j: PtrInt;
   wasok, accepted: boolean;
 begin
+  VerifiedDer := '';
   peer := nil;
   chain := nil;
   res := QueryContextAttributesW(Ctxt, SECPKG_ATTR_REMOTE_CERT_CONTEXT, @peer);
-  if res = SEC_E_NO_CREDENTIALS then
-    AcceptError('Missing required client certificate', Context);
+  if (res = SEC_E_NO_CREDENTIALS) or
+     ((res = SEC_E_OK) and (peer = nil)) then
+  begin
+    if Context.ClientCertificateAuthentication then
+      AcceptError('Missing required client certificate', Context);
+    exit;
+  end;
   if res <> SEC_E_OK then
     CheckRes('AfterAccept: QueryContextAttributesW', res, Context);
-  if peer = nil then
-    AcceptError('Missing required client certificate', Context);
   try
     FillCharFast(para, SizeOf(para), 0);
     para.cbSize := SizeOf(para);
@@ -2978,6 +2986,8 @@ begin
         callback.PeerCert := nil;
       end;
     end;
+    if policy.dwError = 0 then
+      FastSetRawByteString(VerifiedDer, peer^.pbCertEncoded, peer^.cbCertEncoded);
   finally
     if chain <> nil then
       CertFreeCertificateChain(chain);
@@ -2990,9 +3000,12 @@ constructor TSChannelServerContext.Create(Socket: TNetSocket;
   var Context: TNetTlsContext);
 var
   flags: cardinal;
+  clientauth: boolean;
 begin
   inherited Create;
-  if Context.ClientCertificateAuthentication and
+  clientauth := Context.ClientCertificateAuthentication or
+                Context.ClientCertificateOptional;
+  if clientauth and
      (OSVersion < wSeven) then // no TLS 1.2 available before Windows Seven
   begin
     Context.LastError := 'SChannel mTLS requires Windows 7 or later';
@@ -3000,10 +3013,10 @@ begin
   end;
   LoadCertificate(Socket, Context);
   // keep both credential layouts and their referenced TLS_PARAMETERS stable
-  if Context.ClientCertificateAuthentication then
+  if clientauth then
     LoadClientTrust(Context);
   flags := SCH_CRED_CACHE_ONLY_URL_RETRIEVAL_ON_CREATE; // no blocking OS calls
-  if Context.ClientCertificateAuthentication then
+  if clientauth then
     flags := flags or SCH_CRED_NO_SYSTEM_MAPPER;
   CredInit(fParameters, Context, flags, @fCertificate, fClientRootStore);
   CheckRes('AfterBind: AcquireCredentialsHandleW',
@@ -3246,6 +3259,7 @@ begin
   fAcceptFirst := true;
   fSizeMaxRecord := 0;
   fCipherName := '';
+  fVerifiedClientCertificate := '';
   fInputCount := 0;
   fOutputPos := 0;
   fOutputCount := 0;
@@ -3364,7 +3378,8 @@ begin
   fServerContext := ctx as TSChannelServerContext;
   fServerContextRef := fServerContext; // increment RefCount
   fFlags := ASC_REQ_FLAGS;
-  if not BoundContext.ClientCertificateAuthentication then
+  if not (BoundContext.ClientCertificateAuthentication or
+          BoundContext.ClientCertificateOptional) then
   begin
     // preserve the lightweight historical path for ordinary TLS/HTTPS
     InitialHandshake;
@@ -3380,7 +3395,7 @@ begin
     InitialHandshake;
     fAcceptContext.CipherName := GetCipherName;
     fServerContext.ValidateClientCertificate(
-      Socket, fAcceptContext, @fCtxt, {callafter=}true);
+      Socket, fAcceptContext, @fCtxt, {callafter=}true, fVerifiedClientCertificate);
     if fAcceptContext.ClientVerifyOnce then
       // keep the authenticated identity without requesting a replacement
       // certificate during later renegotiation/post-handshake processing
@@ -3415,6 +3430,11 @@ begin
   result := TlsCertRaw(fCtxt, @oid);
   if SignHashName <> nil then
     SignHashName^ := CertAlgoHash(oid);
+end;
+
+function TSChannelNetTls.VerifiedClientCertificate: RawByteString;
+begin
+  result := fVerifiedClientCertificate;
 end;
 
 function TSChannelNetTls.HandshakeStep(buf: PByteArray; var len: integer): cardinal;
@@ -3738,7 +3758,8 @@ begin
               ResetNetTlsContext(fAcceptContext); // new validation round
               fAcceptContext.CipherName := GetCipherName;
               fServerContext.ValidateClientCertificate(
-                fSocket, fAcceptContext, @fCtxt, {CallAfter=}false);
+                fSocket, fAcceptContext, @fCtxt, {CallAfter=}false,
+                fVerifiedClientCertificate);
             end;
           finally
             fSspiSafe.UnLock; // Lock was done in DecryptInput
