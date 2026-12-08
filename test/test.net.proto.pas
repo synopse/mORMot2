@@ -7643,9 +7643,9 @@ end;
 procedure TNetworkProtocols.DoTNetTlsContext;
 const
   PERSISTED: TNetTlsOptions = [toIgnoreCertificateErrors, toAllowDeprecatedTls,
-    toDisableTls13, toClientAllowUnsafeRenegotation];
+    toDisableTls13, toClientAllowUnsafeRenegotation, toIgnoreNoRevocationCheck];
 var
-  tls: TNetTlsContext;
+  tls, other: TNetTlsContext;
   opt: THttpRequestExtendedOptions;
   o: TNetTlsOption;
   v: TDocVariantData;
@@ -7668,6 +7668,7 @@ begin
     Check(tls.ClientVerifyOnce = (o = toClientVerifyOnce));
     Check(tls.ClientAllowUnsafeRenegotation = (o = toClientAllowUnsafeRenegotation));
     Check(tls.ReleaseBuffers = (o = toReleaseBuffers));
+    Check(tls.IgnoreNoRevocationCheck = (o = toIgnoreNoRevocationCheck));
     Check(tls.Enabled);
   end;
   tls.Options := [];
@@ -7681,8 +7682,18 @@ begin
   tls.ClientVerifyOnce := true;
   tls.ClientAllowUnsafeRenegotation := true;
   tls.ReleaseBuffers := true;
+  tls.IgnoreNoRevocationCheck := true;
   options := [low(TNetTlsOption) .. high(TNetTlsOption)];
   Check(tls.Options = options);
+  // do not reuse an established connection with a different revocation policy
+  other := tls;
+  tls.IgnoreCertificateErrors := false;
+  other.IgnoreCertificateErrors := false;
+  Check(SameNetTlsContext(tls, other));
+  other.IgnoreNoRevocationCheck := false;
+  Check(not SameNetTlsContext(tls, other));
+  Check(not SameNetTlsContext(other, tls));
+  tls.IgnoreCertificateErrors := true;
   ResetNetTlsContext(tls);
   Check(not tls.Enabled);
   Check(tls.Options = options);
@@ -7694,11 +7705,11 @@ begin
   opt.TLS.PrivateKeyFile := '/p';
   opt.ReceiveTimeoutMS := 4321;
   CheckEqual(VariantSaveJson(opt.ToDocVariant),
-    '{"te":true,"ti":true,"ta":true,"td":true,"tu":true,' +
+    '{"te":true,"ti":true,"ta":true,"td":true,"tu":true,"tn":true,' +
     '"cf":"/c","ca":"/ca","pf":"/p","tr":4321}');
   params := opt.ToUrlEncode('');
   CheckEqual(params,
-    '?te=1&ti=1&ta=1&td=1&tu=1&cf=%2Fc&ca=%2Fca&pf=%2Fp&tr=4321');
+    '?te=1&ti=1&ta=1&td=1&tu=1&tn=1&cf=%2Fc&ca=%2Fca&pf=%2Fp&tr=4321');
   Check(opt.InitFromUrl(copy(params, 2, MaxInt)), 'InitFromUrl');
   Check(opt.TLS.Enabled, 'TLS.Enabled');
   Check(opt.TLS.Options = PERSISTED, 'TLS.Options');
@@ -7707,6 +7718,23 @@ begin
   v.InitObject(['ti', false, 'td', false], JSON_FAST);
   LoadNetTlsContext(tls, v);
   Check(tls.Options = options - [toIgnoreCertificateErrors, toDisableTls13]);
+  Check(tls.IgnoreNoRevocationCheck, 'missing tn preserves the flag');
+  v.Clear;
+  v.InitObject(['tn', false], JSON_FAST);
+  LoadNetTlsContext(tls, v);
+  Check(not tls.IgnoreNoRevocationCheck);
+  Check(tls.Options = options - [toIgnoreCertificateErrors, toDisableTls13,
+    toIgnoreNoRevocationCheck]);
+  // tn is opt-in and does not interfere with the existing receive timeout tr
+  opt.Init;
+  Check(opt.InitFromUrl('tn=1&tr=4321'));
+  Check(opt.TLS.IgnoreNoRevocationCheck);
+  Check(not opt.TLS.IgnoreCertificateErrors);
+  CheckEqual(opt.ReceiveTimeoutMS, 4321);
+  CheckEqual(VariantSaveJson(opt.ToDocVariant), '{"tn":true,"tr":4321}');
+  Check(opt.InitFromUrl('tn=0&tr=4321'));
+  Check(not opt.TLS.IgnoreNoRevocationCheck);
+  CheckEqual(VariantSaveJson(opt.ToDocVariant), '{"tr":4321}');
 end;
 
 procedure TNetworkProtocols._THttpPeerCache;

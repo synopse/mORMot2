@@ -5734,7 +5734,7 @@ const
   TLS_SALT = 'a41c0c2447821c01afdcdc75f7ab8a0a';
   // existing JSON/URI option names; '' means not persisted
   TLS_OPTION_NAME: array[TNetTlsOption] of RawUtf8 = (
-    'ti', '', 'ta', 'td', '', '', '', 'tu', '');
+    'ti', '', 'ta', 'td', '', '', '', 'tu', '', 'tn');
 
 function SaveNetTlsContext(const TLS: TNetTlsContext;
   const Secret: RawByteString): variant;

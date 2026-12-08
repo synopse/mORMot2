@@ -2879,8 +2879,8 @@ begin
     ssl.dwAuthType := AUTHTYPE_CLIENT;
     FillCharFast(policypara, SizeOf(policypara), 0);
     policypara.cbSize := SizeOf(policypara);
-    // match the SChannel client policy: check revocation when available, but
-    // do not fail solely because an issuer publishes no reachable CRL/OCSP
+    // server-side policy: check revocation when available, but do not fail
+    // solely because an issuer publishes no reachable CRL/OCSP
     policypara.dwFlags := CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS;
     policypara.pvExtraPolicyPara := @ssl;
     FillCharFast(policy, SizeOf(policy), 0);
@@ -3295,8 +3295,12 @@ begin
   if Context.IgnoreCertificateErrors then
     f := f or SCH_CRED_MANUAL_CRED_VALIDATION
   else
+  begin
     f := f or SCH_CRED_REVOCATION_CHECK_CHAIN or
               SCH_CRED_IGNORE_REVOCATION_OFFLINE;
+    if Context.IgnoreNoRevocationCheck then
+      f := f or SCH_CRED_IGNORE_NO_REVOCATION_CHECK;
+  end;
   // paCred is an array of PCCERT_CONTEXT, not the context itself
   if fClientCertificate = nil then
     CredInit(cred, Context, f, nil, nil)

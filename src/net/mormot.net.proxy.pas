@@ -3828,7 +3828,7 @@ begin
       '%':
         begin
           if (e - p < 3) or
-             (not HexToChar(p + 1, @decoded)) or
+             (not HexToChar(@p[1], @decoded)) or
              (decoded in [#0..#31, #127, '.', '/', '\', '%', '?', '#', ';']) then
             exit;
           escaped := true;

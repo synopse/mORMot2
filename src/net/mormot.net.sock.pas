@@ -1017,7 +1017,8 @@ type
     toClientCertificateOptional,
     toClientVerifyOnce,
     toClientAllowUnsafeRenegotation,
-    toReleaseBuffers);
+    toReleaseBuffers,
+    toIgnoreNoRevocationCheck);
   TNetTlsOptions = set of TNetTlsOption;
 
   /// TLS Options and Information for a given TCrtSocket/INetTls connection
@@ -1093,6 +1094,13 @@ type
     // - on OpenSSL client or server, set the SSL_MODE_RELEASE_BUFFERS option
     // - on SChannel, releases idle read/write buffers when requested
     ReleaseBuffers: boolean;
+    /// input: tolerate missing certificate revocation information
+    // - SChannel client only: ignore CRYPT_E_NO_REVOCATION_CHECK, e.g. with
+    // an internal CA which publishes no CRL or OCSP information
+    // - certificate chain, server name and known revocation status are still
+    // validated; false by default, ignored with IgnoreCertificateErrors=true
+    // - not used by OpenSSL or other TLS backends
+    IgnoreNoRevocationCheck: boolean;
     /// input: PEM/PFX file name containing a certificate to be loaded
     // - (Delphi) warning: encoded as UTF-8 not UnicodeString/TFileName
     // - on OpenSSL client or server, calls SSL_CTX_use_certificate_file() API
@@ -5092,6 +5100,8 @@ begin
     include(result, toClientAllowUnsafeRenegotation);
   if ReleaseBuffers then
     include(result, toReleaseBuffers);
+  if IgnoreNoRevocationCheck then
+    include(result, toIgnoreNoRevocationCheck);
 end;
 
 procedure TNetTlsContext.SetOptions(Value: TNetTlsOptions);
@@ -5105,6 +5115,7 @@ begin
   ClientVerifyOnce                := toClientVerifyOnce in Value;
   ClientAllowUnsafeRenegotation   := toClientAllowUnsafeRenegotation in Value;
   ReleaseBuffers                  := toReleaseBuffers in Value;
+  IgnoreNoRevocationCheck         := toIgnoreNoRevocationCheck in Value;
 end;
 
 procedure InitNetTlsContext(var TLS: TNetTlsContext); overload;
@@ -5157,6 +5168,7 @@ begin
      ((tls1.IgnoreCertificateErrors       = tls2.IgnoreCertificateErrors) and
       (tls1.AllowDeprecatedTls            = tls2.AllowDeprecatedTls) and
       (tls1.DisableTls13                  = tls2.DisableTls13) and
+      (tls1.IgnoreNoRevocationCheck       = tls2.IgnoreNoRevocationCheck) and
       (tls1.ClientAllowUnsafeRenegotation = tls2.ClientAllowUnsafeRenegotation) and
       (tls1.CertificateFile               = tls2.CertificateFile) and
       (tls1.CertificateBin                = tls2.CertificateBin) and
