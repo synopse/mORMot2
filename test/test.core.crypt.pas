@@ -55,6 +55,7 @@ type
       priv2: TCryptPrivateKeyClass; pub2: TCryptPublicKeyClass);
     {$ifdef OSWINDOWS}
     procedure CatalogCngMl;
+    procedure CatalogCngMlBad(cka: TCryptKeyAlgo; other: TCryptPrivateKeyClass);
     {$endif OSWINDOWS}
     procedure CatalogRunCert(Context: TObject);
     procedure CatalogRunCertMismatch(const Cert: ICryptCert;
@@ -4804,6 +4805,9 @@ begin
   end;
   // ML-KEM: the public key is the raw FIPS 203 encapsulation key
   CheckEqual(length(pub), MLKEM_PUB[cka], 'pub');
+  CheckEqual(MLKEM_PUBSIZE[cka], MLKEM_PUB[cka]);
+  CheckEqual(MLKEM_CIPHERSIZE[cka], MLKEM_CIPHER[cka]);
+  CheckEqual(MLKEM_SECRETSIZE, 32);
   Check(OidToCka(CKA_OID[cka], '') = cka, 'oid');
   if CheckFailed(pk.Encapsulate(c, s), 'encapsulate') then
     exit;
@@ -4981,6 +4985,149 @@ begin
 end;
 
 {$ifdef OSWINDOWS}
+procedure TTestCoreCrypto.CatalogCngMlBad(cka: TCryptKeyAlgo;
+  other: TCryptPrivateKeyClass);
+const
+  // FIPS 204 / FIPS 203 public key, expanded private key and seed sizes
+  ML_PUB: array[ckaMlDsa44 .. ckaMlKem1024] of integer = (
+    1312, 1952, 2592, 800, 1184, 1568);
+  ML_PRIV: array[ckaMlDsa44 .. ckaMlKem1024] of integer = (
+    2560, 4032, 4896, 1632, 2400, 3168);
+  ML_SEED: array[ckaMlDsa44 .. ckaMlKem1024] of integer = (
+    32, 32, 32, 64, 64, 64);
+  ML_CIPHER: array[ckaMlKem512 .. ckaMlKem1024] of integer = (
+    768, 1088, 1568);
+  ASN_NULL: RawByteString = #5#0;
+var
+  sk, sk2: ICryptPrivateKey;
+  pk: ICryptPublicKey;
+  pub, der, seed, both, c, s, s2: RawByteString;
+  caa: TCryptAsymAlgo;
+
+  function Pkcs8(const choice, attributes: RawByteString): RawByteString;
+  begin
+    result := Asn(ASN1_SEQ, [
+                Asn(0),
+                CkaToSeq(cka),
+                AsnOctStr(choice),
+                attributes]);
+  end;
+
+  procedure Bad(const priv: RawByteString; const msg: string);
+  begin
+    sk2 := TCryptPrivateKeyCngMl.Create;
+    try
+      Check(not sk2.Load(cka, nil, priv, ''), msg);
+    except
+      Check(false, msg); // a malformed key should never raise any exception
+    end;
+    Check(sk2.KeyAlgo = ckaNone, msg);
+    Check(sk2.ToSubjectPublicKey = '', msg);
+  end;
+
+  procedure BadPub(const saved: RawByteString; const msg: string);
+  begin
+    pk := TCryptPublicKeyCngMl.Create;
+    Check(not pk.Load(cka, saved), msg);
+    Check(pk.KeyAlgo = ckaNone, msg);
+  end;
+
+begin
+  sk := TCryptPrivateKeyCngMl.Create;
+  pub := sk.Generate(cka);
+  CheckEqual(length(pub), ML_PUB[cka], 'pubsize');
+  if cka in CKA_MLKEM then
+  begin
+    CheckEqual(MLKEM_PRIVSIZE[cka], ML_PRIV[cka]);
+    CheckEqual(MLKEM_SEEDSIZE, ML_SEED[cka]);
+  end
+  else
+  begin
+    caa := low(MLDSA_PRIVSIZE);
+    while CAA_CKA[caa] <> cka do
+      inc(caa);
+    CheckEqual(MLDSA_PRIVSIZE[caa], ML_PRIV[cka]);
+    CheckEqual(MLDSA_SEEDSIZE, ML_SEED[cka]);
+  end;
+  // a public key of another size, or with any unexpected field
+  BadPub('', 'pub0');
+  BadPub(copy(pub, 2, MaxInt), 'pub-1');
+  BadPub(pub + #0, 'pub+1');
+  BadPub(X509PubKeyToDer(cka, copy(pub, 2, MaxInt)), 'pubder-1');
+  BadPub(X509PubKeyToDer(cka, pub + #0), 'pubder+1');
+  BadPub(Asn(ASN1_SEQ, [
+           CkaToSeq(cka),
+           Asn(ASN1_BITSTR, [pub]),
+           ASN_NULL]), 'pubder field');
+  Check(pk.Load(cka, X509PubKeyToDer(cka, pub)), 'pubder'); // not left unusable
+  // a private key seed of another size, or with any unexpected field
+  der := sk.Save({pem=}false, '');
+  seed := SeqToEccPrivKey(cka, der);
+  if CheckFailed(length(seed) = ML_SEED[cka] + 2, 'seed') or
+     CheckFailed(ord(seed[1]) = ASN1_CTX0, 'ctx0') then
+    exit;
+  delete(seed, 1, 2); // trim its ASN.1 header
+  Bad(Pkcs8(Asn(ASN1_CTX0, [copy(seed, 2, MaxInt)]), ''), 'seed-1');
+  Bad(Pkcs8(Asn(ASN1_CTX0, [seed + #0]), ''), 'seed+1');
+  Bad(Pkcs8(Asn(ASN1_CTX0, [seed]) + ASN_NULL, ''), 'seed field');
+  Bad(Pkcs8(Asn(ASN1_CTX0, [seed]), HexToBin('a000')), 'attributes');
+  Bad(Pkcs8(Asn(ASN1_OCTSTR, [RandomAnsi7(ML_PRIV[cka] - 1)]), ''), 'priv-1');
+  Bad(Pkcs8(Asn(ASN1_OCTSTR, [RandomAnsi7(ML_PRIV[cka] + 1)]), ''), 'priv+1');
+  // a SEQ of both with a malformed length: -2^40 on a 64-bit system
+  Bad(Pkcs8(Asn(ASN1_SEQ, [
+              HexToBin('0488ffffff0000000000'),
+              seed,
+              Asn(ASN1_OCTSTR, [RandomAnsi7(ML_PRIV[cka])])]), ''), 'length');
+  if other <> nil then
+  begin
+    // the SEQ of its seed and expanded key, as saved by another engine
+    sk2 := other.Create;
+    if CheckFailed(sk2.Load(cka, nil, der, ''), 'other') then
+      exit;
+    both := SeqToEccPrivKey(cka, sk2.Save({pem=}false, ''));
+    sk2 := TCryptPrivateKeyCngMl.Create;
+    if CheckFailed(length(both) = ML_SEED[cka] + ML_PRIV[cka] + 10, 'both') or
+       CheckFailed(sk2.Load(cka, nil, Pkcs8(both, ''), ''), 'both load') then
+      exit;
+    Check(sk2.ToSubjectPublicKey = pub, 'both pub');
+    delete(both, 1, 4); // trim its ASN1_SEQ header
+    Bad(Pkcs8(Asn(ASN1_SEQ, [both, ASN_NULL]), ''), 'both field');
+    s := copy(both, 1, ML_SEED[cka] + 2) + // seed + truncated expanded key
+         Asn(ASN1_OCTSTR, [copy(both, ML_SEED[cka] + 7, ML_PRIV[cka] - 1)]);
+    Bad(Pkcs8(Asn(ASN1_SEQ, [s]), ''), 'both priv-1');
+    FillZero(s);
+    Bad(Pkcs8(Asn(ASN1_SEQ, [both]) + ASN_NULL, ''), 'both trailing');
+    Bad(Pkcs8(Asn(ASN1_SEQ, [both]), HexToBin('a000')), 'both attributes');
+    FillZero(both);
+  end;
+  Check(sk2.Load(cka, nil, der, ''), 'reload'); // was not left unusable
+  Check(sk2.ToSubjectPublicKey = pub, 'repub');
+  FillZero(seed);
+  if cka in CKA_MLKEM then
+  begin
+    // an encapsulation of another size
+    Check(pk.Encapsulate(c, s), 'encapsulate');
+    CheckEqual(length(c), ML_CIPHER[cka], 'cipher');
+    Check(sk.Decapsulate(c, s2), 'decapsulate');
+    Check(s2 = s, 'shared');
+    Check(not sk.Decapsulate(copy(c, 2, MaxInt), s2), 'cipher-1');
+    Check(s2 = '', 'no secret1');
+    Check(not sk.Decapsulate(c + #0, s2), 'cipher+1');
+    Check(s2 = '', 'no secret2');
+    exit;
+  end;
+  // a negative length is never passed to Windows as a huge 32-bit value
+  s := sk.Sign(caa, pub);
+  Check(pk.Verify(caa, pub, s), 'verify');
+  try
+    Check(sk.Sign(caa, pointer(pub), -1) = '', 'sign len');
+    Check(not pk.Verify(caa, pointer(pub), pointer(s), -1, length(s)), 'data len');
+    Check(not pk.Verify(caa, pointer(pub), pointer(s), length(pub), -1), 'sig len');
+  except
+    Check(false, 'len'); // and never raises any exception
+  end;
+end;
+
 procedure TTestCoreCrypto.CatalogCngMl;
 var
   cka: TCryptKeyAlgo;
@@ -5005,8 +5152,10 @@ begin
     if priv[cka] = TCryptPrivateKeyCngMl then
     begin
       Check(pub[cka] = TCryptPublicKeyCngMl, 'cng'); // the tests above ran on it
+      CatalogCngMlBad(cka, nil);
       continue;
     end;
+    CatalogCngMlBad(cka, priv[cka]);
     // was overridden by RegisterOpenSsl: check that each engine accepts the
     // keys, the signatures and the encapsulations of the other
     CatalogCross(cka, TCryptPrivateKeyCngMl, TCryptPublicKeyCngMl,

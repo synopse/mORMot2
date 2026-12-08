@@ -830,6 +830,14 @@ const
   MLDSA_SIGSIZE: array[caaMlDsa44 .. caaMlDsa87] of word = (
     2420, 3309, 4627);
 
+  /// the size in bytes of each FIPS 204 ML-DSA raw expanded private key
+  // - i.e. of the PKCS#8 expandedKey content, not of its DER/PEM container
+  MLDSA_PRIVSIZE: array[caaMlDsa44 .. caaMlDsa87] of word = (
+    2560, 4032, 4896);
+
+  /// the size in bytes of the FIPS 204 ML-DSA private seed
+  MLDSA_SEEDSIZE = 32;
+
   /// the known key algorithms which implement ECC cryptography
   CKA_ECC = [ckaEcc256, ckaEcc384, ckaEcc512, ckaEcc256k, ckaEdDSA];
 
@@ -841,6 +849,24 @@ const
 
   /// the known key algorithms which implement ML-KEM key encapsulation
   CKA_MLKEM = [ckaMlKem512 .. ckaMlKem1024];
+
+  /// the size in bytes of each FIPS 203 ML-KEM raw public (encapsulation) key
+  MLKEM_PUBSIZE: array[ckaMlKem512 .. ckaMlKem1024] of word = (
+    800, 1184, 1568);
+
+  /// the size in bytes of each FIPS 203 ML-KEM raw private (decapsulation) key
+  MLKEM_PRIVSIZE: array[ckaMlKem512 .. ckaMlKem1024] of word = (
+    1632, 2400, 3168);
+
+  /// the size in bytes of each FIPS 203 ML-KEM encapsulation
+  MLKEM_CIPHERSIZE: array[ckaMlKem512 .. ckaMlKem1024] of word = (
+    768, 1088, 1568);
+
+  /// the size in bytes of the FIPS 203 ML-KEM private seed (d || z)
+  MLKEM_SEEDSIZE = 64;
+
+  /// the size in bytes of the FIPS 203 ML-KEM shared secret
+  MLKEM_SECRETSIZE = 32;
 
   /// such a Certificate could be used for anything
   CU_ALL = [low(TCryptCertUsage) .. high(TCryptCertUsage)];
@@ -5088,7 +5114,8 @@ begin
                 result := key;
             ckaMlDsa44 .. ckaMlKem1024: // seed and/or key, as from OpenSSL 3.5
               if (oid = CKA_OID[cka]) and
-                 (AsnNextRaw(pos, seq, key) = ASN1_OCTSTR) then
+                 (AsnNextRaw(pos, seq, key) = ASN1_OCTSTR) and
+                 (pos > length(seq)) then // no attributes nor any other field
                 result := key;
           else
             exit; // this function is dedicated to ECC and post-quantum keys
@@ -5141,7 +5168,9 @@ begin
   end;
   if oid = CKA_OID[cka] then
     // public key raw binary extraction
-    if AsnNextRaw(pos, seq, result) <> ASN1_BITSTR then
+    if (AsnNextRaw(pos, seq, result) <> ASN1_BITSTR) or
+       ((cka in CKA_MLDSA + CKA_MLKEM) and
+        (pos <= length(seq))) then // those have no other field
       FastAssignNew(result);
 end;
 

@@ -2681,6 +2681,92 @@ var
   /// direct access to the Windows CryptoApi - with late binding
   CryptoApi: TWinCryptoApi;
 
+type
+  /// abstract handle of the Windows CNG primitives API
+  BCRYPT_HANDLE     = pointer;
+  /// handle of a Windows CNG algorithm provider
+  BCRYPT_ALG_HANDLE = type BCRYPT_HANDLE;
+  /// handle of a Windows CNG key
+  BCRYPT_KEY_HANDLE = type BCRYPT_HANDLE;
+
+  /// direct access to the Windows CNG primitives API of bcrypt.dll (Vista+)
+  // - use the global WinBCrypt variable
+  // - only defines the asymmetric keys API, as used by mormot.crypt.win: see
+  // NCrypt in mormot.lib.sspi for the keys of a Key Storage Provider, and
+  // FillSystemRandom() in mormot.core.os which resolves BCryptGenRandom itself
+  // - all functions return STATUS_SUCCESS (0), or a NTSTATUS error code
+  {$ifdef USERECORDWITHMETHODS}
+  TWinBCryptApi = record
+  {$else}
+  TWinBCryptApi = object
+  {$endif USERECORDWITHMETHODS}
+  private
+    /// if the presence of this API has been tested
+    Tested: boolean;
+    /// if this API has been loaded
+    Handle: THandle;
+    /// used when inlining Available method
+    procedure Resolve;
+  public
+    /// load a CNG algorithm provider
+    // - the returned handle should be released by CloseAlgorithmProvider()
+    OpenAlgorithmProvider: function(var phAlgorithm: BCRYPT_ALG_HANDLE;
+      pszAlgId, pszImplementation: PWideChar; dwFlags: DWord): integer; stdcall;
+    /// release a CNG algorithm provider
+    CloseAlgorithmProvider: function(hAlgorithm: BCRYPT_ALG_HANDLE;
+      dwFlags: DWord): integer; stdcall;
+    /// create an empty key pair
+    // - call SetProperty() as needed, then FinalizeKeyPair() before using the key
+    GenerateKeyPair: function(hAlgorithm: BCRYPT_ALG_HANDLE;
+      var phKey: BCRYPT_KEY_HANDLE; dwLength, dwFlags: DWord): integer; stdcall;
+    /// set a property on a CNG algorithm provider or key
+    SetProperty: function(hObject: BCRYPT_HANDLE; pszProperty: PWideChar;
+      pbInput: pointer; cbInput, dwFlags: DWord): integer; stdcall;
+    /// compute the key pair created by GenerateKeyPair()
+    FinalizeKeyPair: function(hKey: BCRYPT_KEY_HANDLE;
+      dwFlags: DWord): integer; stdcall;
+    /// import a public key or a key pair from a key blob
+    // - the returned key should be released by DestroyKey()
+    ImportKeyPair: function(hAlgorithm: BCRYPT_ALG_HANDLE;
+      hImportKey: BCRYPT_KEY_HANDLE; pszBlobType: PWideChar;
+      var phKey: BCRYPT_KEY_HANDLE; pbInput: pointer;
+      cbInput, dwFlags: DWord): integer; stdcall;
+    /// export a key into a key blob
+    // - pbOutput = nil returns the expected size in pcbResult
+    ExportKey: function(hKey, hExportKey: BCRYPT_KEY_HANDLE;
+      pszBlobType: PWideChar; pbOutput: pointer; cbOutput: DWord;
+      var pcbResult: DWord; dwFlags: DWord): integer; stdcall;
+    /// release a CNG key
+    DestroyKey: function(hKey: BCRYPT_KEY_HANDLE): integer; stdcall;
+    /// create a signature of a hash - or of the message itself for ML-DSA
+    SignHash: function(hKey: BCRYPT_KEY_HANDLE; pPaddingInfo, pbInput: pointer;
+      cbInput: DWord; pbOutput: pointer; cbOutput: DWord;
+      var pcbResult: DWord; dwFlags: DWord): integer; stdcall;
+    /// verify a signature of a hash - or of the message itself for ML-DSA
+    VerifySignature: function(hKey: BCRYPT_KEY_HANDLE;
+      pPaddingInfo, pbHash: pointer; cbHash: DWord; pbSignature: pointer;
+      cbSignature, dwFlags: DWord): integer; stdcall;
+    /// generate a shared secret and its encapsulation for a public key
+    // - is nil before Windows 11 24H2
+    Encapsulate: function(hKey: BCRYPT_KEY_HANDLE; pbSecretKey: pointer;
+      cbSecretKey: DWord; var pcbSecretKey: DWord; pbCipherText: pointer;
+      cbCipherText: DWord; var pcbCipherText: DWord;
+      dwFlags: DWord): integer; stdcall;
+    /// retrieve a shared secret from its encapsulation with a private key
+    // - is nil before Windows 11 24H2
+    Decapsulate: function(hKey: BCRYPT_KEY_HANDLE; pbCipherText: pointer;
+      cbCipherText: DWord; pbSecretKey: pointer; cbSecretKey: DWord;
+      var pcbSecretKey: DWord; dwFlags: DWord): integer; stdcall;
+
+    /// try to load the CNG primitives API on this system
+    function Available: boolean;
+      {$ifdef HASINLINE}inline;{$endif}
+  end;
+
+var
+  /// direct access to the Windows CNG primitives API - with late binding
+  WinBCrypt: TWinBCryptApi;
+
 const
   crypt32 = 'crypt32.dll';
 
@@ -7970,6 +8056,55 @@ begin
       inc(p);
     end;
   end;
+end;
+
+
+{ TWinBCryptApi }
+
+function TWinBCryptApi.Available: boolean;
+begin
+  if not Tested then
+    Resolve;
+  result := Assigned(OpenAlgorithmProvider);
+end;
+
+procedure TWinBCryptApi.Resolve;
+const
+  NAMES: array[0..11] of PAnsiChar = (
+    'BCryptOpenAlgorithmProvider',
+    'BCryptCloseAlgorithmProvider',
+    'BCryptGenerateKeyPair',
+    'BCryptSetProperty',
+    'BCryptFinalizeKeyPair',
+    'BCryptImportKeyPair',
+    'BCryptExportKey',
+    'BCryptDestroyKey',
+    'BCryptSignHash',
+    'BCryptVerifySignature',
+    'BCryptEncapsulate',  // Windows 11 24H2+ APIs
+    'BCryptDecapsulate');
+  OPTIONAL = 10;
+var
+  p: PPointer;
+  i: PtrInt;
+begin
+  Handle := LibraryOpen('bcrypt.dll'); // not available on XP
+  if Handle <> 0 then
+  begin
+    p := @@OpenAlgorithmProvider;
+    for i := 0 to high(NAMES) do
+    begin
+      p^ := LibraryResolve(Handle, NAMES[i]);
+      if (p^ = nil) and
+         (i < OPTIONAL) then
+      begin
+        PPointer(@@OpenAlgorithmProvider)^ := nil;
+        break;
+      end;
+      inc(p);
+    end;
+  end;
+  Tested := true; // should be set last
 end;
 
 const

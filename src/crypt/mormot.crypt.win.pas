@@ -737,13 +737,74 @@ end;
 
 { ***************** Windows CNG Post-Quantum ML-DSA and ML-KEM Keys }
 
+type
+  // the key material stored in a ML-DSA or ML-KEM CNG key blob
+  TCngMlBlob = (
+    cmbPublic,   // FIPS 204 public key or FIPS 203 encapsulation key
+    cmbPrivate,  // FIPS 204 private key or FIPS 203 decapsulation key
+    cmbSeed);    // 32-byte ML-DSA or 64-byte ML-KEM (d || z) private seed
+
+  // header of BCRYPT_PQDSA_KEY_BLOB and BCRYPT_MLKEM_KEY_BLOB, followed by the
+  // parameter set as UTF-16 text with its ending #0, then by the key material
+  TCngMlKeyBlob = record
+    dwMagic: cardinal;
+    cbParameterSet: cardinal;
+    cbKey: cardinal;
+  end;
+  PCngMlKeyBlob = ^TCngMlKeyBlob;
+
 const
   CKA_CNGML = CKA_MLDSA + CKA_MLKEM;
+  // CNG algorithm identifiers, blob types and magic numbers, by "is ML-KEM"
+  CNGML_ALGORITHM: array[boolean] of PWideChar = (
+    'ML-DSA', 'ML-KEM');
+  CNGML_BLOB: array[boolean, TCngMlBlob] of PWideChar = (
+    ('PQDSAPUBLICBLOB', 'PQDSAPRIVATEBLOB', 'PQDSAPRIVATESEEDBLOB'),
+    ('MLKEMPUBLICBLOB', 'MLKEMPRIVATEBLOB', 'MLKEMPRIVATESEEDBLOB'));
+  CNGML_MAGIC: array[boolean, TCngMlBlob] of cardinal = (
+    ($4b505344, $4b535344, $53535344),  // 'DSPK' 'DSSK' 'DSSS'
+    ($504b4c4d, $524b4c4d, $534b4c4d)); // 'MLKP' 'MLKR' 'MLKS'
+  // CNG "ParameterSetName" property values
+  CNGML_PARAMSET: array[ckaMlDsa44 .. ckaMlKem1024] of PWideChar = (
+    '44', '65', '87', '512', '768', '1024');
 
-function CngMl(cka: TCryptKeyAlgo): TBcryptMlAlgo;
+var
+  // the ML-DSA and ML-KEM algorithm providers, opened at startup if available
+  CngMlProvider: array[boolean] of BCRYPT_ALG_HANDLE;
+
+// all those functions expect cka in CKA_CNGML, as checked by their callers
+
+function CngMlSize(cka: TCryptKeyAlgo; blob: TCngMlBlob): PtrInt;
+var
+  caa: TCryptAsymAlgo;
+begin
+  // the exact FIPS 204 / FIPS 203 size in bytes of this key material
+  result := 0;
+  if cka in CKA_MLKEM then
+    case blob of
+      cmbPublic:
+        result := MLKEM_PUBSIZE[cka];
+      cmbPrivate:
+        result := MLKEM_PRIVSIZE[cka];
+      cmbSeed:
+        result := MLKEM_SEEDSIZE;
+    end
+  else if blob = cmbSeed then
+    result := MLDSA_SEEDSIZE
+  else
+    for caa := low(MLDSA_PUBSIZE) to high(MLDSA_PUBSIZE) do
+      if CAA_CKA[caa] = cka then
+        if blob = cmbPublic then
+          result := MLDSA_PUBSIZE[caa]
+        else
+          result := MLDSA_PRIVSIZE[caa];
+end;
+
+function CngMlParamSet(cka: TCryptKeyAlgo; out len: PtrInt): PWideChar;
   {$ifdef HASINLINE} inline; {$endif}
 begin
-  result := TBcryptMlAlgo(ord(cka) - ord(ckaMlDsa44)); // share the same order
+  result := CNGML_PARAMSET[cka];
+  len := (StrLenW(result) + 1) * 2; // UTF-16 with its ending #0
 end;
 
 procedure CngMlFree(var key: BCRYPT_KEY_HANDLE);
@@ -752,6 +813,82 @@ begin
     exit;
   WinBCrypt.DestroyKey(key);
   key := nil;
+end;
+
+function CngMlGenerate(cka: TCryptKeyAlgo): BCRYPT_KEY_HANDLE;
+var
+  alg: BCRYPT_ALG_HANDLE;
+  ps: PWideChar;
+  pslen: PtrInt;
+begin
+  result := nil;
+  alg := CngMlProvider[cka in CKA_MLKEM];
+  if alg = nil then
+    exit;
+  ps := CngMlParamSet(cka, pslen);
+  if WinBCrypt.GenerateKeyPair(alg, result, 0, 0) <> 0 then
+    result := nil
+  else if (WinBCrypt.SetProperty(result, 'ParameterSetName', ps, pslen, 0) <> 0) or
+          (WinBCrypt.FinalizeKeyPair(result, 0) <> 0) then
+    CngMlFree(result);
+end;
+
+function CngMlImport(cka: TCryptKeyAlgo; blob: TCngMlBlob;
+  key: pointer; keylen: PtrInt): BCRYPT_KEY_HANDLE;
+var
+  kem: boolean;
+  ps: PWideChar;
+  pslen: PtrInt;
+  h: PCngMlKeyBlob;
+  tmp: TSynTempBuffer;
+begin
+  result := nil;
+  kem := cka in CKA_MLKEM;
+  if (CngMlProvider[kem] = nil) or
+     (keylen <> CngMlSize(cka, blob)) then // exact size before any allocation
+    exit;
+  ps := CngMlParamSet(cka, pslen);
+  h := tmp.Init(SizeOf(h^) + pslen + keylen); // header + parameter set + key
+  h^.dwMagic := CNGML_MAGIC[kem, blob];
+  h^.cbParameterSet := pslen;
+  h^.cbKey := keylen;
+  inc(h);
+  MoveFast(ps^, h^, pslen);
+  MoveFast(key^, PByteArray(h)[pslen], keylen);
+  if WinBCrypt.ImportKeyPair(CngMlProvider[kem], nil, CNGML_BLOB[kem, blob],
+       result, tmp.buf, tmp.len, 0) <> 0 then
+    result := nil;
+  if blob <> cmbPublic then
+    FillCharFast(tmp.buf^, tmp.len, 0); // anti-forensic
+  tmp.Done;
+end;
+
+function CngMlExport(key: BCRYPT_KEY_HANDLE; cka: TCryptKeyAlgo;
+  blob: TCngMlBlob): RawByteString;
+var
+  typ: PWideChar;
+  keylen, pslen: PtrInt;
+  len: cardinal;
+  h: PCngMlKeyBlob;
+  tmp: TSynTempBuffer;
+begin
+  // returns '' on error, e.g. for the cmbSeed of a key imported as cmbPrivate
+  FastAssignNew(result);
+  if key = nil then
+    exit;
+  typ := CNGML_BLOB[cka in CKA_MLKEM, blob];
+  keylen := CngMlSize(cka, blob);
+  CngMlParamSet(cka, pslen);
+  len := 0;
+  if (WinBCrypt.ExportKey(key, nil, typ, nil, 0, len, 0) <> 0) or
+     (len <> cardinal(SizeOf(h^) + pslen + keylen)) then // before allocation
+    exit;
+  h := tmp.Init(len);
+  if WinBCrypt.ExportKey(key, nil, typ, h, len, len, 0) = 0 then
+    FastSetRawByteString(result, @PByteArray(h)[SizeOf(h^) + pslen], keylen);
+  if blob <> cmbPublic then
+    FillCharFast(tmp.buf^, tmp.len, 0); // anti-forensic
+  tmp.Done;
 end;
 
 
@@ -770,21 +907,16 @@ var
 begin
   result := false;
   if (fKeyAlgo <> ckaNone) or
-     not (Algorithm in CKA_CNGML) or
-     (PublicKeySaved = '') then
+     not (Algorithm in CKA_CNGML) then
     exit;
-  // try the raw format, as stored in a X.509 certificate: CNG checks its size
-  fKey := WinBCrypt.MlImport(CngMl(Algorithm), bmbPublic,
-            pointer(PublicKeySaved), length(PublicKeySaved));
+  // the raw format, as stored in a X.509 certificate, has a fixed size
+  raw := PublicKeySaved;
+  if length(raw) <> CngMlSize(Algorithm, cmbPublic) then
+    // or the regular ASN1_SEQ format in PEM or DER, with this algorithm OID
+    raw := SeqToEccPubKey(Algorithm, PemToDer(raw));
+  fKey := CngMlImport(Algorithm, cmbPublic, pointer(raw), length(raw));
   if fKey = nil then
-  begin
-    // try the regular ASN1_SEQ format in PEM or DER, with this algorithm OID
-    raw := SeqToEccPubKey(Algorithm, PemToDer(PublicKeySaved));
-    fKey := WinBCrypt.MlImport(CngMl(Algorithm), bmbPublic,
-              pointer(raw), length(raw));
-    if fKey = nil then
-      exit;
-  end;
+    exit;
   fKeyAlgo := Algorithm;
   result := true;
 end;
@@ -794,7 +926,9 @@ function TCryptPublicKeyCngMl.Verify(Algorithm: TCryptAsymAlgo;
 begin
   // no padding info is pure ML-DSA with an empty context, as X.509 or JWT
   result := (self <> nil) and
-            (CAA_CKA[Algorithm] = fKeyAlgo) and // no digest to tell them apart
+            (CAA_CKA[Algorithm] = fKeyAlgo) and // ML-DSA with this key size
+            (DataLen >= 0) and // those are 32-bit unsigned values for Windows
+            (SigLen > 0) and
             (WinBCrypt.VerifySignature(
                fKey, nil, Data, DataLen, Sig, SigLen, 0) = 0);
 end;
@@ -812,10 +946,23 @@ end;
 
 function TCryptPublicKeyCngMl.Encapsulate(
   out Cipher, Secret: RawByteString): boolean;
+var
+  clen, slen: cardinal;
 begin
-  result := (self <> nil) and
-            (fKeyAlgo in CKA_MLKEM) and
-            WinBCrypt.MlEncapsulate(fKey, CngMl(fKeyAlgo), Cipher, Secret);
+  result := false;
+  if (self = nil) or
+     not (fKeyAlgo in CKA_MLKEM) then
+    exit;
+  // no size query: FIPS 203 encapsulations and secrets have a fixed size
+  clen := MLKEM_CIPHERSIZE[fKeyAlgo];
+  slen := MLKEM_SECRETSIZE;
+  result := WinBCrypt.Encapsulate(fKey,
+              FastNewRawByteString(Secret, slen), slen, slen,
+              FastNewRawByteString(Cipher, clen), clen, clen, 0) = 0;
+  if result then
+    exit;
+  FillZero(Secret);
+  FastAssignNew(Cipher);
 end;
 
 
@@ -830,42 +977,47 @@ end;
 function TCryptPrivateKeyCngMl.FromDer(algo: TCryptKeyAlgo;
   const der: RawByteString; pub: TCryptPublicKey): boolean;
 var
-  ml: TBcryptMlAlgo;
   bin, choice, raw: RawByteString;
   inp, key, seed, exp: TAsnBuffer;
+  typ: integer;
 begin
   result := false;
   if (fKey <> nil) or
      not (algo in CKA_CNGML) then
     exit;
-  ml := CngMl(algo);
   bin := PemToDer(der);
   choice := SeqToEccPrivKey(algo, bin); // check the OID of this algorithm
   inp.Data := pointer(choice);
   inp.Len := length(choice);
-  case AsnNextBuffer(inp, key) of
-    ASN1_CTX0:   // seed
-      fKey := WinBCrypt.MlImport(ml, bmbSeed, key.Data, key.Len);
-    ASN1_OCTSTR: // expandedKey
-      fKey := WinBCrypt.MlImport(ml, bmbPrivate, key.Data, key.Len);
-    ASN1_SEQ:    // both, as saved by OpenSSL: they should be consistent
-      if (AsnNextBuffer(key, seed) = ASN1_OCTSTR) and
-         (AsnNextBuffer(key, exp) = ASN1_OCTSTR) then
-      begin
-        fKey := WinBCrypt.MlImport(ml, bmbSeed, seed.Data, seed.Len);
-        raw := WinBCrypt.MlExport(fKey, ml, bmbPrivate);
-        if CompareBuf(raw, exp.Data, exp.Len) <> 0 then
-          CngMlFree(fKey);
-        FillZero(raw);
-      end;
-  end;
+  typ := AsnNextBuffer(inp, key);
+  if inp.Len = 0 then // a single CHOICE - CngMlImport() checks its exact size
+    case typ of
+      ASN1_CTX0:   // seed
+        fKey := CngMlImport(algo, cmbSeed, key.Data, key.Len);
+      ASN1_OCTSTR: // expandedKey
+        fKey := CngMlImport(algo, cmbPrivate, key.Data, key.Len);
+      ASN1_SEQ:    // both, as saved by OpenSSL: they should be consistent
+        if (AsnNextBuffer(key, seed) = ASN1_OCTSTR) and
+           (seed.Len = CngMlSize(algo, cmbSeed)) and
+           (AsnNextBuffer(key, exp) = ASN1_OCTSTR) and
+           (exp.Len = CngMlSize(algo, cmbPrivate)) and
+           (key.Len = 0) then
+        begin
+          fKey := CngMlImport(algo, cmbSeed, seed.Data, seed.Len);
+          raw := CngMlExport(fKey, algo, cmbPrivate);
+          if (raw = '') or
+             not IsEqual(pointer(raw)^, exp.Data^, exp.Len) then // constant-time
+            CngMlFree(fKey);
+          FillZero(raw);
+        end;
+    end;
   // an associated public key should match this private key
   if (fKey <> nil) and
      (pub <> nil) and
      ((PClass(pub)^ <> TCryptPublicKeyCngMl) or
       (pub.KeyAlgo <> algo) or
-      (WinBCrypt.MlExport(fKey, ml, bmbPublic) <>
-       WinBCrypt.MlExport(TCryptPublicKeyCngMl(pub).fKey, ml, bmbPublic))) then
+      (CngMlExport(fKey, algo, cmbPublic) <>
+       CngMlExport(TCryptPublicKeyCngMl(pub).fKey, algo, cmbPublic))) then
     CngMlFree(fKey);
   FillZero(choice);
   FillZero(bin);
@@ -884,11 +1036,12 @@ begin
      (fKeyAlgo <> ckaNone) or
      not (Algorithm in CKA_CNGML) then
     exit;
-  fKey := WinBCrypt.MlGenerate(CngMl(Algorithm));
-  if fKey = nil then
-    exit;
-  fKeyAlgo := Algorithm;
-  result := ToSubjectPublicKey;
+  fKey := CngMlGenerate(Algorithm);
+  result := CngMlExport(fKey, Algorithm, cmbPublic);
+  if result = '' then
+    CngMlFree(fKey) // no key is kept if its public key can not be returned
+  else
+    fKeyAlgo := Algorithm;
 end;
 
 function TCryptPrivateKeyCngMl.ToDer: RawByteString;
@@ -902,12 +1055,12 @@ begin
     exit;
   // the seed is what FIPS 204 / FIPS 203 compute the keys from
   typ := ASN1_CTX0;
-  key := WinBCrypt.MlExport(fKey, CngMl(fKeyAlgo), bmbSeed);
+  key := CngMlExport(fKey, fKeyAlgo, cmbSeed);
   if key = '' then
   begin
     // this key was loaded with no seed
     typ := ASN1_OCTSTR;
-    key := WinBCrypt.MlExport(fKey, CngMl(fKeyAlgo), bmbPrivate);
+    key := CngMlExport(fKey, fKeyAlgo, cmbPrivate);
     if key = '' then
       exit;
   end;
@@ -930,16 +1083,24 @@ begin
      (fKey = nil) then
     FastAssignNew(result)
   else
-    result := WinBCrypt.MlExport(fKey, CngMl(fKeyAlgo), bmbPublic);
+    result := CngMlExport(fKey, fKeyAlgo, cmbPublic);
 end;
 
 function TCryptPrivateKeyCngMl.Sign(Algorithm: TCryptAsymAlgo;
   Data: pointer; DataLen: integer): RawByteString;
+var
+  len: cardinal;
 begin
-  if (self <> nil) and
-     (CAA_CKA[Algorithm] = fKeyAlgo) then // no digest to tell them apart
-    result := WinBCrypt.MlSign(fKey, CngMl(fKeyAlgo), Data, DataLen)
-  else
+  FastAssignNew(result);
+  if (self = nil) or
+     (CAA_CKA[Algorithm] <> fKeyAlgo) or // ML-DSA with this key size
+     (DataLen < 0) then // is a 32-bit unsigned value for Windows
+    exit;
+  // no size query: FIPS 204 signatures have a fixed size
+  len := MLDSA_SIGSIZE[Algorithm];
+  // no padding info is pure ML-DSA with an empty context, as X.509 or JWT
+  if WinBCrypt.SignHash(fKey, nil, Data, DataLen,
+       FastNewRawByteString(result, len), len, len, 0) <> 0 then
     FastAssignNew(result);
 end;
 
@@ -951,11 +1112,19 @@ end;
 
 function TCryptPrivateKeyCngMl.Decapsulate(const Cipher: RawByteString;
   out Secret: RawByteString): boolean;
+var
+  slen: cardinal;
 begin
-  result := (self <> nil) and
-            (fKeyAlgo in CKA_MLKEM) and
-            WinBCrypt.MlDecapsulate(
-              fKey, pointer(Cipher), length(Cipher), Secret);
+  result := false;
+  if (self = nil) or
+     not (fKeyAlgo in CKA_MLKEM) then
+    exit;
+  // a tampered Cipher returns true with an unrelated Secret, as FIPS 203
+  slen := MLKEM_SECRETSIZE;
+  result := WinBCrypt.Decapsulate(fKey, pointer(Cipher), length(Cipher),
+              FastNewRawByteString(Secret, slen), slen, slen, 0) = 0;
+  if not result then
+    FillZero(Secret);
 end;
 
 
@@ -1465,24 +1634,38 @@ end;
 
 procedure InitializeUnit;
 var
+  kem: boolean;
   cka: TCryptKeyAlgo;
   caa: TCryptAsymAlgo;
 begin
-  // Windows 11 24H2+ knows ML-DSA and ML-KEM: RegisterOpenSsl may override
+  // Windows 11 24H2+ knows ML-DSA and ML-KEM: asking for an algorithm provider
+  // is the only way to know it - RegisterOpenSsl may override those classes
+  if not (wsWeakCng in WindowsSpecs) and // Wine only implements stubs
+     WinBCrypt.Available then
+    for kem := false to Assigned(WinBCrypt.Encapsulate) and // ML-KEM own API
+                        Assigned(WinBCrypt.Decapsulate) do
+      if WinBCrypt.OpenAlgorithmProvider(
+           CngMlProvider[kem], CNGML_ALGORITHM[kem], nil, 0) <> 0 then
+        CngMlProvider[kem] := nil;
   for cka := ckaMlDsa44 to ckaMlKem1024 do
-    if WinBCrypt.MlAvailable(cka in CKA_MLKEM) then
+    if CngMlProvider[cka in CKA_MLKEM] <> nil then
     begin
       CryptPublicKey[cka]  := TCryptPublicKeyCngMl;
       CryptPrivateKey[cka] := TCryptPrivateKeyCngMl;
     end;
-  if WinBCrypt.MlAvailable({kem=}false) then
+  if CngMlProvider[{kem=}false] <> nil then
     for caa := caaMlDsa44 to caaMlDsa87 do
       CryptAsym[caa] := TCryptAsymCngMl.Implements([
         CAA_JWT[caa], CAA_JWT[caa] + '-cng']);
 end;
 
 procedure FinalizeUnit;
+var
+  kem: boolean;
 begin
+  for kem := false to true do
+    if CngMlProvider[kem] <> nil then
+      WinBCrypt.CloseAlgorithmProvider(CngMlProvider[kem], 0);
   {$ifdef USE_PROV_RSA_AES}
   if (CryptoApiAesProvider <> nil) and
      (CryptoApiAesProvider <> HCRYPTPROV_NOTTESTED) then
