@@ -633,7 +633,7 @@ type
     // input is needed
     function ProcessRead(var st: TProcessParseLine;
       returnOnStateChange: boolean): boolean;
-    /// consume at most MaxSize bytes of a fixed-length HTTP body without copying
+    /// consume at most MaxSize payload bytes of a fixed-length or chunked body without copying
     // - call after ProcessRead stopped at the header boundary and after
     // ParseHeaderFinalize, with hroStrictFramingHeaders set before header intake
     // - caller reserves output credit before calling and must consume/copy the
@@ -3988,7 +3988,6 @@ begin
       (st.P = nil)) or
      (not (hroStrictFramingHeaders in Options)) or
      (not (nfHeadersParsed in HeaderFlags)) or
-     (hfTransferChunked in HeaderFlags) or
      (ContentStream <> nil) or
      (Content <> '') then
     exit;
@@ -3998,11 +3997,60 @@ begin
     result := hbrComplete;
     exit;
   end;
-  if not (State in [hrsGetBodyContentLengthFirst, hrsGetBodyContentLengthNext]) or
-     (ContentLength <= 0) then
-    exit;
-  if State = hrsGetBodyContentLengthFirst then
-    fContentLeft := ContentLength;
+  if hfTransferChunked in HeaderFlags then
+  begin
+    while State <> hrsGetBodyChunkedData do
+    begin
+      case State of
+        hrsGetBodyChunkedHexFirst,
+        hrsGetBodyChunkedHexNext:
+          begin
+            if not ProcessParseLine(st) then
+            begin
+              if State <> hrsErrorRejected then
+                result := hbrNeedInput;
+              exit;
+            end;
+            // match THttpRequestContext.ProcessRead chunk-size decoding
+            fContentLeft := ParseHex0x(PAnsiChar(st.Line), {no0x=}true);
+            if fContentLeft > MaxHttpChunkSize then
+              exit;
+            if fContentLeft = 0 then
+              State := hrsGetBodyChunkedDataLastLine
+            else
+              State := hrsGetBodyChunkedData;
+          end;
+        hrsGetBodyChunkedDataVoidLine,
+        hrsGetBodyChunkedDataLastLine:
+          begin
+            // reuse ordinary CRLF and trailer processing up to its next state
+            ProcessRead(st, true);
+            st.LineLen := 0;
+            case State of
+              hrsWaitProcessing:
+                result := hbrComplete;
+              hrsGetBodyChunkedHexNext:
+                continue;
+              hrsGetBodyChunkedDataVoidLine,
+              hrsGetBodyChunkedDataLastLine:
+                result := hbrNeedInput;
+            end;
+            exit;
+          end;
+      else
+        exit;
+      end;
+      st.LineLen := 0;
+    end;
+  end
+  else
+  begin
+    if not (State in [hrsGetBodyContentLengthFirst, hrsGetBodyContentLengthNext]) or
+       (ContentLength <= 0) then
+      exit;
+    if State = hrsGetBodyContentLengthFirst then
+      fContentLeft := ContentLength;
+  end;
   if fContentLeft <= 0 then
     exit;
   result := hbrNeedInput;
@@ -4016,7 +4064,12 @@ begin
   if st.LineLen > MaxSize then
     st.LineLen := MaxSize;
   AdvanceReadBody(st);
-  if FinishFixedBody then
+  if State = hrsGetBodyChunkedData then
+  begin
+    if fContentLeft = 0 then
+      State := hrsGetBodyChunkedDataVoidLine;
+  end
+  else if FinishFixedBody then
     result := hbrComplete
   else if st.Len = 0 then
     result := hbrNeedInput;
@@ -4136,8 +4189,8 @@ begin
             State := hrsWaitProcessing
           else
           begin
-            // The last chunk set fContentLeft to zero. Bound all trailer fields
-            // and their delimiters to one header line's budget on both paths.
+            // the last chunk set fContentLeft to zero: bound all trailer fields
+            // and their delimiters to one header line's budget on both paths
             inc(fContentLeft, st.LineLen + 2);
             if fContentLeft > MaxHttpHeaderLineSize then
               State := hrsErrorPayloadTooLarge;

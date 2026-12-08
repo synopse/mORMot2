@@ -1532,6 +1532,7 @@ type
     fConnected, fBackendClosed, fTimedOut: boolean; // published under fSafe
     fArmed: array[TAsyncRelayDirection] of boolean; // writer-owned state
     fRequestDone, fResponseDone, fFinalStarted, fCloseFront: boolean;
+    fChunkedResponse: boolean;
     fHttp10, fStopUpload, fFrontFinished, fBackFinished: boolean;
     fHead: RawUtf8;
     fHeadOffset: PtrInt;
@@ -2270,7 +2271,8 @@ var
   tag: TPollSocketTag absolute connection;
 begin
   result := false;
-  if fTerminated or (connection.fSocket = nil) then
+  if fTerminated or
+     (connection.fSocket = nil) then
     exit;
   {$ifdef USE_WINIOCP}
   if connection.fIocpSub = nil then
@@ -3467,7 +3469,8 @@ begin
          (aPeer.fSocket = nil) or
          (fHandle <= 0) or
          (aPeer.fHandle <= 0) or
-         (not HasFlag(fRegistered) or not aPeer.HasFlag(fRegistered)) or
+         (not HasFlag(fRegistered) or
+          not aPeer.HasFlag(fRegistered)) or
          HasAnyFlag([fClosed, fWriteWait, fSeparateWLock]) or
          aPeer.HasAnyFlag([fClosed, fWriteWait, fSeparateWLock]) or
          // TLS half-close/close_notify is not implemented by INetTls yet
@@ -4422,7 +4425,8 @@ begin
     // cannot miss a waiter installed after a failed TryLock
     fRelayWorkSafe.Lock;
     try
-      if fRelayWorkClosed or (conn.fRelay <> relay) then
+      if fRelayWorkClosed or
+         (conn.fRelay <> relay) then
         exit;
       if conn.TryLock(false) then
         result := conn
@@ -4497,7 +4501,8 @@ begin
       relay.Release;
     end;
     inc(processed);
-  until run and (processed = MAX_BATCH);
+  until run and
+        (processed = MAX_BATCH);
   // return to the writer loop so it can service socket events: producers only
   // wake on an empty-to-nonempty transition, so signal any remaining work here
   fRelayWorkSafe.Lock;
@@ -4538,15 +4543,16 @@ end;
 
 procedure TAsyncConnections.WakeupHttpResume;
 begin
-  if Terminated or (fSockets = nil) then
+  if Terminated or
+     (fSockets = nil) then
     exit;
   {$ifdef USE_WINIOCP}
   fSockets.fIocpRecvSend.WakeUp;
   {$else}
   if fThreadReadPoll <> nil then
   begin
-    // synchronize with a worker publishing wuPossible before WaitForEver.
-    // Never hold fRelayWorkSafe while acquiring the pending notification lock.
+    // synchronize with a worker publishing wuPossible before WaitForEver:
+    // never hold fRelayWorkSafe while acquiring the pending notification lock
     fSockets.fRead.fPendingSafe.Lock;
     fSockets.fRead.fPendingSafe.UnLock;
     ThreadPollingWakeupOne;
@@ -4593,7 +4599,7 @@ begin
         exit;
       if not c.TryLock(false) then
       begin
-        // UnlockRelay serializes releasing the lock with installing this waiter.
+        // UnlockRelay serializes releasing the lock with installing this waiter
         if not c.IsClosed then
           c.SetFlag(fHttpResumeOnUnlock);
         exit;
@@ -6062,7 +6068,8 @@ begin
     if not fExecuteAcceptOnly then
     begin
       // the owner must be wakeable even before the first incoming connection
-      if async and (fServer.Sock.MakeAsync <> nrOk) then
+      if async and
+         (fServer.Sock.MakeAsync <> nrOk) then
         EAsyncConnections.RaiseUtf8('%.Execute: accept nonblocking', [self]);
       if fSockets.fWrite.Subscribe(fServer.Sock, [pseRead], {tag=}0) then
         fSockets.fWrite.PollForPendingEvents(0)
@@ -6202,8 +6209,9 @@ begin
             continue;
           end
           // ensure we don't have too many connections on this server instance
-          else if ((relay or (acoEnableTls in fOptions)) and
-                   (fConnectionCount >= fMaxConnections)) or
+          else if ((relay or
+                   (acoEnableTls in fOptions)) and
+                  (fConnectionCount >= fMaxConnections)) or
                   {$ifdef USE_WINIOCP}
                   (fSockets.fIocpRecvSend.Count > fMaxConnections) then
                   {$else}
@@ -6690,7 +6698,9 @@ begin
           (aUrl.Server = '') then
     result := nrNotFound
   else if aExchange <> nil then
-    if (aAddress = nil) or aUrl.Https or (aTls <> nil) or
+    if (aAddress = nil) or
+       aUrl.Https or
+       (aTls <> nil) or
        not (aUrl.Layer in [nlTcp, nlUnix]) then
       result := nrInvalidParameter
     else
@@ -6933,8 +6943,12 @@ begin
   if HasAnyFlag([fRelayActive, fHttpReadArmed]) or
      (fHttp.State in [hrsWaitAsyncProcessing .. hrsResponseDone]) then
     exit; // response completion (or the next pair) owns continuation
-  if (Buffered and (fRd.Len <> 0)) or HasFlagFast(fHttpResumeRead) or
-     (CheckTls and (fSecure <> nil) and (fSecure.ReceivePending > 0)) then
+  if (Buffered and
+      (fRd.Len <> 0)) or
+     HasFlagFast(fHttpResumeRead) or
+     (CheckTls and
+      (fSecure <> nil) and
+      (fSecure.ReceivePending > 0)) then
   begin
     // the outermost UnlockRelay publishes a handle on the existing reader pool:
     // never run an unrelated ordinary handler recursively on the writer
@@ -7459,7 +7473,8 @@ begin
   // now THttpAsyncServerConnection.OnRead can get the body
   fServer.IncStat(grHeaderReceived);
   result := soContinue;
-  if (status = HTTP_SUCCESS) and Assigned(fServer.fOnEarlyRequest) and
+  if (status = HTTP_SUCCESS) and
+     Assigned(fServer.fOnEarlyRequest) and
      (fHttp.State <> hrsUpgraded) then
   begin
     ClearFlag(fHttpProbe);
@@ -7589,9 +7604,10 @@ begin
     fRequestLength := Front.fHttp.ContentLength;
     fRequestDone := fRequestLength <= 0;
     fHttp10 := rfHttp10 in Front.fHttp.ResponseFlags;
-    fCloseFront := fHttp10 or (hfConnectionClose in Front.fHttp.HeaderFlags) or
-      (Front.fKeepAliveMaxSec = 0) or
-      (Front.fOwner.fLastOperationSec > Front.fKeepAliveMaxSec);
+    fCloseFront := fHttp10 or
+                   (hfConnectionClose in Front.fHttp.HeaderFlags) or
+                   (Front.fKeepAliveMaxSec = 0) or
+                   (Front.fOwner.fLastOperationSec > Front.fKeepAliveMaxSec);
     if (hfExpect100 in Front.fHttp.HeaderFlags) and
        not fRequestDone then
       fHead := HTTP_CONTINUE_RESPONSE;
@@ -7739,7 +7755,11 @@ begin
   if not Interim then
   begin
     fStatus := Status;
-    if Length >= 0 then
+    if fChunkedResponse and
+       not fHttp10 then
+      head.AppendShort('Transfer-Encoding: chunked'#13#10)
+    else if (Length >= 0) and
+         not fChunkedResponse then
     begin
       head.AppendShort('Content-Length: ');
       head.Append(Length);
@@ -7829,7 +7849,8 @@ begin
     (status = HTTP_NOCONTENT) or
     (status = HTTP_NOTMODIFIED) or
     (status = HTTP_RESETCONTENT);
-  if noBody and (hfTransferChunked in c.fHttp.HeaderFlags) then
+  if noBody and
+     (hfTransferChunked in c.fHttp.HeaderFlags) then
     len := -1; // the parser uses zero while decoding chunks; no length was declared
   if (status = HTTP_NOCONTENT) or
      (status = HTTP_RESETCONTENT) then
@@ -7842,10 +7863,16 @@ begin
     else
       len := 0; // 205 has no payload
   end;
-  if (not noBody) and
-     ((len < 0) or
-      (hfTransferChunked in c.fHttp.HeaderFlags)) then
-    exit; // chunked and EOF-delimited response streaming are separate patches
+  fChunkedResponse := (not noBody) and
+                      (hfTransferChunked in c.fHttp.HeaderFlags);
+  if fChunkedResponse then
+  begin
+    if fHttp10 then
+      fCloseFront := true; // decoded payload is delimited by close
+  end
+  else if (not noBody) and
+          (len < 0) then
+    exit;
   if not fRequestDone or
      not SlotEmpty(ardForward) then
   begin
@@ -7854,7 +7881,9 @@ begin
     fStopUpload := true;
     fCloseFront := true;
   end;
-  fResponseDone := noBody or (len = 0);
+  fResponseDone := noBody or
+                   ((len = 0) and
+                    not fChunkedResponse);
   MakeHead(status, len, headers);
   result := fWorkOwner.QueueRelayWork(self, [arwReverseArm]);
 end;
@@ -7864,7 +7893,8 @@ function THttpAsyncExchange.ReadBody(c: THttpAsyncConnection;
 var
   st: TProcessParseLine;
   data: pointer;
-  credit: integer;
+  credit, n: PtrInt;
+  p: PAnsiChar;
   progress: THttpBodyReadResult;
 begin
   result := false;
@@ -7876,13 +7906,42 @@ begin
   end;
   st.P := c.fRd.Buffer;
   st.Len := c.fRd.Len;
+  if (d = ardReverse) and
+     fChunkedResponse and
+     not fHttp10 then
+    dec(credit, 8); // four hex digits and two CRLFs
   progress := c.fHttp.ProcessReadBodySpan(st, credit);
-  if st.LineLen > 0 then
+  n := st.LineLen;
+  if progress = hbrInvalid then
+    n := 0
+  else if (d = ardReverse) and
+          fChunkedResponse and
+          not fHttp10 then
   begin
-    MoveFast(st.Line^, data^, st.LineLen);
-    c.fRd.Remove(st.LineLen);
-    ReadEnd(d, nrOk, st.LineLen);
+    p := data;
+    if n > 0 then
+    begin
+      PWord(p)^ := TwoDigitsHexLower[n shr 8]; // encode n as four hex digits
+      PWord(p + 2)^ := TwoDigitsHexLower[byte(n and 255)];
+      p[4] := #13;
+      p[5] := #10;
+      MoveFast(st.Line^, p[6], n);
+      p[n + 6] := #13;
+      p[n + 7] := #10;
+      inc(n, 8);
+    end
+    else if progress = hbrComplete then
+    begin
+      p[0] := '0';
+      PCardinal(p + 1)^ := EOLW + EOLW shl 16;
+      n := 5;
+    end;
   end
+  else if n > 0 then
+    MoveFast(st.Line^, data^, n);
+  c.fRd.Remove(c.fRd.Len - st.Len);
+  if n > 0 then
+    ReadEnd(d, nrOk, n)
   else
     ReadEnd(d, nrRetry, 0);
   if progress = hbrInvalid then
@@ -7893,7 +7952,7 @@ begin
     else
       fResponseDone := true;
   result := true;
-  if st.LineLen > 0 then
+  if n > 0 then
     result := fWorkOwner.QueueRelayWork(self, RELAY_WRITE_WORK[d]);
 end;
 
@@ -8120,7 +8179,8 @@ begin
          not fResponseDone and
          (fHeadOffset = 0) then
         GatewayError;
-      if not Aborted and (connected or backendClosed) then
+      if (not Aborted) and
+         (connected or backendClosed) then
       begin
         // read response before granting more upload credit (early final reply)
         if arwReverseRead in aWork then
@@ -8139,9 +8199,12 @@ begin
         begin
           if arwReverseWrite in aWork then
             SendPending(aOwner, ardReverse);
-          if not fStopUpload and (arwForwardWrite in aWork) then
+          if (not fStopUpload) and
+             (arwForwardWrite in aWork) then
             SendPending(aOwner, ardForward);
-          if fResponseDone and (fHead = '') and SlotEmpty(ardReverse) then
+          if fResponseDone and
+             (fHead = '') and
+             SlotEmpty(ardReverse) then
           begin
             CloseBackend;
             FinishFront;

@@ -905,7 +905,7 @@ type
     property OnDownstreamResponseHeaders: TOnHttpProxyHeaders
       read fOnDownstreamResponseHeaders write fOnDownstreamResponseHeaders;
   published
-    /// opt in for plain upstreams returning fixed-length responses
+    /// opt in for plain upstreams returning fixed-length or chunked responses
     // - unknown-length or chunked origin responses will fail on this path
     property StreamFixedLength: boolean
       read fStreamFixedLength write fStreamFixedLength;

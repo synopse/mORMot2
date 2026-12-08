@@ -12448,7 +12448,7 @@ var
 
   procedure CheckOrigin(Timeout: boolean; const Method: RawUtf8 = 'GET';
     const MetadataReply: RawUtf8 = ''; ExpectedLength: integer = -1;
-    StallAfterHead: boolean = false);
+    StallAfterHead: boolean = false; Chunked: boolean = false);
   const
     HEAD: RawByteString = 'HTTP/1.1 200 OK'#13#10'Content-Length: 100'#13#10#13#10'abc';
   var
@@ -12467,6 +12467,36 @@ var
          not Check(listener.Sock.Accept(peer, remote, false) = nrOk) or
          not Check(peer.RecvWait(5000, part) = nrOk) then
         exit;
+      if Chunked then
+      begin
+        part := 'HTTP/1.1 200 OK'#13#10'Transfer-Encoding: chunked'#13#10#13#10 +
+                '1;hello=world'#13#10'a'#13#10;
+        if not Check(peer.SendAll(pointer(part), length(part)) = nrOk) then
+          exit;
+        repeat
+          if not Check(c.RecvWait(5000, part) = nrOk) then
+            exit;
+          reply := reply + part;
+        until PosEx('0001'#13#10'a'#13#10, reply) <> 0;
+        Check(PosEx('Transfer-Encoding: chunked'#13#10, reply) <> 0);
+        Check(PosEx('Content-Length:', reply) = 0);
+        if MetadataReply <> '' then
+        begin
+          Check(peer.SendAll(pointer(MetadataReply), length(MetadataReply)) = nrOk);
+          peer.ShutdownAndClose(true);
+          Check(c.RecvWait(5000, part) = nrClosed, 'unfinished chunked response');
+          exit;
+        end;
+        part := '0'#13#10'X-End: yes'#13#10#13#10;
+        Check(peer.SendAll(pointer(part), length(part)) = nrOk);
+        repeat
+          if not Check(c.RecvWait(5000, part) = nrOk) then
+            exit;
+          reply := reply + part;
+        until PosEx(#13#10'0'#13#10#13#10, reply) <> 0;
+        Check(PosEx('X-End:', reply) = 0);
+        exit;
+      end;
       if MetadataReply <> '' then
       begin
         Check(peer.SendAll(pointer(MetadataReply), length(MetadataReply)) = nrOk);
@@ -12646,6 +12676,9 @@ begin
     CheckOrigin(false, 'HEAD', 'HTTP/1.1 200 OK'#13#10'Transfer-Encoding: chunked'#13#10#13#10);
     CheckOrigin(false, 'GET', 'HTTP/1.1 304 Not Modified'#13#10#13#10);
     CheckOrigin(false, 'GET', 'HTTP/1.1 304 Not Modified'#13#10'Content-Length: 37'#13#10#13#10, 37);
+    CheckOrigin(false, 'GET', '', -1, false, true);
+    CheckOrigin(false, 'GET', 'bad-size!'#13#10, -1, false, true);
+    CheckOrigin(false, 'GET', '3'#13, -1, false, true);
     CheckOrigin(false);
     proxy.Server.ServerKeepAliveTimeOut := 1000;
     try
@@ -13139,10 +13172,21 @@ begin
     if st.LineLen = length(BODY) then
       CheckEqual(CompareBuf(BODY, st.Line, st.LineLen), 0);
     CheckEqual(st.Len, length(NEXT));
-    Init(FIRST + 'Transfer-Encoding:'#9'ChUnKeD'#13#10#13#10, true);
+    Init(FIRST + 'Transfer-Encoding:'#9'ChUnKeD'#13#10#13#10 +
+      '3;ext=ok'#13#10'abc'#13#10'0'#13#10'X-End: yes'#13#10#13#10 + NEXT, true);
     Check(ctx.ProcessRead(st, false) and (ctx.State = hrsGetBodyChunkedHexFirst));
     ctx.ParseHeaderFinalize;
-    Check(ctx.ProcessReadBodySpan(st, 1) = hbrInvalid, 'chunking is not a span yet');
+    output := '';
+    repeat
+      progress := ctx.ProcessReadBodySpan(st, 1);
+      if st.LineLen > 0 then
+        Append(output, st.Line, st.LineLen);
+    until progress in [hbrComplete, hbrInvalid];
+    Check(progress = hbrComplete, 'chunked body complete');
+    CheckEqual(output, 'abc', 'decoded chunk payload');
+    CheckEqual(st.Len, length(NEXT), 'chunk trailers and pipelined suffix');
+    if st.Len = length(NEXT) then
+      CheckEqual(CompareBuf(NEXT, st.P, st.Len), 0);
     // legacy memory and stream paths still receive the same bytes and suffix
     Init(FIRST + 'Content-Length: 7'#13#10#13#10 + BODY + NEXT, false);
     Check(ctx.ProcessRead(st, false));
