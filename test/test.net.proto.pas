@@ -8724,6 +8724,13 @@ begin
     'Cookie: __Secure-probe=abc'#13#10, '__Secure-probe'), 'abc');
   CheckEqual(CookieFromHeaders(
     'Cookie: __Secure-__Host-probe=abc'#13#10, '__Host-probe'), '');
+  // empty Cookie must not consume the next header
+  hc.ParseServer('Cookie:'#13#10'X-Other: name=value'#13#10'Cookie:name=value'#13#10);
+  CheckEqual(length(hc.Cookies), 1);
+  CheckEqual(hc.GetCookie('name'), 'value');
+  CheckEqual(CookieFromHeaders('Cookie:'#9#13#10'X-Other: name=value'#13#10,
+    'X-Other: name'), '');
+  CheckEqual(CookieFromHeaders('Cookie:'#9'name=value'#13#10, 'name'), 'value');
   // validate HttpRequestLength() and HttpRequestHash()
   h := HttpRequestLength(
     'Content-Length: 100'#13#10'content-range: bytes 100-199/3083'#13#10, @l);
@@ -8734,6 +8741,18 @@ begin
   check(h <> nil);
   checkEqual(l, 3);
   Check(IdemPropName('100', h, 3));
+  h := HttpRequestLength('Content-Length:100'#13#10, @l);
+  Check(h <> nil);
+  CheckEqual(l, 3);
+  Check(IdemPropName('100', h, 3));
+  h := HttpRequestLength('Content-Range:'#9' bytes 100-199/2000'#13#10, @l);
+  Check(h <> nil);
+  CheckEqual(l, 4);
+  Check(IdemPropName('2000', h, 4));
+  Check(HttpRequestLength('Content-Length:'#13#10, @l) = nil);
+  Check(HttpRequestLength('Content-Range:'#13#10, @l) = nil);
+  Check(HttpRequestLength('Content-Range:1234'#13#10, @l) = nil);
+  Check(HttpRequestLength('Content-Range: bytes 0-1/'#13#10, @l) = nil);
   h := HttpRequestLength('Content-Range: 100-199/2000'#13#10, @l);
   check(h <> nil);
   checkEqual(l, 4);

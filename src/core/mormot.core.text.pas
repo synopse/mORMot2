@@ -10873,6 +10873,8 @@ begin
       ESynException.RaiseUtf8('RetrieveCookies got % cookies (>%)',
         [KB(total), KB(COOKIE_MAXSIZE_DOSATTACK)]);
     Head := GotoNextLine(p + plen);
+    if plen = 0 then
+      continue;
     // parse each line pairs
     repeat
       p := GotoNextNotSpace(p);
@@ -10975,6 +10977,8 @@ begin // same logic than THttpCookies.ParseServer above
       if p = nil then
         break;
       Headers := GotoNextLine(p + plen);
+      if plen = 0 then
+        continue;
       repeat
         p := GotoNextNotSpace(p);
         l := GetNextItemTrimedLineBuffer(p, '=', n);

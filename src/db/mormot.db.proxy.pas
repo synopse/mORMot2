@@ -2185,7 +2185,7 @@ begin
   inputtype := DataType;
   result := fClient.Request(
     fDatabaseName, 'POST', fKeepAliveMS, '', input, inputtype, head, Data);
-  FindNameValue(head, HEADER_CONTENT_TYPE_UPPER, RawUtf8(DataType));
+  FindNameValue(head, HEADER_CONTENT_TYPE_NAME_UPPER, RawUtf8(DataType));
 end;
 
 {$endif USEHTTPREQUEST}

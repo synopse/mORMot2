@@ -3278,11 +3278,11 @@ begin
   if aHeaders <> nil then
   begin
     hasher.Update(@aAlgo, 1);
-    h := FindNameValuePointer(aHeaders, 'ETAG: ', l); // ETAG + URI are genuine
+    h := FindNameValuePointer(aHeaders, 'ETAG:', l); // ETAG + URI are genuine
     if h = nil then
     begin
       // fallback to file date and full size
-      h := FindNameValuePointer(aHeaders, 'LAST-MODIFIED: ', l);
+      h := FindNameValuePointer(aHeaders, 'LAST-MODIFIED:', l);
       if h = nil then
         exit;
       hasher.Update(h, l);
@@ -3846,9 +3846,10 @@ var
 begin
   // parse the 'Authorization: basic/digest/negotiate <magic>' header
   result := asrRejected;
-  auth := FindNameValue(pointer(Http.Headers), 'AUTHORIZATION: ');
+  auth := FindNameValue(pointer(Http.Headers), 'AUTHORIZATION:');
   if auth = nil then
     exit;
+  auth := GotoNextNotSpaceSameLine(auth);
   try
     case fAuthorize of
       hraBasic:

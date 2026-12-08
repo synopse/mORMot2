@@ -3077,7 +3077,8 @@ begin // this method is protected by proxy.fOsSafe.Lock
      (result in [HTTP_SUCCESS, HTTP_PARTIALCONTENT]) then // not 204 or 3xx
     // note: progressive download needs an eventual size (by now), but Apache
     // may not provide Content-Length/Range on dynamic content (text/html)
-    if FindNameValue(pointer(head.PurgedHeaders), 'CONTENT-TYPE: TEXT/HTM') = nil then
+    if FindNameValuePrefix(pointer(head.PurgedHeaders),
+         HEADER_CONTENT_TYPE_NAME_UPPER, 'TEXT/HTM') = nil then
     begin
       result := HTTP_BADGATEWAY; // 502
       loginfo := 'nosize';

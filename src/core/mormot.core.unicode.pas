@@ -2347,6 +2347,12 @@ function IdemPCharAndGetNextLine(var source: PUtf8Char; searchUp: PAnsiChar): bo
 // FindIniNameValue() is tuned for [section]-oriented INI files
 function FindNameValue(P: PUtf8Char; UpperName: PAnsiChar): PUtf8Char; overload;
 
+/// find a named line whose value starts with an uppercase prefix after OWS
+// - UpperName should include the separator (e.g. 'AUTHORIZATION:')
+// - returns a pointer just after UpperValue, or nil if no such line was found
+function FindNameValuePrefix(P: PUtf8Char; UpperName: PAnsiChar;
+  const UpperValue: RawUtf8): PUtf8Char;
+
 /// search and returns a value from its uppercased named entry
 // - i.e. iterate IdemPChar(source,UpperName) over every line of the source
 // - returns true and the trimmed text just after UpperName into Value
@@ -9672,6 +9678,24 @@ eof:    result := nil; // reached P^=#0 -> not found
   until false;
 end;
 
+function FindNameValuePrefix(P: PUtf8Char; UpperName: PAnsiChar;
+  const UpperValue: RawUtf8): PUtf8Char;
+begin
+  result := nil;
+  repeat
+    P := FindNameValue(P, UpperName);
+    if P = nil then
+      exit;
+    P := GotoNextNotSpaceSameLine(P);
+    if IdemPChar(P, pointer(UpperValue)) then
+    begin
+      result := P + length(UpperValue);
+      exit;
+    end;
+    P := GotoNextLine(P);
+  until P = nil;
+end;
+
 function FindNameValuePointer(NameValuePairs: PUtf8Char; UpperName: PAnsiChar;
   out FoundLen: PtrInt; UpperNameSeparator: AnsiChar): PUtf8Char;
 var
@@ -9689,9 +9713,15 @@ begin
           break;
       while p^ in [#9, ' '] do // trim left
         inc(p);
-      while p[len] > #13 do // end of line/value
-        inc(len);
-      while p[len - 1] = ' ' do  // trim right
+      repeat
+        while p[len] > #13 do // fast path until end of line/value
+          inc(len);
+        if p[len] <> #9 then
+          break;
+        inc(len); // allow HTAB within a value
+      until false;
+      while (len > 0) and
+            (p[len - 1] in [#9, ' ']) do // trim right
         dec(len);
       FoundLen := len;
       break;

@@ -3837,7 +3837,7 @@ end;
 procedure TRestUriParams.InBodyType(var ContentType: RawUtf8;
   GuessJsonIfNoneSet: boolean);
 begin
-  FindNameValue(InHead, HEADER_CONTENT_TYPE_UPPER, ContentType);
+  FindNameValue(InHead, HEADER_CONTENT_TYPE_NAME_UPPER, ContentType);
   if GuessJsonIfNoneSet and
      (ContentType = '') then
     ContentType := JSON_CONTENT_TYPE_VAR;
@@ -3845,7 +3845,7 @@ end;
 
 function TRestUriParams.OutBodyType(GuessJsonIfNoneSet: boolean): RawUtf8;
 begin
-  FindNameValue(OutHead, HEADER_CONTENT_TYPE_UPPER, result);
+  FindNameValue(OutHead, HEADER_CONTENT_TYPE_NAME_UPPER, result);
   if GuessJsonIfNoneSet and
      (result = '') then
     result := JSON_CONTENT_TYPE_VAR;
@@ -3856,7 +3856,7 @@ var
   ct: PUtf8Char;
   len: PtrInt;
 begin
-  ct := FindNameValuePointer(pointer(OutHead), HEADER_CONTENT_TYPE_UPPER, len);
+  ct := FindNameValuePointer(pointer(OutHead), HEADER_CONTENT_TYPE_NAME_UPPER, len);
   if ct = nil then
     result := GuessJsonIfNoneSet
   else
@@ -3900,12 +3900,27 @@ end;
 
 procedure TRestUriParams.GetUserAgent(var Dest: RawUtf8);
 begin
-  HeaderOnce(LowLevelUserAgent, Dest, 'USER-AGENT: ');
+  HeaderOnce(LowLevelUserAgent, Dest, 'USER-AGENT:');
 end;
 
 procedure TRestUriParams.GetAuthenticationBearerToken(var Dest: RawUtf8);
+var
+  p: PUtf8Char;
 begin
-  HeaderOnce(LowLevelBearerToken, Dest, HEADER_BEARER_UPPER);
+  if (LowLevelBearerToken = '') and
+     (@self <> nil) then
+  begin
+    p := FindNameValuePrefix(pointer(InHead), 'AUTHORIZATION:', 'BEARER ');
+    Dest := GetNextLine(p, p, {andtrim=}true);
+    if Dest = '' then
+      LowLevelBearerToken := NULL_STR_VAR
+    else
+      LowLevelBearerToken := Dest;
+  end
+  else if pointer(LowLevelBearerToken) = pointer(NULL_STR_VAR) then
+    Dest := ''
+  else
+    Dest := LowLevelBearerToken;
 end;
 
 
@@ -4000,10 +4015,10 @@ var
 begin
   result := nil;
   include(fInputCookiesParsed, icpParsed);
-  p := FindNameValue(pointer(fCall^.InHead), 'COOKIE: ');
+  p := FindNameValue(pointer(fCall^.InHead), 'COOKIE:');
   if p = nil then
     exit;
-  fInputCookies.ParseServer(p - 8);
+  fInputCookies.ParseServer(p - 7);
   if fInputCookies.Cookies = nil then
     exit;
   include(fInputCookiesParsed, icpAvailable);
@@ -4113,7 +4128,7 @@ procedure Process304NotModified(Call: PRestUriParams; const ServerHash: RawUtf8)
 var
   server, client: RawUtf8;
 begin
-  FindNameValue(Call^.InHead, 'IF-NONE-MATCH: ', client);
+  FindNameValue(Call^.InHead, 'IF-NONE-MATCH:', client);
   server := ServerHash;
   if server = '' then
     server := crc32cUtf8ToHex(Call^.OutBody);
@@ -4186,7 +4201,7 @@ procedure TRestUriContext.ReturnBlob(const Blob: RawByteString;
   Status: integer; Handle304NotModified: boolean; const FileName: TFileName;
   CacheControlMaxAgeSec: integer);
 begin
-  if not ExistsIniName(pointer(fCall^.OutHead), HEADER_CONTENT_TYPE_UPPER) then
+  if not ExistsIniName(pointer(fCall^.OutHead), HEADER_CONTENT_TYPE_NAME_UPPER) then
     AddToCsv(GetMimeContentTypeHeader(Blob, FileName), fCall^.OutHead, #13#10);
   Returns(Blob, Status, fCall^.OutHead, Handle304NotModified, false, CacheControlMaxAgeSec);
 end;
@@ -4217,9 +4232,9 @@ begin
       exit;
     end;
     // Content-Type: appears twice: 1st to notify static file, 2nd for mime type
-    if not ExistsIniName(pointer(fCall^.OutHead), HEADER_CONTENT_TYPE_UPPER) then
+    if not ExistsIniName(pointer(fCall^.OutHead), HEADER_CONTENT_TYPE_NAME_UPPER) then
       if ContentType <> '' then
-        if IdemPChar(pointer(ContentType), HEADER_CONTENT_TYPE_UPPER) then
+        if IdemPChar(pointer(ContentType), HEADER_CONTENT_TYPE_NAME_UPPER) then
           AppendLine(fCall^.OutHead, [ContentType]) // already in header: format
         else
           AppendLine(fCall^.OutHead, [HEADER_CONTENT_TYPE, ContentType])

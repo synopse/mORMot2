@@ -7801,9 +7801,9 @@ begin
       Finalize(part);
       // decode section header
       repeat
-        if IdemPChar(P, 'CONTENT-DISPOSITION: ') then
+        if IdemPChar(P, 'CONTENT-DISPOSITION:') then
         begin
-          inc(P, 21);
+          P := GotoNextNotSpaceSameLine(P + 20);
           if IdemPCharAndGetNextItem(P, 'FORM-DATA; NAME="', part.Name, '"') then
             IdemPCharAndGetNextItem(P, '; FILENAME="', part.FileName, '"')
           else if IdemPChar(P, 'FILE; ') then
@@ -7817,16 +7817,21 @@ begin
             IdemPCharAndGetNextItem(P, 'FILENAME="', part.FileName, '"');
           end;
         end
-        else if IdemPCharAndGetNextItem(P, HEADER_CONTENT_TYPE_UPPER, part.ContentType) then
+        else if IdemPChar(P, HEADER_CONTENT_TYPE_NAME_UPPER) then
         begin
+          P := GotoNextNotSpaceSameLine(P + 13);
+          GetNextItem(P, #13, part.ContentType);
           if IdemPChar(pointer(part.ContentType), 'MULTIPART/MIXED') then
             if GetBoundary(part.ContentType) then
               part.ContentType := 'files'
             else
               exit;
         end
-        else
-          IdemPCharAndGetNextItem(P, 'CONTENT-TRANSFER-ENCODING: ', part.Encoding);
+        else if IdemPChar(P, 'CONTENT-TRANSFER-ENCODING:') then
+        begin
+          P := GotoNextNotSpaceSameLine(P + 26);
+          GetNextItem(P, #13, part.Encoding);
+        end;
         if P = nil then
           exit;
         P := GotoNextLineSmall(P);

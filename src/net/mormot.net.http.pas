@@ -2695,13 +2695,22 @@ function HttpRequestLength(aHeaders: PUtf8Char; aHeadersLen: PPtrInt): PUtf8Char
 var
   len, s: PtrInt;
 begin
-  result := FindNameValuePointer(aHeaders, 'CONTENT-RANGE: ', len);
+  result := FindNameValuePointer(aHeaders, 'CONTENT-RANGE:', len);
   if result = nil then // no range
-    result := FindNameValuePointer(aHeaders, 'CONTENT-LENGTH: ', len)
+  begin
+    result := FindNameValuePointer(aHeaders, 'CONTENT-LENGTH:', len);
+    if result = nil then
+      exit;
+    if len = 0 then
+    begin
+      result := nil;
+      exit;
+    end;
+  end
   else
   begin // content-range: bytes 100-199/3083 -> extract 3083
     s := len;
-    while true do
+    while s > 0 do
       case result[s - 1] of
         '/':
           break;
@@ -2711,6 +2720,12 @@ begin
         result := nil; // RFC 7233 #2.3 may return 'Content-Range: bytes 0-0/*'
         exit;
       end;
+    if (s = 0) or
+       (s = len) then
+    begin
+      result := nil;
+      exit;
+    end;
     inc(result, s);
     dec(len, s);
   end;
@@ -3517,7 +3532,7 @@ begin
               begin
                 repeat
                   inc(P);
-                until P^ <> ' ';
+                until not (P^ in [' ', #9]);
                 if PCardinal(P)^ or $20202020 =
                   ord('u') + ord('p') shl 8 + ord('g') shl 16 + ord('r') shl 24 then
                   // 'CONNECTION: KEEP-ALIVE, UPGRADE'
@@ -5186,17 +5201,17 @@ begin
   if Handle304NotModified then
   begin
     result := HTTP_NOTMODIFIED;
-    h := FindNameValuePointer(pointer(fInHeaders), 'IF-NONE-MATCH: ', hl);
+    h := FindNameValuePointer(pointer(fInHeaders), 'IF-NONE-MATCH:', hl);
     if h <> nil then
     begin
-      e := FindNameValuePointer(pointer(fOutCustomHeaders), 'ETAG: ', el);
+      e := FindNameValuePointer(pointer(fOutCustomHeaders), 'ETAG:', el);
       if (e <> nil) and
          CsvContains(e, h, el, hl, ',', {casesens=}true, {trim=}true) then
         exit;
     end
     else if FileLastModified > 0 then
     begin
-      h := FindNameValuePointer(pointer(fInHeaders), 'IF-MODIFIED-SINCE: ', hl);
+      h := FindNameValuePointer(pointer(fInHeaders), 'IF-MODIFIED-SINCE:', hl);
       if h <> nil then
       begin
         UnixMSTimeUtcToHttpDate(FileLastModified, date);

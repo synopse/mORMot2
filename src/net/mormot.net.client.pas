@@ -5333,7 +5333,8 @@ begin
   end;
   // locate and parse 'Authorization: Negotiate <base64>'
   if InputAuth = nil then
-    InputAuth := FindNameValue(pointer(InputHeaders), 'AUTHORIZATION: NEGOTIATE ');
+    InputAuth := FindNameValuePrefix(pointer(InputHeaders),
+      'AUTHORIZATION:', 'NEGOTIATE ');
   if (InputAuth = nil) or
      not InitializeDomainAuth then
     exit;
@@ -5387,6 +5388,7 @@ var
   a: ^THttpRequestAuthOptions;
   bin, bout: RawByteString;
   channelbindingtemp: THash512Rec;
+  p: PUtf8Char;
 begin
   if (Sender = nil) or
      not IdemPChar(pointer(Authenticate), SECPKGNAMEHTTP_UPPER) then
@@ -5402,8 +5404,9 @@ begin
       KerberosChannelBinding(Sender.Secure, sc, channelbindingtemp);
     // main Kerberos loop
     repeat
-      FindNameValue(Sender.Http.Headers, pointer(InHeaderUp), RawUtf8(bin));
-      bin := Base64ToBin(TrimU(bin));
+      p := FindNameValuePrefix(pointer(Sender.Http.Headers),
+        pointer(InHeaderUp), SECPKGNAMEHTTP_UPPER + ' ');
+      bin := Base64ToBin(TrimU(GetNextLine(p, p, {andtrim=}true)));
       a := @Sender.fExtendedOptions.Auth;
       if a^.Password <> '' then
         // from AuthorizeSspiUser()
@@ -5441,7 +5444,7 @@ begin
   if InitializeDomainAuth then
     // try to setup sspi/gssapi -> SECPKGNAMEHTTP
     DoSspi(Sender, Context, Authenticate,
-      WWW_AUTHENTICATE  + SECPKGNAMEHTTP_UPPER + ' ',
+      'WWW-AUTHENTICATE:',
       'Authorization: ' + SECPKGNAMEHTTP + ' ');
   result := false; // final RequestInternal() was done within DoSspi()
 end;
@@ -5480,7 +5483,7 @@ begin
   if InitializeDomainAuth then
     // try to setup sspi/gssapi -> SECPKGNAMEHTTP
     DoSspi(Sender, Context, Authenticate,
-      'PROXY-AUTHENTICATE: '  + SECPKGNAMEHTTP_UPPER + ' ',
+      'PROXY-AUTHENTICATE:',
       'Proxy-Authorization: ' + SECPKGNAMEHTTP + ' ');
   result := false; // final RequestInternal() was done within DoSspi()
 end;

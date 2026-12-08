@@ -5833,7 +5833,7 @@ begin
     else
     begin
       // client is browser and should use HTTP headers to send auth data
-      FindNameValue(Ctxt.Call.InHead, 'AUTHORIZATION: ', data);
+      FindNameValue(Ctxt.Call.InHead, 'AUTHORIZATION:', data);
       if data = '' then
       begin
         // no auth data sent, reply with supported auth method(s)

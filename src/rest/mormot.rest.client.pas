@@ -1371,10 +1371,10 @@ begin
     name := StringReplaceChars(Sender.fModel.Root, '/', '_'); // as SetOutCookie()
     cookie := pointer(hdr);
     repeat
-      cookie := FindNameValue(cookie, 'SET-COOKIE: ');
+      cookie := FindNameValue(cookie, 'SET-COOKIE:');
       if cookie = nil then
         exit; // no session cookie: use the default suaCRC32 algorithm
-      cookie := GotoNextNotSpace(cookie);
+      cookie := GotoNextNotSpaceSameLine(cookie);
       if IdemPChar(cookie, '__SECURE-') then
         inc(cookie, 9); // e.g. if rsoCookieSecure is in Server.Options
       eq := PosChar(cookie, '='); // bounded by #0, so never reads beyond hdr
@@ -1384,6 +1384,7 @@ begin
         GetNextItem(cookie, ';', Sender.fSession.IDHexa8); // 'root=value'
         exit;
       end;
+      cookie := GotoNextLine(cookie);
     until false;
   end;
 end;
@@ -2602,7 +2603,7 @@ begin
   if (Ctxt.InHead <> '') and
      (callback.Factory.MethodIndexCurrentFrameCallback >= 0) then
     // to properly call CurrentFrame(isLast: boolean) hooking method
-    FindNameValue(Ctxt.InHead, 'SEC-WEBSOCKET-FRAME: ', frames);
+    FindNameValue(Ctxt.InHead, 'SEC-WEBSOCKET-FRAME:', frames);
   Split(interfmethod, '.', interf, method);
   methodIndex := callback.Factory.FindMethodIndex(method);
   if (methodIndex >= 0) and

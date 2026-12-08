@@ -7415,7 +7415,7 @@ var
   ct: PUtf8Char;
   len: PtrInt;
 begin
-  ct := FindNameValuePointer(Headers, HEADER_CONTENT_TYPE_UPPER, len);
+  ct := FindNameValuePointer(Headers, HEADER_CONTENT_TYPE_NAME_UPPER, len);
   result := (ct <> nil) and
             IsContentTypeCompressible(ct, len, {onlytext=}true);
 end;
@@ -7427,8 +7427,18 @@ const
     nil);
 
 function IsHttpHeadersTextWebSocketUpgrade(headers: PUtf8Char): boolean;
+var
+  p: PUtf8Char;
 begin
-  result := ExistsIniNameValue(pointer(headers), 'CONNECTION: ', @WS_UPGRADE);
+  result := false;
+  p := FindNameValue(headers, 'CONNECTION:');
+  if p = nil then
+    exit;
+  p := GotoNextNotSpaceSameLine(p);
+  result := IdemPPChar(p, @WS_UPGRADE) >= 0;
+  if not result and
+     IdemPChar(p, 'KEEP-ALIVE,') then
+    result := IdemPChar(GotoNextNotSpaceSameLine(p + 11), 'UPGRADE');
 end;
 
 function IniToObject(const Ini: RawUtf8; Instance: TObject;

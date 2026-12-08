@@ -213,6 +213,9 @@ const
   // - could be used e.g. with IdemPChar() to retrieve the Content-Type value
   HEADER_CONTENT_TYPE_UPPER = 'CONTENT-TYPE: ';
 
+  /// HTTP header name including the colon, without assuming whitespace
+  HEADER_CONTENT_TYPE_NAME_UPPER = 'CONTENT-TYPE:';
+
   /// HTTP header name for the client IP, in upper case
   // - as defined in our HTTP server classes
   // - could be used e.g. with IdemPChar() to retrieve the remote IP address

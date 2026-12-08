@@ -1130,12 +1130,16 @@ procedure AdjustHostUrl(
 var
   loc: RawUtf8;
   hostlen: PtrInt;
+  p: PUtf8Char;
 begin
   // caller ensured HostRoot <> ''
   if (Call.OutStatus = HTTP_MOVEDPERMANENTLY) or
      (Call.OutStatus = HTTP_TEMPORARYREDIRECT) then
   begin
-    loc := FindNameValue(pointer(Call.OutHead), 'LOCATION: ');
+    p := FindNameValue(pointer(Call.OutHead), 'LOCATION:');
+    if p <> nil then
+      p := GotoNextNotSpaceSameLine(p);
+    loc := p;
     if (loc <> '') and
        (loc[1] = '/') then
       delete(loc, 1, 1); // what is needed for real URI doesn't help here
@@ -1241,7 +1245,7 @@ begin
   if (Ctxt.InContentType <> '') and // default to JSON if none supplied
      not IsContentTypeJsonU(Ctxt.InContentType) and
      ((call.InHead = '') or
-      (FindNameValue(pointer(call.InHead), HEADER_CONTENT_TYPE_UPPER) = nil)) then
+      (FindNameValue(pointer(call.InHead), HEADER_CONTENT_TYPE_NAME_UPPER) = nil)) then
     AppendLine(call.InHead, [HEADER_CONTENT_TYPE, Ctxt.InContentType]);
   call.InBody := Ctxt.InContent;
   // allow custom URI routing before TRestServer instances
@@ -1319,11 +1323,11 @@ begin
   if P <> nil then
     if P = pointer(JSON_CONTENT_TYPE_HEADER_VAR) then
       FastAssignNew(call.OutHead) // most common case (e.g. mormot.soa.server)
-    else if IdemPChar(P, HEADER_CONTENT_TYPE_UPPER) then
+    else if IdemPChar(P, HEADER_CONTENT_TYPE_NAME_UPPER) then
     begin
       // TRestServer.Uri is expected to customize the content-type
       // as FIRST header (e.g. when returning GET blob fields)
-      Ctxt.OutContentType := GetNextLine(P + 14, P, {trim=}true);
+      Ctxt.OutContentType := GetNextLine(P + 13, P, {trim=}true);
       if P = nil then
         FastAssignNew(call.OutHead)
       else
@@ -1402,7 +1406,7 @@ begin
     Ctxt.AddOutHeader(['Access-Control-Allow-Headers: ', headers]);
   end;
   // note: caller did ensure that fAccessControlAllowOrigin<>''
-  FindNameValue(Ctxt.InHeaders, 'ORIGIN: ', origin);
+  FindNameValue(Ctxt.InHeaders, 'ORIGIN:', origin);
   if origin = '' then
     exit;
   if fAccessControlAllowOrigin = '*' then

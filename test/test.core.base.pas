@@ -1215,6 +1215,19 @@ begin
   Check(S = '567890');
   Check(not FindNameValue(Content, 'H', S));
   Check(S = '');
+  // HTTP field values with optional whitespace, including empty values
+  Content := 'X-Test:'#9'one'#9'two '#9#13#10;
+  Check(FindNameValue(Content, 'X-TEST:', S));
+  CheckEqual(S, 'one'#9'two');
+  Content := 'X-Test:'#9' '#13#10'X-Next: next'#13#10;
+  Check(FindNameValue(Content, 'X-TEST:', S));
+  CheckEqual(S, '');
+  Content := 'Authorization: Basic other'#13#10 +
+             'authorization:'#9'Bearer token'#13#10;
+  P := FindNameValuePrefix(pointer(Content), 'AUTHORIZATION:', 'BEARER ');
+  Check(P <> nil);
+  CheckEqual(GetNextLine(P, P, true), 'token');
+  Check(FindNameValuePrefix(pointer(Content), 'AUTHORIZATION:', 'DIGEST ') = nil);
   // relaxed INI syntax: update only the value, never duplicate the key
   Content := '[Test]'#13#10'; keep me = yes'#13#10 +
     #9'Name'#9'= old '#13#10'Other: old'#13#10'Blank = '#13#10 +

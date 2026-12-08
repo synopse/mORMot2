@@ -3895,12 +3895,12 @@ begin
   result := false;
   if InHeaders <> nil then
   begin
-    h := FindNameValuePointer(InHeaders, 'IF-NONE-MATCH: ', l);
+    h := FindNameValuePointer(InHeaders, 'IF-NONE-MATCH:', l);
     if h <> nil then
       result := CsvContains(@etag[1], h, ord(etag[0]), l, ',', true, true)
     else
     begin
-      h := FindNameValuePointer(InHeaders, 'IF-MODIFIED-SINCE: ', l);
+      h := FindNameValuePointer(InHeaders, 'IF-MODIFIED-SINCE:', l);
       if h <> nil then
       begin
         UnixMSTimeUtcToHttpDate(Time, date);
@@ -3924,7 +3924,7 @@ begin
   if InHeaders <> nil then
   begin
     result := true; // return true as HTTP_NOTMODIFIED (304) status code
-    h := FindNameValuePointer(InHeaders, 'IF-NONE-MATCH: ', l);
+    h := FindNameValuePointer(InHeaders, 'IF-NONE-MATCH:', l);
     if (h <> nil) and
        CsvContains(@etag[1], h, ord(etag[0]), l, ',', true, true) then
       exit;
