@@ -5107,7 +5107,7 @@ begin
   end
   else if (AsnNextDer(outer, key) <> ASN1_BITSTR) or
           (key.Len = 0) or
-          (PByte(PtrUInt(key.Data) - 1)^ <> 0) then
+          (PAnsiChar(key.Data)[-1] <> #0) then
     exit; // the raw public key is octet-aligned
   if outer.Len = 0 then // no attributes nor trailing fields
     FastSetRawByteString(result, key.Data, key.Len);

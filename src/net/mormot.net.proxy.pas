@@ -1738,70 +1738,90 @@ begin
     PathLen, Wsgi, ScriptExt, nil);
 end;
 
+type
+  // shared scratch state for CGI and proxy Connection header processing
+  {$ifdef USERECORDWITHMETHODS}
+  TCgiConnectionHeaders = record
+  {$else}
+  TCgiConnectionHeaders = object
+  {$endif USERECORDWITHMETHODS}
+  private
+    fOptions: TSynTempAdder; // uppercase NAME: entries separated by #10
+  public
+    procedure Init;
+    procedure Done;
+    function Parse(P: PUtf8Char; Len: PtrInt): boolean;
+    procedure Remove(var H: TSynTempAdder);
+  end;
+
+procedure TCgiConnectionHeaders.Init;
+begin
+  fOptions.Init;
+end;
+
+procedure TCgiConnectionHeaders.Done;
+begin
+  fOptions.Store.Done;
+end;
+
 // parse a bounded, comma-separated list from an already validated field value
-function CgiConnectionOptions(P: PUtf8Char; Len: PtrInt;
-  var Options: TRawUtf8List): boolean;
+function TCgiConnectionHeaders.Parse(P: PUtf8Char; Len: PtrInt): boolean;
 var
-  item: PUtf8Char;
+  item, test, dest: PUtf8Char;
   n: PtrInt;
-  name: RawUtf8;
-  idem: TIdemPropNameUSameLen;
 begin
   result := false;
   while (P <> nil) and
         (Len > 0) do
   begin
     n := GetNextItemBufferLen(P, Len, ',', item, {TrimValue=}true);
-    if n = 0 then
-      continue; // RFC 9110 list recipients ignore empty elements
+    if n < 2 then
+      // RFC 9110 list recipients ignore n=0 and IdemPCharSep() needs n>=2
+      continue;
     if not HttpTokenValid(item, n) then
       exit;
-    // these are CGI metadata or necessary body metadata, never connection options:
-    // reject instead of applying them first and silently dropping them later
-    idem := @IdemPropNameUSameLenNotNull;
-    case n of
+    // these are CGI metadata or necessary body metadata, never connection options
+    test := nil;
+    case n of // fast per-length O(1) lookup
       6:
-        if idem(PUtf8Char('Status'), item, n) then
-          exit;
+        test := 'Status';
       8:
-        if idem(PUtf8Char('Location'), item, n) then
-          exit;
+        test := 'Location';
       12:
-        if idem(PUtf8Char('Content-Type'), item, n) then
-          exit;
+        test := 'Content-Type';
       14:
-        if idem(PUtf8Char('Content-Length'), item, n) then
-          exit;
+        test := 'Content-Length';
       16:
-        if idem(PUtf8Char('Content-Encoding'), item, n) then
-          exit;
+        test := 'Content-Encoding';
     end;
-    if Options = nil then
-      Options := TRawUtf8List.CreateEx([fNoDuplicate]); // case-insensitive hash
-    FastSetString(name, item, n);
-    Options.Add(name);
+    if (test <> nil) and
+       IdemPropNameUSameLenNotNull(test, item, n) then
+      exit;
+    // store the uppercase name with its colon and a non-token separator
+    dest := fOptions.Add(n + 2);
+    UpperCopyBuffer(pointer(dest), pointer(item), n);
+    dest[n] := ':';
+    dest[n + 1] := #10;
   end;
   result := true;
 end;
 
 // all lines in H were validated and end in CRLF: compact in place only if needed
-procedure CgiRemoveConnectionHeaders(var H: TSynTempAdder; Options: TRawUtf8List);
+procedure TCgiConnectionHeaders.Remove(var H: TSynTempAdder);
 var
-  p, e, next, dest, colon: PUtf8Char;
-  name: RawUtf8;
+  p, e, next, dest: PUtf8Char;
 begin
-  if (Options = nil) or
+  if (fOptions.Size = 0) or
      (H.Size = 0) then
     exit;
+  PByte(fOptions.Prepare(1))^ := 0; // #0 terminator for IdemPCharSep
   p := H.Buffer;
   e := p + H.Size;
   dest := p;
   while p < e do
   begin
     next := PosChar(p, e - p, #13) + 2; // each stored line ends in CRLF
-    colon := PosChar(p, next - p, ':'); // each stored name has a colon
-    FastSetString(name, p, colon - p);
-    if not Options.Exists(name) then
+    if IdemPCharSep(p, fOptions.Buffer, #10) < 0 then
     begin
       if dest <> p then
         MoveFast(p^, dest^, next - p);
@@ -1819,7 +1839,7 @@ var
   len, body, known: PtrInt;
   location: boolean;
   seen: set of 0..3;
-  options: TRawUtf8List;
+  connection: TCgiConnectionHeaders;
   h: TSynTempAdder; // no heap allocation up to 4KB of headers
 begin
   result := false;
@@ -1831,7 +1851,7 @@ begin
   e := p + length(Output);
   // limit the headers including the void line, but not the body
   headerend := p + MinPtrInt(length(Output), 64 shl 10);
-  options := nil;
+  connection.Init;
   h.Init;
   try
     repeat
@@ -1903,7 +1923,7 @@ begin
         2: // CONTENT-LENGTH:
           ; // ignored: computed by the HTTP server from the actual body
         4: // CONNECTION:
-          if not CgiConnectionOptions(v, p + len - v, options) then
+          if not connection.Parse(v, p + len - v) then
             break;
         5: // TRANSFER-ENCODING:
           break; // CGI stdout is an entity body: we do not decode transfer-codings
@@ -1927,7 +1947,7 @@ begin
     if body < 0 then
       exit;
     // connection can nominate a field before or after its own header line
-    CgiRemoveConnectionHeaders(h, options);
+    connection.Remove(h);
     if h.Store.added <> 0 then // = h.Size
       dec(h.Store.added, 2);   // no CRLF after the last header
     FastSetString(Headers, h.Buffer, h.Size);
@@ -1948,15 +1968,31 @@ begin
     result := true;
   finally
     h.Store.Done;
-    options.Free;
+    connection.Done;
   end;
 end;
 
 type
+  TProxyHeaderFlags = set of (phRequest, phStreaming, phStripIdentity, phEncoding);
+
+  // one header processing context: filter, optionally edit, then validate again
+  // - kept by an exchange for its response policy, or on the stack for startup
+  {$ifdef USERECORDWITHMETHODS}
   TProxyHeaderContext = record
-    Method, Url: RawUtf8;
-    MaxHeaderBytes: integer;
-    Response: TOnHttpProxyHeaders;
+  {$else}
+  TProxyHeaderContext = object
+  {$endif USERECORDWITHMETHODS}
+  private
+    fEdited, fEncoding, fBeforeEncoding: RawUtf8;
+    function Filter(const Source: RawUtf8; var Dest: RawUtf8;
+      Flags: TProxyHeaderFlags): boolean;
+  public
+    Method, Url, Headers: RawUtf8;
+    MaxHeaderBytes, Status: integer;
+    Event: TOnHttpProxyHeaders;
+    procedure InitEvent(Ctxt: THttpServerRequest; aEvent: TOnHttpProxyHeaders);
+    function Parse(const Source: RawUtf8; Flags: TProxyHeaderFlags): boolean;
+    function Route(const Source: RawUtf8; Flags: TProxyHeaderFlags): boolean;
   end;
 
   THttpProxyExchange = class(THttpAsyncExchange)
@@ -1971,31 +2007,61 @@ type
     Server: THttpAsyncServer;
     Handle: TConnectionAsyncHandle;
     Limit: integer;
-    RequestHeaders: RawUtf8;
     function OnState(Sender: TObject; State: TOnHttpClientState;
       Connection: THttpAsyncClientConnection): TPollAsyncSocketOnReadWrite;
   end;
 
-threadvar
-  // StartRequest may report a setup failure inline while OnRequest owns the
-  // frontend lock: in this case OnRequest itself returns the gateway error
-  StartingExchange: THttpBufferedProxyExchange;
+  // synchronous preparation only: no request or route pointer survives Start
+  {$ifdef USERECORDWITHMETHODS}
+  TAsyncProxyRequest = record
+  {$else}
+  TAsyncProxyRequest = object
+  {$endif USERECORDWITHMETHODS}
+    Ctxt: THttpServerRequest;
+    Settings: THttpProxyUrlSettings;
+    Server: THttpAsyncServer;
+    Limit: integer;
+    Remote: TUri;
+    Head: TProxyHeaderContext;
+    function StartBuffered(var Upstream: TUri; const UpstreamHeaders: RawUtf8): cardinal;
+    function StartStreaming(const Addr: TNetAddr): cardinal;
+    function StartRoute(One: THttpProxyUrl; Early: boolean): cardinal;
+  end;
 
-function ProxyHeaders(const Source: RawUtf8; Request: boolean;
-  out Headers: RawUtf8; Streaming: boolean = false;
-  StripIdentity: boolean = false; Encoding: PRawUtf8 = nil): boolean;
+
+{ TProxyHeaderContext }
+
+procedure TProxyHeaderContext.InitEvent(Ctxt: THttpServerRequest;
+  aEvent: TOnHttpProxyHeaders);
+begin
+  Event := aEvent;
+  if Assigned(Event) then
+  begin
+    Method := Ctxt.Method;
+    Url := Ctxt.Url;
+  end
+  else
+  begin
+    Method := '';
+    Url := '';
+  end;
+end;
+
+function TProxyHeaderContext.Filter(const Source: RawUtf8; var Dest: RawUtf8;
+  Flags: TProxyHeaderFlags): boolean;
 var
   p, e, next, colon, v: PUtf8Char;
   len: PtrInt;
-  options: TRawUtf8List;
-  h: TSynTempAdder;
+  connection: TCgiConnectionHeaders; // stack-local options buffer
   keep: boolean;
+  h: TSynTempAdder;
 begin
   result := false;
-  Headers := '';
+  Dest := '';
+  fEncoding := '';
   p := pointer(Source);
   e := p + length(Source);
-  options := nil;
+  connection.Init;
   h.Init;
   try
     while p < e do
@@ -2025,32 +2091,30 @@ begin
       keep := false;
       case IdemPCharSep(p, PROXY_CGIHEADER) of
         0:
-          keep := not Streaming; // CGI Status is not a forwarded HTTP field
+          keep := not (phStreaming in Flags); // CGI Status is not a forwarded HTTP field
         1:
-          keep := Streaming; // otherwise content type is passed separately
+          keep := phStreaming in Flags; // otherwise content type is passed separately
         2, 5..12:
           ; // framing/hop-by-hop fields are generated per hop
         4:
-          if not CgiConnectionOptions(colon + 1, p + len - colon - 1, options) then
+          if not connection.Parse(colon + 1, p + len - colon - 1) then
             exit;
         13:
-          keep := not Request; // upstream Host is generated from configuration
+          keep := not (phRequest in Flags); // upstream Host is generated from configuration
         14:
-          keep := Streaming or
-                  (not Request); // end-to-end User-Agent
+          keep := Flags * [phStreaming, phRequest] <> [phRequest]; // User-Agent
         15, 16:
-          keep := (not Request) and
-                  (not Streaming); // Expect, RemoteIP
+          keep := Flags * [phRequest, phStreaming] = []; // Expect, RemoteIP
         17..22:
-          // never forward client-supplied identity assertions if StripIdentity
-          keep := not (Request and StripIdentity);
+          // never forward client-supplied identity assertions if phStripIdentity
+          keep := not ([phRequest, phStripIdentity] <= Flags);
         23: // Content-Encoding
           begin
             keep := true;
-            if Encoding <> nil then
+            if phEncoding in Flags then
             begin
-              Append(Encoding^, p, len);
-              Append(Encoding^, #13#10);
+              Append(fEncoding, p, len);
+              Append(fEncoding, #13#10);
             end;
           end;
       else
@@ -2063,48 +2127,61 @@ begin
       end;
       p := next;
     end;
-    CgiRemoveConnectionHeaders(h, options);
+    connection.Remove(h);
     if h.Size > 0 then
-      FastSetString(Headers, h.Buffer, h.Size - 2);
-    if Streaming and
+      FastSetString(Dest, h.Buffer, h.Size - 2);
+    if (phStreaming in Flags) and
        (FindNameValue(pointer(Source), 'CONTENT-ENCODING:') <> nil) and
-       (FindNameValue(pointer(Headers), 'CONTENT-ENCODING:') = nil) then
+       (FindNameValue(pointer(Dest), 'CONTENT-ENCODING:') = nil) then
       exit; // do not silently relabel unchanged compressed representation bytes
     result := true;
   finally
-    options.Free;
+    connection.Done;
     h.Store.Done;
   end;
 end;
 
-function RouteHeaders(const Source: RawUtf8; Request, Streaming: boolean;
-  const Method, Url: RawUtf8; Status, MaxBytes: integer; Event: TOnHttpProxyHeaders;
-  out Headers: RawUtf8): boolean;
-var
-  edited, encoding, afterEncoding: RawUtf8;
+function TProxyHeaderContext.Parse(const Source: RawUtf8;
+  Flags: TProxyHeaderFlags): boolean;
+begin
+  result := Filter(Source, Headers, Flags);
+end;
+
+function TProxyHeaderContext.Route(const Source: RawUtf8;
+  Flags: TProxyHeaderFlags): boolean;
 begin
   result := false;
-  if length(Source) > MaxBytes then
+  Headers := '';
+  if length(Source) > MaxHeaderBytes then
     exit;
   if not Assigned(Event) then
   begin
-    result := ProxyHeaders(Source, Request, Headers, Streaming, true);
+    result := Parse(Source, Flags + [phStripIdentity]);
     exit;
   end;
-  result := false;
-  if not ProxyHeaders(Source, Request, edited, Streaming, true, @encoding) then
-    exit;
   try
-    Event(Method, Url, Status, edited);
-  except
-    exit;
+    if not Filter(Source, fEdited, Flags + [phStripIdentity, phEncoding]) then
+      exit;
+    fBeforeEncoding := fEncoding;
+    try
+      Event(Method, Url, Status, fEdited);
+    except
+      exit;
+    end;
+    // validate again after edits: reject reserved fields and representation changes
+    result := (length(fEdited) <= MaxHeaderBytes) and
+              Filter(fEdited, Headers, Flags + [phEncoding]) and
+              (Headers = fEdited) and
+              (fBeforeEncoding = fEncoding);
+  finally
+    fEdited := '';
+    fBeforeEncoding := '';
+    fEncoding := '';
   end;
-  // validate again after edits: reject reserved fields and representation changes
-  result := (length(edited) <= MaxBytes) and
-            ProxyHeaders(edited, Request, Headers, Streaming, false, @afterEncoding) and
-            (Headers = edited) and
-            (encoding = afterEncoding);
 end;
+
+
+{ THttpProxyExchange }
 
 function THttpProxyExchange.ResponseHeaders(var Http: THttpRequestContext;
   out Status: integer; out Headers: RawUtf8): boolean;
@@ -2123,15 +2200,19 @@ begin
      not (Status in [100, 103]) then
     exit; // live 101 handoff is a separate patch
   Http.ParseHeaderFinalize;
-  result := RouteHeaders(Http.Headers, false, true, Policy.Method, Policy.Url,
-    Status, Policy.MaxHeaderBytes, Policy.Response, Headers);
+  Policy.Status := Status;
+  result := Policy.Route(Http.Headers, [phStreaming]);
+  Headers := Policy.Headers;
+  Policy.Headers := '';
 end;
+
+
+{ THttpBufferedProxyExchange }
 
 function THttpBufferedProxyExchange.OnState(Sender: TObject; State: TOnHttpClientState;
   Connection: THttpAsyncClientConnection): TPollAsyncSocketOnReadWrite;
 var
   http: PHttpRequestContext;
-  headers: RawUtf8;
 begin
   http := @Connection.Http;
   result := soContinue;
@@ -2139,11 +2220,11 @@ begin
     hcsBeforeSendHeaders:
       begin
         http^.ContentMaxSize := Limit;
-        if RequestHeaders <> '' then
+        if Policy.Headers <> '' then
         begin
           dec(http^.Head.Len, 2); // replace the final empty line
-          http^.Head.Append([RequestHeaders, #13#10#13#10]);
-          RequestHeaders := '';
+          http^.Head.Append([Policy.Headers, #13#10#13#10]);
+          Policy.Headers := '';
         end;
       end;
     hcsHeadersReceived:
@@ -2159,20 +2240,21 @@ begin
     hcsFailed:
       begin
         result := soClose;
-        if StartingExchange = self then
-          exit;
+        if Connection.StartFailed then
+          exit; // the synchronous caller owns setup failure and the exchange
         try
           if Server.Async.Terminated then
             exit; // the frontend registry is being released
+          Policy.Status := Connection.ResponseStatus;
+          Policy.MaxHeaderBytes := Server.HeadersMaximumSize;
           if (State = hcsFinished) and
              (Connection.ResponseStatus >= 200) and
              (length(http^.Content) <= Limit) and
              ((http^.ContentType = '') or
               (http^.ContentType[1] <> '!')) and
-             RouteHeaders(http^.Headers, false, false, Policy.Method, Policy.Url,
-               Connection.ResponseStatus, Server.HeadersMaximumSize, Policy.Response, headers) then
+             Policy.Route(http^.Headers, []) then
             Server.AsyncResponse(Handle, RawUtf8(http^.Content), http^.ContentType,
-              Connection.ResponseStatus, headers)
+              Connection.ResponseStatus, Policy.Headers)
           else
             Server.AsyncResponseError(Handle, 'Upstream request failed', HTTP_BADGATEWAY);
         finally
@@ -2182,18 +2264,17 @@ begin
   end;
 end;
 
-function BufferedProxyRequest(Ctxt: THttpServerRequest; var Upstream: TUri;
-  const UpstreamHeaders: RawUtf8; MaxBytes: integer; Route: THttpProxyUrlSettings): cardinal;
+{ TAsyncProxyRequest }
+
+function TAsyncProxyRequest.StartBuffered(var Upstream: TUri;
+  const UpstreamHeaders: RawUtf8): cardinal;
 var
-  exchange, previous: THttpBufferedProxyExchange;
-  owner: THttpAsyncServer;
-  handle: TConnectionAsyncHandle;
-  headers: RawUtf8;
+  exchange: THttpBufferedProxyExchange;
 begin
   result := HTTP_BADREQUEST;
   if (Ctxt = nil) or
      (not (Ctxt.Server is THttpAsyncServer)) or
-     (MaxBytes <= 0) or
+     (Limit <= 0) or
      HasControlChars(pointer(Upstream.Address), length(Upstream.Address)) or
      HasControlChars(pointer(Upstream.Server), length(Upstream.Server)) or
      (PosExChar(' ', Upstream.Address) <> 0) then
@@ -2207,58 +2288,122 @@ begin
     exit; // a still-encoded entity requires an explicit upstream encoding policy
   result := HTTP_PAYLOADTOOLARGE;
   if (Ctxt.InContentStream <> nil) or
-     (length(Ctxt.InContent) > MaxBytes) then
+     (length(Ctxt.InContent) > Limit) then
     exit;
   result := HTTP_BADREQUEST;
-  if Route <> nil then
+  Server := THttpAsyncServer(Ctxt.Server);
+  Head.Headers := '';
+  if Settings <> nil then
   begin
-    if not RouteHeaders(Ctxt.InHeaders, true, false, Ctxt.Method, Ctxt.Url, 0,
-        THttpAsyncServer(Ctxt.Server).HeadersMaximumSize, Route.OnUpstreamRequestHeaders, headers) then
+    Head.MaxHeaderBytes := Server.HeadersMaximumSize;
+    Head.Status := 0;
+    Head.InitEvent(Ctxt, Settings.OnUpstreamRequestHeaders);
+    if not Head.Route(Ctxt.InHeaders, [phRequest]) then
       exit;
   end
   else if UpstreamHeaders <> '' then
   begin
-    if not ProxyHeaders(UpstreamHeaders, true, headers) then
+    if not Head.Parse(UpstreamHeaders, [phRequest]) then
       exit;
   end
   else if hroHeadersUnfiltered in Ctxt.ConnectionHttp^.Options then
-    if not ProxyHeaders(Ctxt.InHeaders, true, headers) then
+    if not Head.Parse(Ctxt.InHeaders, [phRequest]) then
       exit;
-  owner := THttpAsyncServer(Ctxt.Server);
-  handle := Ctxt.AsyncHandle;
   exchange := THttpBufferedProxyExchange.Create;
-  if (Route <> nil) and Assigned(Route.OnDownstreamResponseHeaders) then
-  begin
-    exchange.Policy.Method := Ctxt.Method;
-    exchange.Policy.Url := Ctxt.Url;
-    exchange.Policy.Response := Route.OnDownstreamResponseHeaders;
-  end;
-  exchange.Server := owner;
-  exchange.Handle := handle;
-  exchange.Limit := MaxBytes;
-  exchange.RequestHeaders := headers;
-  previous := StartingExchange;
-  StartingExchange := exchange;
   try
+    if Settings <> nil then
+      exchange.Policy.InitEvent(Ctxt, Settings.OnDownstreamResponseHeaders);
+    exchange.Server := Server;
+    exchange.Handle := Ctxt.AsyncHandle;
+    exchange.Limit := Limit;
+    exchange.Policy.Headers := Head.Headers;
     result := HTTP_BADGATEWAY;
-    if owner.Clients.StartRequest(nil, Upstream, Ctxt.Method, '', '',
+    if Server.Clients.StartRequest(nil, Upstream, Ctxt.Method, '', '',
          nil, exchange.OnState, nil, [hcsBeforeSendHeaders, hcsHeadersReceived, hcsFinished, hcsFailed],
          Ctxt.InContent, Ctxt.InContentType) = nrOk then
     begin
-      exchange := nil; // terminal callback owns the exchange
+      exchange := nil; // terminal callback owns the exchange, possibly already freed
       result := HTTP_ASYNCRESPONSE;
     end;
   finally
-    StartingExchange := previous;
     exchange.Free;
   end;
+end;
+
+function TAsyncProxyRequest.StartStreaming(const Addr: TNetAddr): cardinal;
+var
+  exchange: THttpProxyExchange;
+begin
+  result := HTTP_BADREQUEST;
+  if HasControlChars(pointer(Remote.Address), length(Remote.Address)) or
+     HasControlChars(pointer(Remote.Server), length(Remote.Server)) or
+     (PosExChar(' ', Remote.Address) <> 0) then
+    exit;
+  Head.MaxHeaderBytes := Server.HeadersMaximumSize;
+  Head.Status := 0;
+  Head.InitEvent(Ctxt, Settings.OnUpstreamRequestHeaders);
+  if not Head.Route(Ctxt.InHeaders, [phRequest, phStreaming]) then
+    exit;
+  exchange := THttpProxyExchange.Create;
+  exchange.Policy.MaxHeaderBytes := Server.HeadersMaximumSize;
+  exchange.Policy.InitEvent(Ctxt, Settings.OnDownstreamResponseHeaders);
+  // Start consumes the initial reference: no route object is retained
+  result := exchange.Start(THttpAsyncServerConnection(Ctxt.Connection),
+    Remote, Addr, Head.Headers);
+end;
+
+function TAsyncProxyRequest.StartRoute(One: THttpProxyUrl; Early: boolean): cardinal;
+var
+  p, q, e: PUtf8Char;
+  prefixlen: PtrInt;
+begin
+  result := HTTP_BADREQUEST;
+  if (Ctxt = nil) or
+     (One = nil) then
+    exit;
+  // remove the local route prefix while keeping the original encoded path and
+  // query string: router validation in OnExecute already matched this prefix
+  Remote := One.fRemoteUri;
+  prefixlen := length(One.fFastCgiPrefix);
+  if prefixlen < length(Ctxt.Url) then
+  begin
+    p := PUtf8Char(pointer(Ctxt.Url)) + prefixlen;
+    e := PUtf8Char(pointer(Ctxt.Url)) + length(Ctxt.Url);
+    q := PosChar(p, '?');
+    if q = nil then
+      q := e;
+    if (p < q) and
+       (p^ = '/') then
+      inc(p);
+    if p < q then
+    begin
+      if Remote.Address <> '' then
+        AppendIfNone(Remote.Address, '/');
+      Append(Remote.Address, p, q - p);
+    end;
+    Append(Remote.Address, q, e - q);
+  end;
+  Settings := One.Settings;
+  if not Early then
+  begin
+    // chunked messages and the old explicit helper retain buffered behavior
+    Limit := 8 * 1024 * 1024;
+    result := StartBuffered(Remote, '');
+  end
+  else
+    result := StartStreaming(One.fProxyAddr);
 end;
 
 
 function HttpAsyncProxyRequest(Ctxt: THttpServerRequest; var Upstream: TUri;
   const UpstreamHeaders: RawUtf8; MaxBytes: integer): cardinal;
+var
+  req: TAsyncProxyRequest;
 begin
-  result := BufferedProxyRequest(Ctxt, Upstream, UpstreamHeaders, MaxBytes, nil);
+  req.Ctxt := Ctxt;
+  req.Settings := nil;
+  req.Limit := MaxBytes;
+  result := req.StartBuffered(Upstream, UpstreamHeaders);
 end;
 
 
@@ -4183,63 +4328,11 @@ end;
 function THttpProxyServer.OnAsyncProxy(Ctxt: THttpServerRequest;
   One: THttpProxyUrl; Early: boolean): cardinal;
 var
-  upstream: TUri;
-  headers: RawUtf8;
-  exchange: THttpProxyExchange;
-  p, q, e: PUtf8Char;
-  prefixlen: PtrInt;
+  req: TAsyncProxyRequest;
 begin
-  result := HTTP_BADREQUEST;
-  if (Ctxt = nil) or
-     (One = nil) then
-    exit;
-  // remove the local route prefix while keeping the original encoded path and
-  // query string: router validation in OnExecute already matched this prefix
-  upstream := One.fRemoteUri;
-  prefixlen := length(One.fFastCgiPrefix);
-  if prefixlen < length(Ctxt.Url) then
-  begin
-    p := PUtf8Char(pointer(Ctxt.Url)) + prefixlen;
-    e := PUtf8Char(pointer(Ctxt.Url)) + length(Ctxt.Url);
-    q := PosChar(p, '?');
-    if q = nil then
-      q := e;
-    if (p < q) and
-       (p^ = '/') then
-      inc(p);
-    if p < q then
-    begin
-      if upstream.Address <> '' then
-        AppendIfNone(upstream.Address, '/');
-      Append(upstream.Address, p, q - p);
-    end;
-    Append(upstream.Address, q, e - q);
-  end;
-  if not Early then
-  begin
-    // chunked messages and the old explicit helper retain buffered behavior
-    result := BufferedProxyRequest(Ctxt, upstream, '', 8 * 1024 * 1024, One.Settings);
-    exit;
-  end;
-  result := HTTP_BADREQUEST;
-  if HasControlChars(pointer(upstream.Address), length(upstream.Address)) or
-     HasControlChars(pointer(upstream.Server), length(upstream.Server)) or
-     (PosExChar(' ', upstream.Address) <> 0) or
-     not RouteHeaders(Ctxt.InHeaders, true, true, Ctxt.Method, Ctxt.Url, 0,
-       fServer.HeadersMaximumSize, One.Settings.OnUpstreamRequestHeaders, headers) then
-    exit;
-  exchange := THttpProxyExchange.Create;
-  exchange.Policy.MaxHeaderBytes := fServer.HeadersMaximumSize;
-  if Assigned(One.Settings.OnDownstreamResponseHeaders) then
-  begin
-    exchange.Policy.Method := Ctxt.Method;
-    exchange.Policy.Url := Ctxt.Url;
-    exchange.Policy.Response := One.Settings.OnDownstreamResponseHeaders;
-  end;
-  // start consumes the initial reference: route URI/address are copied before
-  // the backend is published; no route object is retained by the exchange
-  result := exchange.Start(THttpAsyncServerConnection(Ctxt.Connection),
-    upstream, One.fProxyAddr, headers);
+  req.Ctxt := Ctxt;
+  req.Server := fServer;
+  result := req.StartRoute(One, Early);
 end;
 
 function THttpProxyServer.OnExecute(Ctxt: THttpServerRequestAbstract): cardinal;

@@ -1256,6 +1256,7 @@ type
     fResponseStatus: integer;
     fOnStateChange: TOnHttpClientStates; // 8-bit
     fTerminal: boolean; // hcsFinished or hcsFailed, even if not subscribed
+    fStartFailed: boolean; // hcsFailed reported inline by StartRequest
     fTls: TNetTlsContext;
     fSecureHost: RawUtf8;
     fRequestBody: RawByteString;
@@ -1265,7 +1266,8 @@ type
     procedure BeforeDestroy; override;
     function OnRead: TPollAsyncSocketOnReadWrite; override;
     function AfterWrite: TPollAsyncSocketOnReadWrite; override;
-    function NotifyStateChange(state: TOnHttpClientState): TPollAsyncSocketOnReadWrite;
+    function NotifyStateChange(state: TOnHttpClientState;
+      aStartFailed: boolean = false): TPollAsyncSocketOnReadWrite;
       {$ifdef HASINLINE} inline; {$endif}
   public
     /// access the request/response parser from within a state callback
@@ -1277,6 +1279,11 @@ type
     /// server response HTTP status code (e.g. 200)
     property ResponseStatus: integer
       read fResponseStatus;
+    /// true for hcsFailed reported inline during StartRequest setup
+    // - the caller should handle the returned TNetResult, not complete an
+    // asynchronous response from within this callback
+    property StartFailed: boolean
+      read fStartFailed;
     /// associated TLS options and informations
     property Tls: TNetTlsContext
       read fTls write fTls;
@@ -6622,13 +6629,16 @@ begin
 end;
 
 function THttpAsyncClientConnection.NotifyStateChange(
-  state: TOnHttpClientState): TPollAsyncSocketOnReadWrite;
+  state: TOnHttpClientState; aStartFailed: boolean): TPollAsyncSocketOnReadWrite;
 begin
   result := soContinue;
   if fTerminal then
     exit;
   if state in [hcsFinished, hcsFailed] then
+  begin
     fTerminal := true; // before calling user code, even if not subscribed
+    fStartFailed := aStartFailed;
+  end;
   if Assigned(fOnStateChanged) and
      (state in fOnStateChange) then
     try
@@ -6667,7 +6677,7 @@ var
   procedure HandleCleanup; // sub-function for FPC Win64-aarch64 compilation
   begin
     try
-      c.NotifyStateChange(hcsFailed);
+      c.NotifyStateChange(hcsFailed, {aStartFailed=}true);
       fOwner.DoLog(sllDebug, 'StartRequest(% %/%)=%',
         [aMethod, aUrl.Server, aUrl.Address, ToText(result)^], self);
     finally

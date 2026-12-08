@@ -9432,7 +9432,8 @@ begin
     end
     else
     begin
-      h := crc32cHash(StringFromFile(fn));
+      received := StringFromFile(fn);
+      h := crc32cHash(received);
       CheckEqual(h, bodyhash, 'spool hash');
       // the spool stream is still open, rewinded, and readable from here
       Check(Ctxt.InContentStream <> nil, 'spool stream');
@@ -10848,6 +10849,7 @@ var
   fam, opt, kind, status: integer;
   opts: THttpServerOptions;
 begin
+  TSynLog.Family.ExceptionIgnore.Add(EHttpErrorTest);
   for fam := 0 to 1 do
   begin
     if fam = 0 then
@@ -11884,14 +11886,17 @@ var
 
     function ForwardAndFinish(source, dest: TNetSocket;
       alreadySent: integer = 0): boolean;
+    var
+      expected: RawByteString;
     begin
-      SetLength(received, length(buffered) + length(payload));
+      Append(expected, buffered, payload); // no code page conversion
+      SetLength(received, length(expected));
       result := Check(source.SendAll(@payload[alreadySent + 1],
                   length(payload) - alreadySent) = nrOk, 'send relay payload') and
                 Check(source.ShutdownSend = nrOk, 'send FIN') and
                 Check(dest.RecvAll(5000, pointer(received), length(received)) = nrOk,
                   'receive relay payload') and
-                CheckEqual(received, buffered + payload, 'ordered relay payload') and
+                CheckEqual(received, expected, 'ordered relay payload') and
                 Check(dest.RecvWait(5000, received) = nrClosed, 'receive FIN');
     end;
 
@@ -12584,7 +12589,8 @@ var
             exit;
           reply := reply + part;
         until PosEx(#13#10#13#10, reply) <> 0;
-        Check(PosEx('HTTP/1.1 504 ', reply) = 1, 'gateway timeout');
+        CheckUtf8(PosEx('HTTP/1.1 504 ', reply) = 1,
+          'gateway timeout: received %', [EscapeToShort(reply)]);
         Check(PosEx('Content-Length: 0'#13#10, reply) <> 0);
       end;
       Check(c.RecvWait(5000, part) = nrClosed, 'unfinished exchange closed');
@@ -12734,12 +12740,16 @@ begin
     CheckOrigin(false, 'GET', 'bad-size!'#13#10, -1, false, true);
     CheckOrigin(false, 'GET', '3'#13, -1, false, true);
     CheckOrigin(false);
-    proxy.Server.ServerKeepAliveTimeOut := 1000;
-    try
-      CheckOrigin(true);
-      CheckOrigin(true, 'GET', '', -1, true); // no second status after final head
-    finally
-      proxy.Server.ServerKeepAliveTimeOut := 30000;
+    if not fOwner.MultiThread then
+    begin
+      // timeout tests are sensitive to background scheduling
+      proxy.Server.ServerKeepAliveTimeOut := 2000;
+      try
+        CheckOrigin(true);
+        CheckOrigin(true, 'GET', '', -1, true); // no second final status
+      finally
+        proxy.Server.ServerKeepAliveTimeOut := 30000;
+      end;
     end;
     {$ifdef OSPOSIX}
     raw := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);

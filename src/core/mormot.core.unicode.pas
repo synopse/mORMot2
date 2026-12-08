@@ -1584,15 +1584,16 @@ function IdemPCharArray(p: PUtf8Char; const upArray: array of PAnsiChar): intege
 // (it will use a fast 16-bit comparison of initial 2 bytes)
 function IdemPPChar(p: PUtf8Char; up: PPAnsiChar): PtrInt;
 
-/// returns the index of a matching beginning of p^ in '|' separated up^ array
+/// returns the index of a matching beginning of p^ in a sep-delimited up^ array
 // - returns -1 if no item matched
-// - ignore case - up^ must be already Upper, delimited AND ENDED with '|'
+// - ignore case - up^ must be already Upper, delimited AND ENDED with sep
+// - up^ must be #0-terminated; sep must be non-zero and not occur within items
 // !  IdemPCharSep('tWo', 'ZERO|ONE|TWO|THREE|') = 2
 // - chars are compared as 7-bit Ansi only (no accentuated chars, nor UTF-8)
 // - warning: this function expects up^ items to have AT LEAST TWO CHARS
 // (it will use a fast 16-bit comparison of initial 2 bytes)
 // - slightly faster than IdemPPChar() since has better CPU L1 cache locality
-function IdemPCharSep(p, up: PUtf8Char): PtrInt;
+function IdemPCharSep(p, up: PUtf8Char; const sep: AnsiChar = '|'): PtrInt;
 
 /// returns the index of a matching beginning of p^ in upArray two characters
 // - returns -1 if no item matched
@@ -1848,6 +1849,9 @@ function UpperCopy255W(dest: PAnsiChar; const source: SynUnicode): PAnsiChar; ov
 // - will copy up to 255 AnsiChar (expect the dest buffer to be array[byte] of
 // AnsiChar), replacing any non WinAnsi character by '?'
 function UpperCopy255W(dest: PAnsiChar; source: PWideChar; L: PtrInt): PAnsiChar; overload;
+
+/// copy raw buffers src^ into dest^ with ASCII 7-bit upper case conversion
+function UpperCopyBuffer(dest, src: PAnsiChar; n: PtrInt; up: PNormTable = nil): PAnsiChar;
 
 /// copy source into dest^ with ASCII 7-bit upper case conversion
 // - returns final dest pointer
@@ -6610,7 +6614,7 @@ begin
   result := -1;
 end;
 
-function IdemPCharSep(p, up: PUtf8Char): PtrInt;
+function IdemPCharSep(p, up: PUtf8Char; const sep: AnsiChar): PtrInt;
 var
   w: word;
   p2: PtrUInt;
@@ -6637,7 +6641,7 @@ begin
         inc(up, 2);
         repeat
           c := PByte(up)^;
-          if c = ord('|') then
+          if c = ord(sep) then
             exit   // found IdemPChar(p^, up^[result])
           else if tab[PtrUInt(up[p2])] <> c then
             break; // at least one char doesn't match
@@ -6648,7 +6652,7 @@ begin
         inc(up);
       repeat
         inc(up);
-      until up^ = '|'; // quickly go to the next value
+      until up^ = sep; // quickly go to the next value
       inc(result);
       inc(up);
     until up^ = #0;
@@ -8291,6 +8295,17 @@ begin
     until L = 0;
   end;
   result := dest;
+end;
+
+function UpperCopyBuffer(dest, src: PAnsiChar; n: PtrInt; up: PNormTable): PAnsiChar;
+begin
+  if up = nil then
+    up := @NormToUpperAnsi7;
+  while n > 0 do
+  begin
+    dec(n);
+    dest[n] := up[src[n]];
+  end;
 end;
 
 function UpperCopy(dest: PAnsiChar; const source: RawUtf8): PAnsiChar;
