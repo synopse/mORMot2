@@ -14509,6 +14509,46 @@ var
   endtix: Int64;
   found: boolean;
 
+  procedure CheckRouteFile;
+  var
+    parsed: TTestProxySettings;
+    route: THttpProxyUrlSettings;
+    name: TFileName;
+  begin
+    name := TempDir + 'proxy-routes.json';
+    parsed := TTestProxySettings.Create;
+    try
+      Check(FileFromString('{"Url":"/single","Source":"' + ORIGIN + '"}', name));
+      CheckEqual(parsed.AddFromFile(name), 1, 'single route object');
+      route := parsed.Url[0];
+      Check(FileFromString('[{"Url":"/async","Source":"' + ORIGIN +
+        '","AsyncProxy":true,"CustomValue":42}, {"Url":"/other","Source":"' +
+        ORIGIN + '"}]', name));
+      CheckEqual(parsed.AddFromFile(name), 2, 'route array');
+      if Check(length(parsed.Url) = 3) then
+      begin
+        Check(parsed.Url[1].AsyncProxy, 'native JSON async proxy flag');
+        if Check(parsed.Url[1] is TTestProxyUrlSettings) then
+          CheckEqual(TTestProxyUrlSettings(parsed.Url[1]).CustomValue, 42,
+            'route subclass loaded through factory');
+      end;
+      Check(FileFromString('[{"Url":"/rollback","Source":"' + ORIGIN +
+        '"},{"Url":"/invalid","UnknownSetting":1}]', name));
+      try
+        parsed.AddFromFile(name);
+        Check(false, 'invalid route should raise');
+      except
+        on E: EHttpProxyServer do
+          Check(PosEx('entry 2', StringToUtf8(E.Message)) > 0, 'file entry context');
+      end;
+      CheckEqual(length(parsed.Url), 3, 'rollback only routes from failed file');
+      Check(parsed.Url[0] = route, 'keep previously loaded route');
+    finally
+      parsed.Free;
+      DeleteFile(name);
+    end;
+  end;
+
   procedure Expect(const method, uri: RawUtf8; expected: integer;
     const header: RawUtf8 = ''; const body: RawByteString = '');
   var
@@ -14596,6 +14636,7 @@ begin
     if not CheckFailed(url is TTestProxyUrlSettings) then
       CheckEqual(TTestProxyUrlSettings(url).CustomValue, 42);
     CheckEqual(url.HttpKeepAlive, 30); // inherited default
+    CheckRouteFile;
     proxy := TTestProxyServer.Create(settings);
     Check(not proxy.FactoryAssignedServer, 'before Start');
     proxy.Start;

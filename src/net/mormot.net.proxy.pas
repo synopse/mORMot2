@@ -925,6 +925,10 @@ type
     property OnDownstreamResponseHeaders: TOnHttpProxyHeaders
       read fOnDownstreamResponseHeaders write fOnDownstreamResponseHeaders;
   published
+    /// select the async HTTP reverse proxy for this HTTP(S) source
+    // - enable StreamFixedLength for streaming to a plain HTTP upstream
+    property AsyncProxy: boolean
+      read fAsyncProxy write fAsyncProxy;
     /// opt in for plain upstreams returning fixed-length or chunked responses
     // - unknown-length or chunked origin responses will fail on this path
     property StreamFixedLength: boolean
@@ -1161,6 +1165,10 @@ type
     fCgiMaxProcesses, fCgiMaxBufferedKB: integer;
     // return a new non-nil URL settings instance, owned once added
     function CreateUrlSettings: THttpProxyUrlSettings; virtual;
+    // decode one strict JSON object into a newly created route
+    // - return false to skip the entry, raise on invalid configuration
+    function LoadUrlSettings(One: THttpProxyUrlSettings;
+      const Json: RawUtf8): boolean; virtual;
   public
     /// initialize the default settings
     constructor Create; override;
@@ -1194,6 +1202,10 @@ type
     /// create a THttpProxyUrlSettings definition for using a callback
     function AddEvent(const request: TOnHttpProxyServerRequest;
       const uri: RawUtf8 = ''): THttpProxyUrlSettings;
+    /// append route definitions from a JSON object or array of objects
+    // - creates each route through CreateUrlSettings and uses strict JSON
+    // - on error, any routes added from this file are removed
+    function AddFromFile(const FileName: TFileName): integer;
     /// load URI definitions from local *.json files (also supports JSON5 or HJson)
     // - returns the number of added THttpProxyUrl instances into Url[]
     function AddFromFiles(const settingsfolder: TFileName;
@@ -3645,6 +3657,84 @@ begin
   result.Url := uri;
   result.OnRequest := request;
   result := AddUrl(result);
+end;
+
+function THttpProxyServerSettings.LoadUrlSettings(One: THttpProxyUrlSettings;
+  const Json: RawUtf8): boolean;
+begin
+  if not ObjectLoadJson(One, Json) then
+    EHttpProxyServer.RaiseUtf8('Invalid proxy route settings', []);
+  result := true;
+end;
+
+function THttpProxyServerSettings.AddFromFile(const FileName: TFileName): integer;
+var
+  json, item: RawUtf8;
+  p, e: PUtf8Char;
+  saved, i, entry: PtrInt;
+
+  procedure AddObject(const Definition: RawUtf8);
+  var
+    one: THttpProxyUrlSettings;
+  begin
+    one := CreateUrlSettings;
+    try
+      try
+        if not LoadUrlSettings(one, Definition) then
+          exit;
+        one := AddUrl(one);
+        if one = nil then
+          EHttpProxyServer.RaiseUtf8('Missing proxy source or request handler', []);
+        one := nil; // now owned by fUrl[]
+      except
+        on E: EHttpProxyServer do
+          EHttpProxyServer.RaiseUtf8('% at entry %: %', [FileName, entry, E.Message]);
+      end;
+    finally
+      one.Free;
+    end;
+  end;
+
+begin
+  json := RawUtf8FromFile(FileName);
+  p := pointer(json);
+  if p <> nil then
+    p := GotoNextNotSpace(p);
+  if (p = nil) or not (p^ in ['{', '[']) or not IsValidJson(json, true) then
+    EHttpProxyServer.RaiseUtf8('Expected a JSON route object or array in %',
+      [FileName]);
+  saved := length(fUrl);
+  entry := 1;
+  try
+    if p^ = '{' then
+      AddObject(json)
+    else
+    begin
+      p := GotoNextNotSpace(p + 1);
+      while p^ <> ']' do
+      begin
+        if p^ <> '{' then
+          EHttpProxyServer.RaiseUtf8('Expected a route object in % at entry %',
+            [FileName, entry]);
+        e := GotoEndJsonItemStrict(p);
+        if e = nil then
+          EHttpProxyServer.RaiseUtf8('Invalid route object in % at entry %',
+            [FileName, entry]);
+        FastSetString(item, p, e);
+        AddObject(item);
+        p := e; // strict parser stopped at the comma or array terminator
+        if p^ <> ']' then
+          p := GotoNextNotSpace(p + 1);
+        inc(entry);
+      end;
+    end;
+  except
+    for i := saved to high(fUrl) do
+      fUrl[i].Free;
+    SetLength(fUrl, saved);
+    raise;
+  end;
+  result := length(fUrl) - saved;
 end;
 
 function THttpProxyServerSettings.AddFromFiles(

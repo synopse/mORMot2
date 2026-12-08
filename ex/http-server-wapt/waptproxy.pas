@@ -24,7 +24,7 @@ type
     fLocationPatterns: TRawUtf8DynArray;
     fLocationOrder, fReturnStatus: integer;
     fMaxRequestBytes: Int64;
-    fReverseProxy, fStaticRoot, fExactMatch, fServeFile: boolean;
+    fStaticRoot, fExactMatch, fServeFile: boolean;
     fForwardSslAuth, fWebSocket, fAllowRange: boolean;
     fAdditionalResponseHeaders: RawUtf8;
     fKind: TWaptLocationKind;
@@ -42,7 +42,7 @@ type
     property LocationPatterns: TRawUtf8DynArray
       read fLocationPatterns write fLocationPatterns;
     property LocationOrder: integer read fLocationOrder write fLocationOrder;
-    property ReverseProxy: boolean read fReverseProxy write fReverseProxy;
+    property ReverseProxy: boolean read fAsyncProxy write fAsyncProxy;
     property StaticRoot: boolean read fStaticRoot write fStaticRoot;
     property ExactMatch: boolean read fExactMatch write fExactMatch;
     property ServeFile: boolean read fServeFile write fServeFile;
@@ -56,6 +56,9 @@ type
   end;
 
   TWaptProxySettings = class(THttpProxyServerSettings)
+  protected
+    function LoadUrlSettings(One: THttpProxyUrlSettings;
+      const Json: RawUtf8): boolean; override;
   public
     constructor Create; override;
     /// load the single JSON route array from the WAPT migration configuration
@@ -92,7 +95,6 @@ uses
   mormot.core.text,
   mormot.core.unicode,
   mormot.core.buffers,
-  mormot.core.json,
   mormot.core.variants,
   mormot.crypt.core,
   mormot.net.sock,
@@ -183,7 +185,7 @@ var
   front: THttpAsyncServerConnection;
 begin
   result := HTTP_SUCCESS;
-  if not fReverseProxy then
+  if not AsyncProxy then
     exit;
   front := THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection);
   if (fMaxRequestBytes > 0) and
@@ -268,14 +270,13 @@ begin
 
   if Source = '' then
     EHttpProxyServer.RaiseUtf8('Missing WAPT source for %', [Url]);
-  if fReverseProxy then
+  if AsyncProxy then
   begin
     // A configured backend is independent of the client-supplied Host header.
     if not uri.From(Source) or uri.Https or (uri.Layer <> nlTcp) or
        (uri.User <> '') or (uri.Password <> '') or
        ((fKind in [wlGlob, wlGlobI]) and not PreservePath) then
       EHttpProxyServer.RaiseUtf8('Invalid WAPT HTTP origin for %', [Url]);
-    fAsyncProxy := true;
     StreamFixedLength := true;
     if fForwardSslAuth then
       OnUpstreamRequest := ForwardIdentity;
@@ -304,7 +305,7 @@ begin
     AddHeaders(headers, line);
   end;
   fAdditionalResponseHeaders := headers;
-  if fReverseProxy and (headers <> '') then
+  if AsyncProxy and (headers <> '') then
     OnDownstreamResponseHeaders := ResponseHeaders;
   // Install even for public routes so selection/validation also runs at headers.
   OnAuthorize := AuthorizeRequest;
@@ -316,65 +317,25 @@ begin
   inherited Create;
 end;
 
-procedure TWaptProxySettings.LoadRoutes(const FileName: TFileName);
+function TWaptProxySettings.LoadUrlSettings(One: THttpProxyUrlSettings;
+  const Json: RawUtf8): boolean;
 var
-  json, item: RawUtf8;
-  p, e: PUtf8Char;
-  route: TWaptRouteSettings;
   fields: TDocVariantData;
-  i, saved, entry: PtrInt;
 begin
-  json := RawUtf8FromFile(FileName);
-  p := pointer(json);
-  if p <> nil then
-    p := GotoNextNotSpace(p);
-  if (p = nil) or (p^ <> '[') or not IsValidJson(json, true) then
-    EHttpProxyServer.RaiseUtf8('Expected a WAPT JSON route array in %', [FileName]);
-  saved := length(fUrl);
-  entry := 0;
-  try
-    p := GotoNextNotSpace(p + 1);
-    while p^ <> ']' do
-    begin
-      inc(entry);
-      if p^ <> '{' then
-        EHttpProxyServer.RaiseUtf8('Expected a WAPT route object in %', [FileName]);
-      e := GotoEndJsonItemStrict(p);
-      if e = nil then
-        EHttpProxyServer.RaiseUtf8('Invalid WAPT route object in %', [FileName]);
-      FastSetString(item, p, e);
-      if not fields.InitJson(item, JSON_FAST) then
-        EHttpProxyServer.RaiseUtf8('Invalid WAPT route object in %', [FileName]);
-      // Recognize the archive's legacy transport metadata. Keep strict parsing
-      // for route and ACL fields so a misspelled policy fails at startup.
-      fields.Delete(['ProxyTimeoutMS', 'StreamRequest', 'StreamResponse',
-        'MaxResponseBytes', 'WebSocketIdleSec', 'SpoolDirectory', 'NginxServerName']);
-      route := TWaptRouteSettings(CreateUrlSettings);
-      try
-        if not ObjectLoadJson(route, fields.ToJson) then
-          EHttpProxyServer.RaiseUtf8('Invalid WAPT route settings in % at entry %',
-            [FileName, entry]);
-        if not route.Disabled then
-        begin
-          route.Configure;
-          AddUrl(route);
-          route := nil;
-        end;
-      finally
-        route.Free;
-      end;
-      p := e; // strict parser stopped at the comma or array terminator
-      if p^ <> ']' then
-        p := GotoNextNotSpace(p + 1);
-    end;
-    if length(fUrl) = saved then
-      EHttpProxyServer.RaiseUtf8('No enabled WAPT routes in %', [FileName]);
-  except
-    for i := saved to high(fUrl) do
-      fUrl[i].Free;
-    SetLength(fUrl, saved);
-    raise;
-  end;
+  if not fields.InitJson(Json, JSON_FAST) then
+    EHttpProxyServer.RaiseUtf8('Invalid WAPT route object', []);
+  // Ignore only known archive metadata, so misspelled ACL fields still fail.
+  fields.Delete(['ProxyTimeoutMS', 'StreamRequest', 'StreamResponse',
+    'MaxResponseBytes', 'WebSocketIdleSec', 'SpoolDirectory', 'NginxServerName']);
+  result := inherited LoadUrlSettings(One, fields.ToJson) and not One.Disabled;
+  if result then
+    TWaptRouteSettings(One).Configure;
+end;
+
+procedure TWaptProxySettings.LoadRoutes(const FileName: TFileName);
+begin
+  if AddFromFile(FileName) = 0 then
+    EHttpProxyServer.RaiseUtf8('No enabled WAPT routes in %', [FileName]);
 end;
 
 function NormalizeWaptPath(const Target: RawUtf8; out Path: RawUtf8): boolean;
@@ -581,7 +542,7 @@ begin
     result := loc.Router.Process(Ctxt);
     if result = 0 then
       result := HTTP_NOTFOUND
-    else if not loc.Settings.ReverseProxy and
+    else if not loc.Settings.AsyncProxy and
             (loc.Settings.AdditionalResponseHeaders <> '') then
       Ctxt.SetOutCustomHeader([loc.Settings.AdditionalResponseHeaders]);
   end;
