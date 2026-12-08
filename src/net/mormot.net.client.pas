@@ -5732,20 +5732,28 @@ end;
 const
   TLS_ROUNDS = 1000;
   TLS_SALT = 'a41c0c2447821c01afdcdc75f7ab8a0a';
+  // existing JSON/URI option names; '' means not persisted
+  TLS_OPTION_NAME: array[TNetTlsOption] of RawUtf8 = (
+    'ti', '', 'ta', 'td', '', '', '', 'tu', '');
 
 function SaveNetTlsContext(const TLS: TNetTlsContext;
   const Secret: RawByteString): variant;
+var
+  o: TNetTlsOption;
+  options: TNetTlsOptions;
 begin
   VarClear(result{%H-});
-  TDocVariantData(result).InitObject([
-    'te', TLS.Enabled,
-    'ti', TLS.IgnoreCertificateErrors,
-    'ta', TLS.AllowDeprecatedTls,
-    'td', TLS.DisableTls13,
-    'tu', TLS.ClientAllowUnsafeRenegotation,
+  TDocVariantData(result).InitObject(['te', TLS.Enabled],
+    JSON_FAST, {dontAddDefault=}true);
+  options := TLS.Options;
+  for o := low(o) to high(o) do
+    if (o in options) and
+       (TLS_OPTION_NAME[o] <> '') then
+      TDocVariantData(result).AddValue(TLS_OPTION_NAME[o], true);
+  TDocVariantData(result).AddNameValuesToObject([
     'cf', TLS.CertificateFile,
     'ca', TLS.CACertificatesFile,
-    'pf', TLS.PrivateKeyFile], JSON_FAST, {dontAddDefault=}true);
+    'pf', TLS.PrivateKeyFile], {dontAddDefault=}true);
   if (TLS.PrivateKeyFile <> '') and
      (TLS.PrivatePassword <> '') then
     TDocVariantData(result).AddValueText('pp',
@@ -5755,12 +5763,21 @@ end;
 
 procedure LoadNetTlsContext(var TLS: TNetTlsContext; const V: TDocVariantData;
   const Secret: RawByteString);
+var
+  o: TNetTlsOption;
+  options: TNetTlsOptions;
+  b: boolean;
 begin
   V.GetAsBoolean('te', TLS.Enabled);
-  V.GetAsBoolean('ti', TLS.IgnoreCertificateErrors);
-  V.GetAsBoolean('ta', TLS.AllowDeprecatedTls);
-  V.GetAsBoolean('td', TLS.DisableTls13);
-  V.GetAsBoolean('tu', TLS.ClientAllowUnsafeRenegotation);
+  options := TLS.Options;
+  for o := low(o) to high(o) do
+    if (TLS_OPTION_NAME[o] <> '') and
+       V.GetAsBoolean(TLS_OPTION_NAME[o], b) then
+      if b then
+        include(options, o)
+      else
+        exclude(options, o);
+  TLS.Options := options;
   V.GetAsRawUtf8('cf', TLS.CertificateFile);
   V.GetAsRawUtf8('ca', TLS.CACertificatesFile);
   V.GetAsRawUtf8('pf', TLS.PrivateKeyFile);

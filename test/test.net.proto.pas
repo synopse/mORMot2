@@ -230,6 +230,8 @@ type
     /// validate TNetTlsContext.Groups and the negotiated group over OpenSSL
     procedure DoTlsGroups(Sender: TObject);
     {$endif USE_OPENSSL}
+    /// validate TLS options and their backward-compatible persistence
+    procedure DoTNetTlsContext;
     /// validate that hsoHeadersUnfiltered applies to kept-alive requests
     procedure DoHttpKeepAliveOptions(Sender: TObject);
     function DoKeepAliveOptionsRequest(Ctxt: THttpServerRequestAbstract): cardinal;
@@ -7638,6 +7640,75 @@ begin
   result := ShortStringToUtf8(tmp);
 end;
 
+procedure TNetworkProtocols.DoTNetTlsContext;
+const
+  PERSISTED: TNetTlsOptions = [toIgnoreCertificateErrors, toAllowDeprecatedTls,
+    toDisableTls13, toClientAllowUnsafeRenegotation];
+var
+  tls: TNetTlsContext;
+  opt: THttpRequestExtendedOptions;
+  o: TNetTlsOption;
+  v: TDocVariantData;
+  options: TNetTlsOptions;
+  params: RawUtf8;
+begin
+  InitNetTlsContext(tls);
+  Check(tls.Options = []);
+  tls.Enabled := true;
+  for o := low(o) to high(o) do
+  begin
+    tls.Options := [o];
+    Check(tls.Options = [o]);
+    Check(tls.IgnoreCertificateErrors = (o = toIgnoreCertificateErrors));
+    Check(tls.WithPeerInfo = (o = toWithPeerInfo));
+    Check(tls.AllowDeprecatedTls = (o = toAllowDeprecatedTls));
+    Check(tls.DisableTls13 = (o = toDisableTls13));
+    Check(tls.ClientCertificateAuthentication = (o = toClientCertificateAuthentication));
+    Check(tls.ClientCertificateOptional = (o = toClientCertificateOptional));
+    Check(tls.ClientVerifyOnce = (o = toClientVerifyOnce));
+    Check(tls.ClientAllowUnsafeRenegotation = (o = toClientAllowUnsafeRenegotation));
+    Check(tls.ReleaseBuffers = (o = toReleaseBuffers));
+    Check(tls.Enabled);
+  end;
+  tls.Options := [];
+  Check(tls.Options = []);
+  tls.IgnoreCertificateErrors := true;
+  tls.WithPeerInfo := true;
+  tls.AllowDeprecatedTls := true;
+  tls.DisableTls13 := true;
+  tls.ClientCertificateAuthentication := true;
+  tls.ClientCertificateOptional := true;
+  tls.ClientVerifyOnce := true;
+  tls.ClientAllowUnsafeRenegotation := true;
+  tls.ReleaseBuffers := true;
+  options := [low(TNetTlsOption) .. high(TNetTlsOption)];
+  Check(tls.Options = options);
+  ResetNetTlsContext(tls);
+  Check(not tls.Enabled);
+  Check(tls.Options = options);
+  opt.Init;
+  opt.TLS := tls;
+  opt.TLS.Enabled := true;
+  opt.TLS.CertificateFile := '/c';
+  opt.TLS.CACertificatesFile := '/ca';
+  opt.TLS.PrivateKeyFile := '/p';
+  opt.ReceiveTimeoutMS := 4321;
+  CheckEqual(VariantSaveJson(opt.ToDocVariant),
+    '{"te":true,"ti":true,"ta":true,"td":true,"tu":true,' +
+    '"cf":"/c","ca":"/ca","pf":"/p","tr":4321}');
+  params := opt.ToUrlEncode('');
+  CheckEqual(params,
+    '?te=1&ti=1&ta=1&td=1&tu=1&cf=%2Fc&ca=%2Fca&pf=%2Fp&tr=4321');
+  Check(opt.InitFromUrl(copy(params, 2, MaxInt)), 'InitFromUrl');
+  Check(opt.TLS.Enabled, 'TLS.Enabled');
+  Check(opt.TLS.Options = PERSISTED, 'TLS.Options');
+  CheckEqual(opt.ReceiveTimeoutMS, 4321);
+  // loading individual keys should not clear omitted or non-persisted flags
+  v.InitObject(['ti', false, 'td', false], JSON_FAST);
+  LoadNetTlsContext(tls, v);
+  Check(tls.Options = options - [toIgnoreCertificateErrors, toDisableTls13]);
+end;
+
 procedure TNetworkProtocols._THttpPeerCache;
 var
   hpc: THttpPeerCacheHook;
@@ -10599,6 +10670,7 @@ var
   fam, i: integer;
   first: RawUtf8;
 begin
+  DoTNetTlsContext;
   for fam := 0 to 1 do
   begin
     // the request options computed from the server options should apply to

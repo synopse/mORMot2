@@ -1006,6 +1006,20 @@ type
   TOnNetTlsAcceptServerName = function(Context: PNetTlsContext; TLS: pointer;
     ServerName: PUtf8Char): pointer of object;
 
+  /// TNetTlsContext input boolean flags, as a set for bulk configuration
+  // - see the corresponding TNetTlsContext fields for their meaning
+  TNetTlsOption = (
+    toIgnoreCertificateErrors,
+    toWithPeerInfo,
+    toAllowDeprecatedTls,
+    toDisableTls13,
+    toClientCertificateAuthentication,
+    toClientCertificateOptional,
+    toClientVerifyOnce,
+    toClientAllowUnsafeRenegotation,
+    toReleaseBuffers);
+  TNetTlsOptions = set of TNetTlsOption;
+
   /// TLS Options and Information for a given TCrtSocket/INetTls connection
   // - implemented by mormot.lib.openssl11 or the native Windows SChannel
   // backend; some options remain specific to OpenSSL
@@ -1024,7 +1038,15 @@ type
   // !   Free;
   // ! end;
   // - for passing a PNetTlsContext, use InitNetTlsContext for initialization
+  {$ifdef USERECORDWITHMETHODS}
   TNetTlsContext = record
+  {$else}
+  TNetTlsContext = object
+  {$endif USERECORDWITHMETHODS}
+  private
+    function GetOptions: TNetTlsOptions;
+    procedure SetOptions(Value: TNetTlsOptions);
+  public
     /// output: set by ConnectUri/OpenBind method once TLS is established
     Enabled: boolean;
     /// input: let HTTPS be less paranoid about TLS certificates
@@ -1217,6 +1239,10 @@ type
     // - is a PSSL_CTX on OpenSSL, or a shared server credential on SChannel
     // - borrowed pointer: the bound INetTls must stay alive during AfterAccept
     AcceptCert: pointer;
+    /// get or set all input Boolean flags at once
+    // - computed from the fields above; Enabled and output fields are unaffected
+    property Options: TNetTlsOptions
+      read GetOptions write SetOptions;
   end;
 
   /// abstract definition of the TLS encrypted layer
@@ -5044,6 +5070,42 @@ end;
 
 
 { ******************** TLS / HTTPS Encryption Abstract Layer }
+
+function TNetTlsContext.GetOptions: TNetTlsOptions;
+begin
+  result := [];
+  if IgnoreCertificateErrors then
+    include(result, toIgnoreCertificateErrors);
+  if WithPeerInfo then
+    include(result, toWithPeerInfo);
+  if AllowDeprecatedTls then
+    include(result, toAllowDeprecatedTls);
+  if DisableTls13 then
+    include(result, toDisableTls13);
+  if ClientCertificateAuthentication then
+    include(result, toClientCertificateAuthentication);
+  if ClientCertificateOptional then
+    include(result, toClientCertificateOptional);
+  if ClientVerifyOnce then
+    include(result, toClientVerifyOnce);
+  if ClientAllowUnsafeRenegotation then
+    include(result, toClientAllowUnsafeRenegotation);
+  if ReleaseBuffers then
+    include(result, toReleaseBuffers);
+end;
+
+procedure TNetTlsContext.SetOptions(Value: TNetTlsOptions);
+begin
+  IgnoreCertificateErrors         := toIgnoreCertificateErrors in Value;
+  WithPeerInfo                    := toWithPeerInfo in Value;
+  AllowDeprecatedTls              := toAllowDeprecatedTls in Value;
+  DisableTls13                    := toDisableTls13 in Value;
+  ClientCertificateAuthentication := toClientCertificateAuthentication in Value;
+  ClientCertificateOptional       := toClientCertificateOptional in Value;
+  ClientVerifyOnce                := toClientVerifyOnce in Value;
+  ClientAllowUnsafeRenegotation   := toClientAllowUnsafeRenegotation in Value;
+  ReleaseBuffers                  := toReleaseBuffers in Value;
+end;
 
 procedure InitNetTlsContext(var TLS: TNetTlsContext); overload;
 begin
