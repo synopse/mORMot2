@@ -61,6 +61,8 @@ type
     procedure CatalogRunCert(Context: TObject);
     procedure CatalogRunCertMismatch(const Cert: ICryptCert;
       Other: TCryptAsymAlgo);
+    procedure CatalogRunCertMixed(const Issuer: ICryptCert;
+      Leaf, Expected: TCryptAsymAlgo);
     procedure CatalogRunStore(Context: TObject);
     procedure RsaSlow(Context: TObject);
     procedure CrcSlow(Context: TObject); // 32-bit, 64-bit and 128-bit hash
@@ -4592,71 +4594,6 @@ var
   crt, crt2: TCryptCertAlgo;
   ca, c: ICryptCert;
   fmt: TCryptCertFormat;
-  n, s: RawByteString;
-  cv: TCryptCertValidity;
-
-  procedure CheckMixed(LeafAlgo: TCryptCertAlgo; const Issuer: ICryptCert);
-  var
-    leaf, loaded, wrong: ICryptCert;
-    x: TX509;
-    data, sig, der, csr: RawByteString;
-    priv: RawUtf8;
-    expected: TCryptAsymAlgo;
-  begin
-    if LeafAlgo = nil then
-      exit;
-    leaf := LeafAlgo.New;
-    if CheckFailed(leaf.Generate([cuDigitalSignature], 'leaf.test', Issuer) <> nil,
-         'mixed generate') then
-      exit;
-    Check(TX509(leaf.Handle).SignatureAlgorithm = CAA_TO_XSA[Issuer.AsymAlgo],
-      'mixed issuer algorithm');
-    Check(leaf.Verify(Issuer) = cvValidSigned, 'mixed chain');
-    data := RandomAnsi7(100);
-    sig := leaf.Sign(data);
-    Check(sig <> '');
-    Check(leaf.Verify(sig, data) = cvValidSigned, 'mixed leaf');
-    der := leaf.Save(cccCertOnly, '', ccfBinary);
-    loaded := LeafAlgo.New;
-    Check(loaded.Load(der), 'mixed explicit load');
-    Check(loaded.Verify(sig, data) = cvValidSigned, 'mixed explicit verify');
-    expected := XKA_TO_CAA[TX509(leaf.Handle).Signed.SubjectPublicKeyAlgorithm];
-    loaded := X509Load(der);
-    if not CheckFailed(loaded <> nil, 'mixed X509Load') then
-    begin
-      Check(loaded.CertAlgo = CryptCertX509[expected], 'mixed subject factory');
-      Check(loaded.Verify(Issuer) = cvValidSigned, 'mixed loaded chain');
-      if LeafAlgo.AsymAlgo = expected then
-        Check(loaded.Verify(sig, data) = cvValidSigned, 'mixed loaded leaf');
-      Check(loaded.SetPrivateKey(leaf.GetPrivateKey), 'mixed setpriv');
-      sig := loaded.Sign(data);
-      Check(sig <> '');
-      Check(loaded.Verify(sig, data) = cvValidSigned, 'mixed loaded sign');
-    end;
-    x := TX509.Create;
-    try
-      Check(x.LoadFromDer(der), 'mixed raw load');
-      if LeafAlgo.AsymAlgo = expected then
-        Check(x.Verify(pointer(sig), pointer(data), length(sig), length(data)) =
-          cvValidSigned, 'mixed raw verify');
-      wrong := Issuer.CertAlgo.FromHandle(x);
-      if wrong <> nil then
-        x := nil; // FromHandle took ownership
-      Check(wrong = nil, 'mixed wrong handle');
-    finally
-      x.Free;
-    end;
-    priv := '';
-    csr := LeafAlgo.CreateSelfSignedCsr('csr.test', '', priv, [cuDigitalSignature]);
-    Check(csr <> '', 'mixed csr');
-    wrong := Issuer.CertAlgo.New;
-    Check(wrong.GenerateFromCsr(csr, Issuer) = nil, 'mixed wrong csr');
-    Check(wrong.IsVoid);
-    loaded := LeafAlgo.GenerateFromCsr(csr, Issuer);
-    if not CheckFailed(loaded <> nil, 'mixed signed csr') then
-      Check(loaded.Verify(Issuer) = cvValidSigned, 'mixed csr chain');
-  end;
-
 begin
   // OpenSSL and mormot.crypt.x509 factories follow the same rules
   crt := Cert.CertAlgo;
@@ -4693,39 +4630,116 @@ begin
     Check(not c.HasPrivateSecret);
   end;
   // a certificate signed by an authority of another algorithm
-  if crt = CryptCertX509[Cert.AsymAlgo] then
-  begin
-    CheckMixed(crt, ca);
-    CheckMixed(crt2, Cert);
-    if Cert.AsymAlgo = caaEdDSA then
-      CheckMixed(CryptCertX509[caaRS384], Cert); // explicit RSA digest selection
-    exit;
-  end;
-  c := crt.New;
-  c.Generate([cuDigitalSignature], 'leaf.test', ca);
-  Check(c.Verify(ca) = cvValidSigned, 'chain');
-  n := RandomAnsi7(100);
-  s := c.Sign(n);
-  Check(s <> '');
-  Check(c.Verify(s, n) = cvValidSigned, 'leaf');
-  {$ifdef USE_OPENSSL}
-  // its factory may be resolved from its issuer, but never used as such
-  ca := OpenSslLoad(c.Save(cccCertOnly, '', ccfBinary));
-  if CheckFailed(ca <> nil, 'OpenSslLoad') then
-    exit;
-  Check(ca.SetPrivateKey(c.GetPrivateKey), 'setpriv');
-  cv := ca.Verify(s, n);
-  if ca.AsymAlgo = c.AsymAlgo then
-  begin
-    Check(cv = cvValidSigned, 'resolved');
-    Check(ca.Sign(n) <> '');
-  end
+  CatalogRunCertMixed(ca, Cert.AsymAlgo, Cert.AsymAlgo);
+  CatalogRunCertMixed(Cert, Other, Other);
+  if Cert.AsymAlgo = caaEdDSA then
+    // an explicit factory selects the RSA digest, which defaults to SHA-256
+    CatalogRunCertMixed(Cert, caaRS384, caaRS256);
+end;
+
+procedure TTestCoreCrypto.CatalogRunCertMixed(const Issuer: ICryptCert;
+  Leaf, Expected: TCryptAsymAlgo);
+var
+  crt: TCryptCertAlgo;
+  c, loaded, wrong: ICryptCert;
+  x: TX509;
+  data, sig, der, csr: RawByteString;
+  priv: RawUtf8;
+  internal: boolean;
+begin
+  // OpenSSL and mormot.crypt.x509 factories follow the same rules
+  if Issuer.CertAlgo = CryptCertOpenSsl[Issuer.AsymAlgo] then
+    crt := CryptCertOpenSsl[Leaf]
+  else if Issuer.Instance.InheritsFrom(TCryptCertX509Abstract) then
+    crt := CryptCertX509[Leaf] // also from 'x509-rs256-int' as issuer
   else
+    crt := nil;
+  if crt = nil then
+    exit;
+  internal := crt = CryptCertX509[Leaf];
+  c := crt.New;
+  if CheckFailed(c.Generate([cuDigitalSignature], 'leaf.test', Issuer) <> nil,
+       'mixed generate') then
+    exit;
+  if internal then
+    Check(TX509(c.Handle).SignatureAlgorithm = CAA_TO_XSA[Issuer.AsymAlgo],
+      'mixed issuer algorithm');
+  Check(c.Verify(Issuer) = cvValidSigned, 'mixed chain');
+  data := RandomAnsi7(100);
+  sig := c.Sign(data);
+  Check(sig <> '');
+  Check(c.Verify(sig, data) = cvValidSigned, 'mixed leaf');
+  der := c.Save(cccCertOnly, '', ccfBinary);
+  loaded := crt.New;
+  Check(loaded.Load(der), 'mixed explicit load');
+  Check(loaded.Verify(sig, data) = cvValidSigned, 'mixed explicit verify');
+  // a generic load follows the subject key
+  if internal then
+    loaded := X509Load(der)
+  {$ifdef USE_OPENSSL}
+  else
+    loaded := OpenSslLoad(der)
+  {$endif USE_OPENSSL};
+  if not CheckFailed(loaded <> nil, 'mixed generic load') then
   begin
-    Check(cv = cvInvalidSignature, 'as issuer');
-    Check(ca.Sign(n) = '', 'sign as issuer');
+    CheckUtf8(loaded.AsymAlgo = Expected, 'mixed % as %',
+      [loaded.CertAlgo.AlgoName, CAA_JWT[Expected]]);
+    Check(loaded.Verify(Issuer) = cvValidSigned, 'mixed loaded chain');
+    if Leaf = Expected then
+      Check(loaded.Verify(sig, data) = cvValidSigned, 'mixed loaded leaf');
+    Check(loaded.SetPrivateKey(c.GetPrivateKey), 'mixed setpriv');
+    Check(loaded.Verify(loaded.Sign(data), data) = cvValidSigned,
+      'mixed loaded sign');
+  end;
+  {$ifdef USE_OPENSSL}
+  // an OpenSSL version which does not know this key keeps the issuer algorithm
+  if internal and
+     (CryptCertOpenSsl[Leaf] = nil) and
+     (CryptCertOpenSsl[Issuer.AsymAlgo] <> nil) then
+  begin
+    loaded := OpenSslLoad(der);
+    if not CheckFailed(loaded <> nil, 'mixed unknown key') then
+      Check(loaded.AsymAlgo = Issuer.AsymAlgo, 'mixed unknown key algo');
   end;
   {$endif USE_OPENSSL}
+  if [Issuer.AsymAlgo, Leaf] * CAA_PURESIGNATURE = [] then
+    exit; // RSA and ECC factories may still accept the keys of each other
+  // a factory of another algorithm with no digest can not use this key
+  if internal then
+  begin
+    x := TX509.Create;
+    try
+      Check(x.LoadFromDer(der), 'mixed raw load');
+      if Leaf = Expected then
+        Check(x.Verify(pointer(sig), pointer(data), length(sig), length(data)) =
+          cvValidSigned, 'mixed raw verify');
+      wrong := Issuer.CertAlgo.FromHandle(x);
+      if wrong <> nil then
+        x := nil; // FromHandle took ownership
+      Check(wrong = nil, 'mixed wrong handle');
+    finally
+      x.Free;
+    end;
+    priv := '';
+    csr := crt.CreateSelfSignedCsr('csr.test', '', priv, [cuDigitalSignature]);
+    Check(csr <> '', 'mixed csr');
+    wrong := Issuer.CertAlgo.New;
+    Check(wrong.GenerateFromCsr(csr, Issuer) = nil, 'mixed wrong csr');
+    Check(wrong.IsVoid);
+    loaded := crt.GenerateFromCsr(csr, Issuer);
+    if not CheckFailed(loaded <> nil, 'mixed signed csr') then
+      Check(loaded.Verify(Issuer) = cvValidSigned, 'mixed csr chain');
+  end
+  {$ifdef USE_OPENSSL}
+  else
+  begin
+    // OpenSSL accepts any handle, but won't use it with another algorithm
+    wrong := Issuer.CertAlgo.FromHandle(LoadCertificate(der));
+    Check(wrong.SetPrivateKey(c.GetPrivateKey), 'mixed wrong setpriv');
+    Check(wrong.Verify(sig, data) = cvInvalidSignature, 'mixed wrong verify');
+    Check(wrong.Sign(data) = '', 'mixed wrong sign');
+  end
+  {$endif USE_OPENSSL};
 end;
 
 procedure TTestCoreCrypto.CatalogKem(cka: TCryptKeyAlgo);
@@ -5322,6 +5336,17 @@ end;
 {$endif OSWINDOWS}
 
 procedure TTestCoreCrypto.CatalogRunCert(Context: TObject);
+const
+  // RSA and ECC chains of another key or digest, as (issuer, leaf, algorithm
+  // of a generic load) - an RSA key keeps the digest of an RSA issuer
+  MIXED: array[0 .. 6, 0 .. 2] of TCryptAsymAlgo = (
+    (caaES256, caaES384, caaES384),
+    (caaES256, caaPS256, caaPS256),
+    (caaES384, caaRS384, caaRS256),
+    (caaPS384, caaRS256, caaRS384),
+    (caaRS256, caaES256, caaES256),
+    (caaRS256, caaES512, caaES512),
+    (caaRS512, caaRS256, caaRS512));
 var
   crt: TCryptCertAlgo absolute Context;
   timer: TPrecisionTimer;
@@ -5338,6 +5363,7 @@ var
   cpe: TCryptCertPerUsage;
   eccpub: TEccPublicKey;
   nfo: TX509Parsed;
+  i: PtrInt;
 begin
   timer.Start;
   check(PosEx(UpperCase(CAA_JWT[crt.AsymAlgo]), UpperCase(crt.AlgoName)) > 0);
@@ -5403,6 +5429,9 @@ begin
   end;
   if caa in CAA_PURESIGNATURE then
     CatalogRunCertMismatch(c1, caaES256); // or with a digest - also for EdDSA
+  for i := 0 to high(MIXED) do
+    if MIXED[i, 0] = caa then
+      CatalogRunCertMixed(c1, MIXED[i, 1], MIXED[i, 2]);
   Check(c1.HasPrivateSecret);
   jwt := c1.JwtCompute([], {iss=}'myself', {sub=}'me', '', 0, 10);
   check(jwt <> '');

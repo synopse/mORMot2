@@ -26,6 +26,7 @@ Details are available [on out GitHub repository](https://github.com/synopse/mORM
 - deprecated GetExecutableVersion and TSynLog format as RawUtf8
 - refined cross-platform and cross-cpu conditionals (e.g. new internal `ASM*` definitions)
 - `mormot.crypt.x509` now writes Ed25519 certificates with the RFC 8410 signature OID: the `x509-eddsa-int` certificates of previous versions had the X25519 OID, so are now rejected and should be reissued
+- `OpenSslLoad()` `X509Load()` and the OpenSSL store now select the algorithm of a certificate from its subject public key, not from its issuer signature: e.g. a P-384 certificate self-signed with SHA-256 is now loaded as ES384, and a RSA certificate issued by an ECC authority as RS256 - use an explicit factory to select another algorithm
 ### Changed
 - Numerous bug fixes, optimisations and enhancements
 

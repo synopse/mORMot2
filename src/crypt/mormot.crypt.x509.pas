@@ -1229,7 +1229,8 @@ function TX509Parse(const Cert: RawByteString; out Info: TX509Parsed): boolean;
 /// compute a new ICryptCert instance from DER or PEM input
 // - returns nil if the input is not correct or not supported
 // - or returns a TCryptCertX509 instance from function TX509.LoadFromDer()
-// - will guess the proper TCryptCertAlgoX509 to use for the ICryptCert
+// - will guess the proper TCryptCertAlgoX509 to use for the ICryptCert from
+// its subject public key - or from its issuer if this key is not registered
 // - called e.g. by TCryptCertCacheX509 which is the preferred factory
 function X509Load(const Cert: RawByteString): ICryptCert;
 
@@ -2555,20 +2556,17 @@ begin
     result := cvUnknownAuthority;
 end;
 
-// keep legacy RSA/ECC selection, but pure signatures depend on the subject key
-function X509UsesPureSignature(x: TX509): boolean;
-begin
-  result := [XSA_TO_CAA[x.SignatureAlgorithm],
-             XKA_TO_CAA[x.Signed.SubjectPublicKeyAlgorithm]] *
-            CAA_PURESIGNATURE <> [];
-end;
-
+// the subject key selects the algorithm, e.g. caaES256 for a P-256 key signed
+// by a P-384 authority - but an RSA key keeps the digest of an RSA issuer
 function X509SubjectAlgo(x: TX509): TCryptAsymAlgo;
+var
+  issuer: TCryptAsymAlgo;
 begin
-  if X509UsesPureSignature(x) then
-    result := XKA_TO_CAA[x.Signed.SubjectPublicKeyAlgorithm]
-  else
-    result := XSA_TO_CAA[x.SignatureAlgorithm];
+  issuer := XSA_TO_CAA[x.SignatureAlgorithm];
+  result := XKA_TO_CAA[x.Signed.SubjectPublicKeyAlgorithm];
+  if [issuer, result] <= CAA_RSA then
+    while CAA_HF[result] <> CAA_HF[issuer] do
+      inc(result); // e.g. caaRS384 for an RSA key signed with caaPS384
 end;
 
 function X509KeyMatches(x: TX509; expected: TXPublicKeyAlgorithm): boolean;
@@ -4121,15 +4119,10 @@ function TCryptCertX509Abstract.Verify(Sign, Data: pointer; SignLen, DataLen: in
   IgnoreError: TCryptCertValidities; TimeUtc: TDateTime): TCryptCertValidity;
 begin
   if (fX509 <> nil) and
-     X509UsesPureSignature(fX509) then
-  begin
-    // An explicit RSA factory may select a digest other than the default.
-    if CAA_CKA[AsymAlgo] <> XKA_TO_CKA[fX509.Signed.SubjectPublicKeyAlgorithm] then
-      result := cvInvalidSignature
-    else
-      result := fX509.VerifyData(AsymAlgo, Sign, Data, SignLen, DataLen,
-        IgnoreError, TimeUtc);
-  end
+     (CAA_CKA[AsymAlgo] = XKA_TO_CKA[fX509.Signed.SubjectPublicKeyAlgorithm]) then
+    // as Sign(), e.g. an explicit RSA factory may select another digest
+    result := fX509.VerifyData(AsymAlgo, Sign, Data, SignLen, DataLen,
+      IgnoreError, TimeUtc)
   else
     result := fX509.Verify(Sign, Data, SignLen, DataLen, IgnoreError, TimeUtc);
 end;
@@ -5038,8 +5031,9 @@ begin
        (CryptCertX509[XSA_TO_CAA[x.SignatureAlgorithm]] <> nil) then
     begin
       algo := CryptCertX509[X509SubjectAlgo(x)];
-      if algo <> nil then
-        result := algo.FromHandle(x);
+      if algo = nil then // e.g. a P-384 key with no OpenSSL keeps the issuer
+        algo := CryptCertX509[XSA_TO_CAA[x.SignatureAlgorithm]];
+      result := algo.FromHandle(x);
       if result <> nil then
         x := nil;
     end;
