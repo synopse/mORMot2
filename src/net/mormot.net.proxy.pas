@@ -1778,9 +1778,8 @@ begin
         (Len > 0) do
   begin
     n := GetNextItemBufferLen(P, Len, ',', item, {TrimValue=}true);
-    if n < 2 then
-      // RFC 9110 list recipients ignore n=0 and IdemPCharSep() needs n>=2
-      continue;
+    if n = 0 then
+      continue; // RFC 9110 list recipients ignore empty elements
     if not HttpTokenValid(item, n) then
       exit;
     // filter CGI metadata or necessary body metadata
@@ -1814,7 +1813,7 @@ begin
     // store the uppercase name with its colon and a non-token separator
     dest := Headers.Add(n + 2);
     UpperCopyBuffer(pointer(dest), pointer(item), n);
-    dest[n] := ':';
+    dest[n] := ':'; // always at least two chars as expected by IdemPCharSep()
     dest[n + 1] := #10;
   end;
   result := true;
@@ -1828,7 +1827,7 @@ begin
   if (Headers.Size = 0) or
      (H.Size = 0) then
     exit;
-  PByte(Headers.Prepare(1))^ := 0; // #0 terminator for IdemPCharSep
+  PAnsiChar(Headers.Prepare(1))^ := #0; // terminator for IdemPCharSep
   p := H.Buffer;
   e := p + H.Size;
   dest := p;
@@ -2241,8 +2240,7 @@ begin
        not IdemPChar(pointer(Http.CommandUri), 'HTTP/1.1 ') or
        not Policy.Route(Http.Headers, [phStreaming, phUpgrade]) or
        (length(Policy.Upgrade) <> length(fUpgrade)) or
-       not IdemPropNameUSameLenNotNull(pointer(fUpgrade), pointer(Policy.Upgrade),
-         length(fUpgrade)) then
+       not StrIEqual(pointer(fUpgrade), pointer(Policy.Upgrade)) then
       exit;
     result := true;
   end

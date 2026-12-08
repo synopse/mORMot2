@@ -12537,11 +12537,14 @@ var
       repeat
         if not Check(peer.RecvWait(5000, part) = nrOk) then
           exit;
-        request := request + part;
+        Append(request, part);
       until PosEx(#13#10#13#10, request) <> 0;
       Check(PosEx('Connection: Upgrade'#13#10'Upgrade: websocket'#13#10, request) <> 0);
       if MatchProtocol then
-        reply := HEAD + 'Upgrade: websocket'#13#10 + ACCEPT + #13#10#13#10 + SERVER_FRAME
+      begin
+        reply := HEAD + 'Upgrade: websocket'#13#10 + ACCEPT + #13#10#13#10;
+        Append(reply, SERVER_FRAME);
+      end
       else
         reply := HEAD + 'Upgrade: other'#13#10#13#10;
       if not Check(peer.SendAll(pointer(reply), length(reply)) = nrOk) then
@@ -12564,7 +12567,7 @@ var
       repeat
         if not Check(peer.RecvWait(5000, part) = nrOk) then
           exit;
-        request := request + part;
+        Append(request, part);
       until length(request) >= length(CLIENT_FRAME);
       CheckEqual(request, CLIENT_FRAME, 'client frame reaches origin');
     finally
