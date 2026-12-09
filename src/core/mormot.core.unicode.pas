@@ -4330,19 +4330,22 @@ end;
 
 class function TSynAnsiConvert.Engine(aCodePage: cardinal): TSynAnsiConvert;
 begin
-  if aCodePage <> CP_ACP then
-    if aCodePage < CP_RAWBLOB then
-      if aCodePage <> CP_UTF8 then
-        if aCodePage <> CP_WINANSI then
-          result := GetEngine(SynAnsiConvertList, aCodePage) // from list
+  if SynAnsiConvertList.Count >= 0 then // -1 set in finalization below
+    if aCodePage <> CP_ACP then
+      if aCodePage < CP_RAWBLOB then
+        if aCodePage <> CP_UTF8 then
+          if aCodePage <> CP_WINANSI then
+            result := GetEngine(SynAnsiConvertList, aCodePage) // from list
+          else
+            result := WinAnsiConvert
         else
-          result := WinAnsiConvert
+          result := Utf8AnsiConvert
       else
-        result := Utf8AnsiConvert
+        result := RawByteStringConvert // CP_RAWBLOB is internal -> no engine
     else
-      result := RawByteStringConvert // CP_RAWBLOB is internal -> no engine
+      result := CurrentAnsiConvert
   else
-    result := CurrentAnsiConvert;
+    result := nil; // paranoid but could happen - see #913
 end;
 
 function TSynAnsiConvert.UnicodeBufferToAnsi(Dest: PAnsiChar;
@@ -12781,5 +12784,7 @@ end;
 initialization
   InitializeUnit;
 
+finalization
+  SynAnsiConvertList.Count := -1; // avoid GPF with delayed Engine() access
 
 end.
