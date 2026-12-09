@@ -890,7 +890,7 @@ var
 begin
   V := GetCol(Col, C);
   if V = nil then // column is NULL
-    result := 0
+    PInt64(@curr)^ := 0
   else if C^.ColumnType = ftCurrency then  // encoded as SQLT_STR
     PInt64(@curr)^ := StrToCurr64(V)
   else

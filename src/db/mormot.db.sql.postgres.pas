@@ -211,8 +211,7 @@ type
     /// bind an array of 64-bit integer values to a parameter
     // - the leftmost SQL parameter has an index of 1
     // - overriden for direct assignment to the PostgreSQL client as fake JSON
-    procedure BindArray(Param: integer;
-      const Values: array of Int64); overload; override;
+    procedure BindArrayInt(Param: integer; const Values: array of Int64); override;
     /// bind an array of 32-bit integer values to a parameter
     // - the leftmost SQL parameter has an index of 1
     // - for direct assignment to the PostgreSQL client as fake JSON
@@ -1127,7 +1126,7 @@ begin
     ESqlDBPostgres.RaiseUtf8('%.GetPipelineResult: returned something extra', [self]);
 end;
 
-procedure TSqlDBPostgresStatement.BindArray(Param: integer;
+procedure TSqlDBPostgresStatement.BindArrayInt(Param: integer;
   const Values: array of Int64);
 var
   p: PSqlDBParam;

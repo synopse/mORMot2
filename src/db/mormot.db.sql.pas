@@ -1067,12 +1067,12 @@ type
     // - the leftmost SQL parameter has an index of 1
     // - this default implementation will raise an exception if the engine
     // does not support array binding
-    procedure BindArray(Param: integer; const Values: array of Int64); overload;
+    procedure BindArrayInt(Param: integer; const Values: array of Int64);
     /// bind an array of double values to a parameter
     // - the leftmost SQL parameter has an index of 1
     // - this default implementation will raise an exception if the engine
     // does not support array binding
-    procedure BindArray(Param: integer; const Values: array of double); overload;
+    procedure BindArrayDouble(Param: integer; const Values: array of double);
     /// bind an array of TDateTime values to a parameter
     // - the leftmost SQL parameter has an index of 1
     // - values are stored as in SQL (i.e. 'YYYY-MM-DD hh:mm:ss')
@@ -2371,13 +2371,12 @@ type
     // - the leftmost SQL parameter has an index of 1
     // - this default implementation will raise an exception if the engine
     // does not support array binding
-    procedure BindArray(Param: integer;
-      const Values: array of Int64); overload; virtual;
+    procedure BindArrayInt(Param: integer; const Values: array of Int64); virtual;
     /// bind an array of double values to a parameter
     // - the leftmost SQL parameter has an index of 1
     // - this default implementation will raise an exception if the engine
     // does not support array binding
-    procedure BindArray(Param: integer;
+    procedure BindArrayDouble(Param: integer;
       const Values: array of double); overload; virtual;
     /// bind an array of TDateTime values to a parameter
     // - the leftmost SQL parameter has an index of 1
@@ -2997,15 +2996,14 @@ type
     // - the leftmost SQL parameter has an index of 1
     // - this default implementation will call BindArray() after conversion into
     // RawUtf8 items, stored in TSqlDBParam.VArray
-    procedure BindArray(Param: integer;
-      const Values: array of Int64); overload; override;
+    procedure BindArrayInt(Param: integer; const Values: array of Int64); override;
     /// bind an array of double values to a parameter
     // - the leftmost SQL parameter has an index of 1
     // - this default implementation will raise an exception if the engine
     // does not support array binding
     // - this default implementation will call BindArray() after conversion into
     // RawUtf8 items, stored in TSqlDBParam.VArray
-    procedure BindArray(Param: integer;
+    procedure BindArrayDouble(Param: integer;
       const Values: array of double); overload; override;
     /// bind an array of TDateTime values to a parameter
     // - the leftmost SQL parameter has an index of 1
@@ -6125,7 +6123,7 @@ begin
       [self, Param, ToText(ParamType)^]);
 end;
 
-procedure TSqlDBStatement.BindArray(Param: integer; const Values: array of Int64);
+procedure TSqlDBStatement.BindArrayInt(Param: integer; const Values: array of Int64);
 begin
   BindArray(Param, ftInt64, nil, 0); // will raise an exception (Values=nil)
 end;
@@ -6135,7 +6133,7 @@ begin
   BindArray(Param, ftUtf8, nil, 0); // will raise an exception (Values=nil)
 end;
 
-procedure TSqlDBStatement.BindArray(Param: integer; const Values: array of double);
+procedure TSqlDBStatement.BindArrayDouble(Param: integer; const Values: array of double);
 begin
   BindArray(Param, ftDouble, nil, 0); // will raise an exception (Values=nil)
 end;
@@ -8361,7 +8359,7 @@ begin
       end;
 end;
 
-procedure TSqlDBStatementWithParams.BindArray(Param: integer;
+procedure TSqlDBStatementWithParams.BindArrayDouble(Param: integer;
   const Values: array of double);
 var
   i: PtrInt;
@@ -8371,7 +8369,7 @@ begin
       DoubleToStr(Values[i], VArray[i]);
 end;
 
-procedure TSqlDBStatementWithParams.BindArray(Param: integer;
+procedure TSqlDBStatementWithParams.BindArrayInt(Param: integer;
   const Values: array of Int64);
 var
   i: PtrInt;

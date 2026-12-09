@@ -330,8 +330,7 @@ type
     // $ declare @a dbo.IDList;
     // $ insert into @a (id) values (1), (2), (3);
     // $ SELECT usr.ID   FROM user usr WHERE usr.ID IN  (select id from @a)
-    procedure BindArray(Param: integer;
-      const Values: array of Int64); overload; override;
+    procedure BindArrayInt(Param: integer; const Values: array of Int64); override;
     /// bind a array of RawUtf8 (255 length max) values to a parameter
     // - using TABLE variable (MSSQl 2008 & UP). Must be created in the database as:
     // $ CREATE TYPE dbo.StrList AS TABLE(id nvarchar(255) NULL)
@@ -749,7 +748,8 @@ begin
   CheckParam(Param, ftDouble, IO)^.VInt64 := PInt64(@Value)^;
 end;
 
-procedure TSqlDBOleDBStatement.BindArray(Param: integer; const Values: array of Int64);
+procedure TSqlDBOleDBStatement.BindArrayInt(Param: integer;
+  const Values: array of Int64);
 var
   i: integer;
 begin
