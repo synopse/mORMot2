@@ -557,6 +557,11 @@ type
   /// how a THttpServerGeneric class is expected to process incoming requests
   THttpServerOptions = set of THttpServerOption;
 
+  /// final custom-header preparation before a regular HTTP response is serialized
+  // - return false to discard the response and send a safe 500 instead
+  TOnHttpPrepareResponseHeaders = function(Ctxt: THttpServerRequest;
+    var Http: THttpRequestContext): boolean of object;
+
   /// abstract parent class to implement a HTTP server
   // - do not use it, but rather THttpServer/THttpAsyncServer or THttpApiServer
   THttpServerGeneric = class(TLoggedThread)
@@ -571,6 +576,7 @@ type
     fOnBodyDownload: TOnHttpServerBodyDownload;
     fOnBeforeRequest: TOnHttpServerRequest;
     fOnAfterRequest: TOnHttpServerRequest;
+    fOnPrepareResponseHeaders: TOnHttpPrepareResponseHeaders;
     fOnAfterResponse: TOnHttpServerAfterResponse;
     fMaximumAllowedContentLength: Int64;
     fCurrentConnectionID: integer;  // 31-bit NextConnectionID sequence
@@ -761,6 +767,11 @@ type
     // threads), and is NOT called after Route() callbacks execution
     property OnAfterRequest: TOnHttpServerRequest
       read fOnAfterRequest write SetOnAfterRequest;
+    /// trusted, thread-safe final custom-header policy for regular responses
+    // - also called for async header-time route rejections, not parser errors
+    // - does not apply to the explicit application chunked-response API
+    property OnPrepareResponseHeaders: TOnHttpPrepareResponseHeaders
+      read fOnPrepareResponseHeaders write fOnPrepareResponseHeaders;
     /// event handler called after response is sent back to client
     // - main purpose is to apply post-response analysis, logging, etc...
     // - warning: this handler must be thread-safe (could be called from several
@@ -2448,6 +2459,34 @@ begin
       OutContentStreamDiscard; // return error not SetOutStream()
   if fErrorMessage <> '' then
     ProcessErrorMessage;
+  if not Chunked and
+     Assigned(fServer.fOnPrepareResponseHeaders) and
+     not fServer.fOnPrepareResponseHeaders(self, Context) then
+  begin
+    // a configured policy could not be expanded safely: do not send the
+    // original body or partially edited headers, including a static stream
+    if (rfProgressiveStatic in Context.ResponseFlags) and
+       (fServer is THttpServerSocketGeneric) then
+      THttpServerSocketGeneric(fServer).DoProgressiveRequestFree(Context);
+    if rfContentStreamNeedFree in Context.ResponseFlags then
+    begin
+      FreeAndNilSafe(Context.ContentStream);
+      exclude(Context.ResponseFlags, rfContentStreamNeedFree);
+    end;
+    Context.ContentStream := nil;
+    Context.ContentLength := 0;
+    Context.ResponseFlags := Context.ResponseFlags -
+      [rfAcceptRange, rfWantRange, rfRange, rfProgressiveStatic];
+    Context.ContentLastModified := 0;
+    Context.ContentEncoding := nil;
+    Context.HeadCustom := Context.HeadCustom * [hhServer];
+    Context.ResponseHeaders := '';
+    fOutCustomHeaders := '';
+    fOutContent := '';
+    fOutContentType := '';
+    fRespStatus := HTTP_SERVERERROR;
+    include(Context.HeaderFlags, hfConnectionClose);
+  end;
   // append Command
   h := @Context.Head;
   h^.Reset; // reuse 2KB header buffer

@@ -22,12 +22,8 @@ type
     fMaxRequestBytes: Int64;
     fServeFile: boolean;
     fForwardSslAuth, fWebSocket, fAllowRange: boolean;
-    fResponseHeaders: variant;
-    fAdditionalResponseHeaders: RawUtf8; // validated CRLF-separated header lines
     function AuthorizeRequest(Ctxt: THttpServerRequestAbstract): cardinal;
     procedure ForwardIdentity(Ctxt: THttpServerRequest; var Headers: RawUtf8);
-    procedure ApplyResponseHeaders(const Method, Url: RawUtf8; Status: integer;
-      var Headers: RawUtf8);
     function SpecialRequest(Ctxt: THttpServerRequestAbstract;
       const Uri: TUriMatchName; Met: TUriRouterMethod; Route: THttpProxyUrl): cardinal;
     procedure Configure;
@@ -40,7 +36,6 @@ type
     property AllowRange: boolean read fAllowRange write fAllowRange;
     property MaxRequestBytes: Int64 read fMaxRequestBytes write fMaxRequestBytes;
     property ReturnStatus: integer read fReturnStatus write fReturnStatus;
-    property ResponseHeaders: variant read fResponseHeaders write fResponseHeaders;
   end;
 
   TWaptProxySettings = class(THttpProxyServerSettings)
@@ -56,17 +51,14 @@ type
   TWaptProxyServer = class(THttpProxyServer)
   protected
     procedure SetServer(var Options: THttpServerOptions); override;
-    function OnExecute(Ctxt: THttpServerRequestAbstract): cardinal; override;
   end;
 
 implementation
 
 uses
-  variants,
   mormot.core.text,
   mormot.core.unicode,
   mormot.core.rtti,
-  mormot.core.variants,
   mormot.crypt.core,
   mormot.net.sock,
   mormot.net.async
@@ -144,13 +136,6 @@ begin
     result := HTTP_NOTIMPLEMENTED;
 end;
 
-procedure TWaptRouteSettings.ApplyResponseHeaders(const Method, Url: RawUtf8;
-  Status: integer; var Headers: RawUtf8);
-begin
-  if fAdditionalResponseHeaders <> '' then
-    AppendLine(Headers, [fAdditionalResponseHeaders], #13#10);
-end;
-
 function TWaptRouteSettings.SpecialRequest(Ctxt: THttpServerRequestAbstract;
   const Uri: TUriMatchName; Met: TUriRouterMethod; Route: THttpProxyUrl): cardinal;
 begin
@@ -175,9 +160,6 @@ end;
 procedure TWaptRouteSettings.Configure;
 var
   uri: TUri;
-  fields: PDocVariantData;
-  i, j: PtrInt;
-  name, line, value: RawUtf8;
 begin
   if fReturnStatus <> 0 then
   begin
@@ -203,35 +185,6 @@ begin
     else if fServeFile then
       OnRequest := SpecialRequest;
   end;
-
-  // A JSON object is more natural than escaped CRLF-separated header lines.
-  // Validate names and values before producing the internal HTTP representation.
-  fAdditionalResponseHeaders := '';
-  if not VarIsEmpty(fResponseHeaders) then
-  begin
-    if not _SafeObject(fResponseHeaders, fields) then
-      EHttpProxyServer.RaiseUtf8('Expected response-headers object for %', [Path]);
-    for i := 0 to fields^.Count - 1 do
-    begin
-      name := fields^.Names[i];
-      if not VarIsStr(fields^.Values[i]) then
-        EHttpProxyServer.RaiseUtf8('Expected string response header %', [name]);
-      value := VariantToUtf8(fields^.Values[i]);
-      Join([name, ': ', value], line);
-      if (PosExChar(':', name) <> 0) or
-         HasControlChars(pointer(line), length(line)) or
-         (IdemPCharSep(pointer(line), 'CACHE-CONTROL:|PRAGMA:|STRICT-TRANSPORT-SECURITY:|' +
-          'X-CONTENT-TYPE-OPTIONS:|CONTENT-SECURITY-POLICY:|REFERRER-POLICY:|' +
-          'X-FRAME-OPTIONS:|PERMISSIONS-POLICY:|') < 0) then
-        EHttpProxyServer.RaiseUtf8('Invalid WAPT response header for %', [Path]);
-      for j := 0 to i - 1 do
-        if PropNameEquals(name, fields^.Names[j]) then
-          EHttpProxyServer.RaiseUtf8('Duplicate response header %', [name]);
-      AppendLine(fAdditionalResponseHeaders, [line], #13#10);
-    end;
-  end;
-  if ReverseProxy and (fAdditionalResponseHeaders <> '') then
-    OnDownstreamResponseHeaders := ApplyResponseHeaders;
   OnAuthorize := AuthorizeRequest;
 end;
 
@@ -260,20 +213,6 @@ begin
   inherited SetServer(Options);
   // Archive routes use a 60-second inactivity window, including Socket.IO.
   Server.ServerKeepAliveTimeOut := 60000;
-end;
-
-function TWaptProxyServer.OnExecute(Ctxt: THttpServerRequestAbstract): cardinal;
-var
-  route: THttpProxyUrl;
-  settings: TWaptRouteSettings;
-begin
-  result := inherited OnExecute(Ctxt);
-  route := Ctxt.RouteOpaque;
-  if (result = 0) or (route = nil) or not (route.Settings is TWaptRouteSettings) then
-    exit;
-  settings := TWaptRouteSettings(route.Settings);
-  if not settings.ReverseProxy and (settings.fAdditionalResponseHeaders <> '') then
-    Ctxt.SetOutCustomHeader([settings.fAdditionalResponseHeaders]);
 end;
 
 initialization

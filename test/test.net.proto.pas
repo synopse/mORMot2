@@ -11567,6 +11567,16 @@ var
     i, len: integer;
     ch: AnsiChar;
 
+    function Paused: boolean;
+    var
+      pending: PtrInt;
+    begin
+      pending := poll.Pending;
+      result := not poll.GetOne(0, 'once', notif);
+      CheckUtf8(result, 'pause hides unread data pending=% tag=% events=%',
+        [pending, ResToTag(notif), byte(ResToEvents(notif))]);
+    end;
+
     function Ready: boolean;
     begin
       result := Check(poll.GetOne(5000, 'once', notif), 'read ready') and
@@ -11596,7 +11606,7 @@ var
          not Ready or
          not Check(poll.ArmRead(peer, TAG, psmReadPause),
            'pause continuous read') or
-         not Check(not poll.GetOne(0, 'once', notif), 'pause hides unread data') or
+         not Paused or
          not CheckEqual(poll.Count, 2, 'pause keeps registration') or
          not Check(poll.ArmRead(peer, TAG, psmReadRearm), 'resume as one-shot') or
          not Ready then
@@ -12736,6 +12746,27 @@ begin
     // exercise AddAsyncProxy route rewriting, method/body forwarding and headers
     Ctxt.OutContent := Ctxt.InContent;
     Ctxt.OutCustomHeaders := 'X-Origin-Request: ' + Ctxt.Method + ' ' + Ctxt.Url;
+    if GetHeader(Ctxt.InHeaders, 'X-POLICY-URI', value) then
+    begin
+      Ctxt.AddOutHeader(['X-Origin-Policy-URI: ', value]);
+      if GetHeader(Ctxt.InHeaders, 'X-POLICY-INFO', value) then
+        Ctxt.AddOutHeader(['X-Origin-Policy-Info: ', value]);
+      if GetHeader(Ctxt.InHeaders, 'REFERER', value) then
+        Ctxt.AddOutHeader(['X-Leaked-Referer: ', value]);
+      Ctxt.AddOutHeader(['X-Policy-Replace: old'#13#10'x-policy-replace: older']);
+      Ctxt.AddOutHeader(['X-Policy-Remove: old']);
+      Ctxt.AddOutHeader(['Set-Cookie: origin=1']);
+      Ctxt.AddOutHeader(['X-Policy-Multi: old']);
+      Ctxt.AddOutHeader(['X-Policy-Default: origin']);
+      if GetHeader(Ctxt.InHeaders, 'X-POLICY-COPY', value) then
+        Ctxt.AddOutHeader(['X-Origin-Policy-Copy: ', value]);
+      if GetHeader(Ctxt.InHeaders, 'X-POLICY-DEFAULT', value) then
+        Ctxt.AddOutHeader(['X-Origin-Policy-Default: ', value]);
+      if GetHeader(Ctxt.InHeaders, 'X-POLICY-APPEND', value) then
+        Ctxt.AddOutHeader(['X-Origin-Policy-Append: ', value]);
+      if PosEx('X-Policy-Append: appended', Ctxt.InHeaders) <> 0 then
+        Ctxt.AddOutHeader(['X-Origin-Appended: yes']);
+    end;
     if GetHeader(Ctxt.InHeaders, 'HOST', value) then
       Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders + #13#10 +
         'X-Origin-Host: ' + value;
@@ -12840,6 +12871,79 @@ var
       CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-X-FORWARDED-PORT'), '80');
       CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-USER-AGENT'), '');
       c.GetBody;
+    finally
+      c.Free;
+    end;
+  end;
+
+  procedure CheckHeaderPolicies(const Prefix: RawUtf8);
+  var
+    c: THttpSocket;
+    status, target, request, original: RawUtf8;
+    i: integer;
+  begin
+    c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
+    try
+      if not Check(c <> nil) then
+        exit;
+      c.CreateSockIn;
+      for i := 1 to 2 do
+      begin
+        target := Prefix + '/a%62?q=' + UInt32ToUtf8(i);
+        request := 'GET ' + target + ' HTTP/1.1'#13#10 +
+          'Host: public.example:8443'#13#10'Referer: forged'#13#10;
+        if i = 1 then
+        begin
+          Append(request, 'X-Policy-URI: forged'#13#10'x-policy-uri: forged-again'#13#10 +
+            'X-Policy-Append: existing'#13#10'X-Policy-Default: keep'#13#10 +
+            'X-Token: first'#13#10);
+          original := 'forged';
+        end
+        else
+          original := ''; // second request: missing variables, no keep-alive leak
+        c.SndLow(request + #13#10);
+        c.SockRecvLn(status);
+        if not Check(PosEx(' 200 ', status) > 0) or not Check(c.GetHeader(true)) then
+          exit;
+        CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-POLICY-URI'), target);
+        CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-POLICY-INFO'),
+          '127.0.0.1|127.0.0.1|public.example:8443|http|' +
+          Prefix + '/a%62|GET|' + Prefix);
+        CheckEqual(c.Http.HeaderGetValue('X-RESPONSE-URI'), target);
+        CheckEqual(c.Http.HeaderGetValue('X-ORIGINAL-HEADER'), original);
+        CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-POLICY-COPY'), original);
+        if i = 1 then
+        begin
+          CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-POLICY-DEFAULT'), 'keep');
+          CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-POLICY-APPEND'), 'existing');
+          CheckEqual(c.Http.HeaderGetValue('X-VARIABLE-BOUNDARY'), 'GETsuffix:$first');
+        end
+        else
+        begin
+          CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-POLICY-DEFAULT'), 'default');
+          CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-POLICY-APPEND'), 'appended');
+          CheckEqual(c.Http.HeaderGetValue('X-VARIABLE-BOUNDARY'), 'GETsuffix:$');
+        end;
+        CheckEqual(c.Http.HeaderGetValue('X-LITERAL-BRACES'), '{literal}-${request_uri}');
+        CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-APPENDED'), 'yes');
+        CheckEqual(c.Http.HeaderGetValue('X-POLICY-DEFAULT'), 'origin');
+        CheckEqual(c.Http.HeaderGetValue('X-POLICY-MISSING'), 'added');
+        CheckEqual(c.Http.HeaderGetValue('X-POLICY-REPLACE'), 'new');
+        Check(PosEx('X-Policy-Replace: old', c.Http.Headers) = 0);
+        Check(PosEx('x-policy-replace: older', c.Http.Headers) = 0);
+        Check(not c.Http.HeaderHasValue('X-POLICY-REMOVE:'));
+        Check(not c.Http.HeaderHasValue('X-LEAKED-REFERER:'));
+        Check(not c.Http.HeaderHasValue('SERVER:'));
+        Check(PosEx('Set-Cookie: origin=1', c.Http.Headers) > 0);
+        Check(PosEx('Set-Cookie: a=1', c.Http.Headers) >
+              PosEx('Set-Cookie: origin=1', c.Http.Headers));
+        Check(PosEx('Set-Cookie: b=2', c.Http.Headers) >
+              PosEx('Set-Cookie: a=1', c.Http.Headers));
+        Check(PosEx('X-Policy-Multi: old', c.Http.Headers) = 0);
+        Check(PosEx('X-Policy-Multi: one', c.Http.Headers) > 0);
+        Check(PosEx('X-Policy-Multi: two', c.Http.Headers) > 0);
+        c.GetBody;
+      end;
     finally
       c.Free;
     end;
@@ -13151,6 +13255,43 @@ begin
     end;
     with settings.AddAsyncProxy(uri) do
     begin
+      Path := '/policy-buffered/*';
+      StripPrefix := '/policy-buffered';
+      RequestHeaders := _Json('{"X-Policy-URI":"$request_uri","Referer":null,' +
+        '"X-Policy-Info":"$remote_addr|$realip_remote_addr|$http_host|$scheme|' +
+        '$request_path|$request_method|$strip_prefix",' +
+        '"X-Policy-Copy":"$http_x_policy_uri",' +
+        '"+X-Policy-Append":"appended","?X-Policy-Default":"default"}');
+      ResponseHeaders := _Json('{"X-Policy-Replace":"new","X-Policy-Remove":null,' +
+        '"+Set-Cookie":["a=1","b=2"],"X-Policy-Multi":["one","two"],' +
+        '"?X-Policy-Default":"proxy","?X-Policy-Missing":"added",' +
+        '"X-Response-URI":"$request_uri","X-Original-Header":"$http_x_policy_uri",' +
+        '"X-Variable-Boundary":"${request_method}suffix:$$${http_x_token}",' +
+        '"X-Literal-Braces":"{literal}-$${request_uri}",' +
+        '"Server":null}');
+      OnDownstreamResponseHeaders := env.EditHeaders;
+    end;
+    with settings.AddAsyncProxy(uri) do
+    begin
+      Path := '/policy-stream/*';
+      StripPrefix := '/policy-stream';
+      StreamFixedLength := true;
+      RequestHeaders := _Json('{"X-Policy-URI":"$request_uri","Referer":null,' +
+        '"X-Policy-Info":"$remote_addr|$realip_remote_addr|$http_host|$scheme|' +
+        '$request_path|$request_method|$strip_prefix",' +
+        '"X-Policy-Copy":"$http_x_policy_uri",' +
+        '"+X-Policy-Append":"appended","?X-Policy-Default":"default"}');
+      ResponseHeaders := _Json('{"X-Policy-Replace":"new","X-Policy-Remove":null,' +
+        '"+Set-Cookie":["a=1","b=2"],"X-Policy-Multi":["one","two"],' +
+        '"?X-Policy-Default":"proxy","?X-Policy-Missing":"added",' +
+        '"X-Response-URI":"$request_uri","X-Original-Header":"$http_x_policy_uri",' +
+        '"X-Variable-Boundary":"${request_method}suffix:$$${http_x_token}",' +
+        '"X-Literal-Braces":"{literal}-$${request_uri}",' +
+        '"Server":null}');
+      OnDownstreamResponseHeaders := env.EditHeaders;
+    end;
+    with settings.AddAsyncProxy(uri) do
+    begin
       Path := '(?i)/mounted/*';
       StripPrefix := '/mounted';
       StreamFixedLength := true;
@@ -13166,12 +13307,36 @@ begin
     {$ifdef OSPOSIX}
     settings.AddAsyncProxy('http://unix:/tmp/mormot-unused.sock:/', 'unix').StreamFixedLength := true;
     {$endif OSPOSIX}
-    settings.AddAsyncProxy('http://127.0.0.1:' + env.RefusedPort, 'down').StreamFixedLength := true;
+    with settings.AddAsyncProxy('http://127.0.0.1:' + env.RefusedPort, 'down') do
+    begin
+      StreamFixedLength := true;
+      ResponseHeaders := _Json('{"X-Policy-Error":"$request_uri","Server":null}');
+    end;
+    with settings.AddAsyncProxy('http://127.0.0.1:' + env.RefusedPort, 'down-buffered') do
+      ResponseHeaders := _Json('{"X-Policy-Error":"$request_uri","Server":null}');
     proxy := THttpProxyServer.Create(settings);
     proxy.Start;
     client := THttpClientSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port);
     if not Check(client <> nil, 'routed proxy client') then
       exit;
+    CheckEqual(client.Get('/policy-buffered/a%62?q=1', 5000,
+      'Referer: forged'#13#10'X-Policy-URI: forged'), HTTP_SUCCESS);
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-POLICY-URI'), '/policy-buffered/a%62?q=1');
+    CheckEqual(client.HeaderGetValue('X-RESPONSE-URI'), '/policy-buffered/a%62?q=1');
+    CheckEqual(client.HeaderGetValue('X-POLICY-REPLACE'), 'new');
+    CheckEqual(client.HeaderGetValue('X-POLICY-REMOVE'), '');
+    CheckEqual(client.HeaderGetValue('X-LEAKED-REFERER'), '');
+    CheckEqual(client.HeaderGetValue('SERVER'), '');
+    CheckEqual(client.HeaderGetValue('X-EDITED'), 'yes');
+    CheckEqual(client.Get('/policy-stream/a%62?q=2', 5000,
+      'Referer: forged'#13#10'X-Policy-URI: forged'), HTTP_SUCCESS);
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-POLICY-URI'), '/policy-stream/a%62?q=2');
+    CheckEqual(client.HeaderGetValue('X-RESPONSE-URI'), '/policy-stream/a%62?q=2');
+    CheckEqual(client.HeaderGetValue('X-POLICY-REPLACE'), 'new');
+    CheckEqual(client.HeaderGetValue('X-POLICY-REMOVE'), '');
+    CheckEqual(client.HeaderGetValue('X-LEAKED-REFERER'), '');
+    CheckEqual(client.HeaderGetValue('SERVER'), '');
+    CheckEqual(client.HeaderGetValue('X-EDITED'), 'yes');
     CheckEqual(client.Get('/buffered/get', 5000), HTTP_SUCCESS);
     CheckEqual(client.HeaderGetValue('X-ORIGIN-ROUTE'), 'injected');
     CheckEqual(client.HeaderGetValue('X-EDITED'), 'yes');
@@ -13230,7 +13395,12 @@ begin
       'HEAD /base/head?q=six', 'routed HEAD method/path');
     CheckEqual(client.Get('/down/failure', 5000), HTTP_BADGATEWAY,
       'routed upstream failure');
+    CheckEqual(client.HeaderGetValue('X-POLICY-ERROR'), '/down/failure');
     CheckEqual(proxy.Server.Async.Accepted, 1, 'one frontend keep-alive connection');
+    CheckEqual(client.Get('/down-buffered/failure', 5000), HTTP_BADGATEWAY);
+    CheckEqual(client.HeaderGetValue('X-POLICY-ERROR'), '/down-buffered/failure');
+    CheckHeaderPolicies('/policy-buffered');
+    CheckHeaderPolicies('/policy-stream');
     CheckForwardHeaders('/buffered/get', 'public.example:8443', '/buffered');
     CheckForwardHeaders('/mounted/get', 'public.example:8443', '/mounted');
     CheckForwardHeaders('/api/get', '127.0.0.1:' + env.Second.Async.Server.Port, '/api');
@@ -13463,7 +13633,10 @@ begin
     with settings.AddAsyncProxy(target, '/local') do
       AllowedIPs := '192.0.2.0/24, 127.0.0.1/32, ::1';
     with settings.AddAsyncProxy(target, '/denied') do
+    begin
       AllowedIPs := '192.0.2.1';
+      ResponseHeaders := _Json('{"X-Denied-Peer":"$realip_remote_addr","X-Denied-URI":"$request_uri"}');
+    end;
     with settings.AddAsyncProxy(target, '/blocked') do
       OnAuthorize := env.Reject;
     with settings.AddAsyncProxy(target, '/public') do
@@ -13490,6 +13663,11 @@ begin
       'Content-Length: 100'#13#10'Expect: 100-continue'#13#10 + FORGED + #13#10#13#10);
     raw.SockRecvLn(status);
     Check(PosEx(' 403 ', status) > 0, 'ACL rejects before 100 Continue');
+    if Check(raw.GetHeader(true)) then
+    begin
+      CheckEqual(raw.Http.HeaderGetValue('X-DENIED-PEER'), '127.0.0.1');
+      CheckEqual(raw.Http.HeaderGetValue('X-DENIED-URI'), '/denied/upload');
+    end;
     CheckEqual(origin.Async.Accepted, 0, 'denied before upstream dial');
     FreeAndNil(raw);
     c := THttpClientSocket.Open('127.0.0.1', port);
@@ -14682,6 +14860,9 @@ begin
   end
   else
     Ctxt.OutContent := Route.Settings.Path;
+  if Route.Settings.Path = '/api/exact' then
+    Ctxt.OutCustomHeaders := 'X-Local-Policy: old'#13#10'X-Local-Remove: old'#13#10 +
+      'Set-Cookie: old=1'#13#10'X-Local-Default: '#13#10'X-Local-Append: first';
   Ctxt.OutContentType := TEXT_CONTENT_TYPE;
   result := HTTP_SUCCESS;
 end;
@@ -14737,7 +14918,12 @@ var
     try
       rules.Server.Port := '127.0.0.1:0';
       rules.Server.ThreadCount := 2;
-      rules.AddEvent(rules.ShowLocation).Path := '/api/exact';
+      route := rules.AddEvent(rules.ShowLocation);
+      route.Path := '/api/exact';
+      route.ResponseHeaders := _Json('{"X-Local-URI":"$request_uri","X-Local-Policy":"new",' +
+        '"X-Local-Remove":[],"Set-Cookie":["one=1","two=2"],' +
+        '"?X-Local-Default":"not-if-empty","+X-Local-Append":"second",' +
+        '"X-Local-Input":"$http_x_local_test","Server":null}');
       rules.AddEvent(rules.ShowLocation).Path := '/api/safe/*';
       rules.AddEvent(rules.ShowLocation).Path := '(?i)/api/*.json';
       rules.AddEvent(rules.ShowLocation).Path := '/api/*';
@@ -14752,10 +14938,24 @@ var
       client := THttpClientSocket.Open('127.0.0.1', server.Server.Async.Server.Port);
       if not Check(client <> nil, 'location test connection') then
         exit;
-      CheckEqual(client.Get('/api/%65xact?x=1', 5000), HTTP_SUCCESS);
+      CheckEqual(client.Get('/api/%65xact?x=1', 5000,
+        'X-Local-Test: test'), HTTP_SUCCESS);
       CheckEqual(client.Content, '/api/exact', 'exact path and query excluded');
+      CheckEqual(client.HeaderGetValue('X-LOCAL-URI'), '/api/%65xact?x=1');
+      CheckEqual(client.HeaderGetValue('X-LOCAL-POLICY'), 'new');
+      CheckEqual(client.HeaderGetValue('X-LOCAL-REMOVE'), '');
+      CheckEqual(client.HeaderGetValue('X-LOCAL-INPUT'), 'test');
+      CheckEqual(client.HeaderGetValue('X-LOCAL-DEFAULT'), '');
+      Check(PosEx('X-Local-Default: not-if-empty', client.Headers) = 0);
+      Check(PosEx('X-Local-Append: first', client.Headers) > 0);
+      Check(PosEx('X-Local-Append: second', client.Headers) > 0);
+      Check(PosEx('Set-Cookie: old=1', client.Headers) = 0);
+      Check(PosEx('Set-Cookie: one=1', client.Headers) > 0);
+      Check(PosEx('Set-Cookie: two=2', client.Headers) > 0);
+      CheckEqual(client.HeaderGetValue('SERVER'), '');
       CheckEqual(client.Get('/api/exact/child', 5000), HTTP_SUCCESS);
       CheckEqual(client.Content, '/api/*', 'exact does not match descendants');
+      CheckEqual(client.HeaderGetValue('X-LOCAL-URI'), '', 'no route policy leak');
       CheckEqual(client.Get('/api/safe/a.JSON', 5000), HTTP_SUCCESS);
       CheckEqual(client.Content, '/api/safe/*', 'first matching rule wins');
       CheckEqual(client.Get('/api/safe/deeper/a.JSON', 5000), HTTP_SUCCESS);
@@ -14797,11 +14997,23 @@ var
   end;
 
   procedure CheckRouteFile(KebabCase: boolean);
+  const
+    BAD_POLICY: array[0..21] of RawUtf8 = (
+      '{"X_Forwarded_For":"spoof"}', '{"Content-Length":null}',
+      '{"Sec-WebSocket-Key":"bad"}', '{"X-A":["ok",1]}',
+      '{"X-A":"$unknown"}', '{"X-A":"a\r\nX-B: bad"}',
+      '{"X-A":"one","x-a":"two"}', '{"X-A":42}', '["not-object"]',
+      '{"+X-A":"one","?x-a":"two"}', '{"X-A":"one","+x-a":"two"}',
+      '{"+X-A":null}', '{"?X-A":[]}', '{"++X-A":"bad"}',
+      '{"+X_Forwarded_For":"bad"}', '{"?Content-Encoding":"bad"}',
+      '{"X-A":"${request_uri"}', '{"X-A":"$http_"}', '{"X-A":"$"}',
+      '{"X-A":"${request_uri!}"}', '{"X-A":"$9"}', '{"X-A":"\u007f"}');
   var
     parsed: TTestProxySettings;
     route: THttpProxyUrlSettings;
     name: TFileName;
     json: RawUtf8;
+    j: integer;
   begin
     name := TempDir + 'proxy-routes.json';
     parsed := nil;
@@ -14889,6 +15101,10 @@ var
           'reverse-proxy: true'#10'rewrite-host: true'#10 +
           'methods: [get, post]'#10 +
           'options: ['#10'no-folder-html-index'#10']'#10 +
+          'request-headers: {'#10'X-Policy-URI: $request_uri'#10'Referer: null'#10 +
+          'X-Policy-Copy: $http_user_agent'#10'}'#10 +
+          'response-headers: {'#10'+Set-Cookie: ["a=1", "b=2"]'#10 +
+          '?X-Policy-Default: yes'#10'Server: null'#10'}'#10 +
           '}'#10']', name));
         CheckEqual(parsed.AddFromFile(name), 1, 'HJson route with comments');
         if Check(length(parsed.Url) = 4) then
@@ -14898,6 +15114,23 @@ var
           Check(parsed.Url[3].ReverseProxy and parsed.Url[3].RewriteHost);
           Check(parsed.Url[3].Methods = [urmGet, urmPost]);
           Check(parsed.Url[3].Options = [hpoNoFolderHtmlIndex]);
+          Check(PosEx('"X-Policy-URI":"$request_uri"', ObjectToJson(parsed.Url[3])) > 0);
+          Check(PosEx('"+Set-Cookie":["a=1","b=2"]', ObjectToJson(parsed.Url[3])) > 0);
+          Check(PosEx('"?X-Policy-Default":"yes"', ObjectToJson(parsed.Url[3])) > 0);
+          Check(PosEx('"X-Policy-Copy":"$http_user_agent"', ObjectToJson(parsed.Url[3])) > 0);
+        end;
+        for j := 0 to high(BAD_POLICY) do
+        begin
+          Check(FileFromString('{"path":"/invalid","source":"' + ORIGIN +
+            '","reverse-proxy":true,"request-headers":' + BAD_POLICY[j] + '}', name));
+          try
+            parsed.AddFromFile(name);
+            Check(false, 'invalid header policy should raise');
+          except
+            on E: EHttpProxyServer do
+              Check(PosEx('entry 1', StringToUtf8(E.Message)) > 0);
+          end;
+          CheckEqual(length(parsed.Url), 4, 'invalid header policy leaves routes unchanged');
         end;
         Check(FileFromString('['#10'{'#10'path: "/rollback"'#10 +
           'source: "' + ORIGIN + '"'#10'}'#10'{'#10 +
@@ -15672,9 +15905,10 @@ begin
   clt := nil;
   proxy := nil;
   th := nil;
+  app := nil;
   settings := THttpProxyServerSettings.Create;
-  app := TCrtSocket.Bind('127.0.0.1:8880');
   try
+    app := TCrtSocket.Bind('127.0.0.1:8880');
     th := TLoggedWorkThread.Create(TSynLog, 'fcgiapp', app,
       DoFastCgiApp, {suspended=}false, {ManualWaitForAndFree=}true);
     settings.Server.Port := '8881';
@@ -16013,7 +16247,8 @@ begin
     clt.Free;
     proxy.Free;
     settings.Free;
-    app.Close;
+    if app <> nil then
+      app.Close;
     if th <> nil then
     begin
       th.WaitFor;
@@ -16218,6 +16453,10 @@ begin
   dir := EnsureDirectoryExists(TempDir + 'cgi scripts');
   scriptfile := dir + 'test.py';
   FileFromString(SCRIPT, scriptfile);
+  Check(FileFromString(SCRIPT, scriptfile));
+  {$ifdef OSPOSIX}
+  Check(PosixFileSetMode(scriptfile, $1a4), 'chmod 644');
+  {$endif OSPOSIX}
   settings := THttpProxyServerSettings.Create;
   proxy := nil;
   clt := nil;

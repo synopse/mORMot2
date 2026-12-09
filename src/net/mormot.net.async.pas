@@ -1574,6 +1574,8 @@ type
     // policy callback: validate the upstream status and filter its headers
     function ResponseHeaders(var Http: THttpRequestContext; out Status: integer;
       out Headers: RawUtf8): boolean; virtual; abstract;
+    // optional already validated custom headers on locally generated errors
+    function ErrorHeaders: RawUtf8; virtual;
   public
     /// called only from the header-time callback with the frontend locked
     // - Start retains references for the endpoints and queue; creator calls Free
@@ -7466,6 +7468,7 @@ var
   status: integer;
   p: PByte;
   len: integer; // warning: len should be defined as integer, not PtrInt
+  headers: RawUtf8;
 begin
   // finalize the headers
   result := soClose;
@@ -7518,7 +7521,24 @@ begin
     if status <> 0 then
     begin
       if status <> HTTP_ASYNCRESPONSE then
-        result := DoReject(status)
+      begin
+        if Assigned(fServer.OnPrepareResponseHeaders) then
+        begin
+          fRequest.RespStatus := status;
+          fRequest.OutCustomHeaders := '';
+          if not fServer.OnPrepareResponseHeaders(fRequest, fHttp) then
+          begin
+            status := HTTP_SERVERERROR;
+            fRequest.OutCustomHeaders := '';
+          end;
+          // ComputeRejectBody expects CRLF-terminated extra header lines.
+          headers := fRequest.OutCustomHeaders;
+          AppendHeaderCRLF(headers);
+          result := DoReject(status, headers);
+        end
+        else
+          result := DoReject(status);
+      end
       else if not HasFlagFast(fHttpExchange) then
         result := soClose; // callback must have installed a real owner
       exit;
@@ -7824,6 +7844,11 @@ begin
   fHeadOffset := 0;
 end;
 
+function THttpAsyncExchange.ErrorHeaders: RawUtf8;
+begin
+  result := '';
+end;
+
 procedure THttpAsyncExchange.GatewayError(Status: integer);
 begin
   if (fFinalStarted in fFlags) or
@@ -7833,7 +7858,7 @@ begin
     exit;
   end;
   fFlags := fFlags + [fStopUpload, fCloseFront, fResponseDone];
-  MakeHead(Status, 0, '');
+  MakeHead(Status, 0, ErrorHeaders);
 end;
 
 function THttpAsyncExchange.ReadHeaders(c: THttpAsyncClientConnection;

@@ -312,9 +312,9 @@ increasing `max-request-bytes` does not increase those limits.
 
 ### 6. Add response headers
 
-Use `response-headers` for response policies such as disabling
-client-side caching of a health check or adding a security header. The
-following replaces the `/ping` route from step 3:
+Use the native `request-headers` and `response-headers` route policies to
+set, remove, append or default end-to-end headers. The following replaces the `/ping`
+route from step 3:
 
 ```hjson
 {
@@ -323,18 +323,31 @@ following replaces the `/ping` route from step 3:
   reverse-proxy: true
   require-client-certificate: false
   forward-ssl-auth: true
+  request-headers: {
+    X-Application: wapt
+    X-Original-URI: $request_uri
+    X-Original-Agent: $http_user_agent
+    Referer: null
+  }
   response-headers: {
     Cache-Control: no-store
-    X-Content-Type-Options: nosniff
+    ?X-Content-Type-Options: nosniff
+    X-Legacy-Header: null
+    Server: null
   }
 }
 ```
 
-Provide an object mapping HTTP header names to string values. Only the
-headers listed in the reference below are accepted; embedded control
-characters (including CR/LF) are rejected.
-The setting adds headers; it is not a general-purpose origin header
-replacement or removal facility. Avoid conflicting policies from the origin.
+Both settings are objects. A string replaces all existing lines with the
+same case-insensitive field name (an empty string is an empty field value).
+`null` removes all existing lines; an array of strings replaces them with
+one separate line per item. An empty array also removes the field. Prefix a
+name with `+` to append values or `?` to set them only if the field is absent.
+These operators require a string or a nonempty string array; even an existing
+empty field counts as present. Conflicting operations on the same field are
+rejected, irrespective of name case or object ordering. Control characters
+(including CR/LF), invalid names, non-string array elements and reserved fields
+are rejected during configuration. Templates are compiled at startup.
 Check the resulting headers with:
 
 ```sh
@@ -520,7 +533,8 @@ its handler.
 | `websocket` | Boolean | `false` | Permit WebSocket upgrades on reverse routes. A disallowed or non-WebSocket upgrade gets `400`. The origin must support the upgrade. |
 | `allow-range` | Boolean | `false` | Allow Range request headers on reverse routes; otherwise a Range request gets `501`. Does not affect other source types. |
 | `max-request-bytes` | Integer (64-bit), bytes | `0` | Positive values enforce a per-route request body limit on reverse routes using the declared content length or buffered body length. Excess gets `413`. Zero/negative disables this extra check, not native limits. |
-| `response-headers` | Object | Empty | Add approved response headers, mapping header names to string values. See the allowlist below. |
+| `request-headers` | Object | Empty | Set, remove, append or default end-to-end upstream headers on native reverse routes. |
+| `response-headers` | Object | Empty | Set, remove, append or default downstream headers, including on regular local responses. |
 
 Source modes:
 
@@ -570,15 +584,79 @@ proxy strips incoming identity assertions even when `forward-ssl-auth` is not
 enabled. By default the outbound `Host` is the original HTTP authority;
 `rewrite-host: true` substitutes the configured origin authority.
 
-Allowed `response-headers` names:
-`Cache-Control`, `Pragma`, `Strict-Transport-Security`,
-`X-Content-Type-Options`, `Content-Security-Policy`, `Referrer-Policy`,
-`X-Frame-Options`, `Permissions-Policy`. Invalid names or control
-characters in a header value fail configuration. Framing headers such as
-`Content-Length` and `Transfer-Encoding` cannot be set here. The async
-handler adds these policies when processing upstream response headers;
-non-async routes add them to locally dispatched responses. They are not a
-listener-wide policy (e.g. for TLS failures or unmatched requests).
+Both policies accept end-to-end fields such as `Cache-Control`, `Pragma`,
+`Strict-Transport-Security`, `Content-Security-Policy`, `Referer`, and
+`Set-Cookie`. A string now **replaces** an existing field instead of appending
+another copy, including for previously supported WAPT response headers.
+
+The policy object supports these operations:
+
+```hjson
+response-headers: {
+  Cache-Control: no-store
+  X-Legacy-Header: null
+  X-Example: ["one", "two"]
+  +Set-Cookie: proxy=1; Path=/; Secure; HttpOnly
+  ?Referrer-Policy: strict-origin-when-cross-origin
+}
+```
+
+Supported runtime variables (case-sensitive, available in both policies):
+
+| Variable | Value |
+| --- | --- |
+| `$remote_addr` | Existing resolved client IP (`Ctxt.RemoteIP`). |
+| `$realip_remote_addr` | Actual TCP peer IP; empty if unavailable. |
+| `$http_host` | Original parsed HTTP authority, including its port if supplied. |
+| `$scheme` | Frontend `http` or `https`. |
+| `$request_uri` | Original request target including query, before prefix stripping. |
+| `$request_path` | Original encoded path without query; not nginx's normalized `$uri`. |
+| `$request_method` | Original HTTP method. |
+| `$strip_prefix` | The effective configured mount prefix, if any. |
+| `$http_<field>` | Original frontend field, e.g. `$http_user_agent` or `$http_x_request_id`. |
+
+Variable names use ASCII letters, digits and underscores (not a leading digit).
+`$http_<field>` maps underscores to hyphens and looks up the name without
+regard to case. If repeated, the first parsed field value is used; absent
+fields expand to the empty string. Reverse proxy exchanges capture only the
+referenced header values before any header edits/callbacks, not a full copy of
+the potentially sensitive input header block. On local responses, lookup uses
+the request context at response time (so explicit application edits to it
+are visible). `$http_host` uses the parser's original authority. Header names
+mapped by `$http_*` must be at most 248 bytes.
+
+Simple variables can be unquoted in HJSON (`X-Original-URI: $request_uri`).
+Use quoted strings for `${variable}` with explicit boundaries, e.g.
+`"${scheme}://${http_host}${request_uri}"`. `$$` is a literal dollar sign;
+ordinary braces are literal except within `${...}`. For HJSON values with
+structural punctuation, use quotes. The plain route JSON normalizer does
+not perform configuration-time substitutions; this runtime syntax is separate
+from the optional `mormot.core.fmt` preprocessor.
+
+Unknown fixed variable names or malformed variable syntax are errors. Expanded
+values are checked again for control characters and header size. Values from
+`$http_*`, `$http_host` and `$request_uri` may be client-controlled or sensitive;
+never echo authorization headers, cookies or secret query parameters to an
+untrusted client, and do not use arbitrary headers as verified identity.
+
+The proxy owns framing, connection, encoding and Host fields, WebSocket
+negotiation, generated forwarding and certificate identity headers (including
+underscore aliases). These cannot be configured. `Content-Type`, `Date`,
+`Last-Modified`, `Content-Range`, `Accept-Ranges`, `WWW-Authenticate` and
+`X-Powered-By` are also reserved because some transports generate them.
+`Server` is response-only and supports set/remove (not append/default); null
+removes the upstream header and suppresses the regular server-generated
+header. `rewrite-host` remains the way to change upstream Host handling. WAPT certificate forwarding remains unchanged.
+
+Request policy runs after native filtering and forwarding, before existing
+Pascal callbacks. Response policy runs before the existing downstream callback
+on buffered and streaming reverse responses; a final validation still checks
+framing and representation invariants. Regular local responses, header-time
+rejections after a route is associated with the request, and proxy-generated
+gateway errors receive the route policy too. Interim 100/103 responses, unmatched requests, parser/TLS failures,
+and explicit application chunked-response APIs are outside this policy.
+A failed expansion on an already failing gateway response leaves the original
+safe error intact. This is not a listener-wide header configuration.
 
 ### File serving and cached HTTP sources
 

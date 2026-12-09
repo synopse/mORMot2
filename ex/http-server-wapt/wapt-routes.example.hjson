@@ -11,6 +11,13 @@
     reverse-proxy: true
     require-client-certificate: false
     forward-ssl-auth: true
+    request-headers: {
+      X-Original-URI: $request_uri
+    }
+    response-headers: {
+      Cache-Control: no-store
+      ?X-Content-Type-Options: nosniff
+    }
   }
 
   # Public static files: /static/file maps to ./wapt-static/file.
