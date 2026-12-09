@@ -11573,16 +11573,26 @@ var
     begin
       pending := poll.Pending;
       result := not poll.GetOne(0, 'once', notif);
-      CheckUtf8(result, 'pause hides unread data pending=% tag=% events=%',
-        [pending, ResToTag(notif), byte(ResToEvents(notif))]);
+      CheckUtf8(result, '% pause hides unread data pending=% tag=% events=%',
+        [pollClass, pending, ResToTag(notif), byte(ResToEvents(notif))]);
     end;
 
     function Ready: boolean;
+    var
+      pending: PtrInt;
+      t: TPollSocketTag;
+      e: TPollSocketEvents;
     begin
-      result := Check(poll.GetOne(5000, 'once', notif), 'read ready') and
-                CheckEqual(ResToTag(notif), TAG, 'read tag') and
-                Check(ResToEvents(notif) * [pseRead, pseClosed] <> [],
-                  'read or EOF event');
+      result := false;
+      pending := poll.Pending;
+      if not Check(poll.GetOne(5000, 'once', notif), 'read ready') then
+        exit;
+      e := ResToEvents(notif);
+      t := ResToTag(notif);
+      if CheckUtf8(t = TAG, 'read tag % cli=% peer=% pending=% tag=% e=%',
+           [pollClass, pointer(cli), pointer(peer), pending, t, byte(e)]) then
+        result := CheckUtf8(e * [pseRead, pseClosed] <> [],
+                'read or EOF e=%', [byte(e)]);
     end;
 
   begin
@@ -12693,6 +12703,7 @@ type
     RefusedPort: RawUtf8;
     procedure EditHeaders(const Method, Url: RawUtf8; Status: integer;
       var Headers: RawUtf8);
+    procedure ReplaceInputHeaders(Ctxt: THttpServerRequest; var Headers: RawUtf8);
     function Request(Ctxt: THttpServerRequestAbstract): cardinal;
   end;
 
@@ -12708,6 +12719,14 @@ begin
     Append(Headers, 'X-Route: injected')
   else
     Append(Headers, 'X-Edited: yes');
+end;
+
+procedure TAsyncHttpProxyTest.ReplaceInputHeaders(Ctxt: THttpServerRequest;
+  var Headers: RawUtf8);
+begin
+  // after capture, discard the request context's original reference; the
+  // response policy must still expand the original values, not this field
+  Ctxt.InHeaders := 'X-Policy-URI: changed by callback';
 end;
 
 function TAsyncHttpProxyTest.Request(Ctxt: THttpServerRequestAbstract): cardinal;
@@ -12896,7 +12915,8 @@ var
         begin
           Append(request, 'X-Policy-URI: forged'#13#10'x-policy-uri: forged-again'#13#10 +
             'X-Policy-Append: existing'#13#10'X-Policy-Default: keep'#13#10 +
-            'X-Token: first'#13#10);
+            'X-Token:  first  '#13#10'X-Extra:   last  '#13#10 +
+            'X-Empty:   '#13#10);
           original := 'forged';
         end
         else
@@ -12917,12 +12937,16 @@ var
           CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-POLICY-DEFAULT'), 'keep');
           CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-POLICY-APPEND'), 'existing');
           CheckEqual(c.Http.HeaderGetValue('X-VARIABLE-BOUNDARY'), 'GETsuffix:$first');
+          CheckEqual(c.Http.HeaderGetValue('X-CAPTURE-SLOTS'),
+            'forged|forged|last|||first|http|' + target + '|' + Prefix + '/a%62');
         end
         else
         begin
           CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-POLICY-DEFAULT'), 'default');
           CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-POLICY-APPEND'), 'appended');
           CheckEqual(c.Http.HeaderGetValue('X-VARIABLE-BOUNDARY'), 'GETsuffix:$');
+          CheckEqual(c.Http.HeaderGetValue('X-CAPTURE-SLOTS'),
+            '||||||http|' + target + '|' + Prefix + '/a%62');
         end;
         CheckEqual(c.Http.HeaderGetValue('X-LITERAL-BRACES'), '{literal}-${request_uri}');
         CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-APPENDED'), 'yes');
@@ -13268,7 +13292,11 @@ begin
         '"X-Response-URI":"$request_uri","X-Original-Header":"$http_x_policy_uri",' +
         '"X-Variable-Boundary":"${request_method}suffix:$$${http_x_token}",' +
         '"X-Literal-Braces":"{literal}-$${request_uri}",' +
+        '"X-Capture-Slots":"$http_X_POLICY_URI|$http_x_policy_uri|' +
+        '$http_x_extra|$http_x_absent|$http_x_empty|$http_x_token|' +
+        '$scheme|$request_uri|$request_path",' +
         '"Server":null}');
+      OnUpstreamRequest := env.ReplaceInputHeaders;
       OnDownstreamResponseHeaders := env.EditHeaders;
     end;
     with settings.AddAsyncProxy(uri) do
@@ -13287,7 +13315,11 @@ begin
         '"X-Response-URI":"$request_uri","X-Original-Header":"$http_x_policy_uri",' +
         '"X-Variable-Boundary":"${request_method}suffix:$$${http_x_token}",' +
         '"X-Literal-Braces":"{literal}-$${request_uri}",' +
+        '"X-Capture-Slots":"$http_X_POLICY_URI|$http_x_policy_uri|' +
+        '$http_x_extra|$http_x_absent|$http_x_empty|$http_x_token|' +
+        '$scheme|$request_uri|$request_path",' +
         '"Server":null}');
+      OnUpstreamRequest := env.ReplaceInputHeaders;
       OnDownstreamResponseHeaders := env.EditHeaders;
     end;
     with settings.AddAsyncProxy(uri) do
@@ -14924,7 +14956,9 @@ var
         '"X-Local-Remove":[],"Set-Cookie":["one=1","two=2"],' +
         '"?X-Local-Default":"not-if-empty","+X-Local-Append":"second",' +
         '"X-Local-Input":"$http_x_local_test","Server":null}');
-      rules.AddEvent(rules.ShowLocation).Path := '/api/safe/*';
+      route := rules.AddEvent(rules.ShowLocation);
+      route.Path := '/api/safe/*';
+      route.ResponseHeaders := _Json('{"X-Static-Policy":"constant"}');
       rules.AddEvent(rules.ShowLocation).Path := '(?i)/api/*.json';
       rules.AddEvent(rules.ShowLocation).Path := '/api/*';
       route := rules.AddEvent(rules.ShowLocation);
@@ -14958,10 +14992,12 @@ var
       CheckEqual(client.HeaderGetValue('X-LOCAL-URI'), '', 'no route policy leak');
       CheckEqual(client.Get('/api/safe/a.JSON', 5000), HTTP_SUCCESS);
       CheckEqual(client.Content, '/api/safe/*', 'first matching rule wins');
+      CheckEqual(client.HeaderGetValue('X-STATIC-POLICY'), 'constant');
       CheckEqual(client.Get('/api/safe/deeper/a.JSON', 5000), HTTP_SUCCESS);
       CheckEqual(client.Content, '/api/safe/*', 'protected prefix wins in file order');
       CheckEqual(client.Get('/API/other.JSON', 5000), HTTP_SUCCESS);
       CheckEqual(client.Content, '(?i)/api/*.json', 'case-insensitive glob');
+      CheckEqual(client.HeaderGetValue('X-STATIC-POLICY'), '', 'no static policy leak');
       CheckEqual(client.Get('/API/other%2EJSON', 5000), HTTP_SUCCESS);
       CheckEqual(client.Content, '(?i)/api/*.json', 'glob sees decoded dot');
       CheckEqual(client.Get('/api/other', 5000), HTTP_SUCCESS);

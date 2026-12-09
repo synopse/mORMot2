@@ -618,9 +618,11 @@ Supported runtime variables (case-sensitive, available in both policies):
 Variable names use ASCII letters, digits and underscores (not a leading digit).
 `$http_<field>` maps underscores to hyphens and looks up the name without
 regard to case. If repeated, the first parsed field value is used; absent
-fields expand to the empty string. Reverse proxy exchanges capture only the
-referenced header values before any header edits/callbacks, not a full copy of
-the potentially sensitive input header block. On local responses, lookup uses
+fields expand to the empty string. Reverse proxy exchanges resolve referenced
+header slices before any header edits/callbacks. For non-empty `$http_*`
+values, the snapshot retains a managed reference to the original input header
+block (which may contain sensitive fields), without copying individual values
+or the block. Only referenced fields can be expanded. On local responses, lookup uses
 the request context at response time (so explicit application edits to it
 are visible). `$http_host` uses the parser's original authority. Header names
 mapped by `$http_*` must be at most 248 bytes.

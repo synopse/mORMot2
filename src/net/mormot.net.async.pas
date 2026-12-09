@@ -1573,7 +1573,7 @@ type
       aWork: TAsyncRelayWork); override;
     // policy callback: validate the upstream status and filter its headers
     function ResponseHeaders(var Http: THttpRequestContext; out Status: integer;
-      out Headers: RawUtf8): boolean; virtual; abstract;
+      var Headers: RawUtf8): boolean; virtual; abstract;
     // optional already validated custom headers on locally generated errors
     function ErrorHeaders: RawUtf8; virtual;
   public
@@ -7864,11 +7864,11 @@ end;
 function THttpAsyncExchange.ReadHeaders(c: THttpAsyncClientConnection;
   out Yielded: boolean): boolean;
 var
-  st: TProcessParseLine;
-  status: integer;
   len: Int64;
-  headers, method: RawUtf8;
+  status: integer;
   noBody: boolean;
+  st: TProcessParseLine;
+  headers, method: RawUtf8;
 begin
   Yielded := false;
   result := false;
