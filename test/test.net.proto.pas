@@ -12895,6 +12895,79 @@ var
     end;
   end;
 
+  procedure CheckRequestLimit(const Path, Framing, Body: RawUtf8;
+    Status: integer; const Echo: RawUtf8 = '');
+  var
+    c: THttpSocket;
+    reply, expected: RawUtf8;
+  begin
+    c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
+    if not Check(c <> nil) then
+      exit;
+    try
+      c.CreateSockIn;
+      c.SndLow('POST ' + Path + ' HTTP/1.1'#13#10'Host: localhost'#13#10 +
+        'Content-Type: application/octet-stream'#13#10 + Framing + #13#10 + Body);
+      c.SockRecvLn(reply);
+      FormatUtf8(' % ', [Status], expected);
+      if Check(PosEx(expected, reply) > 0, Path + ': ' + reply) and
+         (Status = HTTP_SUCCESS) and Check(c.GetHeader(true)) then
+      begin
+        c.GetBody;
+        CheckEqual(c.Http.Content, Echo);
+      end;
+    finally
+      c.Free;
+    end;
+  end;
+
+  procedure CheckRequestLimits;
+  const
+    FIXED4 = 'Content-Length: 4'#13#10;
+    FIXED5 = 'Content-Length: 5'#13#10;
+    CHUNKED = 'Transfer-Encoding: chunked'#13#10;
+    EXPECT100 = 'Expect: 100-continue'#13#10;
+    CLOSE = 'Connection: close'#13#10;
+    CHUNKS4 = '2'#13#10'ab'#13#10'2'#13#10'cd'#13#10'0'#13#10#13#10;
+    CHUNKS5 = '2'#13#10'ab'#13#10'3'#13#10; // no oversized chunk data sent
+  var
+    oldlimit: Int64;
+    accepted: Int64;
+  begin
+    CheckRequestLimit('/limit-buffered/x', FIXED4 + CLOSE, 'abcd', HTTP_SUCCESS, 'abcd');
+    CheckRequestLimit('/limit-stream/x', FIXED4 + CLOSE, 'abcd', HTTP_SUCCESS, 'abcd');
+    CheckRequestLimit('/limit-buffered/x', FIXED5 + EXPECT100 + CLOSE, '', HTTP_PAYLOADTOOLARGE);
+    CheckRequestLimit('/limit-stream/x', FIXED5 + EXPECT100 + CLOSE, '', HTTP_PAYLOADTOOLARGE);
+    CheckRequestLimit('/limit-buffered/x', CHUNKED + CLOSE, CHUNKS4, HTTP_SUCCESS, 'abcd');
+    CheckRequestLimit('/limit-stream/x', CHUNKED + CLOSE, CHUNKS4, HTTP_SUCCESS, 'abcd');
+    CheckRequestLimit('/limit-buffered/x', CHUNKED + CLOSE, CHUNKS5, HTTP_PAYLOADTOOLARGE);
+    CheckRequestLimit('/limit-stream/x', CHUNKED + CLOSE, CHUNKS5, HTTP_PAYLOADTOOLARGE);
+    // A configured limit is never allowed to enlarge the buffered transport cap.
+    CheckRequestLimit('/limit-large/x', 'Content-Length: 8388609'#13#10 + EXPECT100 + CLOSE,
+      '', HTTP_PAYLOADTOOLARGE);
+    CheckRequestLimit('/api/large', CHUNKED + CLOSE, '800001'#13#10, HTTP_PAYLOADTOOLARGE);
+    // A smaller listener limit must also win, including for cumulative chunks.
+    oldlimit := proxy.Server.MaximumAllowedContentLength;
+    proxy.Server.MaximumAllowedContentLength := 3;
+    try
+      CheckRequestLimit('/limit-stream/x', FIXED4 + EXPECT100 + CLOSE, '', HTTP_PAYLOADTOOLARGE);
+      CheckRequestLimit('/limit-buffered/x', CHUNKED + CLOSE, '2'#13#10'ab'#13#10'2'#13#10,
+        HTTP_PAYLOADTOOLARGE);
+    finally
+      proxy.Server.MaximumAllowedContentLength := oldlimit;
+    end;
+    // Check route-local state is cleared on a reused connection.
+    CheckEqual(client.Post('/limit-stream/x', 'abcd', BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
+    CheckEqual(client.Content, 'abcd');
+    accepted := proxy.Server.Async.Accepted;
+    CheckEqual(client.Post('/api/after-limit', 'abcde', BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
+    CheckEqual(client.Content, 'abcde');
+    CheckEqual(client.Post('/limit-buffered/x', 'abcd', BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
+    CheckEqual(client.Post('/buffered/after-limit', 'abcde', BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
+    CheckEqual(client.Content, 'abcde');
+    CheckEqual(proxy.Server.Async.Accepted, accepted, 'body limits preserve keep-alive');
+  end;
+
   procedure CheckHeaderPolicies(const Prefix: RawUtf8);
   var
     c: THttpSocket;
@@ -13277,6 +13350,17 @@ begin
       StreamFixedLength := true;
       OnDownstreamResponseHeaders := env.EditHeaders;
     end;
+    with settings.AddAsyncProxy(uri, 'limit-buffered') do
+      MaxRequestBytes := 4;
+    with settings.AddAsyncProxy(uri, 'limit-large') do
+      MaxRequestBytes := 16 shl 20;
+    with settings.AddAsyncProxy(uri) do
+    begin
+      Path := '/limit-stream/*';
+      StripPrefix := '/limit-stream';
+      StreamFixedLength := true;
+      MaxRequestBytes := 4;
+    end;
     with settings.AddAsyncProxy(uri) do
     begin
       Path := '/policy-buffered/*';
@@ -13433,6 +13517,7 @@ begin
     CheckEqual(client.HeaderGetValue('X-POLICY-ERROR'), '/down-buffered/failure');
     CheckHeaderPolicies('/policy-buffered');
     CheckHeaderPolicies('/policy-stream');
+    CheckRequestLimits;
     CheckForwardHeaders('/buffered/get', 'public.example:8443', '/buffered');
     CheckForwardHeaders('/mounted/get', 'public.example:8443', '/mounted');
     CheckForwardHeaders('/api/get', '127.0.0.1:' + env.Second.Async.Server.Port, '/api');
@@ -15014,6 +15099,7 @@ var
       route := rules.AddEvent(rules.ShowLocation);
       route.Path := '/*';
       route.Methods := [urmGet, urmPost];
+      route.MaxRequestBytes := 4;
       server := THttpProxyServer.Create(rules);
       server.Start;
       client := THttpClientSocket.Open('127.0.0.1', server.Server.Async.Server.Port);
@@ -15102,6 +15188,17 @@ var
         end;
       end;
       FreeAndNil(raw);
+      // A native non-reverse route also rejects before 100 Continue.
+      raw := THttpSocket.Open('127.0.0.1', server.Server.Async.Server.Port);
+      if Check(raw <> nil) then
+      begin
+        raw.CreateSockIn;
+        raw.SndLow('POST /limited HTTP/1.1'#13#10'Host: localhost'#13#10 +
+          'Content-Length: 5'#13#10'Expect: 100-continue'#13#10#13#10);
+        raw.SockRecvLn(reply);
+        Check(PosEx(' 413 ', reply) > 0, 'local route body limit before 100 Continue');
+      end;
+      FreeAndNil(raw);
       // The selected exact rule must reject POST before acknowledging its body.
       raw := THttpSocket.Open('127.0.0.1', server.Server.Async.Server.Port);
       if Check(raw <> nil) then
@@ -15159,12 +15256,14 @@ var
       if KebabCase then
         json := '[{"path":"/async/*","source":"' + ORIGIN +
           '","reverse-proxy":true,"custom-value":42,"strip-prefix":"/async",' +
+          '"max-request-bytes":4294967296,' +
           '"methods":["get","post"],"options":["no-folder-html-index","publish-sha-256"],' +
           '"mem-cache":{"max-size-kb":64,"timeout-sec":30}},' +
           '{"path":"/other","source":"' + ORIGIN + '"}]'
       else
         json := '[{"Path":"/async/*","Source":"' + ORIGIN +
           '","ReverseProxy":true,"CustomValue":42,"StripPrefix":"/async",' +
+          '"MaxRequestBytes":4294967296,' +
           '"Methods":["urmGet","urmPost"],"Options":["hpoNoFolderHtmlIndex","hpoPublishSha256"],' +
           '"MemCache":{"MaxSizeKB":64,"TimeoutSec":30}},' +
           '{"Path":"/other","Source":"' + ORIGIN + '"}]';
@@ -15173,6 +15272,8 @@ var
       if Check(length(parsed.Url) = 3) then
       begin
         Check(parsed.Url[1].ReverseProxy, 'native JSON reverse proxy flag');
+        CheckEqual(parsed.Url[1].MaxRequestBytes, Int64(1) shl 32);
+        CheckEqual(parsed.Url[2].MaxRequestBytes, 0);
         Check(parsed.Url[1].Methods = [urmGet, urmPost], 'HTTP method names');
         Check(parsed.Url[1].Options = [hpoNoFolderHtmlIndex, hpoPublishSha256],
           'option names');

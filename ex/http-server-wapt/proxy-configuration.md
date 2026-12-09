@@ -302,13 +302,18 @@ fields to the protected fallback from step 3:
 }
 ```
 
-The example limit is 10 MiB. An oversized body gets `413` when detected
-by the route policy (native server limits may reject it earlier). A Range
-header on an async route with `allow-range: false` gets `501`. With
+The example limit is 10 MiB. The native route limit applies to all source
+modes. An oversized declared Content-Length gets `413` before `100 Continue`,
+body allocation or connecting upstream. For chunked uploads the parser rejects
+as soon as the cumulative declared chunk sizes exceed the effective limit,
+without reading the oversized chunk. The smallest positive listener limit,
+route limit and applicable transport limit wins. Buffered reverse routes
+(including the chunked fallback) are still capped at 8 MiB per body; the route
+limit does not change the independent response cap. The limit counts HTTP body
+bytes, not headers, chunk framing or subsequent WebSocket messages.
+A Range header on an async route with `allow-range: false` gets `501`. With
 `allow-range: true`, the origin determines whether to return partial content.
-These settings do not control local-file range handling or cached downloads.
-Chunked uploads still use the native buffered path with its own limits;
-increasing `max-request-bytes` does not increase those limits.
+This setting does not control local-file range handling or cached downloads.
 
 ### 6. Add response headers
 
@@ -549,7 +554,7 @@ its handler.
 | `forward-ssl-auth` | Boolean | `false` | On reverse routes, generate trusted WAPT certificate identity headers from the frontend connection. |
 | `websocket` | Boolean | `false` | Permit WebSocket upgrades on reverse routes. A disallowed or non-WebSocket upgrade gets `400`. The origin must support the upgrade. |
 | `allow-range` | Boolean | `false` | Allow Range request headers on reverse routes; otherwise a Range request gets `501`. Does not affect other source types. |
-| `max-request-bytes` | Integer (64-bit), bytes | `0` | Positive values enforce a per-route request body limit on reverse routes using the declared content length or buffered body length. Excess gets `413`. Zero/negative disables this extra check, not native limits. |
+| `max-request-bytes` | Integer (64-bit), bytes | `0` | Native per-route request body limit, including cumulative chunked uploads. Excess gets `413` before reading the oversized body or chunk. Zero/negative disables only the route-specific limit; smaller listener and transport limits still apply. |
 | `request-headers` | Object | Empty | Set, remove, append or default end-to-end upstream headers on native reverse routes. |
 | `response-headers` | Object | Empty | Set, remove, append or default downstream headers, including on regular local responses. |
 

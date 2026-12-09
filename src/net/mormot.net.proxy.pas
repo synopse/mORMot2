@@ -886,6 +886,7 @@ type
     fOptions: THttpProxyUrlOptions;
     fMethods: TUriRouterMethods;
     fReturnStatus, fCacheControlMaxAgeSec: integer;
+    fMaxRequestBytes: Int64;
     fHttpKeepAlive, fHttpHeadCacheSec, fHttpDirectGetKB, fHttpLimitPerSecond: integer;
     fFastCgiTimeoutSec, fCgiTimeoutSec, fCgiMaxProcesses, fCgiMaxOutputKB: integer;
     fFastCgiIndex: RawUtf8;
@@ -946,6 +947,12 @@ type
     // - enable StreamFixedLength for streaming to a plain HTTP upstream
     property ReverseProxy: boolean
       read fAsyncProxy write fAsyncProxy;
+    /// maximum accepted request body size, in bytes, for this route
+    // - <= 0 disables the route limit, but not listener or transport limits
+    // - applies before 100 Continue or upstream connect, including chunked
+    // - this is not a response limit, nor a WebSocket message size limit
+    property MaxRequestBytes: Int64
+      read fMaxRequestBytes write fMaxRequestBytes;
     /// replace the original HTTP Host with the configured origin authority
     // - by default the original Host is preserved, when present
     // - does not affect the upstream address or TLS SNI
@@ -2301,6 +2308,8 @@ begin
     exit;
   if not _SafeObject(Value, fields) then
     EHttpProxyServer.RaiseUtf8('Expected header policy object for %', [Path]);
+  if fields^.Count > 256 then // static max size of seenindexes: set of byte
+    EHttpProxyServer.RaiseUtf8('Too many header rules for %', [Path]);
   SetLength(Policy, fields^.Count);
   rule := pointer(Policy);
   for i := 0 to fields^.Count - 1 do
@@ -2612,7 +2621,7 @@ var
   template: PProxyHeaderTemplate;
   seen: boolean;
   edited: TSynTempAdder;
-  seenbytes: set of byte; // per request, never mutate the compiled policy
+  seenindexes: set of byte; // per request, never mutate the compiled policy
 label
   bad;
 begin
@@ -2622,7 +2631,7 @@ begin
   result := false;
   if length(Headers) > MaxBytes then
     exit;
-  dec(MaxBytes, 2); // final CRLF is trimmed below
+  inc(MaxBytes, 2); // final CRLF is trimmed below
   seen := false;
   edited.Init;
   p := pointer(Headers);
@@ -2658,10 +2667,10 @@ begin
       begin
         if not seen then
         begin
-          FillCharFast(seenbytes, SizeOf(seenbytes), 0); // 32 bytes once
+          FillCharFast(seenindexes, SizeOf(seenindexes), 0); // 32 bytes once
           seen := true;
         end;
-        include(seenbytes, byte(i));
+        include(seenindexes, byte(i));
       end;
       if (i < 0) or
          (Policy[i].Operation <> phoSet) then
@@ -2681,7 +2690,7 @@ begin
   begin
     if not ((rule^.Operation = phoDefault) and
             seen and
-            (byte(i) in seenbytes)) then
+            (byte(i) in seenindexes)) then
     begin
       template := pointer(rule^.Values);
       for j := 1 to length(rule^.Values) do
@@ -3271,6 +3280,9 @@ begin
     result := -1;
 end;
 
+const
+  PROXY_BUFFERED_MAX = 8 shl 20; // per buffered request or response body
+
 function TAsyncProxyRequest.StartRoute(One: THttpProxyUrl; Early: boolean): cardinal;
 var
   p, q, e: PUtf8Char;
@@ -3315,7 +3327,7 @@ begin
   if not Early then
   begin
     // chunked messages and the old explicit helper retain buffered behavior
-    Limit := 8 * 1024 * 1024;
+    Limit := PROXY_BUFFERED_MAX;
     result := StartBuffered(Remote, '');
   end
   else
@@ -5090,16 +5102,15 @@ begin
     end;
     if s.Redirect <> '' then
       include(hso, hsoHeadersUnfiltered); // redirect variables use original headers
-    if s.HasAccessPolicy then
+    if s.HasAccessPolicy or
+       (s.MaxRequestBytes > 0) then
       early := true;
     if s.fAsyncProxy then
     begin
       include(hso, hsoHeadersUnfiltered);
+      early := true; // also bound the buffered request before reading its body
       if s.StreamFixedLength then
-      begin
         include(hso, hsoRelayWork);
-        early := true;
-      end;
     end;
   end;
   if fSettings.Server.OptionalClientCertificates and
@@ -5449,7 +5460,9 @@ begin
     begin
       settings := one.Settings;
       uri := one.fFastCgiPrefix;
-      if one.fProxyStreaming or settings.HasAccessPolicy then
+      if (one.Source = hpsAsyncProxy) or
+         settings.HasAccessPolicy or
+         (settings.MaxRequestBytes > 0) then
       begin
         methods := settings.Methods;
         if settings.HasAccessPolicy then
@@ -6027,7 +6040,8 @@ var
   one: THttpProxyUrl;
   uri: TUriMatchName;
   met: TUriRouterMethod;
-  front: THttpAsyncServerConnection;
+  http: PHttpRequestContext;
+  limit: Int64;
   p, e: PUtf8Char;
   n: PtrInt;
 begin
@@ -6075,15 +6089,51 @@ begin
   result := one.Authorize(THttpServerRequest(Ctxt));
   if result <> HTTP_SUCCESS then
     exit;
+  http := nil;
+  // PrepareDirect has no ConnectionHttp during early dispatch
+  if THttpServerRequest(Ctxt).Connection is THttpAsyncServerConnection then
+    http := @THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection).Http;
+  limit := one.Settings.MaxRequestBytes;
+  if http <> nil then
+  begin
+    // the listener initializes ContentMaxSize before early route dispatch;
+    // only lower it, keeping the parser's accumulated chunk size check
+    if (one.Source = hpsAsyncProxy) and
+       (not one.fProxyStreaming or
+        (hfTransferChunked in http^.HeaderFlags)) and
+       ((limit <= 0) or
+        (limit > PROXY_BUFFERED_MAX)) then
+      limit := PROXY_BUFFERED_MAX;
+    if (http^.ContentMaxSize > 0) and
+       ((limit <= 0) or
+        (limit > http^.ContentMaxSize)) then
+      limit := http^.ContentMaxSize;
+    if limit > 0 then
+    begin
+      result := HTTP_PAYLOADTOOLARGE;
+      if http^.ContentLength > limit then
+        exit; // before 100 Continue, body allocation or upstream dial
+      if Early then
+        http^.ContentMaxSize := limit;
+    end;
+  end;
+  // defense in depth after buffering / optional decompression
+  if (limit > 0) and
+     (Ctxt.InContentStream = nil) and // a spooled body has its byte count above
+     (length(Ctxt.InContent) > limit) then
+  begin
+    result := HTTP_PAYLOADTOOLARGE;
+    exit;
+  end;
   if Early then
   begin
     result := 0; // let the normal path handle this request
-    if not one.fProxyStreaming then
+    if not one.fProxyStreaming or
+       (http = nil) then
       exit;
-    front := THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection);
-    if hfTransferChunked in front.Http.HeaderFlags then
+    if hfTransferChunked in http^.HeaderFlags then
     begin
-      if hfConnectionUpgrade in front.Http.HeaderFlags then
+      if hfConnectionUpgrade in http^.HeaderFlags then
         result := HTTP_BADREQUEST
       else if one.fRemoteUri.Layer = nlUnix then
         result := HTTP_NOTIMPLEMENTED; // buffered fallback only dials TCP

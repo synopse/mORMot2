@@ -7521,6 +7521,9 @@ begin
     include(fHttp.Options, hroDiscardBody);
     fHeadersSec := fServer.Async.fLastOperationSec + HTTP_AUTH_DRAIN_SECONDS;
   end;
+  // initialize the per-request budget before OnEarlyRequest: a route may
+  // lower it for both fixed-length and cumulative chunked request bodies
+  fHttp.ContentMaxSize := fServer.MaximumAllowedContentLength;
   // now THttpAsyncServerConnection.OnRead can get the body
   fServer.IncStat(grHeaderReceived);
   result := soContinue;
@@ -7588,10 +7591,7 @@ begin
       exit;
     end;
   end;
-  // track and limit the cumulated size of a chunked body - whatever the method
-  // and whether OnBodyDownload supplies a stream for it or not: the header
-  // check above only applies to an explicit Content-Length
-  fHttp.ContentMaxSize := fServer.MaximumAllowedContentLength;
+  // keep the budget selected by OnEarlyRequest for the body parser
   if status <> HTTP_SUCCESS then
   begin
     if (fHttp.ContentMaxSize <= 0) or

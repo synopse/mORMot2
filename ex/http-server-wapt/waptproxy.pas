@@ -18,7 +18,6 @@ type
   /// application settings added to the native proxy's routing and ACL settings
   TWaptRouteSettings = class(THttpProxyUrlSettings)
   protected
-    fMaxRequestBytes: Int64;
     fServeFile: boolean;
     fForwardSslAuth, fWebSocket, fAllowRange: boolean;
     function AuthorizeRequest(Ctxt: THttpServerRequestAbstract): cardinal;
@@ -33,7 +32,6 @@ type
     property ForwardSslAuth: boolean read fForwardSslAuth write fForwardSslAuth;
     property Websocket: boolean read fWebSocket write fWebSocket;
     property AllowRange: boolean read fAllowRange write fAllowRange;
-    property MaxRequestBytes: Int64 read fMaxRequestBytes write fMaxRequestBytes;
   end;
 
   TWaptProxySettings = class(THttpProxyServerSettings)
@@ -122,13 +120,9 @@ begin
   if not ReverseProxy then
     exit;
   front := THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection);
-  if (fMaxRequestBytes > 0) and
-     ((front.Http.ContentLength > fMaxRequestBytes) or
-      (length(Ctxt.InContent) > fMaxRequestBytes)) then
-    result := HTTP_PAYLOADTOOLARGE
-  else if (hfConnectionUpgrade in front.Http.HeaderFlags) and
-          (not fWebSocket or not PropNameEquals(
-            front.Http.HeaderGetValue('UPGRADE'), 'websocket')) then
+  if (hfConnectionUpgrade in front.Http.HeaderFlags) and
+     (not fWebSocket or not PropNameEquals(
+       front.Http.HeaderGetValue('UPGRADE'), 'websocket')) then
     result := HTTP_BADREQUEST
   else if not fAllowRange and (front.Http.HeaderGetValue('RANGE') <> '') then
     result := HTTP_NOTIMPLEMENTED;
