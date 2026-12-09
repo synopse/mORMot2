@@ -37,6 +37,13 @@ uses
 { ************ TSqlDBOracleConnection* and TSqlDBOracleStatement Classes }
 
 type
+  /// define how ftUtf8 parameters are bound by TSqlDBOracleStatement
+  // - see TSqlDBOracleConnectionProperties.BindTextAsNChar
+  TSqlDBOracleBindTextAsNChar = (
+    bnNever,
+    bnWhenNeeded,
+    bnAlways);
+
   /// will implement properties shared by native Oracle Client Interface connections
   TSqlDBOracleConnectionProperties = class(TSqlDBConnectionPropertiesThreadSafe)
   protected
@@ -49,6 +56,7 @@ type
     fOnPasswordExpired: TOnPasswordExpired;
     fUseWallet: boolean;
     fIgnoreORA01453OnStartTransaction: boolean;
+    fBindTextAsNChar: TSqlDBOracleBindTextAsNChar;
     function GetClientVersion: RawUtf8;
     /// initialize fForeignKeys content with all foreign keys of this DB
     // - used by GetForeignKey method
@@ -125,6 +133,29 @@ type
     // http://docs.oracle.com/cd/B28359_01/server.111/b28310/ds_appdev002.htm
     property IgnoreORA01453OnStartTransaction: boolean
       read fIgnoreORA01453OnStartTransaction write fIgnoreORA01453OnStartTransaction;
+    /// bind ftUtf8 parameters with the SQLCS_NCHAR charset form
+    // - by default (bnNever), text parameters are bound with the implicit
+    // database charset, so characters which are not part of a single-byte
+    // database charset (e.g. Cyrillic with EE8MSWIN1250) are replaced by '?' by
+    // the server, even when stored in NVARCHAR2/NCLOB columns - which are always
+    // able to store them
+    // - bnWhenNeeded will bind text as SQLCS_NCHAR only if the database charset
+    // is not UTF-8 (AL32UTF8 or UTF8), or if it could not be retrieved from the
+    // database at connection (NLS_LANG fallback)
+    // - bnAlways will always bind text as SQLCS_NCHAR
+    // - WARNING: NCHAR-bound text compared to a VARCHAR2/CHAR column makes Oracle
+    // convert the column side (SYS_OP_C2C), which may prevent the use of a
+    // regular index on that column and slow down the query: only enable it if
+    // text parameters are mostly written to NVARCHAR2/NCLOB columns
+    // - array parameters of a TSqlDBOracleStatement bound as a SYS.ODCIVARCHAR2LIST
+    // collection (SQLT_NTY) are not affected by this setting
+    // - the OCI environment is created as UTF-8 for both charsets, so no
+    // conversion is done on the client side, and the server converts to the
+    // column charset: VARCHAR2/CHAR columns of a single-byte database will
+    // still lose characters which are not part of their charset
+    // - the setting is applied when connecting: change it before the first query
+    property BindTextAsNChar: TSqlDBOracleBindTextAsNChar
+      read fBindTextAsNChar write fBindTextAsNChar;
   end;
 
   /// implements a direct connection to the native Oracle Client Interface (OCI)
@@ -137,6 +168,10 @@ type
     fSession: pointer;
     fTrans: pointer;
     fOCICharSet: cardinal;
+    // false if fOCICharSet comes from the NLS_LANG fallback, not from the DB
+    fOCICharSetFromDb: boolean;
+    // computed at connection from Props.BindTextAsNChar and fOCICharSet
+    fBindTextAsNChar: boolean;
     fType_numList: pointer;
     fType_strList: pointer;
     // match DB charset for CHAR/NVARCHAR2, nil for OCI_UTF8/OCI_AL32UTF8
@@ -221,6 +256,8 @@ type
     // warning: shall be 32 bits aligned!
     fTimeElapsed: TPrecisionTimer;
     function DateTimeToDescriptor(aDateTime: TDateTime): pointer;
+    // set the SQLCS_NCHAR charset form to a ftUtf8 bound parameter
+    procedure BindNCharForm(aBind: pointer);
     procedure FreeHandles(AfterError: boolean);
     procedure FetchTest(Status: integer);
     /// Col=0...fColumnCount-1
@@ -352,8 +389,6 @@ type
     /// returns the number of rows updated by the execution of this statement
     function UpdateCount: integer; override;
   end;
-
-
 
 implementation
 
@@ -543,7 +578,10 @@ begin
             'SELECT NLS_CHARSET_ID(PROPERTY_VALUE) FROM DATABASE_PROPERTIES' +
             ' WHERE PROPERTY_NAME=''NLS_CHARACTERSET''', true);
           if Step then
-            fOCICharSet := ColumnInt(0)
+          begin
+            fOCICharSet := ColumnInt(0);
+            fOCICharSetFromDb := true;
+          end
           else
             fOCICharSet := CodePageToCharSetID(fEnv, 0); // from NLS_LANG
         except
@@ -555,14 +593,19 @@ begin
       end;
       fAnsiConvert := TSynAnsiConvert.Engine(CharSetIDToCodePage(fOCICharSet));
     end;
+    fBindTextAsNChar := (Props.BindTextAsNChar = bnAlways) or
+      ((Props.BindTextAsNChar = bnWhenNeeded) and
+       (not fOCICharSetFromDb or // unknown DB charset: be safe
+        ((fOCICharSet <> OCI_AL32UTF8) and
+         (fOCICharSet <> OCI_UTF8))));
     if Props.UseWallet then
       msg := 'using Oracle Wallet'
     else
       msg := 'as ' + Props.UserID;
     if log <> nil then
-      log.log(sllInfo, 'Connected to % % with %, codepage % (%/%)', [Props.ServerName,
-        msg, Props.ClientVersion, fAnsiConvert.CodePage, fOCICharSet,
-        OracleCharSetName(fOCICharSet)], self);
+      log.log(sllInfo, 'Connected to % % with %, codepage % (%/%), text as NCHAR=%',
+        [Props.ServerName, msg, Props.ClientVersion, fAnsiConvert.CodePage,
+        fOCICharSet, OracleCharSetName(fOCICharSet), fBindTextAsNChar], self);
     with NewStatement do
     try
       // ORM will send date/time as ISO-8601 text -> force encoding
@@ -1359,6 +1402,7 @@ var
   oOCIDateTime: POCIDateTime;
   Status, L: integer;
   mode: cardinal;
+  nchar: boolean;
   Int32: set of 0..127;
   ociArrays: array of POCIArray;
   ociArraysCount: byte;
@@ -1379,6 +1423,7 @@ begin
     ociArraysCount := 0;
     Env := (Connection as TSqlDBOracleConnection).fEnv;
     Context := TSqlDBOracleConnection(Connection).fContext;
+    nchar := TSqlDBOracleConnection(Connection).fBindTextAsNChar;
     Status := OCI_ERROR;
     try
       fRowFetchedEnded := false;
@@ -1506,6 +1551,9 @@ begin
                   i + 1, oData, oLength, VDBType, pointer(aIndicator[i]),
                   nil, nil, 0, nil, OCI_DEFAULT),
                 fError);
+              if nchar and
+                 (VType = ftUtf8) then
+                BindNCharForm(oBind);
             end;
           fRowCount := fParamsArrayCount; // set iters count for OCI.StmtExecute()
         end
@@ -1718,6 +1766,9 @@ txt:                    VDBType := SQLT_STR; // use STR external data type (SQLT
                     i + 1, oData, oLength, VDBType, @oIndicator[i], nil, nil,
                     0, nil, OCI_DEFAULT),
                   fError);
+                if nchar and
+                   (VType = ftUtf8) then
+                  BindNCharForm(oBind);
               end;
         end;
       // 2. retrieve column information (if not already done)
@@ -1834,6 +1885,16 @@ begin
     fCurrentRow := 0; // mark cursor on the first row
     fRowFetchedCurrent := 0;
   end;
+end;
+
+procedure TSqlDBOracleStatement.BindNCharForm(aBind: pointer);
+const
+  NCHAR_FORM: byte = SQLCS_NCHAR; // OCI expects a ub1 by reference
+begin
+  OCI.Check(nil, self,
+    OCI.AttrSet(aBind, OCI_HTYPE_BIND, @NCHAR_FORM, 0,
+      OCI_ATTR_CHARSET_FORM, fError),
+    fError);
 end;
 
 function TSqlDBOracleStatement.DateTimeToDescriptor(aDateTime: TDateTime): pointer;
