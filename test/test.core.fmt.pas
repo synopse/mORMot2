@@ -373,6 +373,10 @@ begin
   include(o.Flags, jofValidateJson);
   Reject('{}{}', o, jeInvalidJson);
   Reject('true false', o, jeInvalidJson);
+  Reject('{"y":}', o, jeInvalidJson);
+  Reject('{y:}', o, jeInvalidJson);
+  Reject('[{"a":}]', o, jeInvalidJson);
+  Reject('{"a":  ,"b":1}', o, jeInvalidJson);
   exclude(o.Flags, jofValidateJson);
   for f := jfJson to jfYaml do
   begin

@@ -2780,7 +2780,7 @@ var
   JsonSet: PJsonCharSet; // will use a register for this lookup table
   {$endif CPUX86}
 label
-  ident, stop, assign;
+  ident, stop, assign, parse, skipspace;
 begin
   {$ifndef CPUX86}
   JsonSet := @JSON_CHARS;
@@ -2789,6 +2789,7 @@ begin
   if P = nil then
     exit;
   repeat
+parse:
     {$ifdef WIN32DELPHI} // inlined GotoNextNotSpace()
     if P^ in [#1 .. ' '] then // Delphi i386 seems to prefer this kind of code
       repeat
@@ -2816,10 +2817,17 @@ begin
               exit; // buffer overflow detected as \#0
           until false;
           inc(P);
-          if (StackCount <> 0) or
-             (State = stObjectName) then
+          if State = stObjectName then
+          begin
+            if not ExpectStandard then
+              continue;
+            if P^ = ':' then
+              goto assign;
+            goto skipspace;
+          end;
+          if StackCount <> 0 then
             continue;
-          break;
+          goto skipspace;
         end;
       jtFirstDigit: // '-', '0'..'9'
         begin
@@ -2833,23 +2841,29 @@ begin
           if (StackCount <> 0) or
              (State = stObjectName) then
             continue;
-          break;
+          goto skipspace;
         end;
       jtNullFirstChar: // 'n'
         if (PInteger(P)^ = NULL_LOW) and
-           (jcEndOfJsonValueField in JsonSet[P[4]]) then // #0#9#10#13 ,}]
+           (jcEndOfJsonValueField in JsonSet[P[4]]) and // #0#9#10#13 ,}]
+           ((State <> stObjectName) or
+            not ExpectStandard) then
           inc(P, 3)
         else
           goto ident;
       jtTrueFirstChar: // 't'
         if (PInteger(P)^ = TRUE_LOW) and
-           (jcEndOfJsonValueField in JsonSet[P[4]]) then // #0#9#10#13 ,}]
+           (jcEndOfJsonValueField in JsonSet[P[4]]) and // #0#9#10#13 ,}]
+           ((State <> stObjectName) or
+            not ExpectStandard) then
           inc(P, 3)
         else
           goto ident;
       jtFalseFirstChar: // 'f'
         if (PInteger(P + 1)^ = FALSE_LOW2) and
-           (jcEndOfJsonValueField in JsonSet[P[5]]) then // #0#9#10#13 ,}]
+           (jcEndOfJsonValueField in JsonSet[P[5]]) and // #0#9#10#13 ,}]
+           ((State <> stObjectName) or
+            not ExpectStandard) then
           inc(P, 4)
         else
           goto ident;
@@ -2895,10 +2909,12 @@ stop:     n := StackCount;
           exit
         else
           goto stop;
-      jtAssign: // :
+      jtAssign, // :
+      jtEqual: // =
         begin
-assign:   if State <> stObjectName then
-            exit;
+          if (State <> stObjectName) or
+             ExpectStandard then
+            exit; // strict assignment must follow a quoted name
           State := stObjectValue;
           inc(P);
           continue;
@@ -2930,11 +2946,6 @@ assign:   if State <> stObjectName then
             if P^ < ' ' then
               exit;
           until P^ = '''';
-      jtEqual: // =
-        if ExpectStandard then
-          exit
-        else
-          goto assign;
       jtDollar,
       jtIdentifierFirstChar: // _$a..zA..Z (exclude digits)
         begin
@@ -3004,19 +3015,35 @@ ident:    if ExpectStandard then
         if StackCount <> 0 then
           exit // unclosed array or object
         else
-          break; // return #0
+          goto skipspace; // return #0
     else
       exit; // paranoid (every and each TJsonToken should be handled above)
     end;
     // if we are here we know this was an identifier or value
     inc(P);
-    if (StackCount = 0) and
-       (State <> stObjectName) then
+    if (StackCount <> 0) or
+       (State = stObjectName) then
+      continue;
+skipspace:
+    while P^ in [#1 .. ' '] do
+      inc(P);
+    if StackCount = 0 then
       break;
+    if State = stObjectName then
+    begin
+      if P^ <> ':' then
+        exit; // missing colon
+assign:
+      State := stObjectValue;
+      inc(P);
+      if P^ <= ' ' then
+        goto skipspace;
+    end;
+    if jcEndOfJsonFieldOr0 in JsonSet[P^] then
+      exit; // missing value
+    goto parse;
   until false;
-  while P^ in [#1 .. ' '] do
-    inc(P);
-  result := P; // points to the next meaningful char
+  result := P;
 end;
 
 function TJsonParser.GotoEnd(P: PUtf8Char; var EndOfObject: AnsiChar): PUtf8Char;

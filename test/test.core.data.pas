@@ -4376,6 +4376,41 @@ begin
     check(IsValidJson('{a:[{ }]}', strict) = not strict);
     check(IsValidJson('{123:123}', strict) = not strict);
     check(IsValidJson('{true:123}', strict) = not strict);
+    // strict object member validation - issue #908
+    check(IsValidJson('{"y":}', strict) = not strict);
+    check(IsValidJson('{"y":,"z":1}', strict) = not strict);
+    check(IsValidJson('[{"a":}]', strict) = not strict);
+    check(IsValidJson('{"y"}', strict) = not strict);
+    check(IsValidJson('{"a" "b"}', strict) = not strict);
+    check(IsValidJson('{"a"  }', strict) = not strict);
+    check(IsValidJson('{"a":  }', strict) = not strict);
+    check(IsValidJson('{"a" : '#9#10#13', "b":1}', strict) = not strict);
+    check(IsValidJson('{"a":{"b" : }}', strict) = not strict);
+    check(IsValidJson('{:1}', strict) = not strict);
+    check(IsValidJson('{"a":1,:2}', strict) = not strict);
+    check(IsValidJson('{"a":1,:{}}', strict) = not strict);
+    check(IsValidJson('{true :1}', strict) = not strict);
+    check(IsValidJson('{false :2}', strict) = not strict);
+    check(IsValidJson('{null :3}', strict) = not strict);
+    check(IsValidJson('{true}', strict) = not strict);
+    check(IsValidJson('{false}', strict) = not strict);
+    check(IsValidJson('{null}', strict) = not strict);
+    check(not IsValidJson('{"a":', strict));
+    check(not IsValidJson('{"a" '#9#10#13, strict));
+    check(IsValidJson('{"a":{},"b":[],"c":null,"d":false,"e":""}', strict));
+    check(IsValidJson('{"":0,"a" '#9#10#13': '#9#10#13' true}', strict));
+    check(IsValidJson('{"a" :[{"b":1}]}', strict));
+    check(IsValidJson('{"a": {"b":2}}', strict));
+    check(IsValidJson('{"a"' + RawUtf8OfChar(' ', 128) + ':' +
+      RawUtf8OfChar(' ', 128) + '1}', strict));
+    check(IsValidJson('{"a"' + RawUtf8OfChar(' ', 128) + '}',
+      strict) = not strict);
+    check(IsValidJson('{"a":' + RawUtf8OfChar(' ', 128) + '}',
+      strict) = not strict);
+    // keep the intentional tolerance of numbers and commas
+    check(IsValidJson('{"a":1,}', strict));
+    check(IsValidJson('{"a":1 2}', strict));
+    check(IsValidJson('[1,]', strict));
     check(not IsValidJson(' { ', strict));
     check(not IsValidJson(' [ ', strict));
     check(not IsValidJson(' } ', strict));
