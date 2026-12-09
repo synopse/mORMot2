@@ -143,17 +143,19 @@ type
     // is not UTF-8 (AL32UTF8 or UTF8), or if it could not be retrieved from the
     // database at connection (NLS_LANG fallback)
     // - bnAlways will always bind text as SQLCS_NCHAR
-    // - WARNING: NCHAR-bound text compared to a VARCHAR2/CHAR column makes Oracle
-    // convert the column side (SYS_OP_C2C), which may prevent the use of a
+    // - WARNING: NCHAR-bound text compared to a VARCHAR2/CHAR column may make
+    // Oracle convert the column side (SYS_OP_C2C), which may prevent the use of a
     // regular index on that column and slow down the query: only enable it if
     // text parameters are mostly written to NVARCHAR2/NCLOB columns
     // - array parameters of a TSqlDBOracleStatement bound as a SYS.ODCIVARCHAR2LIST
     // collection (SQLT_NTY) are not affected by this setting
-    // - the OCI environment is created as UTF-8 for both charsets, so no
-    // conversion is done on the client side, and the server converts to the
-    // column charset: VARCHAR2/CHAR columns of a single-byte database will
-    // still lose characters which are not part of their charset
-    // - the setting is applied when connecting: change it before the first query
+    // - the OCI environment is created as UTF-8 for both charsets, so the
+    // server converts to the column charset: VARCHAR2/CHAR/CLOB columns may
+    // still lose characters, or raise an error with NLS_NCHAR_CONV_EXCP=TRUE
+    // - this setting affects binding only, not the fetching of NCHAR/NVARCHAR2
+    // columns, which may still be lossy on a non-Unicode database
+    // - the setting is applied when connecting: set it before the first
+    // connection, or disconnect all existing connections before changing it
     property BindTextAsNChar: TSqlDBOracleBindTextAsNChar
       read fBindTextAsNChar write fBindTextAsNChar;
   end;
@@ -568,8 +570,12 @@ begin
         pointer(type_Varchar2ListName), length(type_Varchar2ListName),
         nil, 0, OCI_DURATION_SESSION, OCI_TYPEGET_HEADER, fType_strList),
       fError);
-    if fOCICharSet = 0 then
+    if (fOCICharSet = 0) or
+       ((Props.BindTextAsNChar = bnWhenNeeded) and
+        not fOCICharSetFromDb) then
     begin
+      // retry DB charset discovery on reconnect if the previous attempt failed
+      fOCICharSetFromDb := false;
       // retrieve the charset to be used for inlined CHAR / VARCHAR2 fields
       with NewStatement do
       try
@@ -580,14 +586,13 @@ begin
           if Step then
           begin
             fOCICharSet := ColumnInt(0);
-            fOCICharSetFromDb := true;
-          end
-          else
-            fOCICharSet := CodePageToCharSetID(fEnv, 0); // from NLS_LANG
+            fOCICharSetFromDb := fOCICharSet <> 0;
+          end;
         except
-          // on error, retrieve default from NLS_LANG
-          fOCICharSet := CodePageToCharSetID(fEnv, 0);
+          fOCICharSetFromDb := false;
         end;
+        if not fOCICharSetFromDb then
+          fOCICharSet := CodePageToCharSetID(fEnv, 0); // from NLS_LANG
       finally
         Free;
       end;

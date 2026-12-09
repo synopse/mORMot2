@@ -1,12 +1,14 @@
 /// regression tests for the Oracle SynDB provider text parameters charset
 // - this unit is a part of the Open Source Synopse mORMot framework 2,
 // licensed under a MPL/GPL/LGPL three license - see LICENSE.md
-// - tests are skipped if the Oracle client library (OCI) is not available,
-// or if no test database is defined in the environment variables:
-// $ MORMOT_TEST_ORACLE_SB=server;user;password   // single-byte database charset
-// $ MORMOT_TEST_ORACLE_MB=server;user;password   // AL32UTF8 database charset
-// - the user needs the right to create a table and an index in its own schema
-// - the test table is dropped when the tests are finished
+// - optional command-line parameters (see mormot2tests --help):
+// $ --oraclesb server --oracleusr user --oraclepwd password
+// $ --oraclemb server --oracleusr user --oraclepwd password
+// - tests are skipped unless --oraclesb and/or --oraclemb is supplied
+// - SB expects EE8MSWIN1250 or EE8ISO8859P2, MB expects AL32UTF8
+// - a configured test requires a working Oracle client library (OCI)
+// - use a dedicated test schema with rights to create tables and indexes
+// - a uniquely named test table is created and dropped by each test mode
 unit test.db.oracle;
 
 interface
@@ -21,11 +23,9 @@ uses
   mormot.core.unicode,
   mormot.core.text,
   mormot.core.rtti,
-  mormot.core.log,
   mormot.core.test,
   mormot.db.core,
   mormot.db.sql,
-  mormot.db.raw.oracle,
   mormot.db.sql.oracle;
 
 type
@@ -37,9 +37,8 @@ type
   // on UTF-8 databases
   TTestOracleCharset = class(TSynTestCase)
   protected
-    fSingleByte, fMultiByte: TRawUtf8DynArray; // server, user, password
     function Prepare: boolean; override;
-    function GetConfig(const EnvName: string): TRawUtf8DynArray;
+    function GetConfig(const aSwitch: RawUtf8): TRawUtf8DynArray;
     procedure RunDatabase(const Config: TRawUtf8DynArray; IsSingleByte: boolean);
     procedure RunMode(const Config: TRawUtf8DynArray; IsSingleByte: boolean;
       Mode: TSqlDBOracleBindTextAsNChar);
@@ -52,9 +51,6 @@ type
 
 
 implementation
-
-const
-  TABLE_NAME = 'MORMOT_NCHAR_TEST';
 
 type
   /// the sample texts, as UTF-8
@@ -90,49 +86,49 @@ begin
   T.CyrillicAsciiStr := '\041F\0440\0438\0432\0435\0442';
 end;
 
+
 { TTestOracleCharset }
 
-function TTestOracleCharset.GetConfig(const EnvName: string): TRawUtf8DynArray;
+function TTestOracleCharset.GetConfig(const aSwitch: RawUtf8): TRawUtf8DynArray;
 begin
-  result := CsvToRawUtf8DynArray(StringToUtf8(GetEnvironmentVariable(EnvName)), ';');
-  if length(result) <> 3 then
-    result := nil;
+  result := nil;
+  with Executable.Command do
+  begin
+    if not Has(aSwitch) then
+      exit;
+    SetLength(result, 3); // server, user, password
+    if not Get(aSwitch, result[0]) or
+       not Get('oracleusr', result[1]) or
+       not Get('oraclepwd', result[2]) or
+       (result[0] = '') or (result[1] = '') or (result[2] = '') then
+      ESqlDBException.RaiseUtf8(
+        'Specify --% server --oracleusr user --oraclepwd password', [aSwitch]);
+  end;
 end;
 
 function TTestOracleCharset.Prepare: boolean;
 begin
-  fSingleByte := GetConfig('MORMOT_TEST_ORACLE_SB');
-  fMultiByte := GetConfig('MORMOT_TEST_ORACLE_MB');
-  result := (fSingleByte <> nil) or (fMultiByte <> nil);
+  result := Executable.Command.Has(['oraclesb', 'oraclemb']);
   if not result then
-  begin
-    NotifyProgress(['no MORMOT_TEST_ORACLE_SB/MB defined - tests skipped']);
-    exit;
-  end;
-  TSynLog.Family.ExceptionIgnoreCurrentThread := true;
-  try
-    try
-      OracleLibraryInitialize; // raises an exception if no OCI library
-    except
-      result := false;
-    end;
-  finally
-    TSynLog.Family.ExceptionIgnoreCurrentThread := false;
-  end;
-  if not result then
-    NotifyProgress(['Oracle OCI library failed to load - tests skipped']);
+    NotifyProgress(['no --oraclesb or --oraclemb supplied - tests skipped']);
 end;
 
 procedure TTestOracleCharset.SingleByteDatabase;
+var
+  config: TRawUtf8DynArray;
 begin
-  if fSingleByte <> nil then
-    RunDatabase(fSingleByte, true);
+  config := GetConfig('oraclesb');
+  if config <> nil then
+    RunDatabase(config, true);
 end;
 
 procedure TTestOracleCharset.MultiByteDatabase;
+var
+  config: TRawUtf8DynArray;
 begin
-  if fMultiByte <> nil then
-    RunDatabase(fMultiByte, false);
+  config := GetConfig('oraclemb');
+  if config <> nil then
+    RunDatabase(config, false);
 end;
 
 procedure TTestOracleCharset.RunDatabase(const Config: TRawUtf8DynArray;
@@ -155,38 +151,30 @@ var
   procedure DoTests;
   var
     t: TTexts;
-    modeName: RawUtf8;
+    modeName, tableName: RawUtf8;
     nchar: boolean; // NVARCHAR2/NCLOB parameters are bound with SQLCS_NCHAR
     big: RawUtf8;
 
-    procedure Prepare;
+    function Prepare: boolean;
     var
       rows: ISqlDBRows;
       cs: RawUtf8;
     begin
-      rows := props.Execute('select value from nls_database_parameters ' +
+      result := false;
+      rows := props.Execute('select value, ''MORMOT_NC_'' || ' +
+        'substr(rawtohex(sys_guid()), -16) from nls_database_parameters ' +
         'where parameter=''NLS_CHARACTERSET''', []);
-      Check(rows.Step, 'charset step');
+      if CheckFailed(rows.Step, 'charset step') then
+        exit;
       cs := rows.ColumnUtf8(0);
+      tableName := rows.ColumnUtf8(1); // <= 30 chars even with index suffix
       rows := nil;
-      // the test database must be of the expected kind, else nothing is proven
+      // the Polish/Cyrillic expectations require these particular charsets
       if IsSingleByte then
-        Check(not IdemPChar(pointer(cs), 'AL32UTF8') and
-              not IdemPChar(pointer(cs), 'UTF8'),
-          'SB database must not be UTF-8: ' + cs)
+        result := Check((cs = 'EE8MSWIN1250') or (cs = 'EE8ISO8859P2'),
+          'SB database must be EE8MSWIN1250 or EE8ISO8859P2: ' + cs)
       else
-        Check(IdemPChar(pointer(cs), 'AL32UTF8') or
-              IdemPChar(pointer(cs), 'UTF8'),
-          'MB database must be UTF-8: ' + cs);
-      props.ExecuteNoResult('begin execute immediate ''drop table ' + TABLE_NAME +
-        ' purge''; exception when others then null; end;', []);
-      props.ExecuteNoResult('create table ' + TABLE_NAME + ' (' +
-        'ID number(10) primary key, V varchar2(400 char), ' +
-        'NV nvarchar2(400), NC nclob)', []);
-      props.ExecuteNoResult('create index ' + TABLE_NAME + '_V on ' +
-        TABLE_NAME + '(V)', []);
-      props.ExecuteNoResult('create index ' + TABLE_NAME + '_NV on ' +
-        TABLE_NAME + '(NV)', []);
+        result := Check(cs = 'AL32UTF8', 'MB database must be AL32UTF8: ' + cs);
     end;
 
     // what is expected to be stored in the VARCHAR2 column
@@ -221,7 +209,8 @@ var
     procedure CheckColumn(const Msg, Expected, Actual, Original: RawUtf8);
     begin
       if Expected = '' then // Original is not expected to be kept
-        Check(Actual <> Original, Msg + ' should have lost characters')
+        Check((Actual <> '') and (Actual <> Original),
+          Msg + ' should have lost characters')
       else
         CheckEqual(Actual, Expected, Msg);
     end;
@@ -233,10 +222,11 @@ var
     begin
       msg := FormatUtf8('% id=%', [modeName, ID]);
       st := props.ThreadSafeConnection.NewStatementPrepared(
-        FormatUtf8('select V,NV,NC from %  where ID=?', [TABLE_NAME]), true, true);
+        FormatUtf8('select V,NV,NC from %  where ID=?', [tableName]), true, true);
       st.Bind(1, ID);
       st.ExecutePrepared;
-      Check(st.Step, msg + ' step');
+      if CheckFailed(st.Step, msg + ' step') then
+        exit;
       CheckColumn(msg + ' V', ExpectedV(Original), st.ColumnUtf8(0), Original);
       // NVARCHAR2 is fetched with the database charset form (not SQLCS_NCHAR):
       // characters outside of a single-byte database charset can not be read
@@ -249,10 +239,11 @@ var
       // what is stored on the server, independently from the way it is fetched
       st := nil;
       st := props.ThreadSafeConnection.NewStatementPrepared(FormatUtf8(
-        'select asciistr(V),asciistr(NV) from % where ID=?', [TABLE_NAME]), true, true);
+        'select asciistr(V),asciistr(NV) from % where ID=?', [tableName]), true, true);
       st.Bind(1, ID);
       st.ExecutePrepared;
-      Check(st.Step, msg + ' asciistr step');
+      if CheckFailed(st.Step, msg + ' asciistr step') then
+        exit;
       CheckColumn(msg + ' server V', ServerForm(ExpectedV(Original)),
         st.ColumnUtf8(0), ServerForm(Original));
       CheckColumn(msg + ' server NV', ServerForm(ExpectedN(Original)),
@@ -270,7 +261,7 @@ var
       txt[2] := t.Polish;
       txt[3] := t.Cyrillic;
       st := props.ThreadSafeConnection.NewStatementPrepared(FormatUtf8(
-        'insert into %(ID,V,NV,NC) values (?,?,?,?)', [TABLE_NAME]), false, true);
+        'insert into %(ID,V,NV,NC) values (?,?,?,?)', [tableName]), false, true);
       for i := 1 to 3 do
       begin
         st.Bind(1, i);
@@ -297,7 +288,7 @@ var
       txt[1] := t.Polish;
       txt[2] := t.Cyrillic;
       st := props.ThreadSafeConnection.NewStatementPrepared(FormatUtf8(
-        'insert into %(ID,V,NV) values (?,?,?)', [TABLE_NAME]), false, true);
+        'insert into %(ID,V,NV) values (?,?,?)', [tableName]), false, true);
       st.BindArray(1, [101, 102, 103]);
       // BindArray() of RawUtf8 values quotes them by itself
       st.BindArray(2, [txt[0], txt[1], txt[2]]);
@@ -318,20 +309,40 @@ var
       for i := 1 to 20000 do
         big := big + t.Polish + t.Cyrillic + ' ';
       st := props.ThreadSafeConnection.NewStatementPrepared(FormatUtf8(
-        'insert into %(ID,NC) values (?,?)', [TABLE_NAME]), false, true);
+        'insert into %(ID,NC) values (?,?)', [tableName]), false, true);
       st.Bind(1, 200);
       st.BindTextU(2, big);
       st.ExecutePrepared;
       st := nil;
       st := props.ThreadSafeConnection.NewStatementPrepared(FormatUtf8(
-        'select NC from % where ID=?', [TABLE_NAME]), true, true);
+        'select NC from % where ID=?', [tableName]), true, true);
       st.Bind(1, 200);
       st.ExecutePrepared;
-      Check(st.Step, 'big step');
+      if CheckFailed(st.Step, 'big step') then
+        exit;
       if IsSingleByte and not nchar then // Cyrillic part is lost
-        Check(st.ColumnUtf8(0) <> big, modeName + ' big NCLOB should be altered')
+        CheckColumn(modeName + ' big NCLOB', '', st.ColumnUtf8(0), big)
       else
         Check(st.ColumnUtf8(0) = big, modeName + ' big NCLOB'); // no huge diff
+    end;
+
+    // OUT text uses the same charset form as IN text
+    procedure OutParameter;
+    var
+      st: ISqlDBStatement;
+      v: variant;
+      expected: RawUtf8;
+    begin
+      if IsSingleByte and not nchar then
+        expected := t.Ascii
+      else
+        expected := t.Cyrillic;
+      st := props.ThreadSafeConnection.NewStatementPrepared(FormatUtf8(
+        'begin ? := unistr(''%''); end;', [ServerForm(expected)]), false, true);
+      st.BindTextU(1, StringToUtf8(StringOfChar(' ', 128)), paramOut);
+      st.ExecutePrepared;
+      Check(st.ParamToVariant(1, v) = ftUtf8, modeName + ' OUT type');
+      CheckEqual(VariantToUtf8(v), expected, modeName + ' OUT value');
     end;
 
     // predicates on indexed VARCHAR2 and NVARCHAR2 columns must still match
@@ -343,22 +354,23 @@ var
       cyr: integer;
     begin
       st := props.ThreadSafeConnection.NewStatementPrepared(FormatUtf8(
-        'select count(*) from % where V=?', [TABLE_NAME]), true, true);
+        'select count(*) from % where V=?', [tableName]), true, true);
       st.BindTextU(1, t.Ascii);
       st.ExecutePrepared;
       Check(st.Step and (st.ColumnInt(0) = 2), modeName + ' V=ascii'); // ID 1 + 101
       st := nil;
       st := props.ThreadSafeConnection.NewStatementPrepared(FormatUtf8(
-        'select count(*) from % where V=?', [TABLE_NAME]), true, true);
+        'select count(*) from % where V=?', [tableName]), true, true);
       st.BindTextU(1, t.Polish);
       st.ExecutePrepared;
       Check(st.Step and (st.ColumnInt(0) = 2), modeName + ' V=polish');
       st := nil;
       st := props.ThreadSafeConnection.NewStatementPrepared(FormatUtf8(
-        'select count(*) from % where NV=?', [TABLE_NAME]), true, true);
+        'select count(*) from % where NV=?', [tableName]), true, true);
       st.BindTextU(1, t.Cyrillic);
       st.ExecutePrepared;
-      Check(st.Step, modeName + ' NV=cyrillic step');
+      if CheckFailed(st.Step, modeName + ' NV=cyrillic step') then
+        exit;
       cyr := st.ColumnInt(0);
       // with bnNever on a single-byte database, both the stored values and the
       // parameter are '??????' so the rows still match: always 2 rows
@@ -373,7 +385,7 @@ var
       st := props.ThreadSafeConnection.NewStatementPrepared(FormatUtf8(
         'select count(*) from % where V in ' +
         '(select column_value from table(cast(? as sys.odcivarchar2list)))',
-        [TABLE_NAME]), true, true);
+        [tableName]), true, true);
       st.BindArray(1, [t.Ascii, t.Polish]);
       st.ExecutePrepared;
       Check(st.Step and (st.ColumnInt(0) = 4), modeName + ' SQLT_NTY');
@@ -383,15 +395,26 @@ var
     InitTexts(t);
     modeName := FormatUtf8('% SB=% mode=%', [Config[0], IsSingleByte, ord(Mode)]);
     nchar := (Mode = bnAlways) or ((Mode = bnWhenNeeded) and IsSingleByte);
-    Prepare;
+    if not Prepare then
+      exit;
+    props.ExecuteNoResult('alter session set nls_nchar_conv_excp=false', []);
+    // never drop an existing table: only clean up after successful creation
+    props.ExecuteNoResult('create table ' + tableName + ' (' +
+      'ID number(10) primary key, V varchar2(400 char), ' +
+      'NV nvarchar2(400), NC nclob)', []);
     try
+      props.ExecuteNoResult('create index ' + tableName + '_V on ' +
+        tableName + '(V)', []);
+      props.ExecuteNoResult('create index ' + tableName + '_NV on ' +
+        tableName + '(NV)', []);
       Scalar;
       ArrayDml;
       LargeNClob;
+      OutParameter;
       IndexedPredicates;
       CollectionParameter;
     finally
-      props.ExecuteNoResult('drop table ' + TABLE_NAME + ' purge', []);
+      props.ExecuteNoResult('drop table ' + tableName + ' purge', []);
     end;
   end;
 
@@ -399,6 +422,7 @@ begin
   props := TSqlDBOracleConnectionProperties.Create(
     Config[0], '', Config[1], Config[2]);
   try
+    Check(props.BindTextAsNChar = bnNever, 'default BindTextAsNChar');
     props.BindTextAsNChar := Mode; // before the first connection
     DoTests;
   finally

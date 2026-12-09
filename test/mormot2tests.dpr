@@ -117,12 +117,16 @@ begin
       {$else}
       'after kinit user or --ldapusr --ldappwd');
       {$endif OSWINDOWS}
-    Param('ldapusr', 'the LDAP #user for --dns, e.g. name@ad.company.com');
-    Param('ldappwd', 'the LDAP #password for --dns');
-    Option('ldaps',  'force LDAPS connection + plain auth instead of Kerberos');
+    Param('ldapusr',      'the LDAP #user for --dns, e.g. name@ad.company.com');
+    Param('ldappwd',      'the LDAP #password for --dns');
+    Option('ldaps',       'force LDAPS connection + plain auth instead of Kerberos');
+    Param('oraclesb',     'an Oracle single-byte database #server for charset tests');
+    Param('oraclemb',     'an Oracle AL32UTF8 database #server for charset tests');
+    Param('oracleusr',    'the Oracle #user for --oraclesb/--oraclemb');
+    Param('oraclepwd',    'the Oracle #password for --oraclesb/--oraclemb');
     Option('fullthreads', 'force extensive test.core.threads coverage');
-    Param('ntp',     'a NTP/SNTP #server name/IP instead of time.google.com');
-    Option('nontp',  'disable the NTP/SNTP server tests');
+    Param('ntp',          'a NTP/SNTP #server name/IP instead of time.google.com');
+    Option('nontp',       'disable the NTP/SNTP server tests');
     {$ifdef USE_OPENSSL}
     // refine the OpenSSL library path - RegisterOpenSsl is done in Run method
     OpenSslDefaultCrypto := ParamS('lib&crypto',   'the OpenSSL libcrypto #filename');
