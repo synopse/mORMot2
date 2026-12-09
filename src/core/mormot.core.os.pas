@@ -3950,16 +3950,17 @@ type
   TProcessInfo = object
   {$endif USERECORDWITHMETHODS}
   private
-    {$ifdef OSWINDOWS}
+    {$ifndef OSBSDDARWIN}
     fSysPrevIdle, fSysPrevKernel, fSysPrevUser,
     fDiffIdle, fDiffKernel, fDiffUser, fDiffTotal: Int64;
-    {$endif OSWINDOWS}
+    {$endif OSBSDDARWIN}
   public
     /// initialize the system/process resource tracking
     function Init: boolean;
     /// to be called before PerSystem() or PerProcess() iteration
     function Start: boolean;
     /// percent of current Idle/Kernel/User CPU usage for all processes
+    // - on POSIX, returns the values since boot if Start was never called
     function PerSystem(out Idle, Kernel, User: single): boolean;
     /// retrieve CPU and RAM usage for a given process
     function PerProcess(PID: cardinal; Now: PDateTime;
@@ -4083,7 +4084,10 @@ procedure DebuggerBreak;
 
 /// return the time and memory usage information about a given process
 // - under Windows, is a wrapper around GetProcessTimes/GetProcessMemoryInfo
-// - on POSIX, is not implemented yet, and return false
+// - on Linux, will parse /proc/[pid]/stat with WorkKB = RSS and VirtualKB = VSZ
+// - KernelTime and UserTime are in the same unit than RetrieveSystemTimes(),
+// i.e. 100ns on Windows and clock ticks on Linux
+// - on BSD and Mac, is not implemented yet, and return false
 function RetrieveProcessInfo(PID: cardinal; out KernelTime, UserTime: Int64;
   out WorkKB, VirtualKB: cardinal): boolean;
 
