@@ -528,6 +528,7 @@ type
   // - hsoDebugError will include exception messages in HTTP error responses
   // for debugging purposes - may disclose sensitive information to clients
   // - hsoRelayWork enables queued relay actions on THttpAsyncServer
+  // - hsoStrictRequestHost ensure strict request authority for async reverse proxy
   THttpServerOption = (
     hsoHeadersUnfiltered,
     hsoHeadersInterning,
@@ -552,7 +553,8 @@ type
     hsoTextError,
     hsoIocpWriteDirect,
     hsoDebugError,
-    hsoRelayWork);
+    hsoRelayWork,
+    hsoStrictRequestHost);
 
   /// how a THttpServerGeneric class is expected to process incoming requests
   THttpServerOptions = set of THttpServerOption;
@@ -2984,6 +2986,9 @@ begin
     include(fDefaultRequestOptions, hroHeadersUnfiltered);
   if hsoHeadersSanitize in fOptions then
     include(fDefaultRequestOptions, hroHeadersSanitize);
+  if hsoStrictRequestHost in fOptions then
+    fDefaultRequestOptions := fDefaultRequestOptions +
+      [hroStrictFramingHeaders, hroStrictRequestHost];
 end;
 
 procedure THttpServerGeneric.SetOptions(opt: THttpServerOptions);

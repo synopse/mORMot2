@@ -18,7 +18,6 @@ type
   /// application settings added to the native proxy's routing and ACL settings
   TWaptRouteSettings = class(THttpProxyUrlSettings)
   protected
-    fReturnStatus: integer;
     fMaxRequestBytes: Int64;
     fServeFile: boolean;
     fForwardSslAuth, fWebSocket, fAllowRange: boolean;
@@ -35,7 +34,6 @@ type
     property Websocket: boolean read fWebSocket write fWebSocket;
     property AllowRange: boolean read fAllowRange write fAllowRange;
     property MaxRequestBytes: Int64 read fMaxRequestBytes write fMaxRequestBytes;
-    property ReturnStatus: integer read fReturnStatus write fReturnStatus;
   end;
 
   TWaptProxySettings = class(THttpProxyServerSettings)
@@ -139,9 +137,6 @@ end;
 function TWaptRouteSettings.SpecialRequest(Ctxt: THttpServerRequestAbstract;
   const Uri: TUriMatchName; Met: TUriRouterMethod; Route: THttpProxyUrl): cardinal;
 begin
-  result := fReturnStatus;
-  if result <> 0 then
-    exit;
   result := HTTP_NOTALLOWED;
   if Met in [urmGet, urmHead] then
   begin
@@ -161,12 +156,11 @@ procedure TWaptRouteSettings.Configure;
 var
   uri: TUri;
 begin
-  if fReturnStatus <> 0 then
+  if (ReturnStatus <> 0) or (Redirect <> '') then
   begin
-    if (fReturnStatus < 400) or (fReturnStatus > 599) or
-       ReverseProxy or fServeFile or (Source <> '') then
-      EHttpProxyServer.RaiseUtf8('Invalid return-status route for %', [Path]);
-    OnRequest := SpecialRequest; // no dummy Source is necessary
+    if fServeFile then
+      EHttpProxyServer.RaiseUtf8('Invalid serve-file return/redirect route for %', [Path]);
+    // native proxy validates and dispatches terminal routes
   end
   else
   begin

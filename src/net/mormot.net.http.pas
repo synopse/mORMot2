@@ -223,6 +223,11 @@ function IsOptions(const method: RawUtf8): boolean;
 /// RFC 9110 9.2.2: only known idempotent methods are safe to replay by default
 function IsIdempotent(const method: RawUtf8): boolean;
 
+/// validate a HTTP Host authority, returning the host and optional explicit port
+// - IPv6 literals retain brackets; no DNS lookup, userinfo or implicit port
+function HttpParseHostAuthority(const Authority: RawUtf8;
+  out Host, Port: RawUtf8): boolean;
+
 /// could be used e.g. in OnBeforeBody() callback to allow a GET /favicon.ico
 function IsUrlFavIcon(P: PUtf8Char): boolean;
   {$ifdef HASINLINE} inline; {$endif}
@@ -339,7 +344,8 @@ type
     hroHeadersUnfiltered,
     hroHeadersSanitize,
     hroDiscardBody,
-    hroStrictFramingHeaders);
+    hroStrictFramingHeaders,
+    hroStrictRequestHost); // with strict framing: validate one request authority
 
   /// progress of bounded fixed-length body consumption
   // - hbrNeedInput: more source bytes are needed
@@ -3260,6 +3266,8 @@ begin
   HeaderFlags := [];
   ProcessDone; // ContentStream.Free + DeleteFile(ContentInputName)
   ResponseFlags := [];
+  if hroStrictRequestHost in Options then
+    FastAssignNew(Host);
   Options := [];
   HeadCustom := [];
   FastAssignNew(Headers); // note: too soon for CommandUri (needed e.g. by logs)
@@ -3345,12 +3353,71 @@ begin
   result := HTTP_RANGENOTSATISFIABLE;
 end;
 
+function HttpParseHostAuthority(const Authority: RawUtf8;
+  out Host, Port: RawUtf8): boolean;
+var
+  i, n, last: PtrInt;
+  p: cardinal;
+  name: RawUtf8;
+begin
+  result := false;
+  Host := '';
+  Port := '';
+  n := length(Authority);
+  if n = 0 then
+    exit;
+  if Authority[1] = '[' then
+  begin
+    last := PosExChar(']', Authority);
+    if last < 3 then
+      exit;
+    name := copy(Authority, 1, last);
+    if not NetIsIP6(pointer(name)) then
+      exit;
+  end
+  else
+  begin
+    last := 0;
+    while last < n do
+    begin
+      if Authority[last + 1] = ':' then
+        break;
+      if not (Authority[last + 1] in
+        ['a'..'z', 'A'..'Z', '0'..'9', '.', '-', '_']) then
+        exit;
+      inc(last);
+    end;
+    if last = 0 then
+      exit;
+    name := copy(Authority, 1, last);
+  end;
+  if last < n then
+  begin
+    if (Authority[last + 1] <> ':') or
+       (n - last < 2) or (n - last > 6) then
+      exit;
+    p := 0;
+    for i := last + 2 to n do
+    begin
+      if not (Authority[i] in ['0'..'9']) then
+        exit;
+      p := p * 10 + ord(Authority[i]) - ord('0');
+    end;
+    if (p = 0) or (p > 65535) then
+      exit;
+    Port := copy(Authority, last + 2, MaxInt);
+  end;
+  Host := name;
+  result := true;
+end;
+
 function THttpRequestContext.ParseStrictFramingHeader(P: PUtf8Char;
   PLen: PtrInt; out Header: THttpHeader): boolean;
 var
   colon, v, e, q: PUtf8Char;
   len: Int64;
   digit: integer;
+  authority, name, port: RawUtf8;
 begin
   result := false;
   if PLen <= 0 then
@@ -3378,8 +3445,19 @@ begin
         (e[-1] in [' ', #9]) do
     dec(e);
   // match the exact field names, independently of the fast legacy classifier
-  if (colon - P = 14) and
-     IdemPChar(P, 'CONTENT-LENGTH:') then
+  if (hroStrictRequestHost in Options) and
+     (colon - P = 4) and
+     IdemPChar(P, 'HOST:') then
+  begin
+    Header := hhHost;
+    if (Host <> '') or (v = e) then
+      exit; // duplicate or empty Host, including an identical duplicate
+    FastSetString(authority, v, e - v);
+    if not HttpParseHostAuthority(authority, name, port) then
+      exit;
+  end
+  else if (colon - P = 14) and
+          IdemPChar(P, 'CONTENT-LENGTH:') then
   begin
     Header := hhContentLength;
     if (ContentLength >= 0) or
@@ -3413,7 +3491,8 @@ begin
   else
   begin
     Header := KnownHttpHeader(P);
-    if Header in [hhContentLength, hhTransferEncoding] then
+    if (Header in [hhContentLength, hhTransferEncoding]) or
+       ((hroStrictRequestHost in Options) and (Header = hhHost)) then
       Header := hhUnknown; // no approximate match for framing fields
   end;
   result := true;
@@ -3817,6 +3896,10 @@ begin
     end;
   end;
   // extract CommandUri and check HTTP/1.x trailer
+  if (hroStrictRequestHost in Options) and (P^ <> '/') then
+    // virtual-host reverse proxy only accepts origin-form request targets:
+    // do not discard an absolute-form authority before comparing Host
+    exit;
   if (PCardinal(P)^ = HTTP__32) and
      (PCardinal(P + 3)^ = ord('p') + HTTP__24 shl 8) then // absolute-URI
   begin

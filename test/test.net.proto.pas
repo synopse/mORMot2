@@ -14942,6 +14942,43 @@ var
     client: THttpClientSocket;
     raw: THttpSocket;
     reply: RawUtf8;
+
+    function AddReturn(const Path, Host, Redirect: RawUtf8;
+      Status: integer): THttpProxyUrlSettings;
+    begin
+      result := TTestProxyUrlSettings.Create;
+      result.Path := Path;
+      result.Host := Host;
+      result.Redirect := Redirect;
+      result.ReturnStatus := Status;
+      result := rules.AddUrl(result);
+      Check(result <> nil, 'native source-less route');
+    end;
+
+    procedure ExpectHost(const Target, Header: RawUtf8; Status: integer;
+      const Location: RawUtf8 = ''; const Method: RawUtf8 = 'GET';
+      const Version: RawUtf8 = '1.1');
+    var
+      sock: THttpSocket;
+      line, expected: RawUtf8;
+    begin
+      sock := THttpSocket.Open('127.0.0.1', server.Server.Async.Server.Port, nlTcp, 5000);
+      if not Check(sock <> nil) then
+        exit;
+      try
+        sock.CreateSockIn;
+        sock.SndLow(Method + ' ' + Target + ' HTTP/' + Version + #13#10 +
+          Header + 'Connection: close'#13#10#13#10);
+        sock.SockRecvLn(line);
+        FormatUtf8(' % ', [Status], expected);
+        Check(PosEx(expected, line) > 0, 'virtual host status: ' + line);
+        if Check(sock.GetHeader(true)) then
+          CheckEqual(sock.Http.HeaderGetValue('LOCATION'), Location);
+      finally
+        sock.Free;
+      end;
+    end;
+
   begin
     rules := TTestProxySettings.Create;
     server := nil;
@@ -14964,6 +15001,14 @@ var
       route := rules.AddEvent(rules.ShowLocation);
       route.Path := '(?i)/prefix/*';
       route.StripPrefix := '/prefix';
+      AddReturn('/vhost/*', 'a.test', '/console/', 0).ResponseHeaders :=
+        _Json('{"X-Redirect-Policy":"$request_uri"}');
+      AddReturn('/vhost/*', 'b.test', 'https://fixed.example$request_uri', 308);
+      AddReturn('/vhost/*', '*.example.test', '/wild', 307);
+      AddReturn('/vhost/*', '[::1]', '/ipv6', 301);
+      AddReturn('/vhost/*', 'denied.test', '/no', 302).AllowedIPs := '192.0.2.1';
+      AddReturn('/vhost/*', '', '', 403);
+      AddReturn('/dynamic', 'a.test', '/$http_x_destination', 302);
       route := rules.AddEvent(rules.ShowLocation);
       route.Path := '/*';
       route.Methods := [urmGet, urmPost];
@@ -15014,6 +15059,42 @@ var
       CheckEqual(client.Get('/api/a%2fb', 5000), HTTP_FORBIDDEN);
       CheckEqual(client.Get('/api/a%00b', 5000), HTTP_FORBIDDEN);
       CheckEqual(client.Get('/api/a%ZZb', 5000), HTTP_BADREQUEST);
+      ExpectHost('/vhost/x', 'Host: A.Test:8443'#13#10, 302, '/console/');
+      ExpectHost('/vhost/x?x=1', 'Host: b.test'#13#10, 308,
+        'https://fixed.example/vhost/x?x=1');
+      ExpectHost('/vhost/x', 'Host: deep.sub.example.test'#13#10, 307, '/wild');
+      ExpectHost('/vhost/x', 'Host: [::1]:8443'#13#10, 301, '/ipv6');
+      ExpectHost('/vhost/x', 'Host: denied.test'#13#10, 403);
+      ExpectHost('/vhost/x', 'Host: unknown.test'#13#10, 403);
+      ExpectHost('/vhost/x', 'Host: a.test'#13#10'Host: b.test'#13#10, 400);
+      ExpectHost('/vhost/x', 'Host: a.test'#13#10'Host: a.test'#13#10, 400);
+      ExpectHost('/vhost/x', 'Host: a.test:abc'#13#10, 400);
+      ExpectHost('/vhost/x', 'Host: [::1]evil'#13#10, 400);
+      ExpectHost('/vhost/x', 'Host: '#13#10, 400);
+      ExpectHost('/vhost/x', '', 400);
+      ExpectHost('/vhost/x', '', 403, '', 'GET', '1.0');
+      ExpectHost('/vhost/x', 'Host: a.test'#13#10, 302, '/console/', 'HEAD');
+      ExpectHost('/vhost/x', 'Host: a.test'#13#10, 405, '', 'POST');
+      ExpectHost('http://b.test/vhost/x', 'Host: a.test'#13#10, 400);
+      ExpectHost('/dynamic', 'Host: a.test'#13#10'X-Destination: /evil.test'#13#10, 400);
+      // A second request with no Host must not reuse a previous authority.
+      raw := THttpSocket.Open('127.0.0.1', server.Server.Async.Server.Port, nlTcp, 5000);
+      if Check(raw <> nil) then
+      begin
+        raw.CreateSockIn;
+        raw.SndLow('GET /vhost/x HTTP/1.1'#13#10'Host: a.test'#13#10#13#10);
+        raw.SockRecvLn(reply);
+        Check(PosEx(' 302 ', reply) > 0);
+        if Check(raw.GetHeader(true)) then
+        begin
+          CheckEqual(raw.Http.HeaderGetValue('X-REDIRECT-POLICY'), '/vhost/x');
+          CheckEqual(raw.Http.ContentLength, 0);
+          raw.SndLow('GET /vhost/x HTTP/1.1'#13#10'Connection: close'#13#10#13#10);
+          raw.SockRecvLn(reply);
+          Check(PosEx(' 400 ', reply) > 0, 'no keep-alive Host leakage');
+        end;
+      end;
+      FreeAndNil(raw);
       // The selected exact rule must reject POST before acknowledging its body.
       raw := THttpSocket.Open('127.0.0.1', server.Server.Async.Server.Port);
       if Check(raw <> nil) then
@@ -15188,6 +15269,35 @@ var
         except
           on E: EHttpProxyServer do
             CheckEqual(length(parsed.Url), 4, 'no partial normalized route');
+        end;
+      end;
+      if KebabCase then
+      begin
+        Check(FileFromString('{path: /redirect'#10'host: EXAMPLE.test'#10 +
+          'redirect: "https://fixed.example$request_uri"'#10'return-status: 308'#10'}', name));
+        CheckEqual(parsed.AddFromFile(name), 1, 'source-less HJson redirect');
+        route := parsed.Url[high(parsed.Url)];
+        CheckEqual(route.Host, 'EXAMPLE.test');
+        CheckEqual(route.Redirect, 'https://fixed.example$request_uri');
+        CheckEqual(route.ReturnStatus, 308);
+        for j := 0 to 4 do
+        begin
+          case j of
+            0: json := '{"path":"/invalid","host":"bad.test:443","return-status":403}';
+            1: json := '{"path":"/invalid","redirect":"https://$http_host/a"}';
+            2: json := '{"path":"/invalid","redirect":"/a","return-status":200}';
+            3: json := '{"path":"/invalid","redirect":"/a","source":"http://localhost"}';
+            4: json := '{"path":"/invalid","redirect":"/a","response-headers":{"Location":"/b"}}';
+          end;
+          Check(FileFromString(json, name));
+          try
+            parsed.AddFromFile(name);
+            Check(false, 'invalid return route should raise');
+          except
+            on E: EHttpProxyServer do
+              Check(PosEx('entry 1', StringToUtf8(E.Message)) > 0);
+          end;
+          CheckEqual(length(parsed.Url), 5, 'invalid return route rollback');
         end;
       end;
     finally

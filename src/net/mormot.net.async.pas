@@ -6835,6 +6835,7 @@ end;
 procedure THttpAsyncServerConnection.HttpInit;
 begin
   fHttp.ResetZero; // ready to process a new HTTP request
+  fHttp.Host := ''; // request authority must never survive keep-alive reuse
   fHttp.State := hrsGetCommand; // just like fHttp.Reset: not hrsNoStateMachine
   // fHttp.Reset did clear the options of the previous request on this
   // kept-alive connection, e.g. hroHeadersUnfiltered from hsoHeadersUnfiltered
@@ -7472,9 +7473,20 @@ var
 begin
   // finalize the headers
   result := soClose;
-  if (nfHeadersParsed in fHttp.HeaderFlags) or
-     not fHttp.ParseCommand then
+  if nfHeadersParsed in fHttp.HeaderFlags then
     exit;
+  if not fHttp.ParseCommand then
+  begin
+    if hroStrictRequestHost in fHttp.Options then
+      result := DoReject(HTTP_BADREQUEST);
+    exit;
+  end;
+  if (hroStrictRequestHost in fHttp.Options) and
+     not (rfHttp10 in fHttp.ResponseFlags) and (fHttp.Host = '') then
+  begin
+    result := DoReject(HTTP_BADREQUEST); // HTTP/1.1 requires Host
+    exit;
+  end;
   if HasFlagFast(fHttpProbe) and
      (fHttp.Head.Len > fServer.HeadersMaximumSize) then
   begin

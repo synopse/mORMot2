@@ -498,10 +498,25 @@ never interprets it as a directive.
 
 The first matching rule in the array wins. Put exact paths, explicit denies
 and narrower rules before overlapping broader patterns, then `/*` last.
-There is no automatic longest-prefix or exact-match priority. Once a path
-matches, method and access checks apply to that rule: a denial or `405`
+There is no automatic longest-prefix or exact-match priority. Once both host and path
+match, method and access checks apply to that rule: a denial or `405`
 never falls through to another rule. If no rule matches, the router
-returns `404`. Identical patterns are rejected at startup.
+returns `404`. Identical host/path pairs are rejected at startup (host
+patterns are compared without regard to ASCII case).
+
+An optional `host` selects the original HTTP Host hostname without its port.
+It is case-insensitive and uses `*` (any sequence, including dots) and `?`
+(one byte). For instance `*.example.org` matches `a.example.org` and
+`a.b.example.org`, but not `example.org`. Omit `host` for any authority.
+Use bracketed IPv6 literals, e.g. `"[::1]"`; matching is textual, not binary
+IPv6 equivalence. A final DNS dot is not removed. A host-specific route
+requires `path`, and the first matching host/path pair wins. On host-aware
+listeners, HTTP/1.1 requires one valid Host; HTTP/1.0 may omit it and then
+only host-independent rules match. Duplicate/malformed authorities and
+non-origin-form targets are rejected before routing. Host does not select
+a TLS certificate or change the configured origin address or `rewrite-host`.
+The implicit listener favicon is disabled on these listeners; configure
+an explicit `/favicon.ico` route if needed.
 
 When specified, `strip-prefix` must be a nonempty literal leading segment
 of the pattern
@@ -523,12 +538,14 @@ its handler.
 
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
-| `source` | String | Empty | Required except for a `return-status` handler. Existing local folder, HTTP(S) resource URL, CGI/FastCGI URI, or fixed file. Reverse WAPT routes accept only plain HTTP TCP origins without URL credentials. |
+| `source` | String | Empty | Required except for a `return-status` or `redirect` handler. Existing local folder, HTTP(S) resource URL, CGI/FastCGI URI, or fixed file. Reverse WAPT routes accept only plain HTTP TCP origins without URL credentials. |
 | `reverse-proxy` | Boolean | `false` | Select the native reverse proxy for an HTTP origin instead of the cached GET/HEAD resource handler. |
 | `rewrite-host` | Boolean | `false` | Replace the original HTTP Host with the configured origin authority. By default the original Host is preserved when present. Does not change the connection address or TLS SNI. |
 | `stream-fixed-length` | Boolean | `false` (forced `true` on reverse routes) | Native streaming selector. The WAPT configuration overrides this field on every reverse route; setting it to `false` does not disable streaming here. |
 | `serve-file` | Boolean | `false` | With `reverse-proxy: false`, treat `source` as one fixed file, served on GET/HEAD. |
-| `return-status` | Integer | `0` | Return an HTTP error instead of using a source. Nonzero values must be in `400..599`; cannot be combined with `source`, `serve-file` or `reverse-proxy`. |
+| `host` | String | Empty | Optional case-insensitive hostname pattern, without port. |
+| `return-status` | Integer | `0` | Without redirect, return a native HTTP error in `400..599`. With redirect, accept `301`, `302`, `303`, `307`, `308`; zero defaults to `302`. Cannot be combined with `source`, `serve-file` or `reverse-proxy`. |
+| `redirect` | String | Empty | Native redirect target with compiled variables. Absolute path or HTTP(S) URL with a fixed authority. |
 | `forward-ssl-auth` | Boolean | `false` | On reverse routes, generate trusted WAPT certificate identity headers from the frontend connection. |
 | `websocket` | Boolean | `false` | Permit WebSocket upgrades on reverse routes. A disallowed or non-WebSocket upgrade gets `400`. The origin must support the upgrade. |
 | `allow-range` | Boolean | `false` | Allow Range request headers on reverse routes; otherwise a Range request gets `501`. Does not affect other source types. |
@@ -544,7 +561,8 @@ Source modes:
 | `source: ./wapt-static` | Serve files from a local folder (GET/HEAD). |
 | `source: https://repo.example.org/files` | Native cached HTTP(S) resource proxy (GET/HEAD). Uses separate cache settings, not the WAPT reverse transport policy. |
 | `serve-file: true`, `source: ./notice.txt` | Fixed file (GET/HEAD). |
-| `return-status: 403` | Immediate error response; method and access rules still apply. |
+| `return-status: 403` | Native error response; method and access rules still apply. |
+| `redirect: /console/`, `return-status: 308` | Native redirect, no source required. |
 | `source: fcgi://127.0.0.1:9000/var/www` | Native FastCGI application (see [CGI and FastCGI](#cgi-and-fastcgi)). |
 | `source: cgi:///var/www/cgi-bin` | Native CGI executable folder (see security warning below). |
 
@@ -634,6 +652,29 @@ ordinary braces are literal except within `${...}`. For HJSON values with
 structural punctuation, use quotes. The plain route JSON normalizer does
 not perform configuration-time substitutions; this runtime syntax is separate
 from the optional `mormot.core.fmt` preprocessor.
+
+Redirects use the same compiled variable syntax, for example:
+
+```hjson
+{
+  host: wapt.example.org
+  path: /*
+  redirect: "https://wapt.example.org$request_uri"
+  return-status: 308
+  require-client-certificate: false
+  methods: [get, head, post, put, delete, patch, options]
+}
+```
+
+The target must start with a single `/` or have a fixed HTTP(S) scheme
+and authority. No scheme-relative URL, dynamic authority, whitespace or
+backslash is permitted. Variables may follow a literal path/query boundary;
+`$request_uri` or `$request_path` may follow the fixed authority directly.
+The expanded target is revalidated and size-limited; invalid expansion
+returns `400`. A redirect owns its single `Location` header, so its response
+policy cannot set, append, default or remove `Location`. Other response
+policies, method checks and ACLs still apply. Redirects use normal request
+dispatch, not an early response before body reception.
 
 Unknown fixed variable names or malformed variable syntax are errors. Expanded
 values are checked again for control characters and header size. Values from
@@ -800,7 +841,7 @@ the buffered fallback with an 8 MiB native body limit and no upgrade
 support. A route's `max-request-bytes` can impose an additional request
 limit, but cannot override native transport constraints. The sample does
 not implement WAPT daemon integration, the legacy `X-Remote-IP` response
-header, per-route spooling, per-route response limits, virtual hosts or
+header, per-route spooling, per-route response limits or
 per-route timeout tuning. These options from the old WAPT archive are not
 accepted as configuration fields.
 
