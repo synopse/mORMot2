@@ -55,7 +55,7 @@ The scripts `cd` into their own folders, `cat` the input, show the exact JOP com
 ## Caveats and best practices
 
 - `compare` is normalized **compact-text equality**, not unordered JSON object equality; order and numeric spelling can matter.
-- XML input preserves scalar spelling as **strings** (e.g. `"007"` / `"true"`), and XML conversion is not a lossless round-trip editor. Names must be valid XML element names; trailing text/whitespace can become `#text`.
+- XML input preserves scalar spelling as **strings** (e.g. `"007"` / `"true"`), and XML conversion is not a lossless round-trip editor. Names must be valid XML element names; trailing text can become `#text`.
 - CSV input preserves all cells as **strings** and relational exports add technical IDs. Don't silently infer numbers, bools or arbitrary nested relationships.
 - YAML/XML/CSV input preprocessing is **opt-in** through `--preprocess-input`; ensure substitutions create valid source text and validate the result.
 - JOP's `--validate-json` is native **structural validation**, not a guarantee of RFC 8259 or application schema compliance. Validate production configs in the application too.
