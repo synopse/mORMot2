@@ -302,6 +302,8 @@ type
     procedure _TSynValidate;
     /// low-level TSynLogFile class and OS detection
     procedure Debugging;
+    /// TProcessInfo.PerSystem system-wide CPU usage
+    procedure SystemCpuUsage;
     {$ifdef OSWINDOWS}
     /// some Windows-specific tests
     procedure WindowsSpecificApi;
@@ -13967,6 +13969,28 @@ begin
     '"TObjectList(00AF8D60)","TFileVersion(00ADC0B0)","TDebugFile(00ACC990)"]}'#13#10 +
     '20110407 12040915  -    SQLite3Commons.TRestServer.Uri (14163) 10.020.006',
     40641.464653);
+end;
+
+procedure TTestCoreBase.SystemCpuUsage;
+var
+  info: TProcessInfo;
+  idl, krn, usr: single;
+  i, k, u: Int64;
+begin
+  if not RetrieveSystemTimes(i, k, u) then
+    exit; // no system monitoring API on this system
+  info.Init;
+  {$ifdef OSWINDOWS}
+  Check(info.Start, 'start1'); // PerSystem() needs two Start calls on Windows
+  SleepHiRes(50);
+  Check(info.Start, 'start2');
+  {$endif OSWINDOWS}
+  Check(info.PerSystem(idl, krn, usr), 'persystem');
+  CheckSame(idl + krn + usr, 100, 0.01, 'sum');
+  {$ifndef OSWINDOWS}
+  // on POSIX, returns the values since boot: KernelTime includes IdleTime
+  CheckSame(idl, (i * 100) / (k + u), 1, 'idle');
+  {$endif OSWINDOWS}
 end;
 
 procedure TTestCoreBase._TSynNameValue;
