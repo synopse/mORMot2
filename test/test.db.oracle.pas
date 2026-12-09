@@ -158,10 +158,10 @@ var
       rows := nil;
       // the Polish/Cyrillic expectations require these particular charsets
       if IsSingleByte then
-        result := Check((cs = 'EE8MSWIN1250') or (cs = 'EE8ISO8859P2'),
+        result := CheckUtf8((cs = 'EE8MSWIN1250') or (cs = 'EE8ISO8859P2'),
           'SB database must be EE8MSWIN1250 or EE8ISO8859P2: ' + cs)
       else
-        result := Check(cs = 'AL32UTF8', 'MB database must be AL32UTF8: ' + cs);
+        result := CheckUtf8(cs = 'AL32UTF8', 'MB database must be AL32UTF8: ' + cs);
     end;
 
     // what is expected to be stored in the VARCHAR2 column
@@ -196,7 +196,7 @@ var
     procedure CheckColumn(const Msg, Expected, Actual, Original: RawUtf8);
     begin
       if Expected = '' then // Original is not expected to be kept
-        Check((Actual <> '') and (Actual <> Original),
+        CheckUtf8((Actual <> '') and (Actual <> Original),
           Msg + ' should have lost characters')
       else
         CheckEqual(Actual, Expected, Msg);
@@ -212,7 +212,7 @@ var
         FormatUtf8('select V,NV,NC from %  where ID=?', [tableName]), true, true);
       st.Bind(1, ID);
       st.ExecutePrepared;
-      if CheckFailed(st.Step, msg + ' step') then
+      if not CheckUtf8(st.Step, msg + ' step') then
         exit;
       CheckColumn(msg + ' V', ExpectedV(Original), st.ColumnUtf8(0), Original);
       // NVARCHAR2 is fetched with the database charset form (not SQLCS_NCHAR):
@@ -222,14 +222,14 @@ var
         CheckColumn(msg + ' NV', ExpectedN(Original), st.ColumnUtf8(1), Original);
       if WithNClob then
         CheckColumn(msg + ' NC', ExpectedN(Original), st.ColumnUtf8(2), Original);
-      Check(not st.Step, msg + ' one row');
+      CheckUtf8(not st.Step, msg + ' one row');
       // what is stored on the server, independently from the way it is fetched
       st := nil;
       st := props.ThreadSafeConnection.NewStatementPrepared(FormatUtf8(
         'select asciistr(V),asciistr(NV) from % where ID=?', [tableName]), true, true);
       st.Bind(1, ID);
       st.ExecutePrepared;
-      if CheckFailed(st.Step, msg + ' asciistr step') then
+      if not CheckUtf8(st.Step, msg + ' asciistr step') then
         exit;
       CheckColumn(msg + ' server V', ServerForm(ExpectedV(Original)),
         st.ColumnUtf8(0), ServerForm(Original));
@@ -276,10 +276,10 @@ var
       txt[2] := t.Cyrillic;
       st := props.ThreadSafeConnection.NewStatementPrepared(FormatUtf8(
         'insert into %(ID,V,NV) values (?,?,?)', [tableName]), false, true);
-      st.BindArray(1, [101, 102, 103]);
+      st.BindArrayInt(1, [101, 102, 103]);
       // BindArray() of RawUtf8 values quotes them by itself
-      st.BindArray(2, [txt[0], txt[1], txt[2]]);
-      st.BindArray(3, [txt[0], txt[1], txt[2]]);
+      st.BindArray(2, txt);
+      st.BindArray(3, txt);
       st.ExecutePrepared;
       st := nil;
       for i := 0 to 2 do
@@ -310,7 +310,7 @@ var
       if IsSingleByte and not nchar then // Cyrillic part is lost
         CheckColumn(modeName + ' big NCLOB', '', st.ColumnUtf8(0), big)
       else
-        Check(st.ColumnUtf8(0) = big, modeName + ' big NCLOB'); // no huge diff
+        CheckUtf8(st.ColumnUtf8(0) = big, modeName + ' big NCLOB'); // no huge diff
     end;
 
     // OUT text uses the same charset form as IN text
@@ -328,7 +328,7 @@ var
         'begin ? := unistr(''%''); end;', [ServerForm(expected)]), false, true);
       st.BindTextU(1, StringToUtf8(StringOfChar(' ', 128)), paramOut);
       st.ExecutePrepared;
-      Check(st.ParamToVariant(1, v) = ftUtf8, modeName + ' OUT type');
+      CheckUtf8(st.ParamToVariant(1, v) = ftUtf8, modeName + ' OUT type');
       CheckEqual(VariantToUtf8(v), expected, modeName + ' OUT value');
     end;
 
@@ -344,19 +344,19 @@ var
         'select count(*) from % where V=?', [tableName]), true, true);
       st.BindTextU(1, t.Ascii);
       st.ExecutePrepared;
-      Check(st.Step and (st.ColumnInt(0) = 2), modeName + ' V=ascii'); // ID 1 + 101
+      CheckUtf8(st.Step and (st.ColumnInt(0) = 2), modeName + ' V=ascii'); // ID 1 + 101
       st := nil;
       st := props.ThreadSafeConnection.NewStatementPrepared(FormatUtf8(
         'select count(*) from % where V=?', [tableName]), true, true);
       st.BindTextU(1, t.Polish);
       st.ExecutePrepared;
-      Check(st.Step and (st.ColumnInt(0) = 2), modeName + ' V=polish');
+      CheckUtf8(st.Step and (st.ColumnInt(0) = 2), modeName + ' V=polish');
       st := nil;
       st := props.ThreadSafeConnection.NewStatementPrepared(FormatUtf8(
         'select count(*) from % where NV=?', [tableName]), true, true);
       st.BindTextU(1, t.Cyrillic);
       st.ExecutePrepared;
-      if CheckFailed(st.Step, modeName + ' NV=cyrillic step') then
+      if not CheckUtf8(st.Step, modeName + ' NV=cyrillic step') then
         exit;
       cyr := st.ColumnInt(0);
       // with bnNever on a single-byte database, both the stored values and the
@@ -375,7 +375,7 @@ var
         [tableName]), true, true);
       st.BindArray(1, [t.Ascii, t.Polish]);
       st.ExecutePrepared;
-      Check(st.Step and (st.ColumnInt(0) = 4), modeName + ' SQLT_NTY');
+      CheckUtf8(st.Step and (st.ColumnInt(0) = 4), modeName + ' SQLT_NTY');
     end;
 
   begin
