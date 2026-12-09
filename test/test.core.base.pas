@@ -6301,6 +6301,8 @@ begin
   CheckEqual(ByteScanIndex(pointer(i8), 101, 100), 100);
   CheckEqual(ByteScanIndex(@i8[1], 100, 0), -1, 'aligned read');
   CheckEqual(ByteScanIndex(@i8[1], 100, 1), 0, 'unaligned read');
+  CheckEqual(ByteScanIndex(pointer(i8), 0, 0), -1, 'no byte');
+  CheckEqual(ByteScanIndex(nil, 0, 0), -1, 'nil');
   for i := 0 to n - 1 do
     Check(ByteScanIndex(pointer(i8), n, i) = i and 255);
   SetLength(i16, n);
