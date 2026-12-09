@@ -882,7 +882,7 @@ type
   protected
     fUrl, fSource, fPath, fStripPrefix, fAllowedIPs, fHost, fRedirect: RawUtf8;
     fDisabled, fAsyncProxy, fStreamFixedLength, fRequireClientCertificate: boolean;
-    fRewriteHost: boolean;
+    fRewriteHost, fAllowInsecureBasic: boolean;
     fOptions: THttpProxyUrlOptions;
     fMethods: TUriRouterMethods;
     fReturnStatus, fCacheControlMaxAgeSec: integer;
@@ -897,7 +897,7 @@ type
     fLocalFolder: TFileName;
     fOnRemoteClient: TOnHttpProxyUrlClient;
     fOnRequest: TOnHttpProxyServerRequest;
-    fRequestHeaders, fResponseHeaders: variant;
+    fRequestHeaders, fResponseHeaders, fAuthentication: variant;
     fOnUpstreamRequestHeaders, fOnDownstreamResponseHeaders: TOnHttpProxyHeaders;
     fOnAuthorize: TOnHttpServerRequest;
     fOnUpstreamRequest: TOnHttpProxyRequestHeaders;
@@ -932,6 +932,12 @@ type
     property Url: RawUtf8
       read fUrl write fUrl;
   published
+    /// frontend authentication object or nonempty array of alternative schemes
+    property Authentication: variant
+      read fAuthentication write fAuthentication;
+    /// opt in to cleartext Basic authentication (trusted development only)
+    property AllowInsecureBasic: boolean
+      read fAllowInsecureBasic write fAllowInsecureBasic;
     /// TDocVariant to modify upstream end-to-end headers on reverse proxy routes
     // - string or string array replaces all lines, null or [] removes them
     // - +Name appends, ?Name sets only when absent (string or nonempty string array)
@@ -1341,7 +1347,8 @@ type
   // compiled route header templates (immutable after route initialization)
   TProxyHeaderVariable = (
     phvLiteral, phvClientIP, phvRemoteIP, phvHost, phvScheme,
-    phvUri, phvPath, phvMethod, phvStripPrefix, phvHttpHeader);
+    phvUri, phvPath, phvMethod, phvStripPrefix, phvRemoteUser, phvAuthScheme,
+    phvHttpHeader);
   TProxyHeaderOperation = (
     phoSet, phoAppend, phoDefault);
   TProxyHeaderPart = record
@@ -1397,6 +1404,7 @@ type
     fOsSafe: TOSLightLock; // non-reentrant lock for fRemoteClient + file access
     fProxyAddr: TNetAddr; // immutable, resolved during AfterServerStarted
     fRequestPolicy, fResponsePolicy: TProxyHeaderPolicy;
+    fAuthentication: THttpAuthBindings;
     fRequestCapture, fResponseCapture: TProxyHeaderCapturePlan;
     fRedirectTemplate: TProxyHeaderTemplate;
     fRedirectCapture: TProxyHeaderCapturePlan;
@@ -1404,6 +1412,9 @@ type
     procedure ParseAllowedIPs;
     function IsAllowedPeer(Ctxt: THttpServerRequest): boolean;
     function Authorize(Ctxt: THttpServerRequest): cardinal;
+    function AuthenticatedBinding(Ctxt: THttpServerRequest): PtrInt;
+    function Authenticate(Ctxt: THttpServerRequest; Http: PHttpRequestContext;
+      Early: boolean): cardinal;
     procedure SetRemoteClient;
     procedure BackgroundGet(Sender: TObject);
     function Rejected(const uri: TUriMatchName): boolean;
@@ -2175,7 +2186,8 @@ end;
 const
   PROXY_HEADER_VARIABLE: array[TProxyHeaderVariable] of RawUtf8 = (
     '', 'remote_addr', 'realip_remote_addr', 'http_host', 'scheme',
-    'request_uri', 'request_path', 'request_method', 'strip_prefix', '');
+    'request_uri', 'request_path', 'request_method', 'strip_prefix',
+    'remote_user', 'auth_scheme', '');
 
 procedure CompileProxyHeaderTemplate(const Value, Name: RawUtf8;
   var Capture: TProxyHeaderCapturePlan; out Parts: TProxyHeaderTemplate);
@@ -2422,6 +2434,20 @@ begin
           route := Ctxt.RouteOpaque;
           if route <> nil then
             dest^.Ref := route.fFastCgiPrefix;
+        end;
+      phvRemoteUser,
+      phvAuthScheme:
+        begin
+          route := Ctxt.RouteOpaque;
+          if route <> nil then
+          begin
+            q := route.AuthenticatedBinding(Ctxt);
+            if q >= 0 then
+              if item^.Kind = phvRemoteUser then
+                dest^.Ref := Ctxt.AuthenticatedUser
+              else
+                dest^.Ref := route.fAuthentication[q].Scheme;
+          end;
         end;
       phvHttpHeader:
         begin
@@ -3762,6 +3788,7 @@ function THttpProxyUrlSettings.HasAccessPolicy: boolean;
 begin
   result := (fAllowedIPs <> '') or
             fRequireClientCertificate or
+            not VarIsEmptyOrNull(fAuthentication) or
             Assigned(fOnAuthorize);
 end;
 
@@ -3782,6 +3809,7 @@ begin
   fOsSafe.Init;
   fSettings := aSettings;
   fOwner := aOwner;
+  HttpAuthCompile(aSettings.Authentication, fAuthentication);
   CompileProxyHeaderPolicy(aSettings.RequestHeaders, true, aSettings.Path,
     fRequestPolicy, fRequestCapture);
   CompileProxyHeaderPolicy(aSettings.ResponseHeaders, false, aSettings.Path,
@@ -3920,6 +3948,158 @@ begin
        ((result < 400) or
         (result > 599)) then
       result := HTTP_FORBIDDEN;
+  end;
+end;
+
+// remove frontend-only fields before any header templates, CGI or upstream
+// callbacks can inspect them. Also reject ambiguous Authorization fields:
+// scans raw header lines rather than relying on a first-match lookup
+function ProxyFrontendHeaders(var Headers: RawUtf8; ConsumeAuth: boolean;
+  var Authorization: RawUtf8): boolean;
+const
+  IDENTITY = 'X-REMOTE-USER:|X_REMOTE_USER:|X-AUTH-SCHEME:|X_AUTH_SCHEME:|' +
+             'REMOTE-USER:|REMOTE_USER:|AUTH-SCHEME:|AUTH_SCHEME:|' +
+             'X_REMOTE-USER:|X-REMOTE_USER:|X_AUTH-SCHEME:|X-AUTH_SCHEME:|';
+var
+  i, e, n: PtrInt;
+  p: PUtf8Char;
+  seen, valid: boolean;
+begin
+  Authorization := '';
+  seen := false;
+  valid := true;
+  i := 1;
+  while i <= length(Headers) do
+  begin
+    e := PosEx(#10, Headers, i);
+    if e = 0 then
+      e := length(Headers) + 1;
+    n := e - i;
+    p := @Headers[i];
+    if ConsumeAuth and
+       IdemPChar(p, 'AUTHORIZATION:') then
+    begin
+      if seen then
+        valid := false
+      else
+        Authorization := TrimU(copy(Headers, i + 14, n - 14));
+      seen := true;
+    end
+    else if IdemPCharSep(p, IDENTITY) < 0 then
+    begin
+      i := e + 1;
+      continue;
+    end;
+    delete(Headers, i, n + ord(e <= length(Headers)));
+  end;
+  result := valid;
+end;
+
+function THttpProxyUrl.AuthenticatedBinding(Ctxt: THttpServerRequest): PtrInt;
+var
+  i: PtrInt;
+begin
+  result := -1;
+  if (Ctxt.AuthenticationOpaque = nil) or
+     (Ctxt.AuthenticatedUser = '') or
+     not (hsrAuthorized in Ctxt.ConnectionFlags) then
+    exit;
+  for i := 0 to length(fAuthentication) - 1 do
+    if Ctxt.AuthenticationOpaque = pointer(@fAuthentication[i]) then
+    begin
+      result := i;
+      exit;
+    end;
+end;
+
+function THttpProxyUrl.Authenticate(Ctxt: THttpServerRequest;
+  Http: PHttpRequestContext; Early: boolean): cardinal;
+var
+  req: THttpAuthRequest;
+  headers, auth, scheme, user, response, challenge: RawUtf8;
+  i, selected: PtrInt;
+  authstatus: THttpServerRequestAuthentication;
+  tls, valid: boolean;
+begin
+  result := HTTP_FORBIDDEN;
+  if Ctxt.AuthenticationOpaque <> nil then
+  begin
+    // buffered dispatch must select the very same compiled provider
+    if AuthenticatedBinding(Ctxt) < 0 then
+      exit;
+    result := HTTP_SUCCESS;
+    exit;
+  end;
+  headers := Ctxt.InHeaders;
+  valid := ProxyFrontendHeaders(headers, fAuthentication <> nil, auth);
+  Ctxt.InHeaders := headers;
+  if Early and (Http <> nil) then
+    Http^.Headers := headers;
+  if not valid then
+  begin
+    result := HTTP_BADREQUEST;
+    exit;
+  end;
+  if fAuthentication = nil then
+  begin
+    result := HTTP_SUCCESS;
+    exit;
+  end;
+  // protected routes require a live async request context: never bypass auth
+  if Http = nil then
+    exit;
+  tls := (hsrHttps in Ctxt.ConnectionFlags) or fSettings.AllowInsecureBasic;
+  req.Method := Ctxt.Method;
+  req.Uri := Http^.CommandUri; // original, before any upstream URI rewriting
+  req.Opaque := Ctxt.ConnectionID;
+  Split(auth, ' ', scheme, req.Token);
+  req.Token := TrimU(req.Token);
+  selected := -1;
+  for i := 0 to length(fAuthentication) - 1 do
+    if PropNameEquals(scheme, fAuthentication[i].Scheme) then
+    begin
+      selected := i;
+      break;
+    end;
+  if selected >= 0 then
+  begin
+    if not tls and PropNameEquals(fAuthentication[selected].Scheme, 'Basic') then
+      exit; // do not solicit or validate Basic passwords over cleartext HTTP
+    try
+      if (req.Token <> '') and
+         (fAuthentication[selected].Runtime.Authenticate(
+           fAuthentication[selected].Scheme, req, user, response) = asrMatch) and
+         (user <> '') and (PosExChar(#127, user) = 0) and
+         not HasControlChars(pointer(user), length(user)) then
+      begin
+        if PropNameEquals(fAuthentication[selected].Scheme, 'Basic') then
+          authstatus := hraBasic
+        else if PropNameEquals(fAuthentication[selected].Scheme, 'Digest') then
+          authstatus := hraDigest
+        else if PropNameEquals(fAuthentication[selected].Scheme, 'Negotiate') then
+          authstatus := hraNegotiate
+        else
+          authstatus := hraNone; // custom wire scheme: proof still verified
+        Ctxt.SetVerifiedAuthentication(@fAuthentication[selected], user, authstatus);
+        if response <> '' then
+          AppendLine(Http^.ResponseHeaders, [response]);
+        result := HTTP_SUCCESS;
+        exit;
+      end;
+    except
+      // provider exceptions must fail closed; never log a credential/token
+      result := HTTP_FORBIDDEN;
+    end;
+  end;
+  challenge := '';
+  for i := 0 to length(fAuthentication) - 1 do
+    if tls or not PropNameEquals(fAuthentication[i].Scheme, 'Basic') then
+      Append(challenge, fAuthentication[i].Runtime.Challenge(
+        fAuthentication[i].Scheme, req.Opaque));
+  if challenge <> '' then
+  begin
+    Ctxt.OutCustomHeaders := challenge;
+    result := HTTP_UNAUTHORIZED;
   end;
 end;
 
@@ -4546,6 +4726,7 @@ var
   policy: TProxyHeaderPolicy;
   capture: TProxyHeaderCapturePlan;
   template: TProxyHeaderTemplate;
+  authentication: THttpAuthBindings;
 begin
   // validate the exact expected JSON input format (less tolerant than RTTI)
   if not fields.InitJson(Json, JSON_FAST) or
@@ -4561,6 +4742,13 @@ begin
     if One.Path = '' then
       EHttpProxyServer.RaiseUtf8('Missing proxy path pattern', []);
     // report bad file entries here; compile the immutable runtime copy at Start
+    try
+      HttpAuthCompile(One.Authentication, authentication);
+    except
+      on E: EDigest do
+        EHttpProxyServer.RaiseUtf8('Invalid authentication for %: %',
+          [One.Path, E.Message]);
+    end;
     CompileProxyHeaderPolicy(One.RequestHeaders, true, One.Path, policy, capture);
     if (policy <> nil) and
        not One.ReverseProxy then
@@ -5041,13 +5229,14 @@ procedure THttpProxyServer.Start(const aPrivateKeyPassword: SpiUtf8);
 var
   {%H-}log: ISynLog;
   hso: THttpServerOptions;
-  early, responsepolicies: boolean;
+  early, responsepolicies, authroutes: boolean;
   tls: TNetTlsContext;
   fav: RawByteString;
   i: PtrInt;
   s: THttpProxyUrlSettings;
 begin
-  fLog.EnterLocal(log, 'Start %', [fSettings], self);
+  // settings may contain inline credentials and file decryption passwords
+  fLog.EnterLocal(log, 'Start', [], self);
   if Assigned(log) then
     include(fFlags, fHasLog);
   if fServer <> nil then
@@ -5079,6 +5268,7 @@ begin
   fFlags := fFlags - [fLocationRouting, fVirtualHosts];
   early := false;
   responsepolicies := false;
+  authroutes := false;
   for i := 0 to length(fSettings.Url) - 1 do
   begin
     s := fSettings.Url[i];
@@ -5105,6 +5295,11 @@ begin
     if s.HasAccessPolicy or
        (s.MaxRequestBytes > 0) then
       early := true;
+    if not VarIsEmptyOrNull(s.Authentication) then
+    begin
+      authroutes := true;
+      include(hso, hsoHeadersUnfiltered);
+    end;
     if s.fAsyncProxy then
     begin
       include(hso, hsoHeadersUnfiltered);
@@ -5142,15 +5337,20 @@ begin
           fav := '';
   end;
   // a global exact favicon route would bypass virtual-host selection and ACLs
-  if (fav <> '') and
+  if (fav <> '') and not authroutes and
      not (fVirtualHosts in fFlags) then
     fServer.SetFavIcon(fav); // do once
   fServer.IdleEverySecond;   // initial setup of background processing
   fServer.OnIdle := OnIdle;
   if not (psoDisableGzip in fSettings.Server.Options) then
     fServer.RegisterCompress(CompressGZip);
-  // setup the URI routes
-  AfterServerStarted;
+  // setup the URI routes; do not leave a listener active on invalid config
+  try
+    AfterServerStarted;
+  except
+    Stop;
+    raise;
+  end;
   if hpsRemoteUri in fSources then
   begin
     fPartials := THttpPartials.Create;
@@ -5358,7 +5558,8 @@ begin
       one.fSource := hps;
       if hps = hpsUndefined then
       begin
-        fLog.Add.Log(sllWarning, 'AfterServerStarted: unexpected %', [one], self);
+        fLog.Add.Log(sllWarning, 'AfterServerStarted: unexpected route %',
+          [s.Path], self);
         continue;
       end;
       include(fSources, hps);
@@ -5486,7 +5687,7 @@ end;
 
 procedure THttpProxyServer.OnIdle(Sender: TObject; NowTix: Int64);
 var
-  i, mem, hash, head: integer;
+  i, j, mem, hash, head: integer;
   tixmin: cardinal;
   one: ^THttpProxyUrl;
   tmp: TSynLogClass; // for Delphi 7 compilation
@@ -5505,6 +5706,13 @@ begin
     inc(mem,  one^.fMemCache.DeleteDeprecated(NowTix));
     inc(hash, one^.fHashCache.DeleteDeprecated(NowTix));
     inc(head, one^.fHeadCache.DeleteDeprecated(NowTix));
+    for j := 0 to length(one^.fAuthentication) - 1 do
+      try
+        one^.fAuthentication[j].Runtime.Refresh;
+      except
+        // avoid including provider data or credential file content in logs
+        fLog.Add.Log(sllWarning, 'HTTP authentication refresh failed', [], self);
+      end;
     if one^.fFastCgi <> nil then
       one^.fFastCgi.Idle(NowTix);
     inc(one);
@@ -6093,6 +6301,9 @@ begin
   // PrepareDirect has no ConnectionHttp during early dispatch
   if THttpServerRequest(Ctxt).Connection is THttpAsyncServerConnection then
     http := @THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection).Http;
+  result := one.Authenticate(THttpServerRequest(Ctxt), http, Early);
+  if result <> HTTP_SUCCESS then
+    exit;
   limit := one.Settings.MaxRequestBytes;
   if http <> nil then
   begin
@@ -6185,5 +6396,10 @@ initialization
   Rtti.RegisterObjArray(
     TypeInfo(THttpProxyUrlSettingsObjArray), THttpProxyUrlSettings);
   {$endif HASDYNARRAYTYPE}
+  // register mormot.crypt.secure Basic/Digest authenticators
+  THttpAuthMemorySettings.Register('basic', 'Basic');
+  THttpAuthMemorySettings.Register('digest-memory', 'Digest');
+  THttpAuthFileSettings.Register('basic-file', 'Basic');
+  THttpAuthFileSettings.Register('digest', 'Digest');
 
 end.

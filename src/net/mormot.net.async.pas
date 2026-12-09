@@ -1311,6 +1311,7 @@ type
     fConnectionID: THttpServerConnectionID; // may be <> fHandle behind nginx
     fAfterResponseStart: Int64;
     fAuthRejectSec: cardinal;
+    fAuthUser: RawUtf8; // transient copy during Recycle()
     procedure AfterCreate; override;
     procedure BeforeDestroy; override;
     procedure HttpInit;
@@ -6834,6 +6835,8 @@ end;
 
 procedure THttpAsyncServerConnection.HttpInit;
 begin
+  if fRequest <> nil then
+    fRequest.ClearVerifiedAuthentication;
   fHttp.ResetZero; // ready to process a new HTTP request
   fHttp.Host := ''; // request authority must never survive keep-alive reuse
   fHttp.State := hrsGetCommand; // just like fHttp.Reset: not hrsNoStateMachine
@@ -6868,6 +6871,8 @@ end;
 procedure THttpAsyncServerConnection.Recycle(const aRemoteIP: TNetAddr);
 begin
   inherited Recycle(aRemoteIP);
+  if fRequest <> nil then
+    fRequest.ClearVerifiedAuthentication;
   fHttp.Reset;
   if fServer <> nil then
   begin
@@ -7537,22 +7542,38 @@ begin
     begin
       if status <> HTTP_ASYNCRESPONSE then
       begin
-        if Assigned(fServer.OnPrepareResponseHeaders) then
+        // preserve the actual early callback headers, notably route challenges
+        fRequest.RespStatus := status;
+        if Assigned(fServer.OnPrepareResponseHeaders) and
+           not fServer.OnPrepareResponseHeaders(fRequest, fHttp) then
         begin
-          fRequest.RespStatus := status;
+          status := HTTP_SERVERERROR;
           fRequest.OutCustomHeaders := '';
-          if not fServer.OnPrepareResponseHeaders(fRequest, fHttp) then
-          begin
-            status := HTTP_SERVERERROR;
-            fRequest.OutCustomHeaders := '';
-          end;
-          // ComputeRejectBody expects CRLF-terminated extra header lines.
-          headers := fRequest.OutCustomHeaders;
-          AppendHeaderCRLF(headers);
-          result := DoReject(status, headers);
-        end
-        else
-          result := DoReject(status);
+        end;
+        headers := fRequest.OutCustomHeaders;
+        AppendHeaderCRLF(headers);
+        if (status = HTTP_UNAUTHORIZED) and
+           (headers <> '') and
+           IdemPChar(pointer(headers), WWW_AUTHENTICATE) and
+           (fHttp.State in [hrsGetBodyChunkedHexFirst, hrsGetBodyContentLengthFirst]) and
+           not (hfConnectionClose in fHttp.HeaderFlags) and
+           not (hfExpect100 in fHttp.HeaderFlags) and
+           (fKeepAliveMaxSec <> 0) and
+           (fServer.Async.fLastOperationSec <= fKeepAliveMaxSec) and
+           (fHttp.ContentLength <= HTTP_AUTH_DRAIN_MAX) then
+        begin
+          // same bounded drain as a listener-wide authentication challenge
+          fHttp.BearerToken := headers;
+          fHttp.ContentStream := TFakeWriterStream.Create;
+          include(fHttp.ResponseFlags, rfContentStreamNeedFree);
+          include(fHttp.Options, hroDiscardBody);
+          fHeadersSec := fServer.Async.fLastOperationSec + HTTP_AUTH_DRAIN_SECONDS;
+          if (fHttp.ContentMaxSize <= 0) or
+             (fHttp.ContentMaxSize > HTTP_AUTH_DRAIN_MAX) then
+            fHttp.ContentMaxSize := HTTP_AUTH_DRAIN_MAX;
+          exit;
+        end;
+        result := DoReject(status, headers);
       end
       else if not HasFlagFast(fHttpExchange) then
         result := soClose; // callback must have installed a real owner
@@ -8338,6 +8359,8 @@ end;
 function THttpAsyncServerConnection.DoRequest: TPollAsyncSocketOnReadWrite;
 var
   op: PHttpServerConnectionOpaque;
+  auth: pointer;
+  authstatus: THttpServerRequestAuthentication;
 begin
   // check the status
   if nfHeadersParsed in fHttp.HeaderFlags then
@@ -8385,6 +8408,8 @@ begin
   if Assigned(fServer.OnAfterResponse) then
     QueryPerformanceMicroSeconds(fAfterResponseStart);
   op := GetConnectionOpaque;
+  auth := nil;
+  authstatus := hraNone;
   if fRequest = nil then
     // created once, if not rejected by OnBeforeBody
   begin
@@ -8393,10 +8418,25 @@ begin
     fRequest.Connection := self;
   end
   else
+  begin
+    // Recycle() clears routing/output state: preserve only authentication
+    // explicitly verified during early dispatch of this same HTTP request
+    auth := fRequest.AuthenticationOpaque;
+    if auth <> nil then
+    begin
+      fAuthUser := fRequest.AuthenticatedUser;
+      authstatus := fRequest.AuthenticationStatus;
+    end;
     fRequest.Recycle(fConnectionID, fReadThread, fHandle, fRequestFlags, op);
+  end;
   if not SetFlag(fProcessing) then // one outstanding request per connection
     LockedInc32(@fServer.fCurrentProcess);
   fRequest.Prepare(fHttp, fRemoteIP, fServer.fAuthorize);
+  if auth <> nil then
+  begin
+    fRequest.SetVerifiedAuthentication(auth, fAuthUser, authstatus);
+    FastAssignNew(fAuthUser);
+  end;
   // let the associated THttpAsyncServer execute the request
   result := soClose;
   if fServer.DoRequest(fRequest) then
@@ -8528,12 +8568,18 @@ begin
   ctx.Host       := pointer(fHttp.Host);
   ctx.Url        := pointer(fHttp.CommandUri);
   ctx.User       := nil;
-  if hsrAuthorized in fRequestFlags then
+  ctx.Flags      := fRequestFlags;
+  if (fRequest <> nil) and
+     (fRequest.AuthenticationOpaque <> nil) then
+  begin
+    ctx.User     := pointer(fRequest.AuthenticatedUser);
+    include(ctx.Flags, hsrAuthorized);
+  end
+  else if hsrAuthorized in fRequestFlags then
     ctx.User     := pointer(fHttp.BearerToken); // see fServer.Authorization()
   ctx.Referer    := pointer(fHttp.Referer);
   ctx.UserAgent  := pointer(fHttp.UserAgent);
   ctx.RemoteIP   := pointer(fRemoteIP);
-  ctx.Flags      := fRequestFlags;
   ctx.State      := fHttp.State;
   ctx.StatusCode := fRespStatus;
   ctx.Received   := fBytesRecv;

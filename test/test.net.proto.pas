@@ -12967,7 +12967,7 @@ var
         'Content-Type: application/octet-stream'#13#10 + Framing + #13#10 + Body);
       c.SockRecvLn(reply);
       FormatUtf8(' % ', [Status], expected);
-      if Check(PosEx(expected, reply) > 0, Path + ': ' + reply) and
+      if CheckUtf8(PosEx(expected, reply) > 0, Path + ': ' + reply) and
          (Status = HTTP_SUCCESS) and Check(c.GetHeader(true)) then
       begin
         c.GetBody;
@@ -13465,6 +13465,29 @@ begin
     end;
     with settings.AddAsyncProxy(uri) do
     begin
+      Path := '/auth-buffered/*';
+      StripPrefix := '/auth-buffered';
+      Authentication := _Json('{"mode":"basic","realm":"buffered",' +
+        '"users":{"reader":"secret"}}');
+      AllowInsecureBasic := true;
+      RequestHeaders := _Json('{"X-Policy-URI":"$remote_user|$auth_scheme|' +
+        '$http_authorization|$http_x_remote_user"}');
+      ResponseHeaders := _Json('{"X-Auth-Test":"$remote_user|$auth_scheme"}');
+    end;
+    with settings.AddAsyncProxy(uri) do
+    begin
+      Path := '/auth-stream/*';
+      StripPrefix := '/auth-stream';
+      StreamFixedLength := true;
+      Authentication := _Json('{"mode":"basic","realm":"stream",' +
+        '"users":{"reader":"secret"}}');
+      AllowInsecureBasic := true;
+      RequestHeaders := _Json('{"X-Policy-URI":"$remote_user|$auth_scheme|' +
+        '$http_authorization|$http_x_remote_user"}');
+      ResponseHeaders := _Json('{"X-Auth-Test":"$remote_user|$auth_scheme"}');
+    end;
+    with settings.AddAsyncProxy(uri) do
+    begin
       Path := '(?i)/mounted/*';
       StripPrefix := '/mounted';
       StreamFixedLength := true;
@@ -13492,6 +13515,20 @@ begin
     client := THttpClientSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port);
     if not Check(client <> nil, 'routed proxy client') then
       exit;
+    CheckEqual(client.Get('/auth-buffered/get', 5000), HTTP_UNAUTHORIZED);
+    CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), 'Basic realm="buffered"');
+    CheckEqual(client.Get('/auth-buffered/get', 5000,
+      'Authorization: Basic cmVhZGVyOnNlY3JldA=='#13#10'X-Remote-User: forged'),
+      HTTP_SUCCESS);
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-POLICY-URI'), 'reader|Basic||');
+    CheckEqual(client.HeaderGetValue('X-AUTH-TEST'), 'reader|Basic');
+    CheckEqual(client.Get('/auth-stream/get', 5000), HTTP_UNAUTHORIZED);
+    CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), 'Basic realm="stream"');
+    CheckEqual(client.Get('/auth-stream/get', 5000,
+      'Authorization: Basic cmVhZGVyOnNlY3JldA=='#13#10'X-Remote-User: forged'),
+      HTTP_SUCCESS);
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-POLICY-URI'), 'reader|Basic||');
+    CheckEqual(client.HeaderGetValue('X-AUTH-TEST'), 'reader|Basic');
     CheckEqual(client.Get('/policy-buffered/a%62?q=1', 5000,
       'Referer: forged'#13#10'X-Policy-URI: forged'), HTTP_SUCCESS);
     CheckEqual(client.HeaderGetValue('X-ORIGIN-POLICY-URI'), '/policy-buffered/a%62?q=1');
@@ -14981,6 +15018,17 @@ begin
 end;
 
 type
+  TTestRouteAuthServer = class(TBasicAuthServer)
+  public
+    function CheckCredential(const aUser: RawUtf8;
+      const aPassword: SpiUtf8): TAuthServerResult; override;
+  end;
+
+  TTestRouteAuthSettings = class(THttpAuthRealmSettings)
+  public
+    function NewServer: IHttpAuthServer; override;
+  end;
+
   TTestProxyUrlSettings = class(THttpProxyUrlSettings)
   protected
     fCustomValue: integer;
@@ -15010,6 +15058,24 @@ type
     constructor Create(aSettings: THttpProxyServerSettings); override;
   end;
 
+var
+  TestRouteAuthCalls: integer;
+
+function TTestRouteAuthServer.CheckCredential(const aUser: RawUtf8;
+  const aPassword: SpiUtf8): TAuthServerResult;
+begin
+  LockedInc32(@TestRouteAuthCalls);
+  result := asrIncorrectPassword;
+  if (aUser = 'reader') and (aPassword = 'secret') then
+    result := asrMatch;
+end;
+
+function TTestRouteAuthSettings.NewServer: IHttpAuthServer;
+begin
+  CheckRealm;
+  result := TTestRouteAuthServer.Create(fRealm);
+end;
+
 constructor TTestProxySettings.Create;
 begin
   fUrlSettingsClass := TTestProxyUrlSettings;
@@ -15037,6 +15103,7 @@ begin
   if Route.Settings.Path = '/api/exact' then
     Ctxt.OutCustomHeaders := 'X-Local-Policy: old'#13#10'X-Local-Remove: old'#13#10 +
       'Set-Cookie: old=1'#13#10'X-Local-Default: '#13#10'X-Local-Append: first';
+  Ctxt.AddOutHeader(['X-Test-Connection: ', Ctxt.ConnectionID]);
   Ctxt.OutContentType := TEXT_CONTENT_TYPE;
   result := HTTP_SUCCESS;
 end;
@@ -15113,7 +15180,7 @@ var
           Header + 'Connection: close'#13#10#13#10);
         sock.SockRecvLn(line);
         FormatUtf8(' % ', [Status], expected);
-        Check(PosEx(expected, line) > 0, 'virtual host status: ' + line);
+        CheckUtf8(PosEx(expected, line) > 0, 'virtual host status: ' + line);
         if Check(sock.GetHeader(true)) then
           CheckEqual(sock.Http.HeaderGetValue('LOCATION'), Location);
       finally
@@ -15271,6 +15338,224 @@ var
       client.Free;
       server.Free;
       rules.Free;
+    end;
+  end;
+
+  procedure CheckRouteAuthentication;
+  const
+    BASIC_AUTH: RawUtf8 = 'Authorization: Basic cmVhZGVyOnNlY3JldA==';
+    BAD_AUTH: RawUtf8 = 'Authorization: Basic cmVhZGVyOmJhZA==';
+    BAD_CONFIG: array[0..8] of RawUtf8 = (
+      '[]', '[null]', '{"mode":"unknown"}',
+      '{"mode":"basic","realm":"r","users":{}}',
+      '{"mode":"basic","realm":"r","users":{"u":"p"},"typo":1}',
+      '{"mode":"basic","realm":"r","users":{"u":1}}',
+      '{"mode":"basic","realm":"r","users":{"u":"p"},"algo":"bad"}',
+      '{"mode":"basic","realm":"r","users":{"u":"p"},"request-exp-sec":0}',
+      '[{"mode":"basic","realm":"r","users":{"u":"p"}},' +
+       '{"mode":"basic","realm":"s","users":{"u":"p"}}]');
+  var
+    rules: TTestProxySettings;
+    route: THttpProxyUrlSettings;
+    server: THttpProxyServer;
+    client: THttpClientSocket;
+    raw: THttpSocket;
+    fileauth: IDigestAuthServer;
+    bindings: THttpAuthBindings;
+    req: THttpAuthRequest;
+    challenge, user, response, digest, line, filejson, connection: RawUtf8;
+    cred1, cred2: TFileName;
+    i, calls: integer;
+    failed: boolean;
+
+    function Add(const Path, Authentication: RawUtf8): THttpProxyUrlSettings;
+    begin
+      result := rules.AddEvent(rules.ShowLocation);
+      result.Path := Path;
+      result.Methods := [urmGet, urmHead, urmPost];
+      result.Authentication := _Json(Authentication);
+      result.AllowInsecureBasic := true;
+      result.ResponseHeaders := _Json('{"X-Test-User":"$remote_user",' +
+        '"X-Test-Scheme":"$auth_scheme","X-Test-Cred":"$http_authorization",' +
+        '"X-Test-Identity":"$http_x_remote_user"}');
+    end;
+
+    procedure ExpectVhost(const Host: RawUtf8; Status: integer);
+    var
+      sock: THttpSocket;
+      reply, expected: RawUtf8;
+    begin
+      sock := THttpSocket.Open('127.0.0.1', server.Server.Async.Server.Port, nlTcp, 5000);
+      if not Check(sock <> nil) then
+        exit;
+      try
+        sock.CreateSockIn;
+        sock.SndLow('GET /vhost HTTP/1.1'#13#10'Host: ' + Host + #13#10 +
+          'Connection: close'#13#10#13#10);
+        sock.SockRecvLn(reply);
+        FormatUtf8(' % ', [Status], expected);
+        Check(PosEx(expected, reply) > 0, 'authentication virtual host isolation');
+      finally
+        sock.Free;
+      end;
+    end;
+
+  begin
+    TTestRouteAuthSettings.Register('basic-test-db', 'Basic');
+    HttpAuthCompile(_Json('null'), bindings);
+    Check(bindings = nil);
+    for i := low(BAD_CONFIG) to high(BAD_CONFIG) do
+    begin
+      failed := false;
+      try
+        HttpAuthCompile(_Json(BAD_CONFIG[i]), bindings);
+      except
+        on E: EDigest do
+          failed := true;
+      end;
+      Check(failed, 'invalid route authentication configuration');
+      Check(bindings = nil, 'no partial provider list');
+    end;
+    // The low-level generic API verifies Digest against the original URI.
+    HttpAuthCompile(_Json('{"Mode":"digest-memory","Realm":"r",' +
+      '"Users":{"reader":"secret"},"RequestExpSec":60}'), bindings);
+    if Check(length(bindings) = 1) then
+    begin
+      req.Method := 'GET';
+      req.Uri := '/original?x=1';
+      req.Opaque := 12345;
+      challenge := bindings[0].Runtime.Challenge('Digest', req.Opaque);
+      delete(challenge, 1, length('WWW-Authenticate: Digest '));
+      req.Token := DigestClient(daSHA256, TrimU(challenge), req.Method,
+        req.Uri, 'reader', 'secret');
+      Check(bindings[0].Runtime.Authenticate('Digest', req, user, response) = asrMatch);
+      CheckEqual(user, 'reader');
+      req.Uri := '/rewritten';
+      Check(bindings[0].Runtime.Authenticate('Digest', req, user, response) = asrRejected);
+      CheckEqual(user, '');
+    end;
+    bindings := nil;
+    cred1 := TempDir + 'proxy-auth-one.htdigest';
+    cred2 := TempDir + 'proxy-auth-two.htdigest';
+    DeleteFile(cred1);
+    DeleteFile(cred2);
+    rules := TTestProxySettings.Create;
+    server := nil;
+    client := nil;
+    raw := nil;
+    try
+      fileauth := TDigestAuthServerFile.Create('one', cred1, '', daSHA256);
+      TDigestAuthServerFile(fileauth.Instance).SetCredential('reader', 'secret');
+      fileauth := nil; // destructor persists credentials
+      fileauth := TDigestAuthServerFile.Create('two', cred2, '', daSHA256);
+      TDigestAuthServerFile(fileauth.Instance).SetCredential('reader', 'other');
+      fileauth := nil;
+      rules.Server.Port := '127.0.0.1:0';
+      rules.Server.ThreadCount := 2;
+      Add('/private', '{"mode":"basic","realm":"private",' +
+        '"users":{"reader":"secret"}}');
+      Add('/other', '{"mode":"basic","realm":"other",' +
+        '"users":{"reader":"other"}}');
+      route := Add('/tls-only', '{"mode":"basic","realm":"tls",' +
+        '"users":{"reader":"secret"}}');
+      route.AllowInsecureBasic := false;
+      Add('/custom', '{"mode":"basic-test-db","realm":"custom"}');
+      route := Add('/denied', '{"mode":"basic-test-db","realm":"denied"}');
+      route.AllowedIPs := '192.0.2.1';
+      route := Add('/cert', '{"mode":"basic-test-db","realm":"cert"}');
+      route.RequireClientCertificate := true;
+      // JSON serialization handles platform-dependent file names.
+      filejson := VariantSaveJson(_Obj(['mode', 'digest', 'realm', 'one',
+        'file-name', StringToUtf8(cred1), 'algo', 'sha256']));
+      Add('/digest-one', filejson);
+      Add('/basic-file', VariantSaveJson(_Obj(['mode', 'basic-file',
+        'realm', 'one', 'file-name', StringToUtf8(cred1), 'algo', 'sha256'])));
+      Add('/both', '[{"mode":"basic","realm":"both",' +
+        '"users":{"reader":"secret"}},' + filejson + ']');
+      filejson := VariantSaveJson(_Obj(['mode', 'digest', 'realm', 'two',
+        'file-name', StringToUtf8(cred2), 'algo', 'sha256']));
+      Add('/digest-two', filejson);
+      route := Add('/vhost', '{"mode":"basic","realm":"vhost-a",' +
+        '"users":{"reader":"secret"}}');
+      route.Host := 'a.test';
+      route := Add('/vhost', 'null');
+      route.Host := 'b.test';
+      Add('/*', 'null');
+      server := THttpProxyServer.Create(rules);
+      server.Start;
+      client := THttpClientSocket.Open('127.0.0.1', server.Server.Async.Server.Port);
+      if not Check(client <> nil) then
+        exit;
+      ExpectVhost('a.test', HTTP_UNAUTHORIZED);
+      ExpectVhost('b.test', HTTP_SUCCESS);
+      CheckEqual(client.Get('/private', 5000), HTTP_UNAUTHORIZED);
+      CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), 'Basic realm="private"');
+      CheckEqual(client.Get('/private', 5000, BAD_AUTH), HTTP_UNAUTHORIZED);
+      CheckEqual(client.Get('/private', 5000, 'Authorization: Basic ???'), HTTP_UNAUTHORIZED);
+      CheckEqual(client.Get('/private', 5000, BASIC_AUTH), HTTP_SUCCESS);
+      CheckEqual(client.HeaderGetValue('X-TEST-USER'), 'reader');
+      CheckEqual(client.HeaderGetValue('X-TEST-SCHEME'), 'Basic');
+      CheckEqual(client.HeaderGetValue('X-TEST-CRED'), '');
+      CheckEqual(client.Get('/basic-file', 5000, BASIC_AUTH), HTTP_SUCCESS);
+      CheckEqual(client.Get('/other', 5000, BASIC_AUTH), HTTP_UNAUTHORIZED);
+      CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), 'Basic realm="other"');
+      CheckEqual(client.Get('/tls-only', 5000, BASIC_AUTH), HTTP_FORBIDDEN);
+      CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), '');
+      calls := TestRouteAuthCalls;
+      CheckEqual(client.Get('/custom', 5000, BASIC_AUTH), HTTP_SUCCESS);
+      CheckEqual(TestRouteAuthCalls, calls + 1, 'no early/buffered double auth');
+      connection := client.HeaderGetValue('X-TEST-CONNECTION');
+      Check(connection <> '', 'connection id of verified request');
+      CheckEqual(client.Get('/public', 5000, 'Authorization: Bearer application'#13#10 +
+        'X_Remote-User: forged'#13#10'X-Remote-User: forged'), HTTP_SUCCESS);
+      CheckEqual(client.HeaderGetValue('X-TEST-CONNECTION'), connection,
+        'same keep-alive connection after authentication');
+      CheckEqual(client.HeaderGetValue('X-TEST-USER'), '', 'no keep-alive identity leak');
+      CheckEqual(client.HeaderGetValue('X-TEST-SCHEME'), '');
+      CheckEqual(client.HeaderGetValue('X-TEST-CRED'), 'Bearer application');
+      CheckEqual(client.HeaderGetValue('X-TEST-IDENTITY'), '');
+      CheckEqual(client.Get('/custom', 5000), HTTP_UNAUTHORIZED,
+        'next protected request requires its own credentials');
+      CheckEqual(TestRouteAuthCalls, calls + 1, 'missing credentials not verified');
+      CheckEqual(client.Get('/denied', 5000, BASIC_AUTH), HTTP_FORBIDDEN);
+      CheckEqual(client.Get('/cert', 5000, BASIC_AUTH), HTTP_UNAUTHORIZED);
+      CheckEqual(TestRouteAuthCalls, calls + 1, 'cheap ACL before credential check');
+      CheckEqual(client.Get('/both', 5000), HTTP_UNAUTHORIZED);
+      Check(PosEx('WWW-Authenticate: Basic realm="both"', client.Headers) > 0);
+      Check(PosEx('WWW-Authenticate: Digest ', client.Headers) >
+        PosEx('WWW-Authenticate: Basic ', client.Headers));
+      CheckEqual(client.Get('/both', 5000, BASIC_AUTH), HTTP_SUCCESS);
+      CheckEqual(client.Get('/digest-one?x=1', 5000), HTTP_UNAUTHORIZED);
+      challenge := client.HeaderGetValue('WWW-AUTHENTICATE');
+      delete(challenge, 1, length('Digest '));
+      digest := DigestClient(daSHA256, challenge, 'GET', '/digest-one?x=1',
+        'reader', 'secret');
+      Check(digest <> '');
+      CheckEqual(client.Get('/digest-one?x=1', 5000,
+        'Authorization: Digest ' + digest), HTTP_SUCCESS);
+      CheckEqual(client.HeaderGetValue('X-TEST-SCHEME'), 'Digest');
+      CheckEqual(client.Get('/digest-two', 5000, 'Authorization: Digest ' + digest),
+        HTTP_UNAUTHORIZED, 'separate Digest provider');
+      // Early authentication rejects without 100 Continue or reading the body.
+      raw := THttpSocket.Open('127.0.0.1', server.Server.Async.Server.Port, nlTcp, 5000);
+      if Check(raw <> nil) then
+      begin
+        raw.CreateSockIn;
+        raw.SndLow('POST /private HTTP/1.1'#13#10'Host: localhost'#13#10 +
+          'Content-Length: 42'#13#10'Expect: 100-continue'#13#10#13#10);
+        raw.SockRecvLn(line);
+        Check(PosEx(' 401 ', line) > 0, 'authentication before request body');
+        if Check(raw.GetHeader(true)) then
+          CheckEqual(raw.Http.HeaderGetValue('WWW-AUTHENTICATE'), 'Basic realm="private"');
+      end;
+    finally
+      raw.Free;
+      client.Free;
+      server.Free;
+      rules.Free;
+      fileauth := nil;
+      DeleteFile(cred1);
+      DeleteFile(cred2);
     end;
   end;
 
@@ -15564,6 +15849,7 @@ begin
     CheckRouteFile(true);  // application-selected kebab-case
     CheckRouteFile(false); // verify restoration of native names
     CheckLocations;
+    CheckRouteAuthentication;
     proxy := TTestProxyServer.Create(settings);
     Check(not proxy.FactoryAssignedServer, 'before Start');
     proxy.Start;

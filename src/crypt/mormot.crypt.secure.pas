@@ -1575,10 +1575,31 @@ type
     function DigestAlgoMatch(const FromClient: RawUtf8): boolean;
   end;
 
+  /// low-level inputs for a single HTTP access authentication attempt
+  THttpAuthRequest = record
+    Method, Uri, Token: RawUtf8;
+    Opaque: Int64;
+    ChannelBinding: RawByteString;
+  end;
+
+  /// generic runtime access authentication, independent of HTTP transport
+  // - keep existing IHttpAuthServer/IBasicAuthServer/IDigestAuthServer ABI
+  // - Challenge and Response contain complete CRLF-terminated header lines
+  THttpAuthServer = class(TInterfacedPersistent, IHttpAuthServer)
+  public
+    function Realm: RawUtf8; virtual; abstract;
+    function Instance: TObject;
+    function Challenge(const Scheme: RawUtf8; Opaque: Int64): RawUtf8;
+      virtual; abstract;
+    function Authenticate(const Scheme: RawUtf8; const Request: THttpAuthRequest;
+      out User, Response: RawUtf8): TAuthServerResult; virtual; abstract;
+    procedure Refresh; virtual;
+  end;
+
   /// abstract BASIC access authentication on server side
   // - don't use this class but e.g. TDigestAuthServerMem or TDigestAuthServerFile
   // - will implement the IBasicAuthServer process in an abstract way
-  TBasicAuthServer = class(TInterfacedPersistent, IBasicAuthServer)
+  TBasicAuthServer = class(THttpAuthServer, IBasicAuthServer)
   protected
     fRealm, fQuotedRealm, fBasicInit: RawUtf8;
     fOnBeforeAuth, fOnAfterAuth: TOnAuthServer;
@@ -1599,9 +1620,10 @@ type
     { -- IHttpAuthServer and IBasicAuthServer methods }
     /// retrieve the realm associated with this access authentication
     // - a good practice is to use the server host name or UUID as realm
-    function Realm: RawUtf8;
-    /// retrieve the implementation class instance
-    function Instance: TObject;
+    function Realm: RawUtf8; override;
+    function Challenge(const Scheme: RawUtf8; Opaque: Int64): RawUtf8; override;
+    function Authenticate(const Scheme: RawUtf8; const Request: THttpAuthRequest;
+      out User, Response: RawUtf8): TAuthServerResult; override;
     /// compute a Basic server authentication request header
     // - return e.g. 'WWW-Authenticate: Basic realm="Realm"'#13#10
     function BasicInit: RawUtf8;
@@ -1649,6 +1671,9 @@ type
     /// check the credentials stored for a given user
     function CheckCredential(const aUser: RawUtf8;
       const aPassword: SpiUtf8): TAuthServerResult; override;
+    function Challenge(const Scheme: RawUtf8; Opaque: Int64): RawUtf8; override;
+    function Authenticate(const Scheme: RawUtf8; const Request: THttpAuthRequest;
+      out User, Response: RawUtf8): TAuthServerResult; override;
     { -- IDigestAuthServer methods }
     /// compute a Digest server authentication request
     function DigestInit(Opaque, Tix64: Int64;
@@ -1740,6 +1765,7 @@ type
     // - reload the file if it has been modified on disk - on-disk modifications
     // will be ignored if SetCredential() has been called in-between
     function RefreshFile: boolean;
+    procedure Refresh; override;
   published
     /// the .htdigest file name associated with this instance
     property FileName: TFileName
@@ -1748,6 +1774,82 @@ type
     property Encrypted: boolean
       read GetEncrypted;
   end;
+
+  /// published settings for a registered HTTP authentication provider
+  // - register only at initialization, before loading route configuration
+  THttpAuthServerSettings = class(TSynPersistent)
+  protected
+    fMode: RawUtf8;
+  public
+    class procedure Register(const aMode, aScheme: RawUtf8);
+    function NewServer: IHttpAuthServer; virtual; abstract;
+  published
+    property Mode: RawUtf8
+      read fMode write fMode;
+  end;
+  THttpAuthServerSettingsClass = class of THttpAuthServerSettings;
+
+  THttpAuthRealmSettings = class(THttpAuthServerSettings)
+  protected
+    fRealm: RawUtf8;
+    procedure CheckRealm;
+  published
+    property Realm: RawUtf8
+      read fRealm write fRealm;
+  end;
+
+  THttpAuthDigestSettings = class(THttpAuthRealmSettings)
+  protected
+    fAlgo: RawUtf8;
+    fRequestExpSec: integer;
+    function GetAlgo: TDigestAlgo;
+  public
+    constructor Create; override;
+  published
+    /// wire algorithm name (e.g. sha256, sha-256, sha-256-sess)
+    property Algo: RawUtf8
+      read fAlgo write fAlgo;
+    property RequestExpSec: integer
+      read fRequestExpSec write fRequestExpSec;
+  end;
+
+  THttpAuthMemorySettings = class(THttpAuthDigestSettings)
+  protected
+    fUsers: variant;
+  public
+    function NewServer: IHttpAuthServer; override;
+  published
+    /// object mapping each user name to a nonempty cleartext password
+    property Users: variant
+      read fUsers write fUsers;
+  end;
+
+  THttpAuthFileSettings = class(THttpAuthDigestSettings)
+  protected
+    fFileName: TFileName;
+    fFilePassword: SpiUtf8;
+  public
+    destructor Destroy; override;
+    function NewServer: IHttpAuthServer; override;
+  published
+    property FileName: TFileName
+      read fFileName write fFileName;
+    property FilePassword: SpiUtf8
+      read fFilePassword write fFilePassword;
+  end;
+
+  /// compiled ownership and dispatch for a single configured scheme
+  THttpAuthBinding = record
+    Scheme: RawUtf8;
+    Server: IHttpAuthServer; // owns Runtime
+    Runtime: THttpAuthServer; // borrowed from Server.Instance
+  end;
+  THttpAuthBindings = array of THttpAuthBinding;
+
+/// compile a single provider object or a nonempty array of alternatives
+// - omitted/null is public; unknown modes/properties and duplicate schemes raise
+// - no route or transport dependency, and no RTTI on the request path
+procedure HttpAuthCompile(const Value: variant; out Bindings: THttpAuthBindings);
 
 function ToText(res: TAuthServerResult): PShortString; overload;
 
@@ -4680,6 +4782,7 @@ function BasicServerAuth(FromClient: PUtf8Char;
   out User, Password: RawUtf8): boolean;
 var
   l: PtrInt;
+  decoded: RawByteString;
 begin
   result := false;
   if FromClient = nil then
@@ -4691,10 +4794,17 @@ begin
     inc(l);
   if l < 4 then
     exit;
-  Split(Base64ToBin(PAnsiChar(FromClient), l), ':', User, Password);
-  result := (User <> '') and
-            (Password <> '') and
-            (PosExChar(':', User) = 0);
+  decoded := Base64ToBin(PAnsiChar(FromClient), l);
+  try
+    Split(decoded, ':', User, Password);
+    result := (User <> '') and
+              (Password <> '') and
+              (PosExChar(':', User) = 0);
+  finally
+    FillZero(decoded);
+    if not result then
+      FillZero(Password);
+  end;
 end;
 
 
@@ -4729,9 +4839,46 @@ begin
   result := fRealm;
 end;
 
-function TBasicAuthServer.Instance: TObject;
+function THttpAuthServer.Instance: TObject;
 begin
   result := self;
+end;
+
+procedure THttpAuthServer.Refresh;
+begin
+end;
+
+function TBasicAuthServer.Challenge(const Scheme: RawUtf8;
+  Opaque: Int64): RawUtf8;
+begin
+  result := '';
+  if PropNameEquals(Scheme, 'Basic') then
+    result := BasicInit;
+end;
+
+function TBasicAuthServer.Authenticate(const Scheme: RawUtf8;
+  const Request: THttpAuthRequest; out User, Response: RawUtf8): TAuthServerResult;
+var
+  name, pass: RawUtf8;
+begin
+  User := '';
+  Response := '';
+  result := asrRejected;
+  if not PropNameEquals(Scheme, 'Basic') then
+    exit;
+  // BasicServerAuth accepts a token prefix; a route receives exactly one token.
+  if not IsBase64(Request.Token) then
+    exit;
+  try
+    if BasicServerAuth(pointer(Request.Token), name, pass) then
+    begin
+      result := CheckCredential(name, pass);
+      if result = asrMatch then
+        User := name;
+    end;
+  finally
+    FillZero(pass);
+  end;
 end;
 
 function TBasicAuthServer.BasicInit: RawUtf8;
@@ -4744,12 +4891,14 @@ function TBasicAuthServer.BasicAuth(FromClient: PUtf8Char;
 var
   user, pass: RawUtf8;
 begin
-  result := BasicServerAuth(FromClient, user, pass) and
-            OnBasicAuth(self, user{%H-}, pass{%H-});
-  if not result then
-    exit;
-  ClientUser := user;
-  FillZero(pass);
+  try
+    result := BasicServerAuth(FromClient, user, pass) and
+              OnBasicAuth(self, user{%H-}, pass{%H-});
+    if result then
+      ClientUser := user;
+  finally
+    FillZero(pass);
+  end;
 end;
 
 function TBasicAuthServer.OnBasicAuth(aSender: TObject;
@@ -4827,6 +4976,36 @@ begin
   Opaque := Opaque xor fOpaqueObfuscate;
   result := DigestServerAuth(fAlgo, fRealm, Method, FromClient, Opaque,
     GetUserHashWithCallback, ClientUser, ClientUrl, fRequestExpSec, Tix64);
+end;
+
+function TDigestAuthServer.Challenge(const Scheme: RawUtf8;
+  Opaque: Int64): RawUtf8;
+begin
+  if PropNameEquals(Scheme, 'Digest') then
+    result := DigestInit(Opaque, 0, 'WWW-Authenticate: Digest ', EOL)
+  else
+    result := inherited Challenge(Scheme, Opaque);
+end;
+
+function TDigestAuthServer.Authenticate(const Scheme: RawUtf8;
+  const Request: THttpAuthRequest; out User, Response: RawUtf8): TAuthServerResult;
+var
+  uri: RawUtf8;
+begin
+  if not PropNameEquals(Scheme, 'Digest') then
+  begin
+    result := inherited Authenticate(Scheme, Request, User, Response);
+    exit;
+  end;
+  User := '';
+  Response := '';
+  result := DigestAuth(pointer(Request.Token), Request.Method,
+    Request.Opaque, 0, User, uri);
+  if (result = asrMatch) and
+     ((uri <> Request.Uri) or not AfterAuth(self, User)) then
+    result := asrRejected;
+  if result <> asrMatch then
+    User := '';
 end;
 
 function TDigestAuthServer.CheckCredential(const aUser: RawUtf8;
@@ -5094,6 +5273,235 @@ begin
     exit;
   LoadFromFile;
   result := true;
+end;
+
+procedure TDigestAuthServerFile.Refresh;
+begin
+  RefreshFile;
+end;
+
+
+{ THttpAuthServerSettings }
+
+type
+  THttpAuthRegistration = record
+    Mode, Scheme: RawUtf8;
+    SettingsClass: THttpAuthServerSettingsClass;
+  end;
+
+var
+  HttpAuthRegistry: array of THttpAuthRegistration;
+
+function HttpAuthRegistration(const Mode: RawUtf8): PtrInt;
+begin
+  for result := 0 to length(HttpAuthRegistry) - 1 do
+    if PropNameEquals(Mode, HttpAuthRegistry[result].Mode) then
+      exit;
+  result := -1;
+end;
+
+class procedure THttpAuthServerSettings.Register(const aMode, aScheme: RawUtf8);
+var
+  i, n: PtrInt;
+begin
+  if (aMode = '') or (aScheme = '') then
+    EDigest.RaiseUtf8('Empty HTTP authentication mode or scheme', []);
+  for i := 1 to length(aScheme) do
+    if not (aScheme[i] in ['A'..'Z', 'a'..'z', '0'..'9', '-', '_', '.']) then
+      EDigest.RaiseUtf8('Invalid HTTP authentication scheme', []);
+  n := HttpAuthRegistration(aMode);
+  if n >= 0 then
+  begin
+    if (HttpAuthRegistry[n].SettingsClass <> self) or
+       not PropNameEquals(aScheme, HttpAuthRegistry[n].Scheme) then
+      EDigest.RaiseUtf8('Conflicting HTTP authentication registration', []);
+    exit;
+  end;
+  n := length(HttpAuthRegistry);
+  SetLength(HttpAuthRegistry, n + 1);
+  HttpAuthRegistry[n].Mode := aMode;
+  HttpAuthRegistry[n].Scheme := aScheme;
+  HttpAuthRegistry[n].SettingsClass := self;
+end;
+
+// Also accept compact wire algorithm spelling, e.g. SHA256.
+function HttpAuthPropertyKey(const Name: RawUtf8): RawUtf8;
+var
+  i, n: PtrInt;
+begin
+  SetLength(result, length(Name));
+  n := 0;
+  for i := 1 to length(Name) do
+    if Name[i] <> '-' then
+    begin
+      inc(n);
+      result[n] := Name[i];
+    end;
+  SetLength(result, n);
+end;
+
+procedure HttpAuthCompile(const Value: variant; out Bindings: THttpAuthBindings);
+var
+  compiled: THttpAuthBindings;
+  list: PDocVariantData;
+  i: PtrInt;
+
+  procedure Add(const Item: variant);
+  var
+    fields: PDocVariantData;
+    normalized: TDocVariantData;
+    settings: THttpAuthServerSettings;
+    reg: ^THttpAuthRegistration;
+    meta: TRttiCustom;
+    key, mode, json: RawUtf8;
+    j, k, n, index: PtrInt;
+  begin
+    if not _SafeObject(Item, fields) or
+       not fields^.GetAsRawUtf8('mode', mode) or
+       (mode = '') then
+      EDigest.RaiseUtf8('Expected HTTP authentication object with Mode', []);
+    index := HttpAuthRegistration(mode);
+    if index < 0 then
+      EDigest.RaiseUtf8('Unknown HTTP authentication mode', []);
+    reg := @HttpAuthRegistry[index];
+    n := length(compiled);
+    for j := 0 to n - 1 do
+      if PropNameEquals(compiled[j].Scheme, reg^.Scheme) then
+        EDigest.RaiseUtf8('Duplicate HTTP authentication scheme', []);
+    meta := Rtti.ByClass[reg^.SettingsClass];
+    normalized.InitFast(dvObject);
+    for j := 0 to fields^.Count - 1 do
+    begin
+      key := fields^.Names[j];
+      k := 0;
+      while (k < meta.Props.Count) and
+            not (PropNameEquals(key, meta.Props.List[k].Name) or
+                 PropNameEquals(key, SetCase(meta.Props.List[k].Name, scKebabCase))) do
+        inc(k);
+      if (key = '') or (k = meta.Props.Count) then
+        EDigest.RaiseUtf8('Unknown HTTP authentication property', []);
+      key := meta.Props.List[k].Name;
+      if normalized.GetValueIndex(key) >= 0 then
+        EDigest.RaiseUtf8('Duplicate HTTP authentication property', []);
+      normalized.AddValue(key, fields^.Values[j]);
+    end;
+    settings := reg^.SettingsClass.Create;
+    try
+      json := normalized.ToJson;
+      try
+        if not ObjectLoadJson(settings, json, nil, [jpoHandleCustomVariants]) then
+          EDigest.RaiseUtf8('Invalid HTTP authentication settings', []);
+      finally
+        FillZero(json);
+      end;
+      SetLength(compiled, n + 1);
+      compiled[n].Scheme := reg^.Scheme;
+      compiled[n].Server := settings.NewServer;
+      if (compiled[n].Server = nil) or
+         not (compiled[n].Server.Instance is THttpAuthServer) then
+        EDigest.RaiseUtf8('Invalid HTTP authentication provider', []);
+      compiled[n].Runtime := THttpAuthServer(compiled[n].Server.Instance);
+      if compiled[n].Runtime.Challenge(reg^.Scheme, 0) = '' then
+        EDigest.RaiseUtf8('Provider does not implement its registered scheme', []);
+    finally
+      settings.Free;
+    end;
+  end;
+
+begin
+  Bindings := nil;
+  if VarIsEmptyOrNull(Value) then
+    exit;
+  if _SafeArray(Value, list) then
+  begin
+    if list^.Count = 0 then
+      EDigest.RaiseUtf8('Empty HTTP authentication array', []);
+    for i := 0 to list^.Count - 1 do
+      Add(list^.Values[i]);
+  end
+  else
+    Add(Value);
+  Bindings := compiled;
+end;
+
+procedure THttpAuthRealmSettings.CheckRealm;
+var
+  i: PtrInt;
+begin
+  if fRealm = '' then
+    EDigest.RaiseUtf8('Missing authentication Realm', []);
+  for i := 1 to length(fRealm) do
+    if (fRealm[i] < ' ') or (fRealm[i] in ['"', '\', #127]) then
+      EDigest.RaiseUtf8('Invalid authentication Realm', []);
+end;
+
+constructor THttpAuthDigestSettings.Create;
+begin
+  inherited Create;
+  fAlgo := 'sha256';
+  fRequestExpSec := 60;
+end;
+
+function THttpAuthDigestSettings.GetAlgo: TDigestAlgo;
+begin
+  CheckRealm;
+  if fRequestExpSec <= 0 then
+    EDigest.RaiseUtf8('Invalid authentication RequestExpSec', []);
+  for result := low(DIGEST_NAME) to high(DIGEST_NAME) do
+    if PropNameEquals(fAlgo, DIGEST_NAME[result]) or
+       PropNameEquals(fAlgo, HttpAuthPropertyKey(DIGEST_NAME[result])) or
+       PropNameEquals(GetEnumName(TypeInfo(TDigestAlgo), ord(result)),
+         pointer(fAlgo), length(fAlgo)) then
+      exit;
+  result := daUndefined; // make Delphi compiler happy
+  EDigest.RaiseUtf8('Invalid authentication Algo', []);
+end;
+
+function THttpAuthMemorySettings.NewServer: IHttpAuthServer;
+var
+  users: PDocVariantData;
+  mem: TDigestAuthServerMem;
+  password: RawUtf8;
+  i: PtrInt;
+begin
+  if not _SafeObject(fUsers, users) or (users^.Count = 0) then
+    EDigest.RaiseUtf8('Expected nonempty authentication Users object', []);
+  mem := TDigestAuthServerMem.Create(fRealm, GetAlgo);
+  result := mem; // reference counted before any SetCredential exception
+  mem.RequestExpSec := fRequestExpSec;
+  for i := 0 to users^.Count - 1 do
+  begin
+    if (users^.Names[i] = '') or
+       not VarIsString(users^.Values[i]) or
+       not VariantToUtf8(users^.Values[i], password) or (password = '') then
+      EDigest.RaiseUtf8('Invalid authentication credential', []);
+    try
+      mem.SetCredential(users^.Names[i], password);
+    finally
+      FillZero(password);
+    end;
+  end;
+end;
+
+destructor THttpAuthFileSettings.Destroy;
+begin
+  FillZero(fFilePassword);
+  inherited Destroy;
+end;
+
+function THttpAuthFileSettings.NewServer: IHttpAuthServer;
+var
+  fileauth: TDigestAuthServerFile;
+  algo: TDigestAlgo;
+begin
+  algo := GetAlgo;
+  if (fFileName = '') or not FileExists(fFileName) then
+    EDigest.RaiseUtf8('Missing authentication credential file', []);
+  fileauth := TDigestAuthServerFile.Create(fRealm, fFileName, fFilePassword, algo);
+  result := fileauth;
+  if fileauth.Count = 0 then
+    EDigest.RaiseUtf8('No matching credentials in authentication file', []);
+  fileauth.RequestExpSec := fRequestExpSec;
 end;
 
 

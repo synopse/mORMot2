@@ -869,3 +869,75 @@ HTTP method list. Common HTTP outcomes:
 
 An origin can also return its own error codes. Check which handler produced
 the response before changing ACLs or transport limits.
+
+### Native per-route HTTP authentication (Phase 5a)
+
+`authentication` is an object or an array of alternative providers, compiled
+when routes are loaded. Omit it or use `null` for a public route. It is an
+additional check after IP restrictions, client certificates and the Pascal
+ACL. Unknown modes/properties, empty arrays and repeated HTTP schemes are
+configuration errors. There is no fall-through on failed authentication.
+
+```hjson
+{
+  path: /private/*
+  source: /var/www/private
+  authentication: {
+    mode: basic
+    realm: Private files
+    users: {
+      reader: "replace-this-password"
+    }
+  }
+}
+```
+
+The `basic` and `digest-memory` modes use the same in-memory hash storage.
+`basic-file` and `digest` use the existing mORMot `.htdigest` format,
+not arbitrary nginx/Apache `.htpasswd` hash formats. For example:
+
+```hjson
+authentication: [
+  {
+    mode: basic-file
+    realm: Packages
+    file-name: /etc/wapt/basic.htdigest
+  }
+  {
+    mode: digest
+    realm: Packages
+    file-name: /etc/wapt/digest.htdigest
+    algo: sha256
+    request-exp-sec: 60
+  }
+]
+```
+
+The default algorithm is SHA-256; it must match the hashes in the file.
+`file-password` enables the existing mORMot encrypted credential-file format.
+The native idle maintenance refreshes modified files. Restrict permissions on
+credential and HJSON files: inline passwords are still present in the original
+configuration and may be exported by existing settings serialization.
+
+Basic is accepted only on HTTPS unless `allow-insecure-basic: true` is set
+explicitly for a trusted test listener. On cleartext HTTP no Basic challenge
+is emitted; if no other scheme is eligible the request is forbidden. The
+route emits eligible challenges in declaration order. Credentials are removed
+from protected frontend requests before passing them to a handler/upstream;
+public routes retain their application Authorization header.
+
+Native header templates may use `$remote_user` and `$auth_scheme`, populated
+only by successful route authentication, e.g.:
+
+```hjson
+request-headers: {
+  X-Remote-User: "$remote_user"
+  X-Auth-Scheme: "$auth_scheme"
+}
+```
+
+The proxy strips inbound `X-Remote-User`, `X-Auth-Scheme`, `Remote-User`,
+`Auth-Scheme` and underscore aliases before these templates or callbacks run.
+Use a trusted frontend-to-origin link. Do not treat arbitrary other identity
+headers as verified. Negotiate/Kerberos, LDAP and Basic-over-Kerberos are not
+registered by Phase 5a; they require subsequent provider/transport patches.

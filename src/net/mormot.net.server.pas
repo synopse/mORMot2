@@ -401,6 +401,7 @@ type
     fChunkedSocket: TObject;  // THttpServerSocket set by THttpServer.Process
     fConnection: TObject;     // e.g. THttpAsyncServerConnection
     fTempWriter: TJsonWriter; // reused between SetOutJson() calls
+    fAuthenticationOpaque: pointer; // non-owning request-local proof
     function GetFullUrl: RawUtf8; virtual;
     procedure DoPurgeHeaders;
     procedure ProcessErrorMessage;
@@ -419,6 +420,17 @@ type
       aConnectionAsyncHandle: TConnectionAsyncHandle;
       aConnectionFlags: THttpServerRequestFlags;
       aConnectionOpaque: PHttpServerConnectionOpaque);
+    /// set an identity verified by an application or early request callback
+    // - aOpaque is a non-nil, non-owning proof meaningful to its issuer only
+    // - the async server preserves it across early and buffered dispatch of
+    // the same request; Recycle() and the next request clear it
+    procedure SetVerifiedAuthentication(aOpaque: pointer; const aUser: RawUtf8;
+      aStatus: THttpServerRequestAuthentication);
+    /// clear an application-verified identity, not listener-wide auth
+    procedure ClearVerifiedAuthentication;
+    /// optional proof associated with the verified identity of this request
+    property AuthenticationOpaque: pointer
+      read fAuthenticationOpaque;
     /// finalize this execution context
     destructor Destroy; override;
     /// prepare one reusable HTTP State Machine for sending the response
@@ -2311,6 +2323,7 @@ begin
   FastAssignNew(fOutCustomHeaders);
   fChunkedState := hcrNone;
   fChunkedSocket := nil;
+  fAuthenticationOpaque := nil;
   fAuthenticationStatus := hraNone;
   fInternalFlags := [];
   FastAssignNew(fAuthenticatedUser);
@@ -2319,6 +2332,29 @@ begin
   fRouteNode := nil;
   fRouteName := nil; // no fRouteValuePosLen := nil (to reuse allocated array)
   // Prepare() will set the other fields
+end;
+
+procedure THttpServerRequest.SetVerifiedAuthentication(aOpaque: pointer;
+  const aUser: RawUtf8; aStatus: THttpServerRequestAuthentication);
+begin
+  if (aOpaque = nil) or
+     (aUser = '') then
+    EHttpServer.RaiseUtf8('%.SetVerifiedAuthentication: missing proof or user', [self]);
+  fAuthenticationOpaque := aOpaque;
+  fAuthenticatedUser := aUser;
+  fAuthenticationStatus := aStatus;
+  FastAssignNew(fAuthBearer);
+  include(fConnectionFlags, hsrAuthorized);
+end;
+
+procedure THttpServerRequest.ClearVerifiedAuthentication;
+begin
+  if fAuthenticationOpaque = nil then
+    exit;
+  fAuthenticationOpaque := nil;
+  FastAssignNew(fAuthenticatedUser);
+  fAuthenticationStatus := hraNone;
+  exclude(fConnectionFlags, hsrAuthorized);
 end;
 
 destructor THttpServerRequest.Destroy;
@@ -3945,7 +3981,7 @@ begin
   except
     on E: Exception do // e.g. ESynSspi/EGssApi on authentication error
     begin
-      fLogClass.Add.Log(sllTrace, 'Authorization: % from %', [PClass(E)^, auth], self);
+      fLogClass.Add.Log(sllTrace, 'Authorization: %', [PClass(E)^], self);
       result := asrRejected; // any processing error should silently fail the auth
     end;
   end;
