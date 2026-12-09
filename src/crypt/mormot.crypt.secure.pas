@@ -6041,6 +6041,8 @@ begin
     cc.head.expires := cc.head.issued + TimeOutMinutes * 60;
     fSafe.Lock; // protect fAes instance and SessionSequence
     try
+      if fContext.SessionSequence = High(integer) then // paranoid #916
+        ESynCrypto.RaiseU('TBinaryCookieGenerator: Session sequence exhausted');
       inc(fContext.SessionSequence);
       inc(result, fContext.SessionSequence); // inc() to circumvent Delphi hint
       cc.head.session := result;
