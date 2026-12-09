@@ -143,6 +143,11 @@ type
     tunnelappsec: RawUtf8;
     tunneloptions: TTunnelOptions;
     tunnelsequence: integer;
+    // for _SocketIO
+    sions: TSocketIORemoteNamespace;
+    sioacks: integer;
+    procedure DoSocketIOAck(const Message: TSocketIOMessage);
+    procedure DoSocketIOAcknowledge(const Params: array of const);
     procedure Setup; override;
     procedure TunnelExecute(Sender: TObject);
     procedure TunnelDeferredExecute(Sender: TObject);
@@ -919,12 +924,16 @@ begin
   end;
 end;
 
+type
+  TSocketIORemoteNamespaceHook = class(TSocketIORemoteNamespace); // to test protected methods
+
 procedure TNetworkProtocols._SocketIO;
 var
   m: TSocketIOMessage;
   abc, event: RawUtf8;
   d: TDocVariantData;
   ws: TSha1Digest;
+  i: integer;
 begin
   // from https://datatracker.ietf.org/doc/html/rfc6455#section-1.3
   ComputeChallenge('dGhlIHNhbXBsZSBub25jZQ==', ws);
@@ -936,19 +945,19 @@ begin
   Check(m.PacketType = sioConnect);
   Check(m.NameSpaceIs('/'));
   Check(m.DataIs(''));
-  CheckEqual(m.ID, 0);
+  CheckEqual(m.ID, SIO_NO_ACK);
   CheckEqual(m.BinaryAttachment, 0);
   Check(m.Init('0/test,{}'));
   Check(m.PacketType = sioConnect);
   Check(m.NameSpaceIs('/test'));
   Check(m.DataIs('{}'));
-  CheckEqual(m.ID, 0);
+  CheckEqual(m.ID, SIO_NO_ACK);
   CheckEqual(m.BinaryAttachment, 0);
   Check(m.Init('1'));
   Check(m.PacketType = sioDisconnect);
   Check(m.NameSpaceIs('/'));
   Check(m.DataIs(''));
-  CheckEqual(m.ID, 0);
+  CheckEqual(m.ID, SIO_NO_ACK);
   CheckEqual(m.BinaryAttachment, 0);
   Check(m.Init('1/admin,'));
   Check(m.PacketType = sioDisconnect);
@@ -956,31 +965,31 @@ begin
   Check(not m.NameSpaceIs('/admi'));
   Check(not m.NameSpaceIs('/admiN'));
   Check(m.DataIs(''));
-  CheckEqual(m.ID, 0);
+  CheckEqual(m.ID, SIO_NO_ACK);
   CheckEqual(m.BinaryAttachment, 0);
   Check(m.Init('0/admin,{"sid":"oSO0OpakMV_3jnilAAAA"}'));
   Check(m.PacketType = sioConnect);
   Check(m.NameSpaceIs('/admin'));
   Check(m.DataIs('{"sid":"oSO0OpakMV_3jnilAAAA"}'));
-  CheckEqual(m.ID, 0);
+  CheckEqual(m.ID, SIO_NO_ACK);
   CheckEqual(m.BinaryAttachment, 0);
   Check(m.Init('4{"message":"Not authorized"}'));
   Check(m.PacketType = sioConnectError);
   Check(m.NameSpaceIs('/'));
   Check(m.DataIs('{"message":"Not authorized"}'));
-  CheckEqual(m.ID, 0);
+  CheckEqual(m.ID, SIO_NO_ACK);
   CheckEqual(m.BinaryAttachment, 0);
   Check(m.Init('2["foo"]'));
   Check(m.PacketType = sioEvent);
   Check(m.NameSpaceIs('/'));
   Check(m.DataIs('["foo"]'));
-  CheckEqual(m.ID, 0);
+  CheckEqual(m.ID, SIO_NO_ACK);
   CheckEqual(m.BinaryAttachment, 0);
   Check(m.Init('2/admin,["bar"]'));
   Check(m.PacketType = sioEvent);
   Check(m.NameSpaceIs('/admin'));
   Check(m.DataIs('["bar"]'));
-  CheckEqual(m.ID, 0);
+  CheckEqual(m.ID, SIO_NO_ACK);
   CheckEqual(m.BinaryAttachment, 0);
   Check(m.Init('212["foo"]'));
   Check(m.PacketType = sioEvent);
@@ -998,7 +1007,7 @@ begin
   Check(m.PacketType = sioBinaryEvent);
   Check(m.NameSpaceIs('/'));
   Check(m.DataIs('["baz",{"_placeholder":true,"num":0}]'));
-  CheckEqual(m.ID, 0);
+  CheckEqual(m.ID, SIO_NO_ACK);
   CheckEqual(m.BinaryAttachment, 1);
   abc := 'abc';
   Check(m.AddBinaryAttachment(pointer(abc), 1));
@@ -1010,7 +1019,7 @@ begin
   Check(m.Init('52-/admin,["baz",{"_placeholder":true,"num":0},{"_placeholder":true,"num":1}]'));
   Check(m.PacketType = sioBinaryEvent);
   Check(m.NameSpaceIs('/admin'));
-  CheckEqual(m.ID, 0);
+  CheckEqual(m.ID, SIO_NO_ACK);
   CheckEqual(m.BinaryAttachment, 2);
   Check(m.DataIs('["baz",{"_placeholder":true,"num":0},{"_placeholder":true,"num":1}]'));
   Check(not m.AddBinaryAttachment(pointer(abc), 1));
@@ -1041,6 +1050,54 @@ begin
     CheckEqual(m.Base64Attachment[0], BinToBase64(pointer(abc), 3));
   Check(m.DataDecode(d));
   CheckEqual(d.ToJson, '["YWJj"]');
+  // 0 is a valid ID, e.g. the first ack of each socket.io-client socket
+  Check(m.Init('20["foo"]'));
+  Check(m.PacketType = sioEvent);
+  Check(m.NameSpaceIs('/'));
+  Check(m.DataIs('["foo"]'));
+  CheckEqual(m.ID, 0);
+  Check(m.ID <> SIO_NO_ACK);
+  Check(m.Init('2/admin,0["bar"]'));
+  Check(m.NameSpaceIs('/admin'));
+  Check(m.DataIs('["bar"]'));
+  CheckEqual(m.ID, 0);
+  Check(m.ID <> SIO_NO_ACK);
+  Check(m.Init('51-0["baz",{"_placeholder":true,"num":0}]'));
+  Check(m.PacketType = sioBinaryEvent);
+  CheckEqual(m.BinaryAttachment, 1);
+  CheckEqual(m.ID, 0);
+  Check(m.ID <> SIO_NO_ACK);
+  // our own ack IDs start at 1, and ID 0 should never match a void slot
+  sions := TSocketIORemoteNamespace.Create(nil, '', 'sid', '');
+  try
+    sioacks := 0;
+    for i := 1 to 10 do
+      CheckEqual(TSocketIORemoteNamespaceHook(sions).GenerateAckId(DoSocketIOAck), i);
+    CheckRaised(DoSocketIOAcknowledge, ['30[]'], ESocketIO);
+    for i := 1 to 10 do
+      DoSocketIOAcknowledge([FormatUtf8('3%[]', [i])]);
+    CheckEqual(sioacks, 10);
+    CheckRaised(DoSocketIOAcknowledge, ['30[]'], ESocketIO);
+    CheckRaised(DoSocketIOAcknowledge, ['31[]'], ESocketIO); // already consumed
+    CheckEqual(sioacks, 10);
+  finally
+    FreeAndNil(sions);
+  end;
+end;
+
+procedure TNetworkProtocols.DoSocketIOAck(const Message: TSocketIOMessage);
+begin
+  inc(sioacks);
+end;
+
+procedure TNetworkProtocols.DoSocketIOAcknowledge(const Params: array of const);
+var
+  m: TSocketIOMessage;
+  txt: RawUtf8;
+begin
+  VarRecToUtf8(@Params[0], txt);
+  if m.Init(txt) then
+    sions.Acknowledge(m);
 end;
 
 type
