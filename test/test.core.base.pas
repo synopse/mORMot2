@@ -13821,6 +13821,11 @@ procedure TTestCoreBase.Debugging;
   end;
 
   procedure ProcessCpuAndMemory;
+  {$ifdef OSLINUXANDROID}
+  const
+    PIDSTAT = '123 (my ) exe)'#10') S 1 2 3 0 -1 0 0 0 0 0 ' +
+      '4294967301 4294967302 0 0 0 0 0 0 123 ';
+  {$endif OSLINUXANDROID}
   var
     pid: cardinal;
     k1, u1, k2, u2, pk, pu: Int64;
@@ -13829,17 +13834,61 @@ procedure TTestCoreBase.Debugging;
     data: TSystemUseData;
     idl, krn, usr: single;
     su: TSystemUse;
+    {$ifdef OSLINUXANDROID}
+    stat: RawUtf8;
+    idleTicks: Int64;
+    {$endif OSLINUXANDROID}
 
     procedure Spin(ms: integer); // consume some user CPU time
     var
-      start: Int64;
+      start, dummy: Int64;
     begin
       start := GetTickCount64;
+      dummy := 0;
       repeat
+        inc(dummy);
+        DoPause;
       until GetTickCount64 - start >= ms;
+      Check(dummy <> 0);
     end;
 
   begin
+    {$ifdef OSLINUXANDROID}
+    // deterministic /proc fixtures, including values above High(cardinal)
+    stat := 'cpu 4294967301 7 11 4294967302 13 17 19 23 900 800'#10 +
+      'cpu0 1 2 3 4'#10;
+    Check(ParseLinuxProcStat(pointer(stat), idleTicks, k1, u1), 'proc stat');
+    CheckEqual(u1, Int64(4294967301) + 7, 'user+nice');
+    CheckEqual(idleTicks, Int64(4294967302) + 13 + 23, 'idle+iowait+steal');
+    CheckEqual(k1, idleTicks + 11 + 17 + 19, 'kernel+idle+irq+softirq');
+    stat := 'cpu 1 2 3 4'#10'cpu0 11 12 13 14';
+    Check(ParseLinuxProcStat(pointer(stat), idleTicks, k1, u1), 'old kernel');
+    CheckEqual(idleTicks, 4);
+    CheckEqual(k1, 7);
+    CheckEqual(u1, 3);
+    stat := 'cpu 1 2 3'#10'cpu0 11 12 13 14';
+    Check(not ParseLinuxProcStat(pointer(stat), idleTicks, k1, u1), 'truncated');
+    CheckEqual(idleTicks or k1 or u1, 0, 'zero on error');
+    stat := 'cpu 18446744073709551616 0 0 1';
+    Check(not ParseLinuxProcStat(pointer(stat), idleTicks, k1, u1), 'overflow');
+    stat := 'cpu 9223372036854775807 1 0 1';
+    Check(not ParseLinuxProcStat(pointer(stat), idleTicks, k1, u1), 'sum overflow');
+    stat := PIDSTAT + '65536 3'#10;
+    Check(ParseLinuxPidStat(pointer(stat), 4096, k1, u1, work, virt), 'pid stat');
+    CheckEqual(u1, Int64(4294967301));
+    CheckEqual(k1, Int64(4294967302));
+    CheckEqual(virt, 64);
+    CheckEqual(work, 12);
+    stat := PIDSTAT + '5497558138880 18446744073709551615'#10;
+    Check(ParseLinuxPidStat(pointer(stat), 4096, k1, u1, work, virt), 'large vm');
+    CheckEqual(virt, high(cardinal), 'vsz saturation');
+    CheckEqual(work, high(cardinal), 'rss saturation');
+    stat := PIDSTAT + '65536';
+    Check(not ParseLinuxPidStat(pointer(stat), 4096, k1, u1, work, virt), 'no rss');
+    CheckEqual(k1 or u1 or work or virt, 0, 'zero on error');
+    stat := PIDSTAT + '65536 -1';
+    Check(not ParseLinuxPidStat(pointer(stat), 4096, k1, u1, work, virt), 'negative rss');
+    {$endif OSLINUXANDROID}
     pid := GetCurrentProcessId;
     {$ifdef OSBSDDARWIN}
     Check(not RetrieveProcessInfo(pid, k1, u1, work, virt), 'not implemented');
@@ -13850,6 +13899,8 @@ procedure TTestCoreBase.Debugging;
     {$ifdef OSLINUX}
     Check(virt >= work, 'vsz>=rss');
     {$endif OSLINUX}
+    if fOwner.MultiThread then
+      exit; // spining is not expected for quick tests
     Spin(100);
     Check(RetrieveProcessInfo(pid, k2, u2, work, virt), 'self2');
     Check(k2 + u2 > k1 + u1, 'cpu time');
@@ -13874,6 +13925,14 @@ procedure TTestCoreBase.Debugging;
     Check(data.WorkKB > 0, 'data.workkb');
     Check(info.PerSystem(idl, krn, usr), 'persystem');
     CheckSame(idl + krn + usr, 100, 0.01, 'sum2');
+    {$ifdef OSLINUXANDROID}
+    pk := high(Int64);
+    pu := high(Int64);
+    Check(info.PerProcess(pid, nil, data, pk, pu), 'counter reset');
+    CheckSame(data.Kernel + data.User, 0, 0.001, 'rebase');
+    Check(not info.PerProcess(0, nil, data, pk, pu), 'no process');
+    CheckEqual(pk or pu, 0, 'reset missing process');
+    {$endif OSLINUXANDROID}
     // TSystemUse with aProcessID=0 as current process
     su := TSystemUse.Create(10);
     try
@@ -13882,6 +13941,10 @@ procedure TTestCoreBase.Debugging;
       su.OnTimerExecute(nil);
       Check(su.Percent > 0, 'su.percent');
       Check(su.KB > 0, 'su.kb');
+      {$ifdef OSLINUXANDROID}
+      data := su.Data;
+      CheckEqual(su.KB, data.WorkKB, 'rss only');
+      {$endif OSLINUXANDROID}
       CheckEqual(length(su.History), 2, 'su.history');
     finally
       su.Free;

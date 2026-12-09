@@ -901,7 +901,8 @@ type
     // - aProcessID=0 will return information from the current process
     // - returns -1 if the Process ID was not registered via Create/Subscribe
     function PercentUser(aProcessID: integer = 0): single; overload;
-    /// returns the total (Work+Paged) RAM use of the supplied process, in KB
+    /// returns the RAM use of the supplied process, in KB
+    // - on Windows, returns Work+Paged; on Linux, returns RSS (not RSS+VSZ)
     // - aProcessID=0 will return information from the current process
     // - returns 0 if the Process ID was not registered via Create/Subscribe
     function KB(aProcessID: integer = 0): cardinal; overload;
@@ -3856,7 +3857,11 @@ end;
 function TSystemUse.KB(aProcessID: integer): cardinal;
 begin
   with Data(aProcessID) do
+    {$ifdef OSLINUXANDROID}
+    result := WorkKB; // RSS is already included in VSZ
+    {$else}
     result := WorkKB + VirtualKB;
+    {$endif OSLINUXANDROID}
 end;
 
 function TSystemUse.Percent(aProcessID: integer): single;

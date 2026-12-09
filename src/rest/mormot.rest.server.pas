@@ -6943,6 +6943,9 @@ var
   {$ifdef OSWINDOWS}
   mem: RawUtf8;
   {$endif OSWINDOWS}
+  {$ifdef OSLINUXANDROID}
+  cpu, mem: RawUtf8;
+  {$endif OSLINUXANDROID}
 begin
   // called by root/Timestamp/Info REST method
   now.Value := GetServerTimestamp(Ctxt.TickCount64);
@@ -6960,6 +6963,12 @@ begin
     {$endif OSWINDOWS}
     'memused',   GetMemoryInfoText,
     'diskfree',  GetDiskPartitionsVariant]);
+  {$ifdef OSLINUXANDROID}
+  // preserve loadavg and only expose history when SystemUseTrack() has samples
+  cpu := TSystemUse.CurrentHistoryText(0, 15, @mem);
+  if mem <> '' then
+    Info.AddNameValuesToObject(['cpuhist', cpu, 'memhist', mem]);
+  {$endif OSLINUXANDROID}
   Stats.Lock; // TLightLock
   try
     Info.AddNameValuesToObject([

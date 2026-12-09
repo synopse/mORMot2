@@ -4092,13 +4092,16 @@ begin
   repeat
     h := FpOpen(fn, O_RDONLY); // direct PAnsiChar syscall with no fpFlock()
   until (PtrInt(h) >= 0) or (fpgeterrno <> ESysEINTR); // as FileOpen()
-  if PtrInt(h) <= 0 then
+  if PtrInt(h) < 0 then // fd=0 is valid, e.g. a daemon with closed stdin
     exit;
   result := FileRead(h, dest, SizeOf(dest) - 1); // read up to 4KB
   if result >= 0 then
     dest[result] := #0
   else
+  begin
+    dest[0] := #0;
     result := 0; // don't return length = -1 on reading error
+  end;
   FileClose(h);
   if StartupObfuscate <> nil then // obfuscate SystemEntropy.Startup
     crc32c128(StartupObfuscate, @dest, result);
@@ -4270,22 +4273,145 @@ begin
   AppendShort(TwoDigits(si.loads[2] / double(65536.0)), result);
 end; // we didn't use AppendShortCurr64() because of expected rounding
 
-function RetrieveSystemTimes(out IdleTime, KernelTime, UserTime: Int64): boolean;
+// read one complete decimal field, without scanning into the next line
+function ProcNextUInt64(var P: PAnsiChar; out Value: QWord;
+  AllowMinus: boolean = false): boolean;
 var
-  P: PAnsiChar;
-  tmp: TBuffer4K;
+  c: cardinal;
 begin
   result := false;
-  // see http://www.linuxhowtos.org/System/procstat.htm
-  if LoadProcFile('/proc/stat', tmp) <= 10 then
+  Value := 0;
+  while P^ in [' ', #9] do
+    inc(P);
+  if AllowMinus and
+     (P^ = '-') then
+    inc(P); // only used for fields whose signed value we don't need
+  if not (P^ in ['0'..'9']) then
     exit;
-  P := @tmp;
-  // e.g. 'cpu  3418147 18140 265232 6783435 12184 0 34219 0 0 0'
-  UserTime   := _GetNextCardinal(P){=user} + _GetNextCardinal(P){=nice};
-  KernelTime := _GetNextCardinal(P){=system};
-  IdleTime   := _GetNextCardinal(P){=idle};
-  inc(KernelTime, IdleTime); // as with GetSystemTimes() WinAPI
-  result := (UserTime + KernelTime) <> 0;
+  repeat
+    c := ord(P^) - ord('0');
+    if (Value > High(QWord) div 10) or
+       ((Value = High(QWord) div 10) and
+        (c > High(QWord) mod 10)) then
+      exit;
+    Value := Value * 10 + c;
+    inc(P);
+  until not (P^ in ['0'..'9']);
+  result := P^ in [#0, #9, #10, #13, ' '];
+end;
+
+function ParseLinuxProcStat(P: PAnsiChar;
+  out IdleTime, KernelTime, UserTime: Int64): boolean;
+var
+  t: array[0..7] of QWord; // user nice system idle iowait irq softirq steal
+  total: QWord;
+  i: PtrInt;
+begin
+  result := false;
+  IdleTime := 0;
+  KernelTime := 0;
+  UserTime := 0;
+  if (P = nil) or
+     (P^ <> 'c') or
+     (P[1] <> 'p') or
+     (P[2] <> 'u') or
+     not (P[3] in [' ', #9]) then
+    exit;
+  inc(P, 3);
+  FillCharFast(t, SizeOf(t), 0);
+  total := 0;
+  for i := 0 to high(t) do
+  begin
+    while P^ in [' ', #9] do
+      inc(P);
+    if (i >= 4) and
+       (P^ in [#0, #10, #13]) then
+      break; // older kernels may not provide the last four fields
+    if not ProcNextUInt64(P, t[i]) or
+       (t[i] > QWord(High(Int64)) - total) then
+      exit;
+    inc(total, t[i]);
+  end;
+  if total = 0 then
+    exit;
+  // guest/guest_nice are already included in user/nice: don't add them again
+  UserTime := Int64(t[0] + t[1]);
+  IdleTime := Int64(t[3] + t[4] + t[7]); // idle, iowait, stolen CPU time
+  KernelTime := Int64(total) - UserTime; // includes irq, softirq and idle
+  result := true;
+end;
+
+function RetrieveSystemTimes(out IdleTime, KernelTime, UserTime: Int64): boolean;
+var
+  tmp: TBuffer4K;
+begin
+  LoadProcFile('/proc/stat', tmp);
+  result := ParseLinuxProcStat(@tmp, IdleTime, KernelTime, UserTime);
+end;
+
+function ParseLinuxPidStat(P: PAnsiChar; PageSize: cardinal;
+  out KernelTime, UserTime: Int64; out WorkKB, VirtualKB: cardinal): boolean;
+const
+  MAX_KB_BYTES: QWord = (QWord(High(cardinal)) shl 10) + 1023;
+var
+  e: PAnsiChar;
+  n, usr, krn, vsz, rss: QWord;
+  i: PtrInt;
+begin
+  result := false;
+  KernelTime := 0;
+  UserTime := 0;
+  WorkKB := 0;
+  VirtualKB := 0;
+  if (P = nil) or
+     (PageSize = 0) or
+     not ProcNextUInt64(P, n) or
+     (n = 0) then
+    exit;
+  while P^ in [' ', #9] do
+    inc(P);
+  if P^ <> '(' then
+    exit;
+  // comm may contain spaces, line feeds and parentheses: find the last ')'
+  e := P + StrLen(P);
+  while (e > P) and
+        (e[-1] <> ')') do
+    dec(e);
+  if e = P then
+    exit;
+  P := e;
+  if (P^ <> ' ') or
+     (P[1] <= ' ') or
+     (P[2] <> ' ') then
+    exit;
+  inc(P, 3); // skip the state letter (field 3)
+  for i := 4 to 13 do
+    if not ProcNextUInt64(P, n, {AllowMinus=}true) then
+      exit;
+  if not ProcNextUInt64(P, usr) or // 14=utime
+     not ProcNextUInt64(P, krn) or // 15=stime
+     (usr > QWord(High(Int64))) or
+     (krn > QWord(High(Int64))) then
+    exit;
+  for i := 16 to 22 do
+    if not ProcNextUInt64(P, n, {AllowMinus=}true) then
+      exit;
+  if not ProcNextUInt64(P, vsz) or // 23=vsize in bytes
+     not ProcNextUInt64(P, rss) then // 24=rss in pages
+    exit;
+  // the public memory fields are 32-bit KB: saturate instead of wrapping
+  if vsz > MAX_KB_BYTES then
+    VirtualKB := high(cardinal)
+  else
+    VirtualKB := cardinal(vsz shr 10);
+  n := MAX_KB_BYTES div QWord(PageSize);
+  if rss > n then
+    WorkKB := high(cardinal)
+  else
+    WorkKB := cardinal((rss * QWord(PageSize)) shr 10);
+  UserTime := Int64(usr);
+  KernelTime := Int64(krn);
+  result := true;
 end;
 
 function RetrieveProcessInfo(PID: cardinal; out KernelTime, UserTime: Int64;
@@ -4293,37 +4419,18 @@ function RetrieveProcessInfo(PID: cardinal; out KernelTime, UserTime: Int64;
 var
   fn: ShortString; // avoid any memory allocation
   tmp: TBuffer4K;
-  P: PAnsiChar;
-  i, l: PtrInt;
 begin
-  result := false;
-  KernelTime := 0;
-  UserTime := 0;
-  WorkKB := 0;
-  VirtualKB := 0;
-  if PID = 0 then
-    exit;
-  fn := '/proc/';
-  AppendShortCardinal(PID, fn);
-  AppendShort('/stat'#0, fn);
-  l := LoadProcFile(@fn[1], tmp);
-  // e.g. '1234 (my exe) S 1 1234 ...' - comm may contain spaces or ')'
-  while (l > 0) and
-        (tmp[l - 1] <> ')') do
-    dec(l);
-  if l = 0 then
-    exit;
-  P := @tmp[l];
-  // state letter is skipped by _GetNextCardinal: start from field 4=ppid
-  for i := 4 to 13 do
-    _GetNextCardinal(P); // a negative value is still parsed as one field
-  UserTime   := _GetNextCardinal(P); // 14=utime
-  KernelTime := _GetNextCardinal(P); // 15=stime
-  for i := 16 to 22 do
-    _GetNextCardinal(P);
-  VirtualKB := QWord(_GetNextCardinal(P)) shr 10;                     // 23=vsize
-  WorkKB := (QWord(_GetNextCardinal(P)) * SystemInfo.dwPageSize) shr 10; // 24=rss
-  result := true;
+  tmp[0] := #0;
+  if PID <> 0 then
+  begin
+    fn := '/proc/';
+    AppendShortCardinal(PID, fn);
+    AppendShort('/stat'#0, fn);
+    if LoadProcFile(@fn[1], tmp) >= SizeOf(tmp) - 1 then
+      tmp[0] := #0; // refuse an unexpectedly truncated process record
+  end;
+  result := ParseLinuxPidStat(@tmp, SystemInfo.dwPageSize,
+    KernelTime, UserTime, WorkKB, VirtualKB);
 end;
 
 function TProcessInfo.Init: boolean;
@@ -4340,13 +4447,21 @@ var
   idl, krn, usr: Int64;
 begin
   result := RetrieveSystemTimes(idl, krn, usr);
+  fDiffTotal := 0;
   if not result then
     exit;
   fDiffIdle   := idl - fSysPrevIdle;
   fDiffKernel := krn - fSysPrevKernel;
   fDiffUser   := usr - fSysPrevUser;
-  fDiffTotal  := fDiffKernel + fDiffUser; // kernel time also includes idle time
-  dec(fDiffKernel, fDiffIdle);
+  // counters may decrease (e.g. Linux iowait accounting or CPU hotplug)
+  if (fDiffIdle >= 0) and
+     (fDiffKernel >= fDiffIdle) and
+     (fDiffUser >= 0) then
+  begin
+    fDiffTotal := fDiffKernel + fDiffUser;
+    dec(fDiffKernel, fDiffIdle);
+  end;
+  // always rebase, even if this interval cannot be used
   fSysPrevIdle   := idl;
   fSysPrevKernel := krn;
   fSysPrevUser   := usr;
@@ -4360,14 +4475,22 @@ begin
   FillCharFast(Data, SizeOf(Data), 0);
   result := RetrieveProcessInfo(PID, pkrn, pusr, Data.WorkKB, Data.VirtualKB);
   if not result then
+  begin
+    PrevKernel := 0;
+    PrevUser := 0;
     exit;
+  end;
   if Now <> nil then
     Data.Timestamp := Now^;
   if ((PrevKernel or PrevUser) <> 0) and // stime may stay at 0 on Linux
+     (PrevKernel >= 0) and
+     (PrevUser >= 0) and
+     (pkrn >= PrevKernel) and
+     (pusr >= PrevUser) and
      (fDiffTotal > 0) then
   begin
-    Data.Kernel := ((pkrn - PrevKernel) * 100) / fDiffTotal;
-    Data.User   := ((pusr - PrevUser)   * 100) / fDiffTotal;
+    Data.Kernel := ((pkrn - PrevKernel) * 100.0) / fDiffTotal;
+    Data.User   := ((pusr - PrevUser)   * 100.0) / fDiffTotal;
   end;
   PrevKernel := pkrn;
   PrevUser := pusr;
@@ -4377,7 +4500,7 @@ function TProcessInfo.PerSystem(out Idle, Kernel, User: single): boolean;
 var
   I, K, U, S: Int64;
 begin
-  if fSysPrevKernel = 0 then
+  if (fSysPrevIdle or fSysPrevKernel or fSysPrevUser) = 0 then
   begin
     // Start was never called: return the values since boot, as previously
     result := RetrieveSystemTimes(I, K, U);
@@ -4395,9 +4518,11 @@ begin
             (S > 0);
   if result then
   begin
-    Kernel := {%H-}SimpleRoundTo2Digits((K * 100) / S);
-    User   := {%H-}SimpleRoundTo2Digits((U * 100) / S);
-    Idle   := 100 - Kernel - User; // ensure sum is always 100%
+    Kernel := {%H-}SimpleRoundTo2Digits((K * 100.0) / S);
+    User   := {%H-}SimpleRoundTo2Digits((U * 100.0) / S);
+    if User > 100 - Kernel then
+      User := 100 - Kernel; // independent rounding may exceed 100%
+    Idle := 100 - Kernel - User;
   end
   else
   begin

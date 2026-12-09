@@ -4085,6 +4085,7 @@ procedure DebuggerBreak;
 /// return the time and memory usage information about a given process
 // - under Windows, is a wrapper around GetProcessTimes/GetProcessMemoryInfo
 // - on Linux, will parse /proc/[pid]/stat with WorkKB = RSS and VirtualKB = VSZ
+// - Linux memory values are saturated at High(cardinal) KB
 // - KernelTime and UserTime are in the same unit than RetrieveSystemTimes(),
 // i.e. 100ns on Windows and clock ticks on Linux
 // - on BSD and Mac, is not implemented yet, and return false
@@ -4095,7 +4096,22 @@ function RetrieveProcessInfo(PID: cardinal; out KernelTime, UserTime: Int64;
 // - under Windows, is a wrapper around GetSystemTimes() kernel API call
 // - will use /proc/stat on Linux, or kern.cp_time sysctl on BSD
 // - returned KernelTime includes IdleTime, as with GetSystemTimes() WinAPI
+// - on Linux, IdleTime includes iowait and steal (CPU unavailable to the guest),
+// and KernelTime also accounts for irq and softirq; guest is already in user/nice
 function RetrieveSystemTimes(out IdleTime, KernelTime, UserTime: Int64): boolean;
+
+{$ifdef OSLINUXANDROID}
+/// parse the first (aggregate cpu) line of a #0-terminated /proc/stat buffer
+// - same units and semantics as RetrieveSystemTimes(), with zero outputs on error
+function ParseLinuxProcStat(P: PAnsiChar;
+  out IdleTime, KernelTime, UserTime: Int64): boolean;
+
+/// parse fields 14, 15, 23 and 24 of a #0-terminated /proc/[pid]/stat buffer
+// - same units and semantics as RetrieveProcessInfo(), with zero outputs on error
+// - PageSize is the system page size, in bytes
+function ParseLinuxPidStat(P: PAnsiChar; PageSize: cardinal;
+  out KernelTime, UserTime: Int64; out WorkKB, VirtualKB: cardinal): boolean;
+{$endif OSLINUXANDROID}
 
 /// return the system-wide time usage information as 'U:#.## K:#.##' percents
 // - calling RetrieveSystemTimes() on all platforms
