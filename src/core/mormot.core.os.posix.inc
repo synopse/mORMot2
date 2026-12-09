@@ -4285,7 +4285,7 @@ begin
     inc(P);
   if AllowMinus and
      (P^ = '-') then
-    inc(P); // only used for fields whose signed value we don't need
+    inc(P); // only used for fields whose signed value is skipped
   if not (P^ in ['0'..'9']) then
     exit;
   repeat
@@ -4293,7 +4293,7 @@ begin
     if (Value > High(QWord) div 10) or
        ((Value = High(QWord) div 10) and
         (c > High(QWord) mod 10)) then
-      exit;
+      exit; // avoid 64-bit overflow
     Value := Value * 10 + c;
     inc(P);
   until not (P^ in ['0'..'9']);
@@ -4352,7 +4352,7 @@ end;
 function ParseLinuxPidStat(P: PAnsiChar; PageSize: cardinal;
   out KernelTime, UserTime: Int64; out WorkKB, VirtualKB: cardinal): boolean;
 const
-  MAX_KB_BYTES: QWord = (QWord(High(cardinal)) shl 10) + 1023;
+  MAX_KB_BYTES: Int64 = (Int64(high(cardinal)) shl 10) + 1023;
 var
   e: PAnsiChar;
   n, usr, krn, vsz, rss: QWord;
@@ -4390,25 +4390,26 @@ begin
       exit;
   if not ProcNextUInt64(P, usr) or // 14=utime
      not ProcNextUInt64(P, krn) or // 15=stime
-     (usr > QWord(High(Int64))) or
-     (krn > QWord(High(Int64))) then
+     (usr shr 63 <> 0) or
+     (krn shr 63 <> 0) then
     exit;
   for i := 16 to 22 do
     if not ProcNextUInt64(P, n, {AllowMinus=}true) then
       exit;
-  if not ProcNextUInt64(P, vsz) or // 23=vsize in bytes
+  if not ProcNextUInt64(P, vsz) or   // 23=vsize in bytes
      not ProcNextUInt64(P, rss) then // 24=rss in pages
     exit;
   // the public memory fields are 32-bit KB: saturate instead of wrapping
-  if vsz > MAX_KB_BYTES then
+  // avoid unsigned 64-bit comparisons for cross-compiler consistency
+  if vsz shr 42 <> 0 then
     VirtualKB := high(cardinal)
   else
     VirtualKB := cardinal(vsz shr 10);
-  n := MAX_KB_BYTES div QWord(PageSize);
-  if rss > n then
+  if (rss shr 42 <> 0) or
+     (Int64(rss) > MAX_KB_BYTES div Int64(PageSize)) then
     WorkKB := high(cardinal)
   else
-    WorkKB := cardinal((rss * QWord(PageSize)) shr 10);
+    WorkKB := cardinal((Int64(rss) * Int64(PageSize)) shr 10);
   UserTime := Int64(usr);
   KernelTime := Int64(krn);
   result := true;

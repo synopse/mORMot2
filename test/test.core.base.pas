@@ -9509,6 +9509,16 @@ begin
     CheckEqual(length(Ucs4), 1);
     CheckEqual(Ucs4[0], UTF8_UCS4[i]);
   end;
+  CheckEqual(Ucs4sToUtf8([]), '');
+  CheckEqual(Ucs4sToUtf8([$41, 0, $e9, $20ac, $1f600]),
+    HexToUtf8('4100C3A9E282ACF09F9880'));
+  RawUcs4ToUtf8(@UTF8_UCS4[0], length(UTF8_UCS4), U);
+  CheckEqual(Ucs4sToUtf8(UTF8_UCS4), U);
+  // force TSynTempAdder heap allocation and reallocation
+  SetLength(Ucs4, 4096);
+  for i := 0 to high(Ucs4) do
+    Ucs4[i] := $1f600;
+  CheckEqual(Ucs4sToUtf8(Ucs4), RawUcs4ToUtf8(Ucs4));
   FastSetString(U, @CHINESE_TEXT, 9);
   CheckEqual(StrLen(pointer(U)), 9);
   SU := Utf8ToSynUnicode(U);

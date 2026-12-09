@@ -12967,7 +12967,13 @@ var
       until PosEx(#13#10#13#10, request) <> 0;
       Check(PosEx('Connection: Upgrade'#13#10'Upgrade: websocket'#13#10, request) <> 0);
       if MatchProtocol then
-        reply := HEAD + 'Upgrade: websocket'#13#10 + ACCEPT + #13#10#13#10 + SERVER_FRAME
+      begin
+        reply := HEAD + 'Upgrade: websocket'#13#10 + ACCEPT + #13#10#13#10;
+        Append(reply, SERVER_FRAME);
+        CheckEqualHex(SERVER_FRAME, '81026869', 'source frame');
+        CheckEqualHex(copy(reply, PosEx(#13#10#13#10, reply) + 4, MaxInt),
+          '81026869', 'outgoing frame');
+      end
       else
         reply := HEAD + 'Upgrade: other'#13#10#13#10;
       if not Check(peer.SendAll(pointer(reply), length(reply)) = nrOk) then
@@ -12984,7 +12990,7 @@ var
         's3pPLMBiTxaQ9kYGzzhZRbK+xOo=');
       SetLength(reply, length(SERVER_FRAME));
       c.SockRecv(pointer(reply), length(reply));
-      CheckEqual(reply, SERVER_FRAME, 'frame following response headers');
+      CheckEqualHex(reply, '81026869', 'frame following response headers');
       c.SndLow(CLIENT_FRAME);
       request := '';
       repeat
