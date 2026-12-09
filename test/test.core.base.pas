@@ -175,6 +175,18 @@ type
     property values: TComplexNumberObjArray read fValues write fValues;
   end;
 
+  /// TStream returning only a few bytes per Read, as a slow network source
+  // - used e.g. by TTestCoreBase.MultiPartDecoder to validate the incremental
+  // decoding of any content split at unpredictable positions
+  TTrickleStream = class(TStreamWithNoSeek)
+  protected
+    fData: RawByteString;
+    fMax: PtrInt;
+  public
+    constructor Create(const aData: RawByteString; aMax: PtrInt); reintroduce;
+    function Read(var Buffer; Count: Longint): Longint; override;
+  end;
+
 // sorting function to order by StrIComp(TOrmPeople.FirstName)
 function TOrmPeopleCompareByFirstName(const A, B): integer;
 
@@ -12477,19 +12489,6 @@ begin
   Check(GetFileNameFromUrl('file:///temp/toto.text') = '/temp/toto.text', 'posix2');
   {$endif OSWINDOWS}
 end;
-
-type
-  /// TStream returning only a few bytes per Read, as a slow network source
-  // - used by TTestCoreBase.MultiPartDecoder to validate the incremental
-  // decoding of any content split at unpredictable positions
-  TTrickleStream = class(TStreamWithNoSeek)
-  protected
-    fData: RawByteString;
-    fMax: PtrInt;
-  public
-    constructor Create(const aData: RawByteString; aMax: PtrInt); reintroduce;
-    function Read(var Buffer; Count: Longint): Longint; override;
-  end;
 
 constructor TTrickleStream.Create(const aData: RawByteString; aMax: PtrInt);
 begin

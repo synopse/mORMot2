@@ -17,6 +17,7 @@ Details are available [on out GitHub repository](https://github.com/synopse/mORM
 - HTTP over TFTP proxy
 - SChannel rewrite with full server-side support
 - DuckDB support (`mormot.db.sql.duckdb.pas`), including ORM integration and a native client of the DuckDB Quack protocol
+- BZip2 support (`mormot.lib.bzip2.pas`), with pure pascal decompression and `libbz2` compression
 ### Breaking Changes
 - refactored main units to reduce their size: you may need to explicitly add `mormot.core.fmt`, `mormot.core.datetime` or `mormot.core.search` to your uses clause now
 - extracted the `ICrypt*` / `TCrypt*` high-level factories from `mormot.crypt.secure.pas` into the new `mormot.crypt.factory.pas` unit: add it to your `uses` clause if you call `Rnd()` `Hash()` `Sign()` `Cipher()` `Asym()` `Cert()` `Store()` or use `ICryptCert` / `ICryptStore`

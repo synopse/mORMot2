@@ -125,7 +125,7 @@ mORMot2 follows a **strict layered architecture** with 14 source folders organiz
 
 ### Layer 1: System Libraries & Cryptography
 
-#### **lib** (14 files)
+#### **lib** (15 files)
 - **Dependencies:** core
 - **Key Units:**
   - `mormot.lib.z` - zlib/libdeflate compression
@@ -142,6 +142,7 @@ mORMot2 follows a **strict layered architecture** with 14 source folders organiz
   - `mormot.lib.win7zip` - 7-Zip archive support
   - `mormot.lib.zstd` - Zstandard compression
   - `mormot.lib.lizard` - Lizard compression
+  - `mormot.lib.bzip2` - BZip2 compression (pure pascal decompression)
 - **Status:** External library wrappers (no mORMot inter-dependencies)
 - **Build Order:** 2
 

@@ -44,6 +44,16 @@ Cross-Platform and Cross-Compiler `Lizard` (LZ5) API
 - Low-Level Lizard API Process
 - `TAlgoLizard TAlgoLizardFast TAlgoLizardHuffman` High-Level Algorithms
 
+### mormot.lib.bzip2
+
+Cross-Platform and Cross-Compiler BZip2 Compression and Decompression
+- Pure Pascal BZip2 Decompression Stream
+- Low-Level libbz2 API Dynamic Binding
+- BZip2 Compression Stream via libbz2
+- `TAlgoBzip2` High-Level Algorithm
+
+Decompression is written in pure pascal, so does not need any external library. Compression loads `libbz2` on demand.
+
 ### mormot.lib.curl
 
 Cross-Platform and Cross-Compiler `libcurl` API
