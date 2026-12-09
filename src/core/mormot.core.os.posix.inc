@@ -4290,9 +4290,10 @@ begin
     exit;
   repeat
     c := ord(P^) - ord('0');
-    if (Value > High(QWord) div 10) or
-       ((Value = High(QWord) div 10) and
-        (c > High(QWord) mod 10)) then
+    if (Value shr 63 <> 0) or
+       (Int64(Value) > 1844674407370955161) or
+       ((Int64(Value) = 1844674407370955161) and
+        (c > 5)) then
       exit; // avoid 64-bit overflow
     Value := Value * 10 + c;
     inc(P);
@@ -4328,7 +4329,8 @@ begin
        (P^ in [#0, #10, #13]) then
       break; // older kernels may not provide the last four fields
     if not ProcNextUInt64(P, t[i]) or
-       (t[i] > QWord(High(Int64)) - total) then
+       (t[i] shr 63 <> 0) or
+       (Int64(t[i]) > high(Int64) - Int64(total)) then
       exit;
     inc(total, t[i]);
   end;

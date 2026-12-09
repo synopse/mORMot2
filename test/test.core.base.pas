@@ -13883,6 +13883,12 @@ procedure TTestCoreBase.Debugging;
     Check(not ParseLinuxProcStat(pointer(stat), idleTicks, k1, u1), 'overflow');
     stat := 'cpu 9223372036854775807 1 0 1';
     Check(not ParseLinuxProcStat(pointer(stat), idleTicks, k1, u1), 'sum overflow');
+    stat := 'cpu 18446744073709551615 0 0 2';
+    Check(not ParseLinuxProcStat(pointer(stat), idleTicks, k1, u1),
+      'unsigned counter overflow');
+    stat := 'cpu 184467440737095516150 0 0 2';
+    Check(not ParseLinuxProcStat(pointer(stat), idleTicks, k1, u1),
+      'unsigned decimal overflow');
     stat := PIDSTAT + '65536 3'#10;
     Check(ParseLinuxPidStat(pointer(stat), 4096, k1, u1, work, virt), 'pid stat');
     CheckEqual(u1, Int64(4294967301));
