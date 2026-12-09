@@ -1896,11 +1896,9 @@ begin
 end;
 
 procedure TSqlDBOracleStatement.BindNCharForm(aBind: pointer);
-const
-  NCHAR_FORM: byte = SQLCS_NCHAR; // OCI expects a ub1 by reference
 begin
   OCI.Check(nil, self,
-    OCI.AttrSet(aBind, OCI_HTYPE_BIND, @NCHAR_FORM, 0,
+    OCI.AttrSet(aBind, OCI_HTYPE_BIND, @OCI_FORM_NCHAR, 0,
       OCI_ATTR_CHARSET_FORM, fError),
     fError);
 end;
@@ -2359,10 +2357,10 @@ begin
                   AttrSet(oDefine, OCI_HTYPE_DEFINE,
                     @ColumnValueDBCharSet, 0, OCI_ATTR_CHARSET_ID, fError),
                   fError);
-              SQLCS_NCHAR: // NVARCHAR2 + NCLOB will be retrieved directly as UTF-8 content
+              SQLCS_NCHAR: // national character data
                 begin
-                  // the NCHAR form is required, else the server would convert
-                  // the value to the (maybe single-byte) database charset
+                  // avoid conversion via the database charset for inlined data
+                  // NCLOB data is converted separately by ClobFromDescriptor
                   Check(nil, self,
                     AttrSet(oDefine, OCI_HTYPE_DEFINE,
                       @OCI_FORM_NCHAR, 0, OCI_ATTR_CHARSET_FORM, fError),
