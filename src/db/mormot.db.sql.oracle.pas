@@ -397,6 +397,9 @@ implementation
 uses
   mormot.db.raw.oracle; // defines raw OCI library API
 
+const
+  OCI_FORM_NCHAR: byte = SQLCS_NCHAR; // OCI expects a ub1 by reference
+
 
 { ************ TSqlDBOracleConnection* and TSqlDBOracleStatement Classes }
 
@@ -2357,10 +2360,18 @@ begin
                     @ColumnValueDBCharSet, 0, OCI_ATTR_CHARSET_ID, fError),
                   fError);
               SQLCS_NCHAR: // NVARCHAR2 + NCLOB will be retrieved directly as UTF-8 content
-                Check(nil, self,
-                  AttrSet(oDefine, OCI_HTYPE_DEFINE,
-                    @OCI_CHARSET_UTF8, 0, OCI_ATTR_CHARSET_ID, fError),
-                  fError);
+                begin
+                  // the NCHAR form is required, else the server would convert
+                  // the value to the (maybe single-byte) database charset
+                  Check(nil, self,
+                    AttrSet(oDefine, OCI_HTYPE_DEFINE,
+                      @OCI_FORM_NCHAR, 0, OCI_ATTR_CHARSET_FORM, fError),
+                    fError);
+                  Check(nil, self,
+                    AttrSet(oDefine, OCI_HTYPE_DEFINE,
+                      @OCI_CHARSET_UTF8, 0, OCI_ATTR_CHARSET_ID, fError),
+                    fError);
+                end;
             end;
         end;
         inc(RowSize, fRowBufferCount * ColumnValueDBSize);
