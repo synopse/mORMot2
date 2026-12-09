@@ -4588,7 +4588,8 @@ begin
   result := false;
    if not RetrieveSystemTimes(I, K, U) then
     exit;
-  S := U + K + I;
+  S := U + K; // KernelTime includes IdleTime, as with GetSystemTimes() WinAPI
+  dec(K, I);
   if S = 0 then
     exit;
   Kernel := {%H-}SimpleRoundTo2Digits((K * 100) / S);
