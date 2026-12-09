@@ -175,6 +175,10 @@ function IsoUcsToUtf8(c: cardinal; Dest: PUtf8Char): PtrInt;
 // - return the number of bytes written into Dest (i.e. from 1 up to 6)
 function Ucs4ToUtf8(ucs4: Ucs4CodePoint; Dest: PUtf8Char): PtrInt;
 
+/// convert an open array of UCS-4 code points into a UTF-8 string
+// - supports the original UTF-8 range, as Ucs4ToUtf8()
+function Ucs4sToUtf8(const ucs4: array of Ucs4CodePoint): RawUtf8;
+
 type
   /// option set for RawUnicodeToUtf8() conversion
   TCharConversionFlags = set of (
@@ -3156,6 +3160,17 @@ begin
       (((ucs4 shr 6) and $3f) shl 16) or ((ucs4 and $3f) shl 24) or $80808080;
     result := 6;
   end;
+end;
+
+function Ucs4sToUtf8(const ucs4: array of Ucs4CodePoint): RawUtf8;
+var
+  i: PtrInt;
+  tmp: TSynTempAdder;
+begin
+  tmp.Init;
+  for i := 0 to high(ucs4) do
+    inc(tmp.Store.added, Ucs4ToUtf8(ucs4[i], tmp.Prepare(6)));
+  tmp.Done(result);
 end;
 
 function Utf16SurrogateToUtf8(Dest: PUtf8Char; c1, c2: cardinal): PtrInt;

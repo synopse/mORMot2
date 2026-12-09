@@ -61,27 +61,14 @@ type
     PolishAsciiStr, CyrillicAsciiStr: RawUtf8;
   end;
 
-function CodePointsToUtf8(const CodePoints: array of cardinal): RawUtf8;
-var
-  i: PtrInt;
-  tmp: array[0..7] of AnsiChar;
-  one: RawUtf8;
-begin
-  result := '';
-  for i := 0 to high(CodePoints) do
-  begin
-    FastSetString(one, @tmp, Ucs4ToUtf8(CodePoints[i], @tmp));
-    result := result + one;
-  end;
-end;
-
 procedure InitTexts(out T: TTexts);
 begin
   T.Ascii := 'plain ascii text 123';
   // Polish: part of EE8MSWIN1250 / EE8ISO8859P2 / AL32UTF8
-  T.Polish := CodePointsToUtf8([$17C, $F3, $142, $107, 32, $119, $15B, $6C, $105]);
+  T.Polish := Ucs4sToUtf8([$17C, $F3, $142, $107, 32, $119, $15B, $6C, $105]);
   // Cyrillic: only part of AL32UTF8 (and of the national charset of the database)
-  T.Cyrillic := CodePointsToUtf8([$41F, $440, $438, $432, $435, $442]);
+  T.Cyrillic := Ucs4sToUtf8([$41F, $440, $438, $432, $435, $442]);
+  // the same values, but encoded as returned by asciistr() on the server
   T.PolishAsciiStr := '\017C\00F3\0142\0107 \0119\015Bl\0105';
   T.CyrillicAsciiStr := '\041F\0440\0438\0432\0435\0442';
 end;
