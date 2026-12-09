@@ -215,11 +215,7 @@ var
       if not CheckUtf8(st.Step, msg + ' step') then
         exit;
       CheckColumn(msg + ' V', ExpectedV(Original), st.ColumnUtf8(0), Original);
-      // NVARCHAR2 is fetched with the database charset form (not SQLCS_NCHAR):
-      // characters outside of a single-byte database charset can not be read
-      // back, even if they are stored - the stored value is checked below
-      if not (IsSingleByte and (Original = t.Cyrillic)) then
-        CheckColumn(msg + ' NV', ExpectedN(Original), st.ColumnUtf8(1), Original);
+      CheckColumn(msg + ' NV', ExpectedN(Original), st.ColumnUtf8(1), Original);
       if WithNClob then
         CheckColumn(msg + ' NC', ExpectedN(Original), st.ColumnUtf8(2), Original);
       CheckUtf8(not st.Step, msg + ' one row');
