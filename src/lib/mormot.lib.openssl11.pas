@@ -2218,6 +2218,7 @@ procedure SSL_set_bio(s: PSSL; rbio: PBIO; wbio: PBIO); cdecl;
 function SSL_set_ex_data(ssl: PSSL; idx: integer; data: pointer): integer; cdecl;
 function SSL_get_ex_data(ssl: PSSL; idx: integer): pointer; cdecl;
 function SSL_get_peer_certificate(s: PSSL): PX509; cdecl;
+function SSL_get_certificate(s: PSSL): PX509; cdecl; // borrowed local leaf
 function SSL_get_peer_cert_chain(s: PSSL): Pstack_st_X509; cdecl;
 procedure SSL_free(ssl: PSSL); cdecl;
 function SSL_connect(ssl: PSSL): integer; cdecl;
@@ -3141,6 +3142,7 @@ type
     SSL_set_ex_data: function(ssl: PSSL; idx: integer; data: pointer): integer; cdecl;
     SSL_get_ex_data: function(ssl: PSSL; idx: integer): pointer; cdecl;
     SSL_get_peer_certificate: function(s: PSSL): PX509; cdecl;
+    SSL_get_certificate: function(s: PSSL): PX509; cdecl;
     SSL_get_peer_cert_chain: function(s: PSSL): Pstack_st_X509; cdecl;
     SSL_free: procedure(ssl: PSSL); cdecl;
     SSL_connect: function(ssl: PSSL): integer; cdecl;
@@ -3179,7 +3181,7 @@ type
   end;
 
 const
-  LIBSSL_ENTRIES: array[0..63] of PAnsiChar = (
+  LIBSSL_ENTRIES: array[0..64] of PAnsiChar = (
     'SSL_CTX_new',
     'SSL_CTX_free',
     'SSL_CTX_set_timeout',
@@ -3209,6 +3211,7 @@ const
     'SSL_set_ex_data',
     'SSL_get_ex_data',
     'SSL_get1_peer_certificate SSL_get_peer_certificate', // OpenSSL 3.0 / 1.1
+    'SSL_get_certificate',
     'SSL_get_peer_cert_chain',
     'SSL_free',
     'SSL_connect',
@@ -3404,6 +3407,11 @@ end;
 function SSL_get_peer_certificate(s: PSSL): PX509;
 begin
   result := libssl.SSL_get_peer_certificate(s);
+end;
+
+function SSL_get_certificate(s: PSSL): PX509;
+begin
+  result := libssl.SSL_get_certificate(s);
 end;
 
 function SSL_get_peer_cert_chain(s: PSSL): Pstack_st_X509;
@@ -6667,6 +6675,9 @@ function SSL_get_ex_data(ssl: PSSL; idx: integer): pointer; cdecl;
 
 function SSL_get_peer_certificate(s: PSSL): PX509; cdecl;
   external LIB_SSL name _PU + 'SSL_get_peer_certificate';
+
+function SSL_get_certificate(s: PSSL): PX509; cdecl;
+  external LIB_SSL name _PU + 'SSL_get_certificate';
 
 function SSL_get_peer_cert_chain(s: PSSL): Pstack_st_X509; cdecl;
   external LIB_SSL name _PU + 'SSL_get_peer_cert_chain';
@@ -11702,6 +11713,7 @@ type
     function GetCipherName: RawUtf8;
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
+    function GetLocalCertificate(SignHashName: PRawUtf8): RawByteString;
     function VerifiedClientCertificate: RawByteString;
     function Receive(Buffer: pointer; var Length: integer): TNetResult;
     function ReceivePending: integer;
@@ -12387,6 +12399,23 @@ begin
   if SignHashName <> nil then
     SignHashName^ := x^.GetSignatureHash;
   x^.Free;
+end;
+
+function TOpenSslNetTls.GetLocalCertificate(SignHashName: PRawUtf8): RawByteString;
+var
+  x: PX509;
+begin
+  result := '';
+  if SignHashName <> nil then
+    SignHashName^ := '';
+  if fSsl = nil then
+    exit;
+  x := SSL_get_certificate(fSsl); // borrowed, including the selected SNI leaf
+  if x = nil then
+    exit;
+  result := x^.ToBinary;
+  if SignHashName <> nil then
+    SignHashName^ := x^.GetSignatureHash;
 end;
 
 function TOpenSslNetTls.VerifiedClientCertificate: RawByteString;

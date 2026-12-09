@@ -2611,6 +2611,7 @@ type
     function GetCipherName: RawUtf8;
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
+    function GetLocalCertificate(SignHashName: PRawUtf8): RawByteString;
     function VerifiedClientCertificate: RawByteString;
     function Receive(Buffer: pointer; var Length: integer): TNetResult;
     function ReceivePending: integer;
@@ -3432,6 +3433,15 @@ var
   oid: RawUtf8;
 begin
   result := TlsCertRaw(fCtxt, @oid);
+  if SignHashName <> nil then
+    SignHashName^ := CertAlgoHash(oid);
+end;
+
+function TSChannelNetTls.GetLocalCertificate(SignHashName: PRawUtf8): RawByteString;
+var
+  oid: RawUtf8;
+begin
+  result := TlsCertRaw(fCtxt, @oid, {Local=}true);
   if SignHashName <> nil then
     SignHashName^ := CertAlgoHash(oid);
 end;

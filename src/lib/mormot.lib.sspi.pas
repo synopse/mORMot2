@@ -257,8 +257,10 @@ const
   SECPKG_ATTR_NAMES               = 1;
   SECPKG_ATTR_STREAM_SIZES        = 4;
   SECPKG_ATTR_NEGOTIATION_INFO    = 12;
+  SECPKG_ATTR_NATIVE_NAMES        = 13;
   SECPKG_ATTR_ACCESS_TOKEN        = 13;
   SECPKG_ATTR_REMOTE_CERT_CONTEXT = $53;
+  SECPKG_ATTR_LOCAL_CERT_CONTEXT  = $54;
   SECPKG_ATTR_CONNECTION_INFO     = $5a;
   SECPKG_ATTR_CIPHER_INFO         = $64; // Vista+ new API
   SECPKG_ATTR_C_ACCESS_TOKEN      = $80000012;
@@ -942,9 +944,10 @@ function ExtractX500(const Pattern, Text: RawUtf8): RawUtf8;
 /// retrieve the end certificate information of a given TLS connection
 function TlsCertInfo(var Ctxt: TCtxtHandle; out Info: TWinCertInfo): boolean;
 
-/// retrieve the raw end certificate binary of a given TLS connection
+/// retrieve the raw peer or local end certificate of a TLS connection
 // - and optionally its signature algorithm OID as text
-function TlsCertRaw(var Ctxt: TCtxtHandle; SignOid: PRawUtf8 = nil): RawByteString;
+function TlsCertRaw(var Ctxt: TCtxtHandle; SignOid: PRawUtf8 = nil;
+  Local: boolean = false): RawByteString;
 
 /// return some multi-line text of the main TWinCertInfo fields
 // - in a layout similar to X509_print() OpenSSL formatting
@@ -996,6 +999,24 @@ function ServerSspiDataNtlm(const aInData: RawByteString): boolean;
 // - consider mormot.net.client HTTP "Negotiate" KerberosServerAuthHeader() wrapper
 function ServerSspiAuth(var aSecContext: TSecContext;
   const aInData: RawByteString; out aOutData: RawByteString): boolean;
+
+/// acquire inbound Negotiate credentials of the current service/logon account
+// - no alternate principal, password or keytab is selected by this function
+procedure ServerSspiAcquireAcceptor(out Credential: TSecHandle);
+
+/// release the acquired SSPI acceptor credentials
+procedure ServerSspiReleaseAcceptor(var Credential: TSecHandle);
+
+/// use borrowed acceptor credentials with an independent per-client context
+// - keep Credential alive until FreeSecContext() - it is not owned by the context
+// - accepts only defined handshake status values; raw NTLM is rejected
+function ServerSspiAuthWithCredential(var aSecContext: TSecContext;
+  const aInData: RawByteString; out aOutData: RawByteString;
+  Credential: PSecHandle): boolean;
+
+/// retrieve the native client name from the established Kerberos context
+procedure ServerSspiAuthPrincipal(var aSecContext: TSecContext;
+  out Principal: RawUtf8);
 
 /// Server-side function that returns authenticated user name
 // - aSecContext must be received from a previous successful call to
@@ -1877,16 +1898,22 @@ begin
     end;
 end;
 
-function TlsCertRaw(var Ctxt: TCtxtHandle; SignOid: PRawUtf8): RawByteString;
+function TlsCertRaw(var Ctxt: TCtxtHandle; SignOid: PRawUtf8;
+  Local: boolean): RawByteString;
 var
   nfo: PCCERT_CONTEXT;
+  attr: cardinal;
 begin
   FastAssignNew(result);
   if SignOid <> nil then
     SignOid^ := '';
   nfo := nil;
-  if QueryContextAttributesW(
-      @Ctxt, SECPKG_ATTR_REMOTE_CERT_CONTEXT, @nfo) = SEC_E_OK then
+  if Local then
+    attr := SECPKG_ATTR_LOCAL_CERT_CONTEXT
+  else
+    attr := SECPKG_ATTR_REMOTE_CERT_CONTEXT;
+  if (QueryContextAttributesW(@Ctxt, attr, @nfo) = SEC_E_OK) and
+     (nfo <> nil) then
     try
       FastSetRawByteString(result, nfo.pbCertEncoded, nfo.cbCertEncoded);
       if (SignOid <> nil) and
@@ -2449,52 +2476,117 @@ begin
             (PCardinal(aInData)^ or $20202020 = NTLM_LO);
 end;
 
-function ServerSspiAuth(var aSecContext: TSecContext;
-  const aInData: RawByteString; out aOutData: RawByteString): boolean;
+procedure ServerSspiAcquireAcceptor(out Credential: TSecHandle);
+begin
+  Credential.dwLower := -1;
+  Credential.dwUpper := -1;
+  InitializeDomainAuth;
+  CheckOK('Server AcquireCredentialsHandleW',
+    AcquireCredentialsHandleW(nil, pointer(NegotiateName), SECPKG_CRED_INBOUND,
+      nil, nil, nil, nil, @Credential, nil));
+end;
+
+procedure ServerSspiReleaseAcceptor(var Credential: TSecHandle);
+begin
+  FreeCredentialsContext(Credential);
+end;
+
+function ServerSspiAuthWithCredential(var aSecContext: TSecContext;
+  const aInData: RawByteString; out aOutData: RawByteString;
+  Credential: PSecHandle): boolean;
 var
   inDesc, outDesc: TSecBufferDesc;
   pkg: PWideChar;
   ctx: PSecHandle;
-  attr: cardinal;
+  attr, req: cardinal;
   status: integer;
   bind: TGssBind;
+  borrowed: boolean;
 begin
   {%H-}inDesc.Init;
   {%H-}outDesc.Init;
   inDesc.Add(SECBUFFER_TOKEN, aInData);
-  if (aSecContext.CredHandle.dwLower = -1) and
-     (aSecContext.CredHandle.dwUpper = -1) then
+  borrowed := Credential <> nil;
+  req := ASC_REQ_ALLOCATE_MEMORY or ASC_REQ_CONFIDENTIALITY;
+  ctx := nil;
+  if borrowed then
   begin
     if ServerSspiDataNtlm(aInData) then
-      pkg := pointer(NtlmName) // backward compatible but unsafe/legacy
-    else
-      pkg := pointer(NegotiateName);
-    CheckOK('Server AcquireCredentialsHandleW',
-      AcquireCredentialsHandleW(nil, pkg, SECPKG_CRED_INBOUND,
-        nil, nil, nil, nil, @aSecContext.CredHandle, nil));
-    ctx := nil;
+      raise ESynSspi.Create('NTLM is not allowed for Kerberos acceptors');
+    req := req or ASC_REQ_REPLAY_DETECT or ASC_REQ_SEQUENCE_DETECT;
+    if (aSecContext.CtxHandle.dwLower <> -1) or
+       (aSecContext.CtxHandle.dwUpper <> -1) then
+      ctx := @aSecContext.CtxHandle;
   end
   else
-    ctx := @aSecContext.CtxHandle;
+  begin
+    if (aSecContext.CredHandle.dwLower = -1) and
+       (aSecContext.CredHandle.dwUpper = -1) then
+    begin
+      if ServerSspiDataNtlm(aInData) then
+        pkg := pointer(NtlmName) // backward compatible but unsafe/legacy
+      else
+        pkg := pointer(NegotiateName);
+      CheckOK('Server AcquireCredentialsHandleW',
+        AcquireCredentialsHandleW(nil, pkg, SECPKG_CRED_INBOUND,
+          nil, nil, nil, nil, @aSecContext.CredHandle, nil));
+    end
+    else
+      ctx := @aSecContext.CtxHandle;
+    Credential := @aSecContext.CredHandle;
+  end;
   if aSecContext.ChannelBindingsHash <> nil then
     SetBind(aSecContext, inDesc, bind);
   outDesc.Add(SECBUFFER_TOKEN);
-  status := AcceptSecurityContext(@aSecContext.CredHandle, ctx, @inDesc,
-    ASC_REQ_ALLOCATE_MEMORY or ASC_REQ_CONFIDENTIALITY,
+  status := AcceptSecurityContext(Credential, ctx, @inDesc, req,
     SECURITY_NATIVE_DREP, @aSecContext.CtxHandle, @outDesc, attr, nil);
-  result := (status = SEC_I_CONTINUE_NEEDED) or
-            (status = SEC_I_COMPLETE_AND_CONTINUE); // need more client input
-  if (status = SEC_I_COMPLETE_NEEDED) or
-     (status = SEC_I_COMPLETE_AND_CONTINUE) then
-  begin
-    status := CompleteAuthToken(@aSecContext.CtxHandle, @outDesc);
-    if status < 0 then
-      CheckOK('Server CompleteAuthToken', status);
-  end
-  else if status < 0 then
-    CheckOK('Server AcceptSecurityContext', status);
-  FastSetRawByteString(aOutData, outDesc.Data[0].pvBuffer, outDesc.Data[0].cbBuffer);
-  FreeContextBuffer(outDesc.Data[0].pvBuffer);
+  try
+    result := (status = SEC_I_CONTINUE_NEEDED) or
+              (status = SEC_I_COMPLETE_AND_CONTINUE);
+    if (status = SEC_I_COMPLETE_NEEDED) or
+       (status = SEC_I_COMPLETE_AND_CONTINUE) then
+    begin
+      status := CompleteAuthToken(@aSecContext.CtxHandle, @outDesc);
+      if borrowed or (status < 0) then
+        CheckOK('Server CompleteAuthToken', status);
+    end
+    else if (status < 0) or (borrowed and not result) then
+      CheckOK('Server AcceptSecurityContext', status);
+    FastSetRawByteString(aOutData, outDesc.Data[0].pvBuffer,
+      outDesc.Data[0].cbBuffer);
+  finally
+    if outDesc.Data[0].pvBuffer <> nil then
+      FreeContextBuffer(outDesc.Data[0].pvBuffer);
+  end;
+end;
+
+function ServerSspiAuth(var aSecContext: TSecContext;
+  const aInData: RawByteString; out aOutData: RawByteString): boolean;
+begin
+  result := ServerSspiAuthWithCredential(aSecContext, aInData, aOutData, nil);
+end;
+
+procedure ServerSspiAuthPrincipal(var aSecContext: TSecContext;
+  out Principal: RawUtf8);
+var
+  names: record
+    ClientName, ServerName: PWideChar;
+  end;
+begin
+  Principal := '';
+  FillCharFast(names, SizeOf(names), 0);
+  if QueryContextAttributesW(@aSecContext.CtxHandle,
+       SECPKG_ATTR_NATIVE_NAMES, @names) <> SEC_E_OK then
+    exit; // native names are not available with every Windows SSP version
+  try
+    if names.ClientName <> nil then
+      Win32PWideCharToUtf8(names.ClientName, Principal);
+  finally
+    if names.ClientName <> nil then
+      FreeContextBuffer(names.ClientName);
+    if (names.ServerName <> nil) and (names.ServerName <> names.ClientName) then
+      FreeContextBuffer(names.ServerName);
+  end;
 end;
 
 procedure ServerSspiAuthUser(var aSecContext: TSecContext;

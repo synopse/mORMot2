@@ -2770,6 +2770,7 @@ type
   THttpProxyExchange = class(THttpAsyncExchange)
   protected
     Policy: TProxyHeaderContext;
+    FrontendAuthResponse: RawUtf8; // immutable header, no request/route reference
     function ResponseHeaders(var Http: THttpRequestContext; out Status: integer;
       var Headers: RawUtf8): boolean; override;
     function ErrorHeaders: RawUtf8; override;
@@ -3130,11 +3131,22 @@ begin
     result := Policy.Route(Http.Headers, [phStreaming]);
   Headers := Policy.Headers;
   Policy.Headers := '';
+  // do not let upstream response policies/callbacks edit frontend auth tokens
+  if result and
+     ((Status = 101) or
+      (Status >= HTTP_SUCCESS)) and
+     (FrontendAuthResponse <> '') then
+  begin
+    AppendLine(Headers, [FrontendAuthResponse]);
+    result := length(Headers) <= Policy.MaxHeaderBytes;
+  end;
 end;
 
 function THttpProxyExchange.ErrorHeaders: RawUtf8;
 begin
   result := Policy.ErrorHeaders;
+  if FrontendAuthResponse <> '' then
+    AppendLine(result, [FrontendAuthResponse]);
 end;
 
 
@@ -3278,6 +3290,9 @@ begin
   exchange.Policy.MaxHeaderBytes := Server.HeadersMaximumSize;
   exchange.Policy.InitEvent(Ctxt, Settings.OnDownstreamResponseHeaders,
     Route.fResponsePolicy, ResponseValues);
+  if Ctxt.AuthenticationOpaque <> nil then
+    exchange.FrontendAuthResponse :=
+      THttpAsyncServerConnection(Ctxt.Connection).Http.ResponseHeaders;
   // Start consumes the initial reference: no route object is retained
   result := exchange.Start(THttpAsyncServerConnection(Ctxt.Connection),
     Remote, Addr, Head.Headers, Head.Upgrade, Head.UpstreamHost);
@@ -4012,6 +4027,31 @@ begin
     end;
 end;
 
+// tls-server-end-point is the LOCAL certificate digest, never the client leaf
+function ProxyChannelBinding(Ctxt: THttpServerRequest; out Hash: RawByteString): boolean;
+var
+  tls: INetTls;
+  cert: RawByteString;
+  algo: RawUtf8;
+  temp: THash512Rec;
+  n: integer;
+begin
+  Hash := '';
+  result := false;
+  if not (hsrHttps in Ctxt.ConnectionFlags) or
+     not (Ctxt.Connection is THttpAsyncServerConnection) then
+    exit;
+  tls := THttpAsyncServerConnection(Ctxt.Connection).Secure;
+  if tls = nil then
+    exit;
+  cert := tls.GetLocalCertificate(@algo);
+  n := HashForChannelBinding(cert, algo, temp);
+  if n <= 0 then
+    exit;
+  FastSetRawByteString(Hash, @temp, n);
+  result := true;
+end;
+
 function THttpProxyUrl.Authenticate(Ctxt: THttpServerRequest;
   Http: PHttpRequestContext; Early: boolean): cardinal;
 var
@@ -4066,6 +4106,9 @@ begin
     if not tls and PropNameEquals(fAuthentication[selected].Scheme, 'Basic') then
       exit; // do not solicit or validate Basic passwords over cleartext HTTP
     try
+      if fAuthentication[selected].Runtime.RequiresChannelBinding and
+         not ProxyChannelBinding(Ctxt, req.ChannelBinding) then
+        exit; // never silently downgrade an explicitly required binding
       if (req.Token <> '') and
          (fAuthentication[selected].Runtime.Authenticate(
            fAuthentication[selected].Scheme, req, user, response) = asrMatch) and
@@ -4080,14 +4123,20 @@ begin
           authstatus := hraNegotiate
         else
           authstatus := hraNone; // custom wire scheme: proof still verified
-        Ctxt.SetVerifiedAuthentication(@fAuthentication[selected], user, authstatus);
         if response <> '' then
+        begin
+          if length(Http^.ResponseHeaders) + length(response) + 2 >
+             fOwner.Server.HeadersMaximumSize then
+            exit;
           AppendLine(Http^.ResponseHeaders, [response]);
+        end;
+        Ctxt.SetVerifiedAuthentication(@fAuthentication[selected], user, authstatus);
         result := HTTP_SUCCESS;
         exit;
       end;
     except
       // provider exceptions must fail closed; never log a credential/token
+      Ctxt.ClearVerifiedAuthentication;
       result := HTTP_FORBIDDEN;
     end;
   end;
@@ -6202,14 +6251,19 @@ begin
   if one.fResponseCapture <> nil then
     CaptureProxyHeaderValues(Ctxt, one.fResponseCapture, values);
   headers := Ctxt.OutCustomHeaders;
-  if Http.ResponseHeaders <> '' then
+  // verified frontend response headers are appended by SetupResponse, not edited
+  if (Ctxt.AuthenticationOpaque = nil) and (Http.ResponseHeaders <> '') then
     AppendLine(headers, [Http.ResponseHeaders]);
   result := ApplyProxyHeaderPolicy(one.fResponsePolicy, values,
     fServer.HeadersMaximumSize, headers);
   if not result then
     exit;
-  Ctxt.OutCustomHeaders := headers;
-  Http.ResponseHeaders := '';
+  if Ctxt.AuthenticationOpaque <> nil then
+    result := length(headers) + length(Http.ResponseHeaders) + 2 <= fServer.HeadersMaximumSize
+  else
+    Http.ResponseHeaders := '';
+  if result then
+    Ctxt.OutCustomHeaders := headers;
 end;
 
 function THttpProxyServer.OnExecute(Ctxt: THttpServerRequestAbstract): cardinal;
@@ -6401,5 +6455,8 @@ initialization
   THttpAuthMemorySettings.Register('digest-memory', 'Digest');
   THttpAuthFileSettings.Register('basic-file', 'Basic');
   THttpAuthFileSettings.Register('digest', 'Digest');
+  {$ifndef NOKERBEROSCLIENT}
+  THttpAuthKerberosSettings.Register('kerberos', 'Negotiate');
+  {$endif NOKERBEROSCLIENT}
 
 end.

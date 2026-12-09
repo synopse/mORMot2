@@ -1281,9 +1281,13 @@ type
     // - typically a PSSL on OpenSSL, so you can use e.g. PSSL().PeerCertificate,
     // or a PCtxtHandle on SChannel
     function GetRawTls: pointer;
-    /// return the low-level certificate binary content
+    /// return the peer leaf certificate in DER
     // - and optionally the name of its signature algorithm hash (e.g. 'SHA256')
     function GetRawCert(SignHashName: PRawUtf8 = nil): RawByteString;
+    /// return the local leaf certificate in DER, as selected for this connection
+    // - returns empty if no local certificate is available (e.g. an anonymous client)
+    // - optionally returns its signature algorithm hash, as with GetRawCert()
+    function GetLocalCertificate(SignHashName: PRawUtf8 = nil): RawByteString;
     /// the verified client leaf certificate in DER
     // - returns empty outside a server-side connection with a verified client
     function VerifiedClientCertificate: RawByteString;

@@ -7551,6 +7551,10 @@ begin
           fRequest.OutCustomHeaders := '';
         end;
         headers := fRequest.OutCustomHeaders;
+        if (status <> HTTP_SERVERERROR) and
+           (fRequest.AuthenticationOpaque <> nil) and
+           (fHttp.ResponseHeaders <> '') then
+          AppendLine(headers, [fHttp.ResponseHeaders]);
         AppendHeaderCRLF(headers);
         if (status = HTTP_UNAUTHORIZED) and
            (headers <> '') and

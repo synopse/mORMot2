@@ -587,6 +587,25 @@ function ServerSspiDataNtlm(const aInData: RawByteString): boolean;
 function ServerSspiAuth(var aSecContext: TSecContext;
   const aInData: RawByteString; out aOutData: RawByteString): boolean;
 
+/// acquire acceptor credentials for a keytab and/or Kerberos principal
+// - empty arguments use system GSSAPI defaults, without changing them
+// - an explicit keytab requires gss_acquire_cred_from(), with no fallback
+function ServerSspiAcquireAcceptor(const KeyTab: TFileName;
+  const Principal: RawUtf8): gss_cred_id_t;
+
+/// release an explicitly acquired acceptor credential
+procedure ServerSspiReleaseAcceptor(var Credential: gss_cred_id_t);
+
+/// use a borrowed explicit credential, not owned by aSecContext
+// - caller should keep Credential alive until FreeSecContext()
+function ServerSspiAuthWithCredential(var aSecContext: TSecContext;
+  const aInData: RawByteString; out aOutData: RawByteString;
+  Credential: gss_cred_id_t): boolean;
+
+/// return the authenticated Kerberos principal without NetBIOS/realm mapping
+procedure ServerSspiAuthPrincipal(var aSecContext: TSecContext;
+  out Principal: RawUtf8; Target: boolean = false);
+
 /// Server-side function that returns authenticated user name
 // - aSecContext must be received from previous successful call to ServerSspiAuth
 // - aUserName contains authenticated user name, as 'NETBIOSNAME\username' pattern,
@@ -1357,37 +1376,127 @@ begin
             (PCardinal(aInData)^ or $20202020 = NTLM_LO);
 end;
 
-function ServerSspiAuth(var aSecContext: TSecContext;
-  const aInData: RawByteString; out aOutData: RawByteString): boolean;
+function ServerSspiAcquireAcceptor(const KeyTab: TFileName;
+  const Principal: RawUtf8): gss_cred_id_t;
+var
+  maj, min: cardinal;
+  name: gss_name_t;
+  buf: gss_buffer_desc;
+  store: gss_key_value_set_desc;
+  item: record
+    key, value: PUtf8Char;
+  end;
+  fn: RawUtf8;
+begin
+  result := nil;
+  if not InitializeDomainAuth then
+    raise ENotSupportedException.Create('GSSAPI acceptor credentials are unavailable');
+  if KeyTab <> '' then
+  begin
+    if not Assigned(GssApi.gss_acquire_cred_from) then
+      raise ENotSupportedException.Create('Explicit Kerberos keytabs are unavailable');
+    if not FileIsKeyTab(KeyTab) then
+      raise EGssApi.CreateFmt('Invalid Kerberos keytab', []);
+    StringToUtf8(KeyTab, fn);
+  end;
+  name := nil;
+  try
+    if Principal <> '' then
+    begin
+      buf.length := length(Principal);
+      buf.value := pointer(Principal);
+      maj := GssApi.gss_import_name(min, @buf, GSS_KRB5_NT_PRINCIPAL_NAME, name);
+      GssCheck(maj, min, 'Failed to import service principal');
+    end;
+    try
+      if KeyTab = '' then
+        maj := GssApi.gss_acquire_cred(min, name, GSS_C_INDEFINITE, nil,
+          GSS_C_ACCEPT, result, nil, nil)
+      else
+      begin
+        item.key := 'keytab';
+        item.value := pointer(fn);
+        store.count := 1;
+        store.elements := @item;
+        maj := GssApi.gss_acquire_cred_from(min, name, GSS_C_INDEFINITE, nil,
+          GSS_C_ACCEPT, @store, result, nil, nil);
+      end;
+      GssCheck(maj, min, 'Failed to acquire explicit acceptor credentials');
+      if (maj <> GSS_S_COMPLETE) or (result = nil) then
+        raise EGssApi.CreateFmt('Incomplete Kerberos acceptor credentials', []);
+    except
+      ServerSspiReleaseAcceptor(result);
+      raise;
+    end;
+  finally
+    if name <> nil then
+      GssApi.gss_release_name(min, name);
+  end;
+end;
+
+procedure ServerSspiReleaseAcceptor(var Credential: gss_cred_id_t);
+var
+  min: cardinal;
+begin
+  if Credential <> nil then
+  begin
+    GssApi.gss_release_cred(min, Credential);
+    Credential := nil;
+  end;
+end;
+
+function ServerSspiAuthWithCredential(var aSecContext: TSecContext;
+  const aInData: RawByteString; out aOutData: RawByteString;
+  Credential: gss_cred_id_t): boolean;
 var
   MajStatus, MinStatus: cardinal;
   InBuf: gss_buffer_desc;
   OutBuf: gss_buffer_desc;
   CtxAttr: cardinal;
   Bind: TGssBind;
+  borrowed: boolean;
 begin
   RequireGssApi;
-  if aSecContext.CredHandle = nil then // initial call
+  borrowed := Credential <> nil;
+  if borrowed or (aSecContext.CredHandle = nil) then
   begin
     if ServerSspiDataNtlm(aInData) then
       raise ENotSupportedException.Create(
         'NTLM authentication not supported by the GSSAPI library');
-    MajStatus := GssApi.gss_acquire_cred(
-      MinStatus, nil, GSS_C_INDEFINITE, nil, GSS_C_ACCEPT,
-      aSecContext.CredHandle, nil, nil);
-    GssCheck(MajStatus, MinStatus, 'Failed to acquire credentials for service');
+    if not borrowed then
+    begin
+      MajStatus := GssApi.gss_acquire_cred(
+        MinStatus, nil, GSS_C_INDEFINITE, nil, GSS_C_ACCEPT,
+        aSecContext.CredHandle, nil, nil);
+      GssCheck(MajStatus, MinStatus, 'Failed to acquire credentials for service');
+    end;
   end;
+  if not borrowed then
+    Credential := aSecContext.CredHandle;
   InBuf.length := Length(aInData);
   InBuf.value := PByte(aInData);
   OutBuf.length := 0;
   OutBuf.value := nil;
   MajStatus := GssApi.gss_accept_sec_context(MinStatus, aSecContext.CtxHandle,
-    aSecContext.CredHandle, @InBuf, SetBind(aSecContext, Bind), nil, nil,
+    Credential, @InBuf, SetBind(aSecContext, Bind), nil, nil,
     @OutBuf, @CtxAttr, nil, nil);
-  GssCheck(MajStatus, MinStatus, 'Failed to accept client credentials');
-  result := (MajStatus and GSS_S_CONTINUE_NEEDED) <> 0; // need more client input
-  FastSetRawByteString(aOutData, OutBuf.value, OutBuf.length);
-  GssApi.gss_release_buffer(MinStatus, OutBuf);
+  try
+    GssCheck(MajStatus, MinStatus, 'Failed to accept client credentials');
+    // supplementary replay/sequence errors must not authenticate an HTTP request
+    if borrowed and (MajStatus <> GSS_S_COMPLETE) and
+       (MajStatus <> GSS_S_CONTINUE_NEEDED) then
+      raise EGssApi.CreateFmt('Unexpected Kerberos acceptor status', []);
+    result := (MajStatus and GSS_S_CONTINUE_NEEDED) <> 0;
+    FastSetRawByteString(aOutData, OutBuf.value, OutBuf.length);
+  finally
+    GssApi.gss_release_buffer(MinStatus, OutBuf);
+  end;
+end;
+
+function ServerSspiAuth(var aSecContext: TSecContext;
+  const aInData: RawByteString; out aOutData: RawByteString): boolean;
+begin
+  result := ServerSspiAuthWithCredential(aSecContext, aInData, aOutData, nil);
 end;
 
 var
@@ -1507,32 +1616,53 @@ begin
     FastSetString(aUserName, P, Len);
 end;
 
-procedure ServerSspiAuthUser(var aSecContext: TSecContext;
-  out aUserName: RawUtf8);
+procedure ServerSspiAuthName(var aSecContext: TSecContext;
+  out aUserName: RawUtf8; Principal, Target: boolean);
 var
   MajStatus, MinStatus: cardinal;
   SrcName: gss_name_t;
   OutBuf: gss_buffer_desc;
   NameType: gss_OID;
 begin
+  aUserName := '';
   RequireGssApi;
-  MajStatus := GssApi.gss_inquire_context(MinStatus, aSecContext.CtxHandle,
-    @SrcName, nil, nil, nil, nil, nil, nil);
-  GssCheck(MajStatus, MinStatus,
-    'Failed to inquire security context information (src_name)');
+  if Target then
+    MajStatus := GssApi.gss_inquire_context(MinStatus, aSecContext.CtxHandle,
+      nil, @SrcName, nil, nil, nil, nil, nil)
+  else
+    MajStatus := GssApi.gss_inquire_context(MinStatus, aSecContext.CtxHandle,
+      @SrcName, nil, nil, nil, nil, nil, nil);
+  GssCheck(MajStatus, MinStatus, 'Failed to inquire security context name');
   try
     OutBuf.length := 0;
     OutBuf.value := nil;
     MajStatus := GssApi.gss_display_name(
       MinStatus, SrcName, @OutBuf, @NameType);
-    GssCheck(MajStatus, MinStatus,
-      'Failed to obtain name for authenticated user');
-    if gss_compare_oid(NameType, GSS_KRB5_NT_PRINCIPAL_NAME) then
-      ConvertUserName(PUtf8Char(OutBuf.value), OutBuf.length, aUserName);
-    GssApi.gss_release_buffer(MinStatus, OutBuf);
+    try
+      GssCheck(MajStatus, MinStatus,
+        'Failed to obtain name for authenticated user');
+      if Principal then // caller has already checked the Kerberos mechanism
+        FastSetString(aUserName, OutBuf.value, OutBuf.length)
+      else if gss_compare_oid(NameType, GSS_KRB5_NT_PRINCIPAL_NAME) then
+        ConvertUserName(PUtf8Char(OutBuf.value), OutBuf.length, aUserName);
+    finally
+      GssApi.gss_release_buffer(MinStatus, OutBuf);
+    end;
   finally
     GssApi.gss_release_name(MinStatus, SrcName);
   end;
+end;
+
+procedure ServerSspiAuthUser(var aSecContext: TSecContext;
+  out aUserName: RawUtf8);
+begin
+  ServerSspiAuthName(aSecContext, aUserName, false, false);
+end;
+
+procedure ServerSspiAuthPrincipal(var aSecContext: TSecContext;
+  out Principal: RawUtf8; Target: boolean);
+begin
+  ServerSspiAuthName(aSecContext, Principal, true, Target);
 end;
 
 function SecPackageName(var aSecContext: TSecContext): RawUtf8;

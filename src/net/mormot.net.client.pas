@@ -1290,6 +1290,37 @@ procedure KerberosChannelBinding(const Tls: INetTls; var SecContext: TSecContext
 function KerberosServerAuthHeader(const InputHeaders: RawUtf8;
   InputAuth: PUtf8Char = nil; AuthUser: PRawUtf8 = nil;
   const CbtHash: RawByteString = ''): RawUtf8;
+
+type
+  /// per-route Kerberos over HTTP Negotiate, using SSPI or GSSAPI
+  // - Windows uses the current service account; POSIX may select a keytab/SPN
+  THttpAuthKerberosSettings = class(THttpAuthServerSettings)
+  protected
+    {$ifdef OSPOSIX}
+    fKeytab: TFileName;
+    fServicePrincipal: RawUtf8;
+    {$endif OSPOSIX}
+    fAllowedRealms: TRawUtf8DynArray;
+    fRequireChannelBinding: boolean;
+  public
+    function NewServer: IHttpAuthServer; override;
+  published
+    {$ifdef OSPOSIX}
+    /// optional explicit keytab; otherwise use system GSSAPI acceptor credentials
+    property Keytab: TFileName
+      read fKeytab write fKeytab;
+    /// optional full service principal; otherwise accept services in the keytab
+    property ServicePrincipal: RawUtf8
+      read fServicePrincipal write fServicePrincipal;
+    {$endif OSPOSIX}
+    /// optional exact, case-sensitive filter on the authenticated native realm
+    // - an SSPI name without an explicit realm cannot match this filter
+    property AllowedRealms: TRawUtf8DynArray
+      read fAllowedRealms write fAllowedRealms;
+    /// require the tls-server-end-point hash of the actual server leaf
+    property RequireChannelBinding: boolean
+      read fRequireChannelBinding write fRequireChannelBinding;
+  end;
 {$endif NOKERBEROSCLIENT}
 
 
@@ -5315,13 +5346,20 @@ begin
     SecContext.ChannelBindingsHash := @Temp;
 end;
 
-function KerberosServerAuthHeader(const InputHeaders: RawUtf8;
-  InputAuth: PUtf8Char; AuthUser: PRawUtf8; const CbtHash: RawByteString): RawUtf8;
+// shared by the existing listener-wide wrapper and explicit route acceptors:
+// Credential is borrowed: a PSecHandle on Windows, a GSS handle on POSIX;
+// the legacy wrapper supplies nil and retains the existing identity format
+function KerberosServerAuthToken(Token: PUtf8Char; TokenLen: PtrInt;
+  AuthUser: PRawUtf8; const CbtHash: RawByteString; Credential: pointer;
+  const ExpectedService: RawUtf8): RawUtf8;
 var
-  authend: PUtf8Char;
   bin, bout: RawByteString;
   ctx: TSecContext;
   len {$ifdef OSPOSIX}, major, minor, flags {$endif OSPOSIX}: cardinal;
+  {$ifdef OSPOSIX}
+  mech: gss_OID;
+  target: RawUtf8;
+  {$endif OSPOSIX}
 begin
   FastAssignNew(result);
   if AuthUser <> nil then
@@ -5331,25 +5369,18 @@ begin
   if len <> 0 then
   begin
     if len > SizeOf(THash512) then
-      exit; // clearly not a common digital hash as expected by the RFC
+      exit;
     {$ifdef OSWINDOWS}
     if OSVersion < wSeven then
       exit;
     {$endif OSWINDOWS}
   end;
-  // locate and parse 'Authorization: Negotiate <base64>'
-  if InputAuth = nil then
-    InputAuth := FindNameValuePrefix(pointer(InputHeaders),
-      'AUTHORIZATION:', 'NEGOTIATE ');
-  if (InputAuth = nil) or
-     not InitializeDomainAuth then
-    exit;
-  authend := PosChar(InputAuth, #13);
-  if (authend = nil) or
-     not Base64ToBin(PAnsiChar(InputAuth), authend - InputAuth, bin) or
+  if (Token = nil) or
+     (TokenLen <= 0) or
+     not InitializeDomainAuth or
+     not Base64ToBin(PAnsiChar(Token), TokenLen, bin) or
      ServerSspiDataNtlm(bin) then
     exit;
-  // make the actual authentication using SSPI or GSSAPI
   InvalidateSecContext(ctx);
   try
     if CbtHash <> '' then
@@ -5357,30 +5388,314 @@ begin
       ctx.ChannelBindingsHash    := pointer(CbtHash);
       ctx.ChannelBindingsHashLen := length(CbtHash);
     end;
-    if ServerSspiAuth(ctx, bin, bout) then // may raise ESynSspi/EGssApi
-      exit; // only a single roundtrip is supported yet
-    {$ifdef OSWINDOWS} // explicit NTLM rejection is needed on Windows
+    if Credential <> nil then
+    begin
+      if ServerSspiAuthWithCredential(ctx, bin, bout,
+           {$ifdef OSWINDOWS}PSecHandle(Credential){$else}Credential{$endif}) then
+        exit; // only a single roundtrip is supported yet
+    end
+    else if ServerSspiAuth(ctx, bin, bout) then
+      exit;
+    {$ifdef OSWINDOWS}
     if not PropNameEquals(SecPackageName(ctx), 'Kerberos') then
       exit;
     {$else}
-    if CbtHash <> '' then
+    if (Credential <> nil) or
+       (CbtHash <> '') then
     begin
-      // providing bindings to GSSAPI is not enough
+      // verify the actual negotiated mechanism and any required CBT
       flags := 0;
+      mech := nil;
       major := GssApi.gss_inquire_context(minor, ctx.CtxHandle,
-                 nil, nil, nil, nil, @flags, nil, nil);
-      GssCheck(major, minor, 'KerberosServerAuthHeader: channel binding');
-      if (flags and GSS_C_CHANNEL_BOUND_FLAG) = 0 then
-        exit; // require the verified binding flag
+                 nil, nil, nil, @mech, @flags, nil, nil);
+      GssCheck(major, minor, 'KerberosServerAuthToken: inquire context');
+      if (Credential <> nil) and not gss_compare_oid(mech, GSS_C_MECH_KRB5) then
+        exit; // reject NTLM even when hidden within SPNEGO
+      if (CbtHash <> '') and ((flags and GSS_C_CHANNEL_BOUND_FLAG) = 0) then
+        exit;
+      if (Credential <> nil) and (ExpectedService <> '') then
+      begin
+        ServerSspiAuthPrincipal(ctx, target, true);
+        if target <> ExpectedService then
+          exit; // do not accept a ticket for another configured service
+      end;
     end;
     {$endif OSWINDOWS}
     if AuthUser <> nil then
-      ServerSspiAuthUser(ctx, AuthUser^); // retrieve the authenticated identity
-    // return the token generated by GSSAPI/SSPI as an HTTP response header
-    result := BinToBase64(bout, SECPKGNAMEHTTPWWWAUTHENTICATE, '', false);
+      if Credential <> nil then
+      begin
+        ServerSspiAuthPrincipal(ctx, AuthUser^);
+        {$ifdef OSWINDOWS}
+        if (PosExChar('@', AuthUser^) = 0) and
+           (PosExChar('\', AuthUser^) = 0) then
+        begin
+          ServerSspiAuthUser(ctx, AuthUser^);
+          // fallback is only a domain-qualified Windows name, never a realm
+          if PosExChar('\', AuthUser^) = 0 then
+            AuthUser^ := '';
+        end;
+        {$endif OSWINDOWS}
+      end
+      else
+        ServerSspiAuthUser(ctx, AuthUser^);
+    if (bout = '') and (Credential <> nil) then
+      result := 'WWW-Authenticate: Negotiate'
+    else
+      result := BinToBase64(bout, SECPKGNAMEHTTPWWWAUTHENTICATE, '', false);
   finally
     FreeSecContext(ctx);
   end;
+end;
+
+function KerberosServerAuthHeader(const InputHeaders: RawUtf8;
+  InputAuth: PUtf8Char; AuthUser: PRawUtf8; const CbtHash: RawByteString): RawUtf8;
+var
+  authend: PUtf8Char;
+begin
+  FastAssignNew(result);
+  if AuthUser <> nil then
+    AuthUser^ := '';
+  if InputAuth = nil then
+    InputAuth := FindNameValuePrefix(pointer(InputHeaders),
+      'AUTHORIZATION:', 'NEGOTIATE ');
+  if InputAuth = nil then
+    exit;
+  authend := PosChar(InputAuth, #13);
+  if authend <> nil then
+    result := KerberosServerAuthToken(InputAuth, authend - InputAuth,
+      AuthUser, CbtHash, nil, '');
+end;
+
+type
+  THttpNegotiateServer = class(THttpAuthServer)
+  protected
+    {$ifdef OSWINDOWS}
+    fCredential: TSecHandle;
+    fCredentialReady: boolean;
+    {$else}
+    fSafe: TRWLightLock;
+    fCredential: gss_cred_id_t;
+    fKeytab: TFileName;
+    fPrincipal: RawUtf8;
+    fKeytabSize: Int64;
+    fKeytabTime: TUnixMSTime;
+    {$endif OSWINDOWS}
+    fAllowedRealms: TRawUtf8DynArray;
+    fRequireChannelBinding: boolean;
+  public
+    constructor Create(Settings: THttpAuthKerberosSettings); reintroduce;
+    destructor Destroy; override;
+    function Realm: RawUtf8; override;
+    function Challenge(const Scheme: RawUtf8; Opaque: Int64): RawUtf8; override;
+    function Authenticate(const Scheme: RawUtf8; const Request: THttpAuthRequest;
+      out User, Response: RawUtf8): TAuthServerResult; override;
+    function RequiresChannelBinding: boolean; override;
+    {$ifdef OSPOSIX}
+    procedure Refresh; override;
+    {$endif OSPOSIX}
+  end;
+
+constructor THttpNegotiateServer.Create(Settings: THttpAuthKerberosSettings);
+begin
+  inherited Create;
+  fAllowedRealms := Settings.fAllowedRealms;
+  fRequireChannelBinding := Settings.fRequireChannelBinding;
+  {$ifdef OSWINDOWS}
+  try
+    ServerSspiAcquireAcceptor(fCredential);
+    fCredentialReady := true;
+  except
+    EDigest.RaiseUtf8('Cannot acquire Windows Negotiate acceptor', []);
+  end;
+  {$else}
+  if Settings.fKeytab <> '' then
+    fKeytab := ExpandFileName(Settings.fKeytab);
+  fPrincipal := Settings.fServicePrincipal;
+  Refresh; // startup must fail if acceptor credentials cannot be acquired
+  {$endif OSWINDOWS}
+end;
+
+destructor THttpNegotiateServer.Destroy;
+begin
+  {$ifdef OSWINDOWS}
+  if fCredentialReady then
+    ServerSspiReleaseAcceptor(fCredential);
+  {$else}
+  ServerSspiReleaseAcceptor(fCredential);
+  {$endif OSWINDOWS}
+  inherited Destroy;
+end;
+
+function THttpNegotiateServer.Realm: RawUtf8;
+begin
+  result := ''; // Negotiate has no HTTP realm parameter
+end;
+
+function THttpNegotiateServer.Challenge(const Scheme: RawUtf8;
+  Opaque: Int64): RawUtf8;
+begin
+  result := '';
+  if PropNameEquals(Scheme, 'Negotiate') then
+    result := 'WWW-Authenticate: Negotiate'#13#10;
+end;
+
+function THttpNegotiateServer.RequiresChannelBinding: boolean;
+begin
+  result := fRequireChannelBinding;
+end;
+
+{$ifdef OSPOSIX}
+procedure THttpNegotiateServer.Refresh;
+var
+  fs: Int64;
+  ft: TUnixMSTime;
+  cred: gss_cred_id_t;
+begin
+  fSafe.WriteLock;
+  try
+    if fKeytab = '' then
+    begin
+      // the OS manages default credentials. No explicit file to watch
+      if fCredential <> nil then
+        exit;
+      fs := 0;
+      ft := 0;
+    end
+    else
+    begin
+      if not FileInfoByName(fKeytab, fs, ft) or (fs <= 0) then
+      begin
+        ServerSspiReleaseAcceptor(fCredential);
+        EDigest.RaiseUtf8('Kerberos keytab missing', []);
+      end;
+      if (fCredential <> nil) and (fs = fKeytabSize) and (ft = fKeytabTime) then
+        exit;
+    end;
+    try
+      cred := ServerSspiAcquireAcceptor(fKeytab, fPrincipal);
+    except
+      // do not keep accepting with a removed/invalid replacement keytab
+      ServerSspiReleaseAcceptor(fCredential);
+      EDigest.RaiseUtf8('Cannot acquire Kerberos acceptor credentials', []);
+    end;
+    ServerSspiReleaseAcceptor(fCredential);
+    fCredential := cred;
+    fKeytabSize := fs;
+    fKeytabTime := ft;
+  finally
+    fSafe.WriteUnLock;
+  end;
+end;
+{$endif OSPOSIX}
+
+function KerberosRealmPos(const Principal: RawUtf8): PtrInt;
+begin
+  // gss_display_name escapes literal @ and backslash in a principal
+  result := 1;
+  while result <= length(Principal) do
+    case Principal[result] of
+      '@': exit;
+      '\': inc(result, 2);
+    else
+      inc(result);
+    end;
+  result := 0;
+end;
+
+function THttpNegotiateServer.Authenticate(const Scheme: RawUtf8;
+  const Request: THttpAuthRequest; out User, Response: RawUtf8): TAuthServerResult;
+var
+  principal, reply, realmname: RawUtf8;
+  i: PtrInt;
+begin
+  User := '';
+  Response := '';
+  result := asrRejected;
+  if not PropNameEquals(Scheme, 'Negotiate') or (Request.Token = '') or
+     (fRequireChannelBinding and (Request.ChannelBinding = '')) then
+    exit;
+  {$ifdef OSWINDOWS}
+  if not fCredentialReady then
+    exit;
+  reply := KerberosServerAuthToken(pointer(Request.Token), length(Request.Token),
+    @principal, Request.ChannelBinding, @fCredential, '');
+  {$else}
+  fSafe.ReadLock;
+  try
+    if fCredential = nil then
+      exit;
+    reply := KerberosServerAuthToken(pointer(Request.Token), length(Request.Token),
+      @principal, Request.ChannelBinding, fCredential, fPrincipal);
+  finally
+    fSafe.ReadUnLock;
+  end;
+  {$endif OSWINDOWS}
+  if (principal = '') or (reply = '') then
+    exit;
+  {$ifdef OSWINDOWS}
+  if PosExChar('\', principal) <> 0 then
+    i := 0 // a SAM-compatible name is not a native Kerberos realm assertion
+  else
+    i := KerberosRealmPos(principal);
+  {$else}
+  i := KerberosRealmPos(principal);
+  {$endif OSWINDOWS}
+  if (i <= 1) or (i >= length(principal)) then
+  begin
+    {$ifdef OSWINDOWS}
+    // A native DOMAIN\user identity is usable, but not a DNS realm assertion.
+    if (fAllowedRealms <> nil) or (PosExChar('\', principal) <= 1) or
+       (PosExChar('\', principal) = length(principal)) then
+      exit;
+    {$else}
+    exit; // retain the authenticated realm, including cross-realm users
+    {$endif OSWINDOWS}
+  end;
+  if fAllowedRealms <> nil then
+  begin
+    realmname := copy(principal, i + 1, MaxInt);
+    i := 0;
+    while (i < length(fAllowedRealms)) and (fAllowedRealms[i] <> realmname) do
+      inc(i);
+    if i = length(fAllowedRealms) then
+      exit;
+  end;
+  User := principal;
+  if reply <> 'WWW-Authenticate: Negotiate' then
+  begin
+    Response := reply;
+    AppendHeaderCRLF(Response);
+  end;
+  result := asrMatch;
+end;
+
+function THttpAuthKerberosSettings.NewServer: IHttpAuthServer;
+var
+  i: PtrInt;
+  {$ifdef OSPOSIX}
+  p: PtrInt;
+  {$endif OSPOSIX}
+begin
+  result := nil;
+  {$ifdef OSPOSIX}
+  if fServicePrincipal <> '' then
+  begin
+    p := KerberosRealmPos(fServicePrincipal);
+    if (p <= 1) or (p = length(fServicePrincipal)) or
+       HasControlChars(pointer(fServicePrincipal), length(fServicePrincipal)) then
+      EDigest.RaiseUtf8('Invalid Kerberos ServicePrincipal (expected full principal)', []);
+  end;
+  {$endif OSPOSIX}
+  {$ifdef OSWINDOWS}
+  if fRequireChannelBinding and (OSVersion < wSeven) then
+    EDigest.RaiseUtf8('Kerberos channel binding requires Windows 7 or later', []);
+  {$endif OSWINDOWS}
+  for i := 0 to high(fAllowedRealms) do
+    if (fAllowedRealms[i] = '') or
+       HasControlChars(pointer(fAllowedRealms[i]), length(fAllowedRealms[i])) or
+       (PosExChar('@', fAllowedRealms[i]) <> 0) then
+      EDigest.RaiseUtf8('Invalid Kerberos AllowedRealms entry', []);
+  result := THttpNegotiateServer.Create(self);
 end;
 
 // see https://developer.mozilla.org/en-US/docs/Web/HTTP/Authentication

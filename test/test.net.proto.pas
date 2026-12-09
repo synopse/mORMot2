@@ -380,6 +380,7 @@ type
     function GetCipherName: RawUtf8;
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
+    function GetLocalCertificate(SignHashName: PRawUtf8): RawByteString;
     function VerifiedClientCertificate: RawByteString;
     function Receive(Buffer: pointer; var Length: integer): TNetResult; virtual;
     function ReceivePending: integer;
@@ -428,6 +429,13 @@ end;
 function TFakeNetTls.GetRawCert(SignHashName: PRawUtf8): RawByteString;
 begin
   result := '';
+end;
+
+function TFakeNetTls.GetLocalCertificate(SignHashName: PRawUtf8): RawByteString;
+begin
+  result := '';
+  if SignHashName <> nil then
+    SignHashName^ := '';
 end;
 
 function TFakeNetTls.VerifiedClientCertificate: RawByteString;
@@ -12880,6 +12888,55 @@ begin
     result := HTTP_SUCCESS;
 end;
 
+type
+  TTestNegotiateAuthServer = class(THttpAuthServer)
+  public
+    function Realm: RawUtf8; override;
+    function Challenge(const Scheme: RawUtf8; Opaque: Int64): RawUtf8; override;
+    function Authenticate(const Scheme: RawUtf8; const Request: THttpAuthRequest;
+      out User, Response: RawUtf8): TAuthServerResult; override;
+  end;
+
+  TTestNegotiateAuthSettings = class(THttpAuthServerSettings)
+  public
+    function NewServer: IHttpAuthServer; override;
+  end;
+
+var
+  TestNegotiateAuthCalls: integer;
+
+function TTestNegotiateAuthServer.Realm: RawUtf8;
+begin
+  result := '';
+end;
+
+function TTestNegotiateAuthServer.Challenge(const Scheme: RawUtf8;
+  Opaque: Int64): RawUtf8;
+begin
+  result := 'WWW-Authenticate: Negotiate'#13#10;
+end;
+
+function TTestNegotiateAuthServer.Authenticate(const Scheme: RawUtf8;
+  const Request: THttpAuthRequest; out User, Response: RawUtf8): TAuthServerResult;
+begin
+  LockedInc32(@TestNegotiateAuthCalls);
+  User := '';
+  Response := '';
+  result := asrRejected;
+  // Deliberately fake GSS tokens: exercise the generic HTTP lifecycle only.
+  if (Scheme = 'Negotiate') and (Request.Token = 'ZmFrZQ==') then
+  begin
+    User := 'machine$@EXAMPLE.COM';
+    Response := 'WWW-Authenticate: Negotiate ZmluYWw='#13#10;
+    result := asrMatch;
+  end;
+end;
+
+function TTestNegotiateAuthSettings.NewServer: IHttpAuthServer;
+begin
+  result := TTestNegotiateAuthServer.Create;
+end;
+
 procedure TNetworkProtocols.DoHttpAsyncProxy(Sender: TObject);
 var
   env: TAsyncHttpProxyTest;
@@ -13392,6 +13449,8 @@ begin
     // exercise the AddAsyncProxy public route through THttpProxyServer
     client.Free;
     client := nil;
+    TTestNegotiateAuthSettings.Register('negotiate-test', 'Negotiate');
+    TestNegotiateAuthCalls := 0;
     settings := THttpProxyServerSettings.Create;
     settings.Server.Port := '0';
     settings.Server.ThreadCount := 2;
@@ -13488,6 +13547,29 @@ begin
     end;
     with settings.AddAsyncProxy(uri) do
     begin
+      Path := '/negotiate-buffered/*';
+      StripPrefix := '/negotiate-buffered';
+      Authentication := _Json('{"mode":"negotiate-test"}');
+      RequestHeaders := _Json('{"X-Policy-URI":"$remote_user|$auth_scheme|' +
+        '$http_authorization|$http_x_remote_user"}');
+      ResponseHeaders := _Json('{"X-Auth-Test":"$remote_user|$auth_scheme"}');
+      OnDownstreamResponseHeaders := env.EditHeaders;
+    end;
+    with settings.AddAsyncProxy(uri) do
+    begin
+      Path := '/negotiate-stream/*';
+      StripPrefix := '/negotiate-stream';
+      StreamFixedLength := true;
+      Authentication := _Json('[{"mode":"negotiate-test"},' +
+        '{"mode":"basic","realm":"alternative","users":{"reader":"secret"}}]');
+      AllowInsecureBasic := true;
+      RequestHeaders := _Json('{"X-Policy-URI":"$remote_user|$auth_scheme|' +
+        '$http_authorization|$http_x_remote_user"}');
+      ResponseHeaders := _Json('{"X-Auth-Test":"$remote_user|$auth_scheme"}');
+      OnDownstreamResponseHeaders := env.EditHeaders;
+    end;
+    with settings.AddAsyncProxy(uri) do
+    begin
       Path := '(?i)/mounted/*';
       StripPrefix := '/mounted';
       StreamFixedLength := true;
@@ -13529,6 +13611,36 @@ begin
       HTTP_SUCCESS);
     CheckEqual(client.HeaderGetValue('X-ORIGIN-POLICY-URI'), 'reader|Basic||');
     CheckEqual(client.HeaderGetValue('X-AUTH-TEST'), 'reader|Basic');
+    CheckEqual(client.Get('/negotiate-buffered/get', 5000), HTTP_UNAUTHORIZED);
+    CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), 'Negotiate');
+    CheckEqual(client.Get('/negotiate-buffered/get', 5000,
+      'Authorization: Negotiate ZmFrZQ=='#13#10'X-Remote-User: forged'), HTTP_SUCCESS);
+    CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), 'Negotiate ZmluYWw=');
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-POLICY-URI'),
+      'machine$@EXAMPLE.COM|Negotiate||');
+    CheckEqual(client.HeaderGetValue('X-AUTH-TEST'), 'machine$@EXAMPLE.COM|Negotiate');
+    CheckEqual(client.HeaderGetValue('X-EDITED'), 'yes');
+    CheckEqual(TestNegotiateAuthCalls, 1, 'one buffered authentication');
+    CheckEqual(client.Get('/negotiate-stream/get', 5000), HTTP_UNAUTHORIZED);
+    Check(PosEx('WWW-Authenticate: Negotiate'#13#10, client.Headers) > 0);
+    Check(PosEx('WWW-Authenticate: Basic realm="alternative"', client.Headers) >
+      PosEx('WWW-Authenticate: Negotiate'#13#10, client.Headers));
+    CheckEqual(client.Get('/negotiate-stream/get', 5000,
+      'Authorization: Negotiate ZmFrZQ=='), HTTP_SUCCESS);
+    CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), 'Negotiate ZmluYWw=');
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-POLICY-URI'),
+      'machine$@EXAMPLE.COM|Negotiate||');
+    CheckEqual(client.HeaderGetValue('X-AUTH-TEST'), 'machine$@EXAMPLE.COM|Negotiate');
+    CheckEqual(client.HeaderGetValue('X-EDITED'), 'yes');
+    CheckEqual(TestNegotiateAuthCalls, 2, 'one streaming authentication');
+    CheckEqual(client.Get('/negotiate-stream/get', 5000,
+      'Authorization: Negotiate invalid'), HTTP_UNAUTHORIZED);
+    CheckEqual(TestNegotiateAuthCalls, 3);
+    CheckEqual(client.Get('/negotiate-stream/get', 5000,
+      'Authorization: Basic cmVhZGVyOnNlY3JldA=='), HTTP_SUCCESS);
+    CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), '', 'no stale final token');
+    CheckEqual(client.HeaderGetValue('X-AUTH-TEST'), 'reader|Basic');
+    CheckEqual(TestNegotiateAuthCalls, 3, 'no fallback to Negotiate');
     CheckEqual(client.Get('/policy-buffered/a%62?q=1', 5000,
       'Referer: forged'#13#10'X-Policy-URI: forged'), HTTP_SUCCESS);
     CheckEqual(client.HeaderGetValue('X-ORIGIN-POLICY-URI'), '/policy-buffered/a%62?q=1');
@@ -13743,6 +13855,8 @@ end;
 
 type
   THttpProxyAclTest = class
+    LocalCertificate: RawByteString;
+    LocalCertHash: RawUtf8;
     function Reject(Ctxt: THttpServerRequestAbstract): cardinal;
     function Origin(Ctxt: THttpServerRequestAbstract): cardinal;
     procedure ForwardIdentity(Ctxt: THttpServerRequest; var Headers: RawUtf8);
@@ -13778,7 +13892,11 @@ procedure THttpProxyAclTest.ForwardIdentity(Ctxt: THttpServerRequest;
   var Headers: RawUtf8);
 var
   cert: RawByteString;
+  tls: INetTls;
 begin
+  tls := THttpAsyncServerConnection(Ctxt.Connection).Secure;
+  if tls <> nil then
+    LocalCertificate := tls.GetLocalCertificate(@LocalCertHash);
   cert := THttpAsyncServerConnection(Ctxt.Connection).VerifiedClientCertificate;
   if cert = '' then
     exit;
@@ -13940,6 +14058,11 @@ begin
     CheckEqual(c.Get('/protected/test', 5000, FORGED), HTTP_SUCCESS);
     CheckEqual(c.Content, Sha1(clientCert.Save(cccCertOnly, '', ccfBinary)),
       'exact certificate identity on streaming route');
+    Check(env.LocalCertificate = serverCert.Save(cccCertOnly, '', ccfBinary),
+      'local server certificate must not be the authenticated client leaf');
+    CheckEqual(env.LocalCertHash, 'SHA256');
+    Check(c.Secure.GetLocalCertificate = clientCert.Save(cccCertOnly, '', ccfBinary),
+      'local TLS client certificate');
     CheckEqual(c.HeaderGetValue('X-ORIGIN-IP'), '127.0.0.1');
     CheckEqual(c.HeaderGetValue('X-ORIGIN-PROTO'), 'https');
     CheckEqual(c.Get('/public/test', 5000, FORGED), HTTP_SUCCESS);
@@ -15345,8 +15468,10 @@ var
   const
     BASIC_AUTH: RawUtf8 = 'Authorization: Basic cmVhZGVyOnNlY3JldA==';
     BAD_AUTH: RawUtf8 = 'Authorization: Basic cmVhZGVyOmJhZA==';
-    BAD_CONFIG: array[0..8] of RawUtf8 = (
+    BAD_CONFIG: array[0..10] of RawUtf8 = (
       '[]', '[null]', '{"mode":"unknown"}',
+      '{"mode":"kerberos","allowed-realms":[""]}',
+      '{"mode":"kerberos","service-principal":"invalid"}',
       '{"mode":"basic","realm":"r","users":{}}',
       '{"mode":"basic","realm":"r","users":{"u":"p"},"typo":1}',
       '{"mode":"basic","realm":"r","users":{"u":1}}',
@@ -17509,6 +17634,7 @@ type
     fHugeLength: integer;
     fClientError: RawUtf8;
     fClientKeyReady: boolean;
+    fLocalCertMatches: boolean;
     Body: RawByteString;
     ExpectedHash: cardinal;
     class procedure DoRunCase(Sender: TObject);
@@ -17557,8 +17683,20 @@ begin
 end;
 
 function TRunCase.DoHugeRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+var
+  tls: INetTls;
+  cert: RawByteString;
+  hash: RawUtf8;
+  digest: THash512Rec;
 begin
   result := HTTP_SUCCESS;
+  tls := THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection).Secure;
+  if tls <> nil then
+  begin
+    cert := tls.GetLocalCertificate(@hash);
+    fLocalCertMatches := (cert = Server.Save(cccCertOnly, '', ccfBinary)) and
+      (HashForChannelBinding(cert, hash, digest) = 32);
+  end;
   if Ctxt.Url <> '/huge' then
   begin
     Ctxt.OutContent := 'ok';
@@ -17687,6 +17825,16 @@ begin
     SetLength(reply, len);
     result := (net = nrOK) and
               (PosEx('HTTP/', reply) = 1);
+    if result and (stfExpected in Flags) then
+    begin
+      if Certificate = nil then
+        Test.Check(secure.GetLocalCertificate = '', 'no TLS client certificate')
+      else
+        Test.Check(secure.GetLocalCertificate =
+          Certificate.Save(cccCertOnly, '', ccfBinary), 'local TLS client leaf');
+      Test.Check(secure.GetRawCert = Server.Save(cccCertOnly, '', ccfBinary),
+        'remote TLS server leaf');
+    end;
     if Assigned(log) then
       log.Log(sllDebug, 'TlsClient Receive: reply=%', [reply], self);
     if not result then
@@ -17826,12 +17974,11 @@ begin
       Test.Check(tls.CASystemStores = [],
         'unexpected CASystemStores');
     end;
+    // also verify local certificate retrieval for ordinary GET/mTLS requests
+    http.OnRequest := DoHugeRequest;
     if stfHugeContent in Flags then
-    begin
-      http.OnRequest := DoHugeRequest;
       // otherwise the default maximum body size may interfere
       http.MaximumAllowedContentLength := length(Body) * 2;
-    end;
     http.WaitStarted(10, @tls);
     // AfterBind owns independent references/copies of all custom trust input.
     if raw <> nil then
@@ -17859,6 +18006,8 @@ begin
          fAfterUseful, fEachCount, fEachInvalid], self);
     Test.CheckUtf8(connected = (stfExpected in Flags), 'connected=% expected=% [%]',
       [ord(connected), ord(stfExpected in Flags), fClientError]);
+    if connected and (stfExpected in Flags) then
+      Test.Check(fLocalCertMatches, 'actual local TLS server certificate and hash');
     if (stfCallbacks in Flags) and
        not (stfRejectEach in Flags) then
     begin

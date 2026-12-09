@@ -1593,6 +1593,8 @@ type
       virtual; abstract;
     function Authenticate(const Scheme: RawUtf8; const Request: THttpAuthRequest;
       out User, Response: RawUtf8): TAuthServerResult; virtual; abstract;
+    /// true if this provider requires a verified TLS server-end-point hash
+    function RequiresChannelBinding: boolean; virtual;
     procedure Refresh; virtual;
   end;
 
@@ -4846,6 +4848,11 @@ end;
 
 procedure THttpAuthServer.Refresh;
 begin
+end;
+
+function THttpAuthServer.RequiresChannelBinding: boolean;
+begin
+  result := false;
 end;
 
 function TBasicAuthServer.Challenge(const Scheme: RawUtf8;
