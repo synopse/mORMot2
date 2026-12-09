@@ -1149,6 +1149,7 @@ type
     property PacketType: TSocketIOPacket
       read fPacketType;
     /// optional low-level Socket.IO acknowledge ID of this message
+    // - SIO_NO_ACK if there is none, since 0 is a valid ID
     property ID: TSocketIOAckID
       read fID;
     /// optional low-level Socket.IO binary attachement numbers in this message
@@ -1174,7 +1175,9 @@ type
 
 const
   /// constant used if no TSocketIOAckID is necessary
-  SIO_NO_ACK = 0;
+  // - not 0, which is a valid ID: socket.io-client and the Node.js server
+  // number their acknowledgments from 0
+  SIO_NO_ACK = -1;
 
   /// the TSocketIOPacket kinds which are followed by binary attachments
   SIO_BINARY = [sioBinaryEvent, sioBinaryAck];
@@ -3893,7 +3896,7 @@ end;
 procedure TSocketIOMessage.Reset;
 begin
   fSender := nil;
-  fID := 0;
+  fID := SIO_NO_ACK;
   fData := nil;
   fDataLen := 0;
   fBinaryAttachment := 0;
@@ -3956,14 +3959,18 @@ begin
         dec(PayLoadLen);
       end;
     end;
-    if fID = 0 then
-      while (PayLoadLen <> 0) and
-            (PayLoad^ in ['0'..'9']) do
-      begin
+    if (fID = SIO_NO_ACK) and
+       (PayLoadLen <> 0) and
+       (PayLoad^ in ['0'..'9']) then
+    begin
+      fID := 0;
+      repeat
         fID := (fID * 10) + (ord(PayLoad^) - ord('0'));
         inc(PayLoad);
         dec(PayLoadLen);
-      end;
+      until (PayLoadLen = 0) or
+            not (PayLoad^ in ['0'..'9']);
+    end;
   end;
   result := true;
   if PayLoadLen = 0 then
@@ -4244,7 +4251,7 @@ function TSocketIORemoteNamespace.GenerateAckId(
   const aOnAck: TOnSocketIOAck): TSocketIOAckID;
 var
   cb: PSocketIOCallback;
-  n: PtrInt;
+  n, i: PtrInt;
 begin
   result := SIO_NO_ACK;
   if not Assigned(aOnAck) then
@@ -4258,6 +4265,8 @@ begin
     if cb = nil then
     begin
       SetLength(fCallbacks, NextGrow(n)); // no void slot: allocate some new ones
+      for i := n + 1 to high(fCallbacks) do
+        fCallbacks[i].Ack := SIO_NO_ACK; // void, since zero is a valid ID
       cb := @fCallbacks[n];
     end;
     cb^.Ack := result;
