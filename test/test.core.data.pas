@@ -10552,6 +10552,16 @@ begin
     '<a>&#x110000;</a>');
   XmlExpectRaise(xpeUnexpectedEndTag, 'lone end tag',
     '</a>');
+  XmlExpectRaise(xpeWrongEndTag, 'shorter end tag',
+    '<ab></a>');
+  XmlExpectRaise(xpeWrongEndTag, 'longer end tag',
+    '<a></ab>');
+  XmlExpectRaise(xpeWrongEndTag, 'end tag with namespace',
+    '<a></ns:a>');
+  XmlExpectRaise(xpeEofEndTag, 'end tag with attribute',
+    '<a></a b>');
+  XmlExpectRaise(xpeEofEndTag, 'truncated end tag',
+    '<a></a');
   XmlExpectRaise(xpeEofInComment, 'eof in comment',
     '<a><!-- x</a>');
   XmlExpectRaise(xpeEofInCdata, 'eof in cdata',
@@ -10586,6 +10596,7 @@ var
   i, n: PtrInt;
   maxcp: RawUtf8;
   buf: array[0..7] of AnsiChar;
+  raw: PUtf8Char;
 
   procedure Scan(var x: TXmlParser; len: PtrInt; const Context: string);
   // consume all tokens of an already Init-ed parser, checking that no
@@ -10859,6 +10870,25 @@ begin
   NoTerm('<a b="c"/>', 'attribute');
   NoTerm('<a>&amp;</a>', 'entity');
   NoTerm(XML1, 'xml1');
+  // 6. end tags are compared in place with the name of the current element
+  ExpectOk('end tag blank', '<a></a >');
+  ExpectOk('end tag lf', '<a></a'#10'>');
+  ExpectOk('end tag namespace', '<ns:a></ns:a>');
+  ExpectOk('end tag stripped', '<ns:a></a>', [xpoStripNamespacePrefix]);
+  ExpectOk('end tag stripped 2', '<a></ns:a>', [xpoStripNamespacePrefix]);
+  NoTerm('<a><bc></bc ></a>', 'end tags');
+  // a truncated end tag shorter than the current element name should not be
+  // compared past the end of the input
+  raw := GetmemDualAccessPagesLock('<abc></a');
+  if Check(raw <> nil, 'GetmemDualAccessPagesLock') then
+  try
+    p.Init(raw, 8, [xpoNoException]);
+    repeat
+    until p.ParseNext in [xtEof, xtError];
+    Check(p.LastError = xpeEofEndTag, 'truncated end tag');
+  finally
+    GetmemDualAccessPagesUnLock;
+  end;
 end;
 
 procedure TTestCoreProcess.XmlToVariant;

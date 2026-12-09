@@ -2839,6 +2839,28 @@ begin
               begin
                 // </name> end tag
                 inc(p);
+                if (Depth <> 0) and
+                   (e - p > fStackLen[Depth - 1]) and
+                   CompareMemSmall(fBegin + fStackPos[Depth - 1], p,
+                     fStackLen[Depth - 1]) then
+                begin
+                  // most end tags close the current element: no ParseName()
+                  Name.Text := p;
+                  Name.Len := fStackLen[Depth - 1];
+                  inc(p, Name.Len);
+                  while (p < e) and
+                        (p^ <= ' ') do
+                    inc(p);
+                  if (p < e) and
+                     (p^ = '>') then
+                  begin
+                    inc(p);
+                    dec(Depth);
+                    Kind := xtElementEnd;
+                    break;
+                  end;
+                  p := Name.Text; // the regular path below will set LastError
+                end;
                 p := ParseName(p, e);
                 if Name.Len <> 0 then
                   if (p < e) and
