@@ -261,7 +261,8 @@ type
     // - 0 is reserved for stored, 1 for TAlgoSynLz, 2/3 for TAlgoDeflate/Fast
     // (in mormot.core.zip.pas), 4/5/6 for TAlgoLizard/Fast/Huffman
     // (in mormot.lib.lizard.pas), 7/8 for TAlgoRleLZ/TAlgoRle, 9/10 for limited
-    // TAlgoGZ/TAlgoGZFast (in mormot.core.zip.pas)
+    // TAlgoGZ/TAlgoGZFast (in mormot.core.zip.pas), 11 for TAlgoZstd (in
+    // mormot.lib.zstd.pas), 12 for TAlgoBzip2 (in mormot.lib.bzip2.pas)
     property AlgoID: byte
       read fAlgoID;
     /// the usual file extension of this algorithm
@@ -616,6 +617,7 @@ const
   COMPRESS_RLE         = 8;
   COMPRESS_GZ          = 9;
   COMPRESS_GZFAST      = 10;
+  COMPRESS_BZIP2       = 12; // 11 is used by mormot.lib.zstd.pas
 
 
 /// fast concatenation of several AnsiStrings

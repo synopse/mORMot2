@@ -159,7 +159,7 @@ end;
 
 ### External Libraries (mormot.lib.*)
 
-**14 units** wrapping external libraries:
+**15 units** wrapping external libraries:
 
 | Unit | External Library |
 |------|------------------|
@@ -177,6 +177,7 @@ end;
 | `mormot.lib.win7zip` | 7-Zip library wrapper |
 | `mormot.lib.lizard` | Lizard compression |
 | `mormot.lib.zstd` | Zstandard compression |
+| `mormot.lib.bzip2` | BZip2 compression (pure pascal decompression) |
 
 ### Cryptography (mormot.crypt.*)
 

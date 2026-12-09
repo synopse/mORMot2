@@ -102,6 +102,7 @@ uses
   mormot.core.test,
   mormot.lib.z,
   mormot.lib.lizard,
+  mormot.lib.bzip2,
   {$ifdef OSWINDOWS}
   mormot.lib.win7zip,
   {$endif OSWINDOWS}
@@ -262,6 +263,8 @@ type
     procedure ZipEncryption(Sender: TObject);
     /// TAlgoCompress classes
     procedure _TAlgoCompress(Sender: TObject);
+    /// mormot.lib.bzip2 decompression and compression
+    procedure Bzip2(Sender: TObject);
   public
     procedure Setup; override;
     procedure CleanUp; override;
@@ -13559,6 +13562,7 @@ begin
   Run(ZipEncryption, pointer(2), 'zipcrypt2', true, true);
   Run(ZipEncryption, pointer(3), 'zipcrypt3', true, true);
   Run(ZipEncryption, pointer(4), 'zipcrypt4', true, true);
+  Run(Bzip2, self, 'bzip2', true, true);
   Run(_TAlgoCompress, self, 'TAlgoCompress', true, true);
 end;
 
@@ -15336,6 +15340,275 @@ begin
   // validate all registered compression classes
   for i := 0 to high(SynCompressAlgos) do
     TestAlgo(SynCompressAlgos[i]);
+end;
+
+const
+  // .bz2 samples created by the bzip2 1.0.8 reference command line tool
+  // - bzip2 -1 of 1 'b' + 2 'c' + 3 'd' + ... + 260 'a', i.e. RLE1 runs
+  BZ_RUNS =
+    '425A6831314159265359B1F10F650000577FFFFFFFFFFFFFFFFFFFFFFFFFFFFF' +
+    'FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF840023383515812A2A803F4503F' +
+    'D540FD500000001A1A0000000000001880D00000000000340000D34068F50F53' +
+    '468D1EA3F54F50C83D4D0D0F53D4CD4F4D34D2240000068FFFF5555000000000' +
+    '000000000000000C800000000000000000000000000000000400000000000000' +
+    '06800000000000000340000000000000000000000000000000002525500DFA94' +
+    'D07EA81FAA0034036A00000000001EA0000681A000D0681A0681A321A1EA001A' +
+    '1A681EA001A01A69EA001EA1A1A66A6991EA320082B5DA2D96DB75BEE171B95C' +
+    'EE975BB5DEF179BD5EEF97D8182808E5F606080000000000000000040027FAA7' +
+    '6DC34FF3B0D151920F8D1111F14251D02B7747EA4E861F931B22F408D54D5484' +
+    'ED1AA84B1B67FA9413770E5DBD08D14824E927CA12D781CB56B55BBE7787E4D1' +
+    '608300F6A025D73C4672C5AEDFF47C724B101807B500FADB1D036A8588EA797E' +
+    '6B101809EA807DC16520AE50F1317E7935880C032A02F18ACDC1B6DC723B3E99' +
+    '45880C032A0300FF030983DEB8EE3AFA2C40601950189CC69B66FDC2E7F7BD9F' +
+    '55880C032A01FF3FAC6F9389E9B98E78B10140BA40CD6A7710D9DEAB46CE2496' +
+    '100A05D2068F63BFE669A21AB11EED6100A05D406A21B791507D28CF4484AAC4' +
+    '0601950108DE21C42C5B974EE59620300CA80DF723A7DCE0F93D7F2FD49AC201' +
+    '40BA4086E84434E4F9DBB872F56100A05D2073E1E262BA4DA37ECEA516100A05' +
+    'D2043F79AC6765BFCE4245F2C20140BA40896BE861A4747FEDDCAAC20140BA40' +
+    '8A8C62362DC483A78FD6100A05D20366F1CE22FF0E649ECB2C20300CA80751D1' +
+    'EEE364DE4B7EFE0B04528460195011F232529E6792BF9FE34588CD28113A09FA' +
+    '4072EA45876F1EBE7EC99B2040A413748825EF24DEB128FA55FCB336441E0D06' +
+    '8A426131A8875B9BC4DDECB53A0CBE3B0B0375B658EB551A44FE6F2F93800000' +
+    '000000000000000000011B07FC5DC914E14242C7C43D94';
+  // - bzip2 -9 (one block) and -1 (three blocks) of 25000 'abcdefghij'
+  BZ_PATTERN9 =
+    '425A683931415926535995A770510030D381003FF0200091100300A550C26704' +
+    '9417824A0BD12505F09282C09282C89282D09282D89282FC4941704941317724' +
+    '538509095A770510';
+  BZ_PATTERN1 =
+    '425A68313141592653591ED863B500138701003FF0200070400C029543099C54' +
+    '151E550547AA82A3E54151854151954151A54151B54151FAA0A8E2A0A8E98A0A' +
+    'C9329ACB7D86BDC00138700801FF81000382006014AA184CE2A0A8F150547B54' +
+    '151F2A0A8C2A0A8CAA0A8D2A0A8DAA0A8FD505471505474C50564994D67B229F' +
+    'FF0004E2C0400FFC08001A829509A1814AA1826E521518A42A319A42A3450A8C' +
+    '142A3250A8D142A3650A8FCA151C2854745DC914E1424122297960';
+  // - bzip2 -1 of 'hello', bzip2 -9 of 'world' and of no data
+  BZ_HELLO =
+    '425A68313141592653591931653D00000081000244A000219A68334D07338BB9' +
+    '229C28480C98B29E80';
+  BZ_WORLD =
+    '425A683931415926535959CE7BCB000002018004049080200030CD00C1A4C071' +
+    '7724538509059CE7BCB0';
+  BZ_EMPTY =
+    '425A683917724538509000000000';
+
+procedure TTestCoreCompression.Bzip2(Sender: TObject);
+var
+  runs, pattern, bzruns, bz9, bz1, hello, world, empty, s: RawByteString;
+  i, n: PtrInt;
+  dest: TRawByteStringStream;
+  w: TBzip2Writer;
+
+  // decode all content with Read(Chunk), from memory or from a TTrickleStream
+  function Decode(const Bz: RawByteString; Chunk: integer;
+    Trickle: integer = 0): RawByteString;
+  var
+    r: TBzip2Reader;
+    src: TStream;
+    tmp: RawByteString;
+    n: integer;
+  begin
+    result := '';
+    src := nil;
+    if Trickle = 0 then
+      r := TBzip2Reader.Create(pointer(Bz), length(Bz))
+    else
+    begin
+      src := TTrickleStream.Create(Bz, Trickle);
+      r := TBzip2Reader.Create(src);
+    end;
+    try
+      SetLength(tmp, Chunk);
+      repeat
+        n := r.Read(pointer(tmp)^, Chunk);
+        Append(result, pointer(tmp), n);
+      until n < Chunk; // less than Count bytes only at the end of the input
+      CheckEqual(r.Read(pointer(tmp)^, Chunk), 0, 'eof');
+      CheckEqual(r.Position, length(result), 'position');
+    finally
+      r.Free;
+      src.Free;
+    end;
+  end;
+
+  // invalid input should raise EAlgoCompress, but never return wrong data
+  function Rejected(const Bz, Expected: RawByteString): boolean;
+  begin
+    result := true;
+    try
+      Check(Decode(Bz, 1 shl 20) = Expected, 'wrong data');
+      result := false;
+    except
+      on EAlgoCompress do
+        ; // any other exception (e.g. EAccessViolation) is a failure
+    end;
+  end;
+
+  procedure Corrupt(const Bz, Expected: RawByteString; BitStep: PtrInt);
+  var
+    i, tested, failed: PtrInt;
+    bad: RawByteString;
+  begin
+    // any truncated input is detected, since the stream ends with its CRC
+    for i := 0 to length(Bz) - 1 do
+      Check(Rejected(copy(Bz, 1, i), ''), 'truncated');
+    // flipped bits: only a few bits (e.g. the final padding) may be unused
+    tested := 0;
+    failed := 0;
+    i := 0;
+    while i < length(Bz) * 8 do
+    begin
+      FastSetRawByteString(bad, pointer(Bz), length(Bz));
+      PByteArray(bad)[i shr 3] := PByteArray(bad)[i shr 3] xor (1 shl (i and 7));
+      inc(tested);
+      if Rejected(bad, Expected) then
+        inc(failed);
+      inc(i, BitStep);
+    end;
+    CheckUtf8(failed > tested shr 1, 'rejected=%/%', [failed, tested]);
+  end;
+
+  // TAlgoCompress header + TAlgoCompressWithNoDestLen varuint + .bz2 stream
+  function Frame(const Plain, Bz: RawByteString): RawByteString;
+  var
+    len: array[0 .. 7] of byte;
+    n: PtrInt;
+  begin
+    n := PAnsiChar(ToVarUInt32(length(Plain), @len)) - PAnsiChar(@len);
+    SetLength(result, 9 + n + length(Bz));
+    PCardinal(result)^ := crc32c(0, pointer(Plain), length(Plain));
+    PByteArray(result)[4] := COMPRESS_BZIP2;
+    MoveFast(len, PByteArray(result)[9], n);
+    MoveFast(pointer(Bz)^, PByteArray(result)[9 + n], length(Bz));
+    PCardinal(@PByteArray(result)[5])^ :=
+      crc32c(0, @PByteArray(result)[9], n + length(Bz));
+  end;
+
+begin
+  // expected content of the .bz2 samples
+  SetLength(runs, 33930); // = 1 + 2 + ... + 260
+  n := 0;
+  for i := 1 to 260 do
+  begin
+    FillCharFast(PByteArray(runs)[n], i, ord('a') + i mod 26);
+    inc(n, i);
+  end;
+  CheckEqual(n, length(runs));
+  SetLength(pattern, 250000);
+  for i := 0 to length(pattern) - 1 do
+    PByteArray(pattern)[i] := ord('a') + i mod 10;
+  bzruns := HexToBin(BZ_RUNS);
+  bz9 := HexToBin(BZ_PATTERN9);
+  bz1 := HexToBin(BZ_PATTERN1);
+  hello := HexToBin(BZ_HELLO);
+  world := HexToBin(BZ_WORLD);
+  empty := HexToBin(BZ_EMPTY);
+  // decode by chunks crossing the RLE1 runs, from memory or a slow stream
+  Check(Decode(bzruns, 1 shl 20) = runs, 'runs');
+  Check(Decode(bzruns, 1) = runs, 'runs1');
+  Check(Decode(bzruns, 7, 1) = runs, 'runs7');
+  Check(Decode(bzruns, 255, 3) = runs, 'runs255');
+  Check(Decode(bzruns, 4096, 64) = runs, 'runs4096');
+  Check(Decode(bz9, 1 shl 20) = pattern, 'bz9');
+  Check(Decode(bz1, 1000, 5) = pattern, 'bz1'); // three blocks
+  // concatenated streams, as written e.g. by pbzip2 or in Wikipedia dumps
+  CheckEqual(Decode(hello + world, 3), 'helloworld');
+  CheckEqual(Decode(hello + empty + world, 3, 1), 'helloworld');
+  CheckEqual(Decode(empty, 10), '');
+  CheckEqual(Decode(empty + empty, 10, 1), '');
+  Check(Decode(bz9 + bz1, 1 shl 20) = pattern + pattern, 'bz9bz1');
+  Check(Decode(bz1 + bz9, 65536, 7) = pattern + pattern, 'bz1bz9');
+  // invalid or trailing input
+  Check(Rejected('', ''), 'void');
+  Check(Rejected(hello + 'x', 'hello'), 'garbage');
+  Check(Rejected(hello + #0, 'hello'), 'padding');
+  s := hello;
+  s[4] := '0';
+  Check(Rejected(s, 'hello'), 'BZh0');
+  s := bz9;
+  s[4] := '1'; // a 250000 bytes block is too big for 'BZh1'
+  Check(Rejected(s, pattern), 'BZh1');
+  Check(Rejected(bz9 + s, pattern + pattern), 'BZh9BZh1');
+  s := hello;
+  s[length(s) - 1] := AnsiChar(ord(s[length(s) - 1]) xor 1); // stream CRC
+  Check(Rejected(s, 'hello'), 'stream crc');
+  Corrupt(hello, 'hello', 1);
+  Corrupt(bzruns, runs, 11);
+  Corrupt(bz1, pattern, 37);
+  // TAlgoBzip2 frames, as compressed by libbz2, are decoded in pure pascal
+  CheckEqual(AlgoBzip2.AlgoID, COMPRESS_BZIP2);
+  Check(AlgoBzip2.AlgoName = 'bzip2');
+  s := Frame(runs, bzruns);
+  Check(AlgoBzip2.Decompress(s) = runs, 'frame');
+  Check(AlgoBzip2.Decompress(s, aclNoCrcFast) = runs, 'nocrc');
+  Check(AlgoBzip2.Decompress(s, aclSafeSlow) = runs, 'safe');
+  s := Frame(runs + 'x', bzruns);
+  Check(AlgoBzip2.Decompress(s) = '', 'longer');
+  Check(AlgoBzip2.Decompress(s, aclNoCrcFast) = '', 'longer nocrc');
+  s := Frame(runs, bzruns + 'x');
+  Check(AlgoBzip2.Decompress(s, aclNoCrcFast) = '', 'trailing nocrc');
+  // compression via libbz2, which is an optional dependency
+  CheckEqual(SizeOf(TBzStream), {$ifdef CPU64} 80 {$else} 48 {$endif});
+  if Bzip2IsAvailable then
+  begin
+    AddConsole('libbz2 %', [libbz2.bzlibVersion]);
+    dest := TRawByteStringStream.Create;
+    try
+      w := TBzip2Writer.Create(dest, 1);
+      try
+        i := 0;
+        while i < length(runs) do
+        begin
+          n := MinPtrInt(1000, length(runs) - i);
+          CheckEqual(w.Write(PByteArray(runs)[i], n), n);
+          inc(i, n);
+        end;
+        w.Finish;
+        CheckUtf8(length(dest.DataString) < 1000, 'size=%',
+          [length(dest.DataString)]);
+        Check(Decode(dest.DataString, 1 shl 20) = runs, 'writer');
+        try
+          w.Write(pointer(runs)^, 1);
+          Check(false, 'write after finish');
+        except
+          on EAlgoCompress do
+            ;
+        end;
+      finally
+        w.Free;
+      end;
+      dest.Clear;
+      w := TBzip2Writer.Create(dest); // -9
+      try
+        w.Write(pointer(pattern)^, length(pattern));
+      finally
+        w.Free; // calls Finish
+      end;
+      Check(Decode(dest.DataString, 1 shl 20) = pattern, 'writer9');
+    finally
+      dest.Free;
+    end;
+    s := AlgoBzip2.Compress(runs);
+    Check(s[5] = AnsiChar(COMPRESS_BZIP2), 'compressed');
+    Check(AlgoBzip2.Decompress(s) = runs, 'compressed');
+    RandomByteString(1000, s);
+    s := AlgoBzip2.Compress(s);
+    Check(s[5] = COMPRESS_STORED, 'incompressible');
+  end
+  else
+  begin
+    s := AlgoBzip2.Compress(runs);
+    Check(s[5] = COMPRESS_STORED, 'no libbz2');
+    Check(AlgoBzip2.Decompress(s) = runs, 'no libbz2');
+    w := nil;
+    try
+      w := TBzip2Writer.Create(nil);
+      Check(false, 'no libbz2 writer');
+    except
+      on EAlgoCompress do
+        Check(w = nil);
+    end;
+  end;
 end;
 
 {$ifdef OSWINDOWS}
