@@ -2390,6 +2390,8 @@ var
   mem: TProcessMemoryCounters;
 begin
   result := false;
+  WorkKB := 0; // even if GetProcessMemoryInfo() fails
+  VirtualKB := 0;
   if not DelayedGetProcessMemoryInfo then
     exit;
   h := OpenProcess(OpenProcessAccess, false, PID);

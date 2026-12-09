@@ -14973,6 +14973,8 @@ procedure TTestCoreBase.WindowsSpecificApi;
 
 var
   nfo: TWinProcessInfo;
+  krn, usr: Int64;
+  work, virt: cardinal;
 begin
   // validate Windows API error code recognition
   CheckEqualShort(WinApiErrorShort(122), 'ERROR_INSUFFICIENT_BUFFER');
@@ -15018,6 +15020,14 @@ begin
   Check(nfo.AvailableInfo = [wpaiPID..wpaiImagePath], 'AvailableInfo');
   CheckEqual(nfo.PID, GetCurrentProcessId, 'PID');
   Check(nfo.AffinityMask <> 0, 'AffinityMask');
+  // RetrieveProcessInfo() should always set its memory output parameters
+  Check(RetrieveProcessInfo(GetCurrentProcessId, krn, usr, work, virt), 'self');
+  Check(work <> 0, 'self work');
+  work := 12345;
+  virt := 12345;
+  Check(not RetrieveProcessInfo($7ffffff0, krn, usr, work, virt), 'no pid');
+  CheckEqual(work, 0, 'no pid work');
+  CheckEqual(virt, 0, 'no pid virt');
 end;
 
 {$endif OSWINDOWS}
