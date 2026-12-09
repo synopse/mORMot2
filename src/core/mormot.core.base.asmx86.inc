@@ -898,11 +898,6 @@ end;
 
 {$ifdef HASNOSSE2} // fallback to simple pascal/i386 code if no SSE2 available
 
-function ByteScanIndex(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
-begin
-  result := ByteScanIndexPas(P, Count, Value); // may be the FPC RTL
-end;
-
 function WordScanIndex(P: PWordArray; Count: PtrInt; Value: word): PtrInt;
 begin
   result := WordScanIndexPas(P, Count, Value);
@@ -1130,7 +1125,7 @@ asm
         jmp     @by1
 end;
 
-function ByteScanIndex(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
+function ByteScanIndexAsm(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
 {$ifdef FPC}nostackframe; assembler;{$endif}
 asm
         // eax=P, edx=Count, cl=Value

@@ -1570,6 +1570,17 @@ procedure TTestCoreProcess.TestJopProcess;
       '{data:{a:1,b:"hello"}}');
     TestJop(
       '$$'#10 +
+      'arr = [one, two]'#10 +
+      '$$'#10 +
+      '[$(arr)]',
+      '["one","two"]');
+    CheckEqual(JsonPreprocess(
+      '$$'#10 +
+      'bad = {a:1, b}'#10 +
+      '$$'#10 +
+      '{$(bad)}', jsonCompact), '', 'malformed template');
+    TestJop(
+      '$$'#10 +
       'url = https://example.org/api#section'#10 +
       '$$'#10 +
       '{url:$(url)}',
@@ -1586,6 +1597,23 @@ procedure TTestCoreProcess.TestJopProcess;
       '$$'#10 +
       '{data:{$(obj)}}',
       '{data:{a:123}}');
+    // comments must not affect template boundaries or merge adjacent tokens
+    TestJop(
+      '$$'#10 +
+      'name = hello'#10 +
+      'obj = {a:$(name) # comment with } and "'#10 +
+      'b:2}'#10 +
+      '$$'#10 +
+      '{data:{$(obj)}}',
+      '{data:{a:"hello",b:2}}');
+    // nested templates are not substituted into strings, as in ExpandTo()
+    TestJop(
+      '$$'#10 +
+      'inner = {x:"hello"}'#10 +
+      'obj = {text:"a$(inner)b", empty:'''', single:''$(inner)''}'#10 +
+      '$$'#10 +
+      '{direct:$"a$(inner)b",data:{$(obj)}}',
+      '{direct:"ab",data:{text:"ab",empty:"",single:""}}');
     // within template strings, # and // are no comments, plain values are
     // JSON-escaped, and $".." is expanded as an ordinary ".." string
     TestJop(
@@ -4176,6 +4204,11 @@ begin
     '{one:{a:1,b:2},two:"two"}');
   U2 := 'one:1'#10'two';
   Check(not JsonBufferReformat(pointer(U2), J2, jsonCompact), 'no value');
+  U2 := '{a:hello';
+  Check(not JsonBufferReformat(pointer(U2), J2, jsonCompact), 'open object');
+  U2 := '[hello';
+  Check(not JsonBufferReformat(pointer(U2), J2, jsonCompact), 'open array');
+  TestReformat('[hello]', '["hello"]', jsonCompact);
   // content bigger than the TTextWriterStackBuffer (was a stack overflow)
   U2 := RawUtf8OfChar('1', 70000);
   TestReformat('[' + U2 + ']', '[' + U2 + ']', jsonCompact);
@@ -10912,6 +10945,11 @@ begin
   raw := GetmemDualAccessPagesLock('<abc></a');
   if Check(raw <> nil, 'GetmemDualAccessPagesLock') then
   try
+    // also exercise ByteScanIndex() at the protected-page boundary
+    CheckEqual(ByteScanIndex(pointer(raw), 8, ord('a')), 1);
+    CheckEqual(ByteScanIndex(pointer(raw), 8, ord('/')), 6);
+    CheckEqual(ByteScanIndex(pointer(raw), 8, ord('z')), -1);
+    CheckEqual(ByteScanIndex(pointer(raw + 7), 1, ord('a')), 0);
     p.Init(raw, 8, [xpoNoException]);
     repeat
     until p.ParseNext in [xtEof, xtError];

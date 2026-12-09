@@ -358,6 +358,13 @@ begin
   Reject('{a:1', o, jeInvalidJson);
   Reject('[1,2', o, jeInvalidJson);
   Reject('hello', o, jeInvalidJson); // stand-alone unquoted value
+  Reject('{a:hello', o, jeInvalidJson);
+  Reject('[hello', o, jeInvalidJson);
+  Reject('$$'#10 +
+    'name = O''Reilly'#10 +
+    'obj = {text:''$(name)''}'#10 +
+    '$$'#10 +
+    '{$(obj)}', o, jePreprocess);
   // The default path follows the relaxed native reformatter, including
   // duplicate names. Structural validation is a separate, explicit option.
   Expect('{a:1,a:2}', '{"a":1,"a":2}', o);

@@ -1801,14 +1801,9 @@ function PtrUIntScanExists(P: PPtrUIntArray; Count: PtrInt; Value: PtrUInt): boo
 /// fast search of an unsigned byte value position in a byte array
 // - Count is the number of byte entries in P^
 // - return index of P^[index]=Value, -1 if Value was not found
-// - is implemented with SSE2 asm on i386 and x86_64
-// - on ARM/AARCH64 POSIX, mormot.core.os would redirect to optimized libc memchr()
-{$ifdef CPUARM3264}
+// - is implemented with SSE2 asm on i386 and x86_64, or pascal/RTL fallback
+// - on ARM/AARCH64 POSIX, mormot.core.os redirects to optimized libc memchr()
 var ByteScanIndex: function(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
-{$else}
-function ByteScanIndex(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
-  {$ifndef ASMINTEL} inline; {$endif}
-{$endif CPUARM3264}
 
 /// fast search of an unsigned Word value position in a Word array
 // - Count is the number of Word entries in P^
@@ -1819,7 +1814,6 @@ function WordScanIndex(P: PWordArray; Count: PtrInt; Value: word): PtrInt;
 
 // raw pascal (slow) functions defined here for redirection if HASNOSSE2 is set
 function ByteScanIndexPas(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
-  {$ifdef FPC} inline; {$endif}
 function WordScanIndexPas(P: PWordArray; Count: PtrInt; Value: word): PtrInt;
   {$ifdef FPC} inline; {$endif}
 function IntegerScanIndexPas(P: PCardinalArray; Count: PtrInt; Value: cardinal): PtrInt;
@@ -7636,7 +7630,13 @@ end;
 
 function ByteScanIndexPas(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
 begin
-  result := IndexByte(P^, Count, Value); // use FPC RTL
+  {$ifdef CPUARM3264}
+  if (P = nil) or
+     (Count <= 0) then
+    result := -1
+  else
+  {$endif CPUARM3264}
+    result := IndexByte(P^, Count, Value); // use FPC RTL
 end;
 
 function WordScanIndexPas(P: PWordArray; Count: PtrInt; Value: word): PtrInt;
@@ -11227,13 +11227,6 @@ end;
 
 // fallback to pure pascal (or FPC RTL) for non-Intel CPUs
 
-{$ifndef CPUARM3264} // ByteScanIndex() is a variable on ARM/AARCH64
-function ByteScanIndex(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
-begin
-  result := ByteScanIndexPas(P, Count, Value);
-end;
-{$endif CPUARM3264}
-
 function WordScanIndex(P: PWordArray; Count: PtrInt; Value: Word): PtrInt;
 begin
   result := WordScanIndexPas(P, Count, Value);
@@ -14822,9 +14815,12 @@ begin
   MoveFast := @Move;
   FillCharFast := @_FillChar;
   {$endif ASMINTELNOTPIC}
-  {$ifdef CPUARM3264}
   ByteScanIndex := @ByteScanIndexPas;
-  {$endif CPUARM3264}
+  {$ifdef ASMINTEL}
+  {$ifdef ASMSSE2}
+  ByteScanIndex := @ByteScanIndexAsm;
+  {$endif ASMSSE2}
+  {$endif ASMINTEL}
   // initialize CPU-specific asm
   TestCpuFeatures;
   {$ifndef ASMINTELNOTPIC}

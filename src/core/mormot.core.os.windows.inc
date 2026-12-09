@@ -5695,7 +5695,7 @@ begin
     RedirectCode(@MoveFast, @System.Move);
     {$endif ISDELPHI}
     RedirectCode(@SynLZdecompress1, @SynLZdecompress1Pas); // bypass SSE2 code
-    RedirectCode(@ByteScanIndex,    @ByteScanIndexPas);
+    ByteScanIndex := @ByteScanIndexPas;
     RedirectCode(@IntegerScanIndex, @IntegerScanIndexPas);
     RedirectCode(@WordScanIndex,    @WordScanIndexPas);
     // note: FillCharFast is handled by mormot.core.base via ERMSB, but some

@@ -8473,6 +8473,16 @@ begin
   end;
 end;
 
+function IsTemplateLineComment(P: PUtf8Char): boolean;
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  result := ((P^ = '#') or
+             ((P^ = '/') and
+              (P[1] = '/'))) and
+            ((P[-1] <= ' ') or
+             (P[-1] in ['{', '[', ',']));
+end;
+
 function GotoTemplateEnding(P: PUtf8Char): PUtf8Char;
 var
   level: integer;
@@ -8496,6 +8506,13 @@ begin
         result := GotoEndOfJsonString(result);
       '''':
         result := GotoEndOfQuotedString(result);
+      '#',
+      '/':
+        if IsTemplateLineComment(result) then
+        begin
+          result := GotoNextLineSmall(result);
+          continue;
+        end;
     end;
     if result^ = #0 then
       exit; // unterminated quoted string
@@ -8507,9 +8524,9 @@ procedure TPreproc.DoRegister(m: TPreprocMarker; k, v, ve: PUtf8Char; kl: PtrInt
 var
   beg, val: PUtf8Char;
   vm: TPreprocMarker;
+  quote: AnsiChar;   // within a "string" or 'string' of a template
   l, vallen: PtrInt; // @vallen = PPtrInt
   comment: PShortString;
-  quote: AnsiChar;   // within a "string" or 'string' of a template
   tmp: TSynTempAdder;
 begin
   tmp.Init;
@@ -8531,9 +8548,7 @@ begin
         end
         else if v^ in ['"', ''''] then
           quote := v^
-        else if ((v^ = '#') or
-                 (cardinal(PWord(v)^) = SLASH_16)) and
-                (v[-1] <= ' ') then
+        else if IsTemplateLineComment(v) then
           break; // # comment or // comment
       inc(v);
     end;
@@ -8563,6 +8578,19 @@ begin
           end
           else
             vm := pmPlainString;
+          if (vm = pmTemplate) and
+             ((m = pmEscapedString) or
+              (quote <> #0)) then
+            continue; // same as ExpandTo(): no template inside a string
+          if quote = '''' then
+            for l := 0 to vallen - 1 do
+              if (val[l] = '''') or
+                 (val[l] < ' ') then
+              begin
+                tmp.Store.Done;
+                EPreprocException.RaiseU(
+                  'Use double quotes for this template string expansion');
+              end;
           if ((m = pmEscapedString) or
               (quote = '"')) and
              (vm = pmPlainString) then
@@ -8578,11 +8606,8 @@ begin
       while (l <> 0) and
             (beg[l - 1] = ' ') do
         dec(l); // trim right
-      if l > 0 then
-      begin
-        dec(tmp.Store.added, v - beg - l);
-        tmp.AddDirect(#10);
-      end;
+      dec(tmp.Store.added, v - beg - l);
+      tmp.AddDirect(#10); // preserve separator even just after a substitution
       v := GotoNextLineSmall(v);
     end;
   until v >= ve;

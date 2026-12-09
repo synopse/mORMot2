@@ -3241,7 +3241,8 @@ begin
     dec(l);
     if m = pmTemplate then
     begin
-      Reformat(v); // format templates as already-evaluated blocks
+      if not Reformat(v) then // format already-evaluated template blocks
+        result := nil;        // propagate a recursive parser failure
       exit;
     end;
   end
@@ -3314,11 +3315,12 @@ dquote:   ReformatBeginValue;
           else
           begin
             Value := P; // no nested quote support
-            repeat
-              inc(P);
+            while P^ <> '''' do
+            begin
               if P^ < ' ' then
                 exit;
-            until P^ = '''';
+              inc(P);
+            end;
             ValueLen := P - Value;
             inc(P);
             if not AddUnquoted(Value, ValueLen, {ident=}false) then
@@ -3387,7 +3389,11 @@ dquote:   ReformatBeginValue;
         else if P[1] = '"' then
           P := PreprocString(P)           // $"..." substitution
         else
+        begin
           P := PreprocVar(P);             // $(ident) or $if$ $else$ $endif$
+          if P = nil then
+            exit;
+        end;
       jtNone, // handle unexpected chars - full UTF-8 range - as potential value
       jtIdentifierFirstChar: // _$a..zA..Z (exclude digits)
         begin
@@ -7189,16 +7195,15 @@ begin
   end
   else
     start := nil;
-  result := parser.Reformat(Json);
-  if start = nil then // no manual ending } of HJson implicit object
-    exit;
-  result := result and
-            (parser.StackCount = 1);
+  result := parser.Reformat(Json) and
+            (parser.StackCount = ord(start <> nil));
   if not result then
   begin
     fHumanReadableLevel := level;
-    exit; // do not close an incomplete or already-closed implicit object
+    exit; // incomplete or already-closed document
   end;
+  if start = nil then
+    exit; // no implicit object to close
   if (jrfTrailingComma in parser.Fmt) and
      not (parser.State in [stObjectNameFirst, stValueFirst]) then
     AddDirect(',');

@@ -3491,7 +3491,7 @@ function BufferLineLength(Text, TextEnd: PUtf8Char): PtrInt;
         {$endif ABIWINX64}
 end;
 
-function ByteScanIndex(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
+function ByteScanIndexAsm(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
 {$ifdef FPC} assembler; nostackframe; asm {$else} asm .noframe {$endif}
         {$ifdef ABIWINX64}
         movzx   eax, r8b

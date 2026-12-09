@@ -6297,12 +6297,21 @@ begin
   CheckEqual(bswap16($0001), $0100, 'bswap16');
   CheckEqual(bswap32($00010203), $03020100, 'bswap32');
   CheckEqual(Int64(bswap64($0001020304050607)), $0706050403020100, 'bswap64');
+  Check(Assigned(ByteScanIndex), 'ByteScanIndex dispatch');
+  CheckEqual(ByteScanIndexPas(pointer(i8), 100, 100), -1);
+  CheckEqual(ByteScanIndexPas(pointer(i8), 101, 100), 100);
   CheckEqual(ByteScanIndex(pointer(i8), 100, 100), -1);
   CheckEqual(ByteScanIndex(pointer(i8), 101, 100), 100);
   CheckEqual(ByteScanIndex(@i8[1], 100, 0), -1, 'aligned read');
   CheckEqual(ByteScanIndex(@i8[1], 100, 1), 0, 'unaligned read');
   CheckEqual(ByteScanIndex(pointer(i8), 0, 0), -1, 'no byte');
   CheckEqual(ByteScanIndex(nil, 0, 0), -1, 'nil');
+  {$ifdef CPUARM3264}
+  CheckEqual(ByteScanIndex(pointer(i8), -1, 0), -1, 'negative count');
+  CheckEqual(ByteScanIndex(nil, 1, 0), -1, 'nil positive count');
+  CheckEqual(ByteScanIndexPas(pointer(i8), -1, 0), -1, 'fallback negative');
+  CheckEqual(ByteScanIndexPas(nil, 1, 0), -1, 'fallback nil');
+  {$endif CPUARM3264}
   for i := 0 to n - 1 do
     Check(ByteScanIndex(pointer(i8), n, i) = i and 255);
   SetLength(i16, n);
