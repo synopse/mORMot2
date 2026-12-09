@@ -2610,7 +2610,6 @@ function ApplyProxyHeaderPolicy(const Policy: TProxyHeaderPolicy;
 var
   p, e, next, colon, v: PUtf8Char;
   n, i, j: PtrInt;
-  value: RawUtf8;
   rule: PProxyHeaderRule;
   template: PProxyHeaderTemplate;
   seen: array of boolean; // per request, never mutate the compiled policy

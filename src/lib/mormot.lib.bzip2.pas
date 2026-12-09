@@ -57,6 +57,9 @@ type
     bzeData,
     bzeCrc);
 
+  /// byte frequencies for inverse Burrows-Wheeler transformation
+  TBzip2Freq = array[0 .. 256] of integer;
+
   /// a TStream decompressing some .bz2 content in pure pascal
   // - Read() returns the uncompressed data of the .bz2 source, which may
   // consist of several concatenated streams, e.g. as written by pbzip2
@@ -79,8 +82,8 @@ type
     fBuf: RawByteString;
     fSeqToUnseq: TByteToByte;
     fMinLen: array[0 .. BZ_N_GROUPS - 1] of byte;
-    fLen: array[0 .. BZ_N_GROUPS - 1, 0 .. BZ_MAX_ALPHA_SIZE - 1] of byte;
-    fPerm: array[0 .. BZ_N_GROUPS - 1, 0 .. BZ_MAX_ALPHA_SIZE - 1] of word;
+    fLen:    array[0 .. BZ_N_GROUPS - 1, 0 .. BZ_MAX_ALPHA_SIZE - 1] of byte;
+    fPerm:   array[0 .. BZ_N_GROUPS - 1, 0 .. BZ_MAX_ALPHA_SIZE - 1] of word;
     fLimit, fBase: array[0 .. BZ_N_GROUPS - 1, 0 .. BZ_MAX_CODE_LEN - 1] of integer;
     fSelector: array[0 .. BZ_MAX_SELECTORS - 1] of byte;
     procedure SetError(Error: TBzip2Error);
@@ -92,6 +95,11 @@ type
       {$ifdef HASINLINE} inline; {$endif}
     function GrowTT(Needed: integer): boolean;
     procedure MakeDecodeTables(Group, AlphaSize: PtrInt);
+    function ReadMappingTable: integer;
+    function ReadSelectors(out Groups: integer): integer;
+    function ReadHuffmanTables(Groups, Alpha: integer): boolean;
+    function DecodeSymbols(Alpha, NSel: integer; var CfTab: TBzip2Freq): integer;
+    procedure InverseBwt(NBlock, Orig: integer; var CfTab: TBzip2Freq);
     function ReadBlock: boolean;
     function NextBlock: boolean;
     function DoRead(Dest: PByte; Count: PtrInt): PtrInt;
@@ -370,10 +378,7 @@ var
   perm: PWordArray;
 begin
   // same algorithm than BZ2_hbCreateDecodeTables() from libbzip2
-  len := @fLen[Group];
-  limit := @fLimit[Group];
-  base := @fBase[Group];
-  perm := @fPerm[Group];
+  len   := @fLen[Group];
   minlen := 32;
   maxlen := 0;
   for i := 0 to AlphaSize - 1 do
@@ -386,6 +391,7 @@ begin
   end;
   fMinLen[Group] := minlen;
   pp := 0;
+  perm  := @fPerm[Group];
   for i := minlen to maxlen do
     for j := 0 to AlphaSize - 1 do
       if len[j] = i then
@@ -393,11 +399,13 @@ begin
         perm[pp] := j;
         inc(pp);
       end;
+  base  := @fBase[Group];
   FillCharFast(base^, BZ_MAX_CODE_LEN * SizeOf(integer), 0);
   for i := 0 to AlphaSize - 1 do
     inc(base[len[i] + 1]);
   for i := 1 to BZ_MAX_CODE_LEN - 1 do
     inc(base[i], base[i - 1]);
+  limit := @fLimit[Group];
   FillCharFast(limit^, BZ_MAX_CODE_LEN * SizeOf(integer), 0);
   vec := 0;
   for i := minlen to maxlen do
@@ -410,27 +418,10 @@ begin
     base[i] := ((limit[i - 1] + 1) shl 1) - base[i];
 end;
 
-function TBzip2Reader.ReadBlock: boolean;
+function TBzip2Reader.ReadMappingTable: integer;
 var
-  i, j, t, v, alpha, ngroups, nsel, nblock, ttmax, orig,
-  es, n, groupno, grouppos, gminlen, zn, zvec, sym: integer;
-  glimit, gbase: PIntegerArray;
-  gperm: PWordArray;
-  uc: byte;
-  tt: PCardinalArray;
-  pos: array[0 .. BZ_N_GROUPS - 1] of byte;
-  mtf: TByteToByte;
-  cftab: array[0 .. 256] of integer;
-label
-  bad;
+  i, j, v, t, n: PtrInt;
 begin
-  // called just after the $314159265359 block magic - follow libbzip2 1.0.8
-  result := false;
-  fBlockCrc := GetBits(16) shl 16;
-  fBlockCrc := fBlockCrc or GetBits(16);
-  if GetOneBit <> 0 then
-    goto bad; // randomized block
-  orig := GetBits(24);
   // the bytes used in this block
   v := GetBits(16);
   n := 0;
@@ -439,22 +430,29 @@ begin
     begin
       t := GetBits(16);
       for j := 0 to 15 do
-        if t and (32768 shr j) <> 0 then
+        if (t and (32768 shr j)) <> 0 then
         begin
           fSeqToUnseq[n] := i * 16 + j;
           inc(n);
         end;
     end;
-  if n = 0 then
-    goto bad;
-  alpha := n + 2; // RUNA RUNB + n - 1 MTF values + EOB
+  result := n;
+end;
+
+function TBzip2Reader.ReadSelectors(out Groups: integer): integer;
+var
+  i, v, nsel, ngroups: integer;
+  uc: byte;
+  pos: array[0 .. BZ_N_GROUPS - 1] of byte;
+begin
+  result := 0;
   // the Huffman table selectors, stored as MTF values
   ngroups := GetBits(3);
   nsel := GetBits(15);
   if (ngroups < 2) or
      (ngroups > BZ_N_GROUPS) or
      (nsel = 0) then
-    goto bad;
+    exit;
   for i := 0 to ngroups - 1 do
     pos[i] := i;
   for i := 0 to nsel - 1 do
@@ -464,7 +462,7 @@ begin
     begin
       inc(v);
       if v = ngroups then
-        goto bad;
+        exit;
     end;
     uc := pos[v];
     while v <> 0 do
@@ -478,15 +476,27 @@ begin
   end;
   if nsel > BZ_MAX_SELECTORS then
     nsel := BZ_MAX_SELECTORS;
+  Groups := ngroups;
+  result := nsel;
+end;
+
+function TBzip2Reader.ReadHuffmanTables(Groups, Alpha: integer): boolean;
+var
+  t, i: PtrInt;
+  zn: integer;
+  len: PByteArray;
+begin
+  result := false;
   // the Huffman tables, stored as delta-encoded code lengths
-  for t := 0 to ngroups - 1 do
+  for t := 0 to Groups - 1 do
   begin
+    len := @fLen[t];
     zn := GetBits(5);
     for i := 0 to alpha - 1 do
     begin
       repeat
         if cardinal(zn - 1) >= 20 then
-          goto bad;
+          exit;
         if GetOneBit = 0 then
           break;
         if GetOneBit = 0 then
@@ -494,10 +504,25 @@ begin
         else
           dec(zn);
       until false;
-      fLen[t, i] := zn;
+      len[i] := zn;
     end;
     MakeDecodeTables(t, alpha);
   end;
+  result := true;
+end;
+
+function TBzip2Reader.DecodeSymbols(Alpha, NSel: integer;
+  var CfTab: TBzip2Freq): integer;
+var
+  t, v, nblock, ttmax, es, n, groupno, grouppos,
+  gminlen, zn, zvec, sym: integer;
+  glimit, gbase: PIntegerArray;
+  gperm: PWordArray;
+  uc: byte;
+  tt: PCardinalArray;
+  mtf: TByteToByte;
+begin
+  result := 0;
   // decode the Huffman symbols, then the RLE2 and MTF transforms
   ttmax := fTTLen;
   if ttmax > fBlockSize then
@@ -519,7 +544,7 @@ begin
     begin
       inc(groupno);
       if groupno >= nsel then
-        goto bad;
+        exit;
       grouppos := BZ_G_SIZE;
       t := fSelector[groupno];
       gminlen := fMinLen[t];
@@ -534,18 +559,18 @@ begin
     begin
       inc(zn);
       if zn > 20 then
-        goto bad;
+        exit;
       zvec := (zvec shl 1) or integer(GetOneBit);
     end;
     dec(zvec, gbase[zn]);
     if cardinal(zvec) >= cardinal(alpha) then
-      goto bad;
+      exit;
     sym := gperm[zvec];
     if sym <= 1 then
     begin
       // RUNA/RUNB symbols encode the run length of the first MTF value
       if n >= 2 shl 20 then
-        goto bad;
+        exit;
       inc(es, n shl sym);
       n := n shl 1;
       continue;
@@ -555,7 +580,7 @@ begin
       if es > ttmax - nblock then
       begin
         if not GrowTT(nblock + es) then
-          goto bad;
+          exit;
         tt := fTT;
         ttmax := fTTLen;
       end;
@@ -573,7 +598,7 @@ begin
     if nblock >= ttmax then
     begin
       if not GrowTT(nblock + 1) then
-        goto bad;
+        exit;
       tt := fTT;
       ttmax := fTTLen;
     end;
@@ -586,8 +611,17 @@ begin
     tt[nblock] := uc;
     inc(nblock);
   until false;
-  if orig >= nblock then
-    goto bad;
+  result := nblock;
+end;
+
+procedure TBzip2Reader.InverseBwt(NBlock, Orig: integer;
+  var CfTab: TBzip2Freq);
+var
+  i, v: PtrInt;
+  uc: byte;
+  tt: PCardinalArray;
+begin
+  tt := fTT;
   // inverse Burrows-Wheeler transform: link the bytes in output order
   for i := 1 to 256 do
     inc(cftab[i], cftab[i - 1]);
@@ -599,6 +633,35 @@ begin
     cftab[uc] := v + 1;
   end;
   fPos := tt[orig] shr 8;
+end;
+
+function TBzip2Reader.ReadBlock: boolean;
+var
+  alpha, ngroups, nsel, nblock, orig: integer;
+  cftab: TBzip2Freq;
+label
+  bad;
+begin
+  // called just after the $314159265359 block magic - follow libbzip2 1.0.8
+  result := false;
+  fBlockCrc := GetBits(16) shl 16;
+  fBlockCrc := fBlockCrc or GetBits(16);
+  if GetOneBit <> 0 then
+    goto bad; // randomized block
+  orig := GetBits(24);
+  alpha := ReadMappingTable;
+  if alpha = 0 then
+    goto bad;
+  inc(alpha, 2); // RUNA RUNB + n - 1 MTF values + EOB
+  nsel := ReadSelectors(ngroups);
+  if nsel = 0 then
+    goto bad;
+  if not ReadHuffmanTables(ngroups, alpha) then
+    goto bad;
+  nblock := DecodeSymbols(alpha, nsel, cftab);
+  if orig >= nblock then
+    goto bad;
+  InverseBwt(nblock, orig, cftab);
   fLeft := nblock;
   fCrc := $ffffffff;
   fRun := 0;
