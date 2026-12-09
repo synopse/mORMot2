@@ -14991,6 +14991,8 @@ var
       route.Path := '/api/exact';
       route.ResponseHeaders := _Json('{"X-Local-URI":"$request_uri","X-Local-Policy":"new",' +
         '"X-Local-Remove":[],"Set-Cookie":["one=1","two=2"],' +
+        '"X-Local-Empty":"","?X-Local-Empty-Default":"",' +
+        '"X-Local-Empty-Array":["","value"],' +
         '"?X-Local-Default":"not-if-empty","+X-Local-Append":"second",' +
         '"X-Local-Input":"$http_x_local_test","Server":null}');
       route := rules.AddEvent(rules.ShowLocation);
@@ -15023,6 +15025,11 @@ var
       CheckEqual(client.HeaderGetValue('X-LOCAL-URI'), '/api/%65xact?x=1');
       CheckEqual(client.HeaderGetValue('X-LOCAL-POLICY'), 'new');
       CheckEqual(client.HeaderGetValue('X-LOCAL-REMOVE'), '');
+      Check(PosEx('X-Local-Empty:', client.Headers) > 0, 'empty literal header');
+      Check(PosEx('X-Local-Empty-Default:', client.Headers) > 0, 'empty default header');
+      Check(PosEx('X-Local-Empty-Array: value', client.Headers) > 0);
+      Check(PosEx('X-Local-Empty-Array:', client.Headers,
+        PosEx('X-Local-Empty-Array:', client.Headers) + 1) > 0, 'two header lines');
       CheckEqual(client.HeaderGetValue('X-LOCAL-INPUT'), 'test');
       CheckEqual(client.HeaderGetValue('X-LOCAL-DEFAULT'), '');
       Check(PosEx('X-Local-Default: not-if-empty', client.Headers) = 0);

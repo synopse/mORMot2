@@ -1331,12 +1331,12 @@ type
   end;
   TCgiProcessDynArray = array of TCgiProcess;
 
-  /// compiled route header templates (immutable after route initialization)
+  // compiled route header templates (immutable after route initialization)
   TProxyHeaderVariable = (
     phvLiteral, phvClientIP, phvRemoteIP, phvHost, phvScheme,
     phvUri, phvPath, phvMethod, phvStripPrefix, phvHttpHeader);
-
-  TProxyHeaderOperation = (phoSet, phoAppend, phoDefault);
+  TProxyHeaderOperation = (
+    phoSet, phoAppend, phoDefault);
   TProxyHeaderPart = record
     ValueIndex: PtrInt; // -1 = literal, otherwise index into the capture plan
     Text: RawUtf8;      // only used for literals
@@ -2471,32 +2471,30 @@ var
   src: ^TProxyHeaderValue;
 begin
   result := false;
-  part := pointer(Template);
-  if part <> nil then
+  // a nil template is an empty value, not a removed header
+  if Rule <> nil then
   begin
-    if Rule <> nil then
-    begin
-      Headers.Add(Rule^.Name);
-      Headers.AddDirect(':', ' ');
-    end;
-    for k := 1 to length(Template) do
-    begin
-      n := part^.ValueIndex;
-      if n < 0 then
-        Headers.Add(part^.Text)
-      else
-      begin
-        src := @Values.Items[n];
-        if HasControlChars(src.Text, src.Len) or
-           (ByteScanIndex(pointer(src.Text), src.Len, 127) >= 0) then
-          exit;
-        Headers.Add(src.Text, src.Len);
-      end;
-      inc(part);
-    end;
-    if Rule <> nil then
-      Headers.AddDirect(#13, #10);
+    Headers.Add(Rule^.Name);
+    Headers.AddDirect(':', ' ');
   end;
+  part := pointer(Template);
+  for k := 1 to length(Template) do
+  begin
+    n := part^.ValueIndex;
+    if n < 0 then
+      Headers.Add(part^.Text)
+    else
+    begin
+      src := @Values.Items[n];
+      if HasControlChars(src.Text, src.Len) or
+         (ByteScanIndex(pointer(src.Text), src.Len, 127) >= 0) then
+        exit;
+      Headers.Add(src.Text, src.Len);
+    end;
+    inc(part);
+  end;
+  if Rule <> nil then
+    Headers.AddDirect(#13, #10);
   result := true;
 end;
 
@@ -2612,8 +2610,11 @@ var
   n, i, j: PtrInt;
   rule: PProxyHeaderRule;
   template: PProxyHeaderTemplate;
-  seen: array of boolean; // per request, never mutate the compiled policy
+  seen: boolean;
   edited: TSynTempAdder;
+  seenbytes: set of byte; // per request, never mutate the compiled policy
+label
+  bad;
 begin
   result := true;
   if Policy = nil then
@@ -2621,80 +2622,84 @@ begin
   result := false;
   if length(Headers) > MaxBytes then
     exit;
+  dec(MaxBytes, 2); // final CRLF is trimmed below
+  seen := false;
   edited.Init;
-  try
-    p := pointer(Headers);
-    e := p + length(Headers);
-    while p < e do
+  p := pointer(Headers);
+  e := p + length(Headers);
+  while p < e do
+  begin
+    next := PosChar(p, e - p, #10);
+    if next = nil then
+      next := e;
+    n := next - p;
+    if (n > 0) and
+       (p[n - 1] = #13) then
+      dec(n);
+    // local custom headers can have a trailing CRLF. Ignore empty lines
+    if n > 0 then
     begin
-      next := PosChar(p, e - p, #10);
-      if next = nil then
-        next := e;
-      n := next - p;
-      if (n > 0) and
-         (p[n - 1] = #13) then
-        dec(n);
-      // local custom headers can have a trailing CRLF. Ignore empty lines
-      if n > 0 then
+      colon := PosChar(p, n, ':');
+      if (colon = nil) or
+         not HttpTokenValid(p, colon - p) then
+        goto bad;
+      v := colon + 1;
+      while v < p + n do
       begin
-        colon := PosChar(p, n, ':');
-        if (colon = nil) or
-           not HttpTokenValid(p, colon - p) then
-          exit;
-        v := colon + 1;
-        while v < p + n do
-        begin
-          if ((v^ < ' ') and
-              (v^ <> #9)) or
-             (v^ = #127) then
-            exit;
-          inc(v);
-        end;
-        i := ProxyPolicyFind(Policy, p, colon - p);
-        if i >= 0 then
-        begin
-          if seen = nil then
-            SetLength(seen, length(Policy));
-          seen[i] := true;
-        end;
-        if (i < 0) or
-           (Policy[i].Operation <> phoSet) then
-        begin
-          edited.Add(p, n);
-          edited.AddDirect(#13, #10);
-          if edited.Size > MaxBytes then
-            exit;
-        end;
+        if ((v^ < ' ') and
+            (v^ <> #9)) or
+           (v^ = #127) then
+          goto bad;
+        inc(v);
       end;
-      p := next;
-      if p < e then
-        inc(p);
-    end;
-    rule := pointer(Policy);
-    for i := 0 to length(Policy) - 1 do
-    begin
-      if not ((rule^.Operation = phoDefault) and
-              (seen <> nil) and
-              seen[i]) then
+      i := ProxyPolicyFind(Policy, p, colon - p);
+      if (i >= 0) and
+         (Policy[i].Operation = phoDefault)  then
       begin
-        template := pointer(rule^.Values);
-        for j := 1 to length(rule^.Values) do
-          if (not ExpandProxyHeaderTemplate(template^, Values, rule, edited)) or
-             (edited.Size > MaxBytes) then
-            exit
-          else
-            inc(template)
+        if not seen then
+        begin
+          FillCharFast(seenbytes, SizeOf(seenbytes), 0); // 32 bytes once
+          seen := true;
+        end;
+        include(seenbytes, byte(i));
       end;
-      inc(rule);
+      if (i < 0) or
+         (Policy[i].Operation <> phoSet) then
+      begin
+        edited.Add(p, n);
+        edited.AddDirect(#13, #10);
+        if edited.Size > MaxBytes then
+          goto bad;
+      end;
     end;
-    if edited.Store.added > 2 then
-      dec(edited.Store.added, 2); // trim the ending #13#10
-    edited.Done(headers);
-    result := true;
-  finally
-    if not result then
-      edited.Store.Done;
+    p := next;
+    if p < e then
+      inc(p);
   end;
+  rule := pointer(Policy);
+  for i := 0 to length(Policy) - 1 do
+  begin
+    if not ((rule^.Operation = phoDefault) and
+            seen and
+            (byte(i) in seenbytes)) then
+    begin
+      template := pointer(rule^.Values);
+      for j := 1 to length(rule^.Values) do
+        if (not ExpandProxyHeaderTemplate(template^, Values, rule, edited)) or
+           (edited.Size > MaxBytes) then
+          goto bad
+        else
+          inc(template)
+    end;
+    inc(rule);
+  end;
+  if edited.Store.added > 2 then
+    dec(edited.Store.added, 2); // trim the ending #13#10
+  edited.Done(headers); // replace on success
+  result := true;
+  exit;
+bad:
+  edited.Store.Done;
 end;
 
 type
