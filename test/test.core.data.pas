@@ -1561,6 +1561,13 @@ procedure TTestCoreProcess.TestJopProcess;
       '$$'#10 +
       '{data:{$(obj)}}',
       '{data:{url:"https://example.org/api"}}');
+    // an unquoted value may end a template
+    TestJop(
+      '$$'#10 +
+      'obj = {a:1, b:hello}'#10 +
+      '$$'#10 +
+      '{data:{$(obj)}}',
+      '{data:{a:1,b:"hello"}}');
     TestJop(
       '$$'#10 +
       'url = https://example.org/api#section'#10 +
@@ -4146,6 +4153,12 @@ begin
   TestReformat(
     'one:{a:1,b:2}'#10'two:2',
     '{one:{a:1,b:2},two:2}');
+  // an unquoted value may end the input, e.g. with no final line feed
+  TestReformat(
+    'one:{a:1,b:2}'#10'two:two',
+    '{one:{a:1,b:2},two:"two"}');
+  U2 := 'one:1'#10'two';
+  Check(not JsonBufferReformat(pointer(U2), J2, jsonCompact), 'no value');
   // content bigger than the TTextWriterStackBuffer (was a stack overflow)
   U2 := RawUtf8OfChar('1', 70000);
   TestReformat('[' + U2 + ']', '[' + U2 + ']', jsonCompact);

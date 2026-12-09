@@ -357,6 +357,7 @@ begin
   Reject('{a:[1,2}', o, jeInvalidJson);
   Reject('{a:1', o, jeInvalidJson);
   Reject('[1,2', o, jeInvalidJson);
+  Reject('hello', o, jeInvalidJson); // stand-alone unquoted value
   // The default path follows the relaxed native reformatter, including
   // duplicate names. Structural validation is a separate, explicit option.
   Expect('{a:1,a:2}', '{"a":1,"a":2}', o);
@@ -385,6 +386,7 @@ begin
   CheckEqual(restored, NUMERIC_STRINGS, 'numeric strings retain their types');
   o := JopOptions(jfHjson, jfJson, [jofCompact]);
   Expect('answer: 42'#10'name: hello'#10, '{"answer":42,"name":"hello"}', o);
+  Expect('answer: 42'#10'name: hello', '{"answer":42,"name":"hello"}', o);
   o.InputFormat := jfMorml;
   Expect('answer = 42'#10'name = hello'#10, '{"answer":42,"name":"hello"}', o);
   o := JopOptions(jfJsonC, jfJson, [jofCompact]);

@@ -3402,8 +3402,10 @@ ident:    Value := P;
               inc(P);
             until (jcEndOfJsonFieldNotName in JsonSet[P^]) or // #0 , ] } { [ #10 #
                   (PCardinal(P)^ = $202f2f20); // detect ' // xx' not 'http://xx'
-          if P^ = #0 then
-             exit; // unquoted values should not appear stand-alone
+          if (P^ = #0) and
+             ((StackCount = 0) or
+              (State = stObjectName)) then
+            exit; // only a value within an object or array may end the input
           ValueLen := P - Value;
           while Value[ValueLen - 1] <= ' ' do // trim right
             dec(ValueLen);
