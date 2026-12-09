@@ -1,4 +1,4 @@
-/// Run the WAPT HTTPS frontend with a JSON route array
+/// Run the WAPT HTTPS frontend with an HJson or JSON route array
 program waptserver;
 
 {$I ..\..\src\mormot.defines.inc}
@@ -23,7 +23,7 @@ var
 begin
   if ParamCount <> 5 then
   begin
-    writeln('Usage: waptserver <routes.json> <address:port> <certificate.pem> <key.pem> <client-ca.pem>');
+    writeln('Usage: waptserver <routes.hjson> <address:port> <certificate.pem> <key.pem> <client-ca.pem>');
     Halt(2);
   end;
   {$ifdef USE_OPENSSL}

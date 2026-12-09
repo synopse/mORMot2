@@ -49,7 +49,7 @@ type
       const Json: RawUtf8): boolean; override;
   public
     constructor Create; override;
-    /// load the JSON route array for the WAPT frontend
+    /// load the HJson or JSON route array for the WAPT frontend
     procedure LoadRoutes(const FileName: TFileName);
   end;
 
@@ -74,16 +74,6 @@ uses
   , mormot.lib.openssl11
   {$endif USE_OPENSSL}
   ;
-
-procedure AddHeaders(var Dest: RawUtf8; const Headers: RawUtf8);
-begin
-  if Headers <> '' then
-  begin
-    if Dest <> '' then
-      Append(Dest, #13#10);
-    Append(Dest, Headers);
-  end;
-end;
 
 function CertificateSubject(const Der: RawByteString): RawUtf8;
 {$ifdef USE_OPENSSL}
@@ -113,37 +103,23 @@ procedure TWaptRouteSettings.ForwardIdentity(Ctxt: THttpServerRequest;
   var Headers: RawUtf8);
 var
   front: THttpAsyncServerConnection;
-  addr: TNetAddr;
-  ip, subject: RawUtf8;
+  subject: RawUtf8;
   cert: RawByteString;
 begin
-  // The native proxy has already removed client-supplied identity headers.
-  front := THttpAsyncServerConnection(Ctxt.Connection);
-  if front.Socket.GetPeer(addr) = nrOk then
-  begin
-    ip := addr.IP(false);
-    if ip <> '' then
-    begin
-      AddHeaders(Headers, 'X-Real-IP: ' + ip);
-      AddHeaders(Headers, 'X-Forwarded-For: ' + ip);
-    end;
-  end;
+  // The native proxy already strips incoming identity assertions and
+  // generates the standard forwarding headers for every reverse route.
   if not (hsrSecured in Ctxt.ConnectionFlags) then
-  begin
-    AddHeaders(Headers, 'X-Forwarded-Proto: http');
     exit;
-  end;
-  AddHeaders(Headers, 'X-Forwarded-Proto: https');
+  front := THttpAsyncServerConnection(Ctxt.Connection);
   cert := front.VerifiedClientCertificate;
   if cert = '' then
-    AddHeaders(Headers, 'X-Ssl-Authenticated: NONE')
+    AppendLine(Headers, ['X-Ssl-Authenticated: NONE'], #13#10)
   else
   begin
     subject := CertificateSubject(cert);
-    AddHeaders(Headers, 'X-Ssl-Authenticated: SUCCESS');
-    AddHeaders(Headers, 'X-Ssl-Client-Dn: ' + subject);
     // SHA-1 is the WAPT identifier. The TLS provider verifies the certificate.
-    AddHeaders(Headers, 'X-Ssl-Client-Sha1: ' + Sha1(cert));
+    AppendLine(Headers, ['X-Ssl-Authenticated: SUCCESS'#13#10 +
+      'X-Ssl-Client-Dn: ', subject, #13#10'X-Ssl-Client-Sha1: ', Sha1(cert)], #13#10);
   end;
 end;
 
@@ -171,7 +147,8 @@ end;
 procedure TWaptRouteSettings.ApplyResponseHeaders(const Method, Url: RawUtf8;
   Status: integer; var Headers: RawUtf8);
 begin
-  AddHeaders(Headers, fAdditionalResponseHeaders);
+  if fAdditionalResponseHeaders <> '' then
+    AppendLine(Headers, [fAdditionalResponseHeaders], #13#10);
 end;
 
 function TWaptRouteSettings.SpecialRequest(Ctxt: THttpServerRequestAbstract;
@@ -240,7 +217,7 @@ begin
       if not VarIsStr(fields^.Values[i]) then
         EHttpProxyServer.RaiseUtf8('Expected string response header %', [name]);
       value := VariantToUtf8(fields^.Values[i]);
-      line := name + ': ' + value;
+      Join([name, ': ', value], line);
       if (PosExChar(':', name) <> 0) or
          HasControlChars(pointer(line), length(line)) or
          (IdemPCharSep(pointer(line), 'CACHE-CONTROL:|PRAGMA:|STRICT-TRANSPORT-SECURITY:|' +
@@ -250,7 +227,7 @@ begin
       for j := 0 to i - 1 do
         if PropNameEquals(name, fields^.Names[j]) then
           EHttpProxyServer.RaiseUtf8('Duplicate response header %', [name]);
-      AddHeaders(fAdditionalResponseHeaders, line);
+      AppendLine(fAdditionalResponseHeaders, [line], #13#10);
     end;
   end;
   if ReverseProxy and (fAdditionalResponseHeaders <> '') then

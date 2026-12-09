@@ -1255,8 +1255,9 @@ type
     fOnStateChanged: TOnHttpClientAsync;
     fResponseStatus: integer;
     fOnStateChange: TOnHttpClientStates; // 8-bit
-    fTerminal: boolean; // hcsFinished or hcsFailed, even if not subscribed
-    fStartFailed: boolean; // hcsFailed reported inline by StartRequest
+    fTerminal: boolean;     // hcsFinished or hcsFailed, even if not subscribed
+    fStartFailed: boolean;  // hcsFailed reported inline by StartRequest
+    fProxyHeaders: boolean; // already filtered end-to-end request headers
     fTls: TNetTlsContext;
     fSecureHost: RawUtf8;
     fRequestBody: RawByteString;
@@ -1404,6 +1405,9 @@ type
     /// start an async connection to a remote HTTP server using a callback
     // - aBody is retained until sent; supply aContentType for an empty entity
     // - the aOnStateChanged event will be called after each http.State change
+    // - aProxyHeaders (implicit for aExchange) accepts already validated headers:
+    //   no PurgeHeaders or default User-Agent
+    // - aHost overrides the generated HTTP authority (not the dial address/SNI)
     function StartRequest(aSender: TObject; var aUrl: TUri;
       const aMethod, aHeaders: RawUtf8; const aDestFileName: TFileName;
       aTls: PNetTlsContext = nil; const aOnStateChanged: TOnHttpClientAsync = nil;
@@ -1411,7 +1415,8 @@ type
       aOnStateChange: TOnHttpClientStates =
         [low(TOnHttpClientState) .. high(TOnHttpClientState)];
       const aBody: RawByteString = ''; const aContentType: RawUtf8 = '';
-      aExchange: THttpAsyncExchange = nil; aAddress: PNetAddr = nil): TNetResult;
+      aExchange: THttpAsyncExchange = nil; aAddress: PNetAddr = nil;
+      aProxyHeaders: boolean = false; const aHost: RawUtf8 = ''): TNetResult;
     /// called to notify that the main process is about to finish
     procedure Shutdown;
     /// allow to customize the User-Agent used by each client connection
@@ -1575,7 +1580,7 @@ type
     // only through Release, via Start's finally block
     function Start(Front: THttpAsyncServerConnection; var Url: TUri;
       const Addr: TNetAddr; const Headers: RawUtf8;
-      const Upgrade: RawUtf8 = ''): cardinal;
+      const Upgrade: RawUtf8 = ''; const Host: RawUtf8 = ''): cardinal;
   end;
 
 const
@@ -6551,7 +6556,7 @@ begin
               fHttp.Head.AppendCRLF;
             end;
           end
-          else
+          else if not fProxyHeaders then
             fHttp.Head.Append(['User-Agent: ', fHttp.UserAgent, #13#10]);
           if (exchange = nil) and
              ((fRequestBody <> '') or
@@ -6673,7 +6678,7 @@ function THttpAsyncClientConnections.StartRequest(aSender: TObject;
   aConnection: PHttpAsyncClientConnection;
   aOnStateChange: TOnHttpClientStates; const aBody: RawByteString;
   const aContentType: RawUtf8; aExchange: THttpAsyncExchange;
-  aAddress: PNetAddr): TNetResult;
+  aAddress: PNetAddr; aProxyHeaders: boolean; const aHost: RawUtf8): TNetResult;
 var
   addr: TNetAddr;
   sock: TNetSocket;
@@ -6701,7 +6706,9 @@ begin
   if aConnection <> nil then
     aConnection^ := nil;
   if (length(aBody) > MaxHttpInMemSize) or
-     HasControlChars(pointer(aContentType), length(aContentType)) then
+     HasControlChars(pointer(aContentType), length(aContentType)) or
+     HasControlChars(pointer(aHost), length(aHost)) or
+     (PosExChar(' ', aHost) <> 0) then
   begin
     result := nrInvalidParameter;
     exit;
@@ -6772,14 +6779,18 @@ begin
     c.fHttp.CommandMethod := aMethod;
     c.fHttp.CommandUri := aUrl.Address;
     c.fHttp.UserAgent := fUserAgent;
-    if aExchange <> nil then
+    c.fProxyHeaders := aProxyHeaders or
+                       (aExchange <> nil);
+    if c.fProxyHeaders then
       c.fHttp.Headers := aHeaders // already filtered by the proxy, no lossy purge
     else if aHeaders <> '' then
       c.fHttp.Headers := PurgeHeaders(aHeaders, {trim=}true);
     c.fHttp.Head.Reserve(2048); // prepare for 2KB headers
     tls := (aTls <> nil) or aUrl.Https;
-    if (aExchange <> nil) and
-       (aUrl.Layer = nlUnix) then
+    if aHost <> '' then
+      c.fHttp.Host := aHost // already parsed and validated by the caller
+    else if (aExchange <> nil) and
+            (aUrl.Layer = nlUnix) then
       c.fHttp.Host := 'localhost'
     else if aUrl.Port = DEFAULT_PORT[tls] then
       c.fHttp.Host := aUrl.Server
@@ -7606,7 +7617,7 @@ begin
 end;
 
 function THttpAsyncExchange.Start(Front: THttpAsyncServerConnection;
-  var Url: TUri; const Addr: TNetAddr; const Headers, Upgrade: RawUtf8): cardinal;
+  var Url: TUri; const Addr: TNetAddr; const Headers, Upgrade, Host: RawUtf8): cardinal;
 var
   res: TNetResult;
 begin
@@ -7672,7 +7683,7 @@ begin
     if Assigned(Front.fServer.OnAfterResponse) then
       QueryPerformanceMicroSeconds(Front.fAfterResponseStart);
     res := Front.fServer.Clients.StartRequest(nil, Url, Front.fHttp.CommandMethod,
-      Headers, '', nil, nil, nil, [], '', '', self, @Addr);
+      Headers, '', nil, nil, nil, [], '', '', self, @Addr, {aProxyHeaders=}true, Host);
     if res <> nrOk then
     begin
       fSafe.Lock;

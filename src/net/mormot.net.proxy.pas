@@ -880,6 +880,7 @@ type
   protected
     fUrl, fSource, fPath, fStripPrefix, fAllowedIPs: RawUtf8;
     fDisabled, fAsyncProxy, fStreamFixedLength, fRequireClientCertificate: boolean;
+    fRewriteHost: boolean;
     fOptions: THttpProxyUrlOptions;
     fMethods: TUriRouterMethods;
     fCacheControlMaxAgeSec: integer;
@@ -931,6 +932,11 @@ type
     // - enable StreamFixedLength for streaming to a plain HTTP upstream
     property ReverseProxy: boolean
       read fAsyncProxy write fAsyncProxy;
+    /// replace the original HTTP Host with the configured origin authority
+    // - by default the original Host is preserved, when present
+    // - does not affect the upstream address or TLS SNI
+    property RewriteHost: boolean
+      read fRewriteHost write fRewriteHost;
     /// opt in for plain upstreams returning fixed-length or chunked responses
     // - unknown-length or chunked origin responses will fail on this path
     property StreamFixedLength: boolean
@@ -1215,7 +1221,8 @@ type
     // ! Rtti.ByClass[THttpProxyUrlSettings].Props.NameChangeCase(scKebabCase, true, true);
     // - nested class and enum/set RTTI is shared process-wide: choose the
     // naming convention in your application, not in this generic unit
-    // - creates each route through CreateUrlSettings and uses strict JSON
+    // - creates each route through CreateUrlSettings; JSON/HJson/JSON5/JSONC
+    //   files are normalized and then validated using the same route schema
     // - on error, any routes added from this file are removed
     function AddFromFile(const FileName: TFileName): integer;
     /// load URI definitions from local *.json files (also supports JSON5 or HJson)
@@ -2071,7 +2078,7 @@ type
     function Filter(const Source: RawUtf8; var Dest: RawUtf8;
       Flags: TProxyHeaderFlags): boolean;
   public
-    Method, Url, Headers, Upgrade: RawUtf8;
+    Method, Url, Headers, Upgrade, UpstreamHost: RawUtf8;
     MaxHeaderBytes, Status: integer;
     Event: TOnHttpProxyHeaders;
     procedure InitEvent(Ctxt: THttpServerRequest; aEvent: TOnHttpProxyHeaders);
@@ -2140,10 +2147,11 @@ var
   len, kind: PtrInt;
   name: RawUtf8;
   connection: TCgiConnectionHeaders; // stack-local options buffer
-  keep: boolean;
+  keep, hostseen: boolean;
   h: TSynTempAdder;
 begin
   result := false;
+  hostseen := false;
   Dest := '';
   fEncoding := '';
   p := pointer(Source);
@@ -2213,9 +2221,16 @@ begin
           if not connection.Parse(colon + 1, p + len - colon - 1) then
             exit;
         13:
-          keep := not (phRequest in Flags); // upstream Host is generated from configuration
+          if phRequest in Flags then
+          begin
+            if hostseen then
+              exit; // do not forward ambiguous client authorities
+            hostseen := true;
+          end
+          else
+            keep := true; // upstream Host is handled separately
         14:
-          keep := Flags * [phStreaming, phRequest] <> [phRequest]; // User-Agent
+          keep := true; // preserve User-Agent in both transports
         15, 16:
           keep := Flags * [phRequest, phStreaming] = []; // Expect, RemoteIP
         17..22,
@@ -2268,15 +2283,84 @@ begin
   result := Filter(Source, Headers, Flags);
 end;
 
+// use the async parser's metadata, not client-supplied forwarding headers:
+// RemoteIPHeader, if configured by the application, is the existing trust
+// decision for the resolved client address
+function ProxyForwardHeaders(Ctxt: THttpServerRequest;
+  var Headers, Host: RawUtf8): boolean;
+var
+  one: THttpProxyUrl;
+  front: THttpAsyncServerConnection;
+  ip, scheme: RawUtf8;
+  authority: TUri;
+  i: PtrInt;
+  port: cardinal;
+begin
+  result := false;
+  one := Ctxt.RouteOpaque;
+  if (one = nil) or
+     not (Ctxt.Connection is THttpAsyncServerConnection) then
+    exit;
+  front := THttpAsyncServerConnection(Ctxt.Connection);
+  ip := Ctxt.RemoteIP;
+  if ip = '' then // see RemoteIPLocalHostAsVoidInServers
+    ip := '127.0.0.1';
+  if hsrSecured in Ctxt.ConnectionFlags then
+    scheme := 'https'
+  else
+    scheme := 'http';
+  AppendLine(Headers, ['X-Real-IP: ', ip], #13#10);
+  AppendLine(Headers, ['X-Forwarded-For: ', ip], #13#10);
+  AppendLine(Headers, ['X-Forwarded-Proto: ', scheme], #13#10);
+  Host := front.Http.Host;
+  if Host <> '' then
+  begin
+    // the parsed HTTP authority may include a port or bracketed IPv6:
+    // reject delimiters, whitespace and non-numeric ports before reuse
+    for i := 1 to length(Host) do
+      if not (Host[i] in ['a'..'z', 'A'..'Z', '0'..'9', '.', '-', '_',
+                          ':', '[', ']']) then
+        exit;
+    if not authority.From(scheme + '://' + Host) or
+       (authority.Layer <> nlTcp) or
+       (authority.Port = '') or
+       (length(authority.Port) > 5) then
+      exit;
+    if authority.Server[1] = '[' then
+    begin
+      if not NetIsIP6(pointer(authority.Server)) then
+        exit;
+    end
+    else if (PosExChar('[', authority.Server) <> 0) or
+            (PosExChar(']', authority.Server) <> 0) then
+      exit;
+    for i := 1 to length(authority.Port) do
+      if not (authority.Port[i] in ['0'..'9']) then
+        exit;
+    port := GetCardinal(pointer(authority.Port));
+    if (port = 0) or (port > 65535) then
+      exit;
+    AppendLine(Headers, ['X-Forwarded-Host: ', Host], #13#10);
+    AppendLine(Headers, ['X-Forwarded-Port: ', authority.Port], #13#10);
+  end;
+  if one.fFastCgiPrefix <> '' then
+    AppendLine(Headers, ['X-Forwarded-Prefix: ', one.fFastCgiPrefix], #13#10);
+  if one.Settings.RewriteHost then
+    Host := '';
+  result := true;
+end;
+
 function TProxyHeaderContext.Route(const Source: RawUtf8; Flags: TProxyHeaderFlags;
   Ctxt: THttpServerRequest; const OnRequest: TOnHttpProxyRequestHeaders): boolean;
 begin
   result := false;
   Headers := '';
   Upgrade := '';
+  UpstreamHost := '';
   if length(Source) > MaxHeaderBytes then
     exit;
-  if not Assigned(Event) and
+  if (Ctxt = nil) and
+     not Assigned(Event) and
      not Assigned(OnRequest) then
   begin
     result := Parse(Source, Flags + [phStripIdentity]);
@@ -2286,6 +2370,9 @@ begin
     if not Filter(Source, fEdited, Flags + [phStripIdentity, phEncoding]) then
       exit;
     fBeforeEncoding := fEncoding;
+    if (Ctxt <> nil) and (phRequest in Flags) and
+       not ProxyForwardHeaders(Ctxt, fEdited, UpstreamHost) then
+      exit;
     try
       if Assigned(Event) then
         Event(Method, Url, Status, fEdited);
@@ -2355,15 +2442,7 @@ begin
   result := soContinue;
   case State of
     hcsBeforeSendHeaders:
-      begin
-        http^.ContentMaxSize := Limit;
-        if Policy.Headers <> '' then
-        begin
-          dec(http^.Head.Len, 2); // replace the final empty line
-          http^.Head.Append([Policy.Headers, #13#10#13#10]);
-          Policy.Headers := '';
-        end;
-      end;
+      http^.ContentMaxSize := Limit;
     hcsHeadersReceived:
       if (Connection.ResponseStatus = HTTP_NOCONTENT) or
          (Connection.ResponseStatus = HTTP_NOTMODIFIED) then
@@ -2430,6 +2509,7 @@ begin
   result := HTTP_BADREQUEST;
   Server := THttpAsyncServer(Ctxt.Server);
   Head.Headers := '';
+  Head.UpstreamHost := '';
   if Settings <> nil then
   begin
     Head.MaxHeaderBytes := Server.HeadersMaximumSize;
@@ -2454,11 +2534,11 @@ begin
     exchange.Server := Server;
     exchange.Handle := Ctxt.AsyncHandle;
     exchange.Limit := Limit;
-    exchange.Policy.Headers := Head.Headers;
     result := HTTP_BADGATEWAY;
-    if Server.Clients.StartRequest(nil, Upstream, Ctxt.Method, '', '',
+    if Server.Clients.StartRequest(nil, Upstream, Ctxt.Method, Head.Headers, '',
          nil, exchange.OnState, nil, [hcsBeforeSendHeaders, hcsHeadersReceived, hcsFinished, hcsFailed],
-         Ctxt.InContent, Ctxt.InContentType) = nrOk then
+         Ctxt.InContent, Ctxt.InContentType, nil, nil,
+         {aProxyHeaders=}true, Head.UpstreamHost) = nrOk then
     begin
       exchange := nil; // terminal callback owns the exchange, possibly already freed
       result := HTTP_ASYNCRESPONSE;
@@ -2488,7 +2568,7 @@ begin
   exchange.Policy.InitEvent(Ctxt, Settings.OnDownstreamResponseHeaders);
   // Start consumes the initial reference: no route object is retained
   result := exchange.Start(THttpAsyncServerConnection(Ctxt.Connection),
-    Remote, Addr, Head.Headers, Head.Upgrade);
+    Remote, Addr, Head.Headers, Head.Upgrade, Head.UpstreamHost);
 end;
 
 // count raw bytes corresponding to a validated, decoded ASCII mount prefix
@@ -3775,7 +3855,7 @@ var
   end;
 
 begin
-  json := RawUtf8FromFile(FileName);
+  json := JsonNormalizeFromFile(FileName); // support also e.g. JSONC or HJSON
   p := pointer(json);
   if p <> nil then
     p := GotoNextNotSpace(p);

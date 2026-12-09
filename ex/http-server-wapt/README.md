@@ -1,13 +1,14 @@
 # Native WAPT HTTP frontend
 
 `waptserver.dpr` is a foreground HTTPS frontend for an existing WAPT HTTP
-origin. Start with [wapt-routes.example.json](wapt-routes.example.json), a
-six-route example using kebab-case JSON settings and ordered path patterns.
+origin. Start with [wapt-routes.example.hjson](wapt-routes.example.hjson), a
+six-route HJSON example using comments, unquoted values, kebab-case settings
+and ordered path patterns.
 The sample explicitly selects this human-friendly naming convention at
 application startup; the generic proxy retains its native RTTI names.
 
 See the [proxy configuration guide](proxy-configuration.md) for tutorials,
-command-line usage and the complete JSON route settings reference.
+command-line usage and the complete route settings reference.
 
 ## Run the sample
 
@@ -30,7 +31,7 @@ mkdir -p wapt-static wapt-repository/wapt-host
 printf 'public file\n' > wapt-static/hello.txt
 printf 'protected file\n' > wapt-repository/wapt-host/hello.txt
 
-ex/http-server-wapt/waptserver ex/http-server-wapt/wapt-routes.example.json \
+ex/http-server-wapt/waptserver ex/http-server-wapt/wapt-routes.example.hjson \
   127.0.0.1:8443 server-cert.pem server-key.pem client-ca.pem
 ```
 
@@ -80,16 +81,18 @@ handshake.
 Each `path` is an exact or glob pattern. `/ping` is exact, `/static/*`
 selects that subtree and `/*` catches every path. Prefix a pattern with
 `(?i)` for case-insensitive matching, e.g. `(?i)/wapt/*.json`. Rules are
-tried in JSON array order: put specific and deny rules before broad rules,
+tried in array order: put specific and deny rules before broad rules,
 and the catch-all last. A disallowed method returns `405` on the first
 matching rule, without falling through. Reverse routes use native
 streaming and the built-in HTTP upgrade path.
 
-`forward-ssl-auth` adds `X-Real-IP`, `X-Forwarded-For` and
-`X-Forwarded-Proto` from the frontend connection. It emits
+All native reverse routes regenerate `X-Real-IP`, `X-Forwarded-For`,
+`X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-Port`, and
+include `X-Forwarded-Prefix` for a removed mount. They preserve the original
+User-Agent. Incoming identity assertions are stripped before forwarding.
+`forward-ssl-auth` only adds WAPT certificate identity: it emits
 `X-Ssl-Authenticated: NONE` for an anonymous TLS peer. A verified peer
 gets `SUCCESS`, the certificate subject DN and its SHA-1 fingerprint.
-The native proxy removes incoming identity assertions before this callback.
 
 ## Transport behavior
 
@@ -98,5 +101,6 @@ request size, range and upgrade policies. The stock proxy still buffers
 incoming chunked uploads up to its native limit. Per-route response
 limits, timeouts and spool behavior are outside this port. Unknown JSON
 settings are rejected; the old WAPT archive format must be converted.
-The origin supplies the outbound `Host` authority. The legacy `X-Remote-IP` response header and WAPT daemon
-integration are also outside this port.
+The original `Host` authority is preserved unless
+`rewrite-host: true` is set (use the configured origin authority instead). The legacy `X-Remote-IP` response header and
+WAPT daemon integration are also outside this port.

@@ -1,0 +1,58 @@
+# WAPT HTTPS frontend configuration (HJSON).
+# Rules are evaluated in declaration order. Keep the catch-all last.
+# Client certificates are required unless a route explicitly opts out.
+# Reverse routes automatically forward the client IP, scheme and Host.
+# The original Host is preserved; set rewrite-host: true to use the origin authority.
+[
+  # Public health check, forwarded to the WAPT application.
+  {
+    path: /ping
+    source: http://127.0.0.1:8080
+    reverse-proxy: true
+    require-client-certificate: false
+    forward-ssl-auth: true
+  }
+
+  # Public static files: /static/file maps to ./wapt-static/file.
+  {
+    path: /static/*
+    strip-prefix: /static
+    source: ./wapt-static
+    require-client-certificate: false
+    options: [no-folder-html-index]
+  }
+
+  # Deny Packages before the more general repository rule below.
+  {
+    path: /wapt-host/Packages*
+    methods: [get, head, post, put, delete, patch, options]
+    return-status: 403
+    require-client-certificate: false
+  }
+
+  # Protected repository: retain the complete request path.
+  {
+    path: /wapt-host/*
+    source: ./wapt-repository
+    options: [no-folder-html-index]
+  }
+
+  # Socket.IO polling and WebSocket upgrade with verified client identity.
+  {
+    path: /socket.io/*
+    methods: [get, post, options]
+    source: http://127.0.0.1:8080
+    reverse-proxy: true
+    forward-ssl-auth: true
+    websocket: true
+  }
+
+  # Protected application fallback. Forward all supported API methods.
+  {
+    path: "/*"
+    methods: [get, head, post, put, delete, patch, options]
+    source: http://127.0.0.1:8080
+    reverse-proxy: true
+    forward-ssl-auth: true
+  }
+]

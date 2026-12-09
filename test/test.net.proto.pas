@@ -12701,10 +12701,15 @@ begin
 end;
 
 function TAsyncHttpProxyTest.Request(Ctxt: THttpServerRequestAbstract): cardinal;
+const
+  ECHO_HEADERS: array[0..6] of RawUtf8 = (
+    'X-REAL-IP', 'X-FORWARDED-FOR', 'X-FORWARDED-PROTO', 'X-FORWARDED-HOST',
+    'X-FORWARDED-PORT', 'X-FORWARDED-PREFIX', 'USER-AGENT');
 var
   r: THttpServerRequest absolute Ctxt;
   uri: TUri;
   port, value: RawUtf8;
+  i: integer;
 begin
   if r.Server = Front then
   begin
@@ -12740,9 +12745,12 @@ begin
     if GetHeader(Ctxt.InHeaders, 'CONTENT-ENCODING', value) then
       Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders + #13#10 +
         'Content-Encoding: ' + value;
-    if GetHeader(Ctxt.InHeaders, 'X-FORWARDED-FOR', value) then
-      Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders + #13#10 +
-        'X-Leaked-Identity: ' + value;
+    for i := low(ECHO_HEADERS) to high(ECHO_HEADERS) do
+      if GetHeader(Ctxt.InHeaders, ECHO_HEADERS[i], value) then
+        Ctxt.AddOutHeader(['X-Origin-', ECHO_HEADERS[i], ': ', value]);
+    if GetHeader(Ctxt.InHeaders, 'X_FORWARDED_FOR', value) or
+       GetHeader(Ctxt.InHeaders, 'X-SSL-AUTHENTICATED', value) then
+      Ctxt.AddOutHeader(['X-Leaked-Identity: ', value]);
   end
   else if Ctxt.Url = '/limit' then
     Ctxt.OutContent := 'too large'
@@ -12787,6 +12795,54 @@ var
     result := THttpAsyncServer.Create('127.0.0.1:0', nil, nil, name, 2, 30000, options);
     result.OnRequest := env.Request;
     result.WaitStarted;
+  end;
+
+  procedure CheckForwardHeaders(const Path, Host, Prefix: RawUtf8);
+  var
+    c: THttpSocket;
+    status: RawUtf8;
+  begin
+    c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
+    try
+      if not Check(c <> nil) then
+        exit;
+      c.CreateSockIn;
+      c.SndLow('GET ' + Path + ' HTTP/1.1'#13#10 +
+        'Host: public.example:8443'#13#10'User-Agent: proxy-test-agent'#13#10 +
+        'X-Real-IP: 192.0.2.1'#13#10'X-Forwarded-For: 192.0.2.2'#13#10 +
+        'X_FORWARDED_FOR: 192.0.2.3'#13#10'X-Forwarded-Host: forged'#13#10 +
+        'X-Forwarded-Proto: https'#13#10'X-Forwarded-Port: 443'#13#10 +
+        'X-Forwarded-Prefix: /forged'#13#10'X-Ssl-Authenticated: SUCCESS'#13#10 +
+        'Connection: X-Forwarded-For'#13#10#13#10);
+      c.SockRecvLn(status);
+      if not Check(PosEx(' 200 ', status) > 0) or not Check(c.GetHeader(true)) then
+        exit;
+      CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-HOST'), Host);
+      CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-X-REAL-IP'), '127.0.0.1');
+      CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-X-FORWARDED-FOR'), '127.0.0.1');
+      CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-X-FORWARDED-PROTO'), 'http');
+      CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-X-FORWARDED-HOST'), 'public.example:8443');
+      CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-X-FORWARDED-PORT'), '8443');
+      CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-X-FORWARDED-PREFIX'), Prefix);
+      CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-USER-AGENT'), 'proxy-test-agent');
+      Check(not c.Http.HeaderHasValue('X-LEAKED-IDENTITY:'));
+      c.GetBody;
+      // The next request must not inherit the previous authority or agent.
+      c.SndLow('GET ' + Path + ' HTTP/1.1'#13#10'Host: localhost'#13#10#13#10);
+      c.SockRecvLn(status);
+      if not Check(PosEx(' 200 ', status) > 0) or not Check(c.GetHeader(true)) then
+        exit;
+      if Host = 'public.example:8443' then
+        CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-HOST'), 'localhost')
+      else
+        CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-HOST'), Host);
+      CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-X-FORWARDED-HOST'), 'localhost');
+      CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-X-FORWARDED-PORT'), '80');
+      CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-USER-AGENT'), '');
+      c.GetBody;
+    finally
+      c.Free;
+    end;
   end;
 
   procedure CheckPipeline;
@@ -13083,6 +13139,7 @@ begin
     end;
     with settings.AddAsyncProxy(uri, 'api') do
     begin
+      RewriteHost := true; // explicit nginx-like origin authority
       StreamFixedLength := true;
       OnDownstreamResponseHeaders := env.EditHeaders;
     end;
@@ -13168,6 +13225,9 @@ begin
     CheckEqual(client.Get('/down/failure', 5000), HTTP_BADGATEWAY,
       'routed upstream failure');
     CheckEqual(proxy.Server.Async.Accepted, 1, 'one frontend keep-alive connection');
+    CheckForwardHeaders('/buffered/get', 'public.example:8443', '/buffered');
+    CheckForwardHeaders('/mounted/get', 'public.example:8443', '/mounted');
+    CheckForwardHeaders('/api/get', '127.0.0.1:' + env.Second.Async.Server.Port, '/api');
     CheckEqual(client.Get('/buffered/big-in', 5000), HTTP_BADREQUEST);
     CheckEqual(client.Get('/api/big-out', 5000), HTTP_BADGATEWAY);
     CheckPipeline;
@@ -13236,6 +13296,7 @@ begin
       begin
         CheckEqual(raw.Http.HeaderGetValue('CONTENT-ENCODING'), 'gzip');
         Check(not raw.Http.HeaderHasValue('X-LEAKED-IDENTITY:'));
+        CheckEqual(raw.Http.HeaderGetValue('X-ORIGIN-X-FORWARDED-FOR'), '127.0.0.1');
         raw.GetBody;
         CheckEqual(raw.Http.Content, #31#8#0'abc'#127, 'opaque encoded response');
       end;
@@ -13310,6 +13371,10 @@ var
   value: RawUtf8;
 begin
   Ctxt.OutContentType := TEXT_CONTENT_TYPE;
+  if GetHeader(Ctxt.InHeaders, 'X-FORWARDED-FOR', value) then
+    Ctxt.OutCustomHeaders := 'X-Origin-IP: ' + value;
+  if GetHeader(Ctxt.InHeaders, 'X-FORWARDED-PROTO', value) then
+    Ctxt.AddOutHeader(['X-Origin-Proto: ', value]);
   if GetHeader(Ctxt.InHeaders, 'SSL_CLIENT_S_DN', value) or
      GetHeader(Ctxt.InHeaders, 'X_SSL-AUTHENTICATED', value) or
      GetHeader(Ctxt.InHeaders, 'X-REMOTE-IP', value) or
@@ -13427,6 +13492,8 @@ begin
     CheckEqual(c.Get('/local/test', 5000), HTTP_SUCCESS, 'CIDR allows actual peer');
     CheckEqual(c.Get('/public/test', 5000, FORGED), HTTP_SUCCESS);
     CheckEqual(c.Content, 'anonymous', 'client identity aliases are stripped');
+    CheckEqual(c.HeaderGetValue('X-ORIGIN-IP'), '192.0.2.1',
+      'honor explicitly configured RemoteIPHeader');
     CheckEqual(c.Get('/blocked/test', 5000), HTTP_FORBIDDEN, 'callback ACL');
     CheckEqual(c.Get('/protected/test', 5000, FORGED), HTTP_UNAUTHORIZED);
     CheckEqual(c.Get('/files/package.txt', 5000, FORGED), HTTP_UNAUTHORIZED);
@@ -13466,6 +13533,8 @@ begin
       exit;
     CheckEqual(c.Get('/public/ping', 5000, FORGED), HTTP_SUCCESS);
     CheckEqual(c.Content, 'anonymous');
+    CheckEqual(c.HeaderGetValue('X-ORIGIN-IP'), '127.0.0.1');
+    CheckEqual(c.HeaderGetValue('X-ORIGIN-PROTO'), 'https');
     CheckEqual(c.Get('/protected/socket.io', 5000,
       'Connection: Upgrade'#13#10'Upgrade: websocket'#13#10 + FORGED),
       HTTP_UNAUTHORIZED, 'anonymous WebSocket upgrade is denied');
@@ -13476,6 +13545,8 @@ begin
     CheckEqual(c.Get('/protected/test', 5000, FORGED), HTTP_SUCCESS);
     CheckEqual(c.Content, Sha1(clientCert.Save(cccCertOnly, '', ccfBinary)),
       'exact certificate identity on streaming route');
+    CheckEqual(c.HeaderGetValue('X-ORIGIN-IP'), '127.0.0.1');
+    CheckEqual(c.HeaderGetValue('X-ORIGIN-PROTO'), 'https');
     CheckEqual(c.Get('/public/test', 5000, FORGED), HTTP_SUCCESS);
     CheckEqual(c.Content, Sha1(clientCert.Save(cccCertOnly, '', ccfBinary)),
       'exact certificate identity on buffered route');
@@ -14803,6 +14874,47 @@ var
           Check(PosEx('no-folder-index', StringToUtf8(E.Message)) > 0);
       end;
       CheckEqual(length(parsed.Url), 3, 'bad sets never create routes');
+      if KebabCase then
+      begin
+        DeleteFile(name);
+        name := TempDir + 'proxy-routes.hjson';
+        Check(FileFromString('# human-edited route file'#10'['#10'{'#10 +
+          'path: /hjson/*'#10'source: ' + ORIGIN + #10 +
+          'reverse-proxy: true'#10'rewrite-host: true'#10 +
+          'methods: [get, post]'#10 +
+          'options: ['#10'no-folder-html-index'#10']'#10 +
+          '}'#10']', name));
+        CheckEqual(parsed.AddFromFile(name), 1, 'HJson route with comments');
+        if Check(length(parsed.Url) = 4) then
+        begin
+          CheckEqual(parsed.Url[3].Path, '/hjson/*');
+          CheckEqual(parsed.Url[3].Source, ORIGIN);
+          Check(parsed.Url[3].ReverseProxy and parsed.Url[3].RewriteHost);
+          Check(parsed.Url[3].Methods = [urmGet, urmPost]);
+          Check(parsed.Url[3].Options = [hpoNoFolderHtmlIndex]);
+        end;
+        Check(FileFromString('['#10'{'#10'path: "/rollback"'#10 +
+          'source: "' + ORIGIN + '"'#10'}'#10'{'#10 +
+          'path: "/invalid"'#10'source: "' + ORIGIN + '"'#10 +
+          'options: ["no-folder-index"]'#10'}'#10']', name));
+        try
+          parsed.AddFromFile(name);
+          Check(false, 'invalid HJson route should raise');
+        except
+          on E: EHttpProxyServer do
+            Check(PosEx('entry 2', StringToUtf8(E.Message)) > 0);
+        end;
+        CheckEqual(length(parsed.Url), 4, 'HJson route rollback');
+        // A failed normalization must not load a valid-looking partial prefix.
+        Check(FileFromString('{path: /invalid'#10'source: ' + ORIGIN + #10'}]', name));
+        try
+          parsed.AddFromFile(name);
+          Check(false, 'malformed HJson suffix should raise');
+        except
+          on E: EHttpProxyServer do
+            CheckEqual(length(parsed.Url), 4, 'no partial normalized route');
+        end;
+      end;
     finally
       parsed.Free;
       DeleteFile(name);

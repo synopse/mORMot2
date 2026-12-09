@@ -4,9 +4,9 @@ The `waptserver` sample terminates HTTPS, verifies WAPT client certificates,
 serves local files and forwards requests to an existing WAPT HTTP origin.
 It is a reverse proxy, not a replacement for the WAPT application server.
 
-This guide describes the command line and the JSON settings available in
+This guide describes the command line and the HJSON/JSON settings available in
 this sample. See the [README](README.md) for build instructions and the
-[wapt-routes.example.json](wapt-routes.example.json) file for a six-route
+[wapt-routes.example.hjson](wapt-routes.example.hjson) file for a six-route
 starting configuration.
 
 - [Tutorial](#tutorial)
@@ -48,13 +48,13 @@ Prepare the sample folders and make a working copy of the configuration:
 mkdir -p wapt-static wapt-repository/wapt-host
 printf 'public file\n' > wapt-static/hello.txt
 printf 'protected file\n' > wapt-repository/wapt-host/hello.txt
-cp ex/http-server-wapt/wapt-routes.example.json wapt-routes.json
+cp ex/http-server-wapt/wapt-routes.example.hjson wapt-routes.hjson
 ```
 
 Start the proxy in the foreground:
 
 ```sh
-ex/http-server-wapt/waptserver wapt-routes.json \
+ex/http-server-wapt/waptserver wapt-routes.hjson \
   127.0.0.1:8443 server-cert.pem server-key.pem client-ca.pem
 ```
 
@@ -85,13 +85,13 @@ untrusted certificate fails the TLS handshake instead of receiving an HTTP
 status. Keep server-certificate validation enabled in `curl`; the client CA
 and the server CA are not necessarily the same.
 
-Press Enter in the proxy terminal to stop it. Edit `wapt-routes.json` and
+Press Enter in the proxy terminal to stop it. Edit `wapt-routes.hjson` and
 restart to apply changes. There is no configuration reload command in this
 sample.
 
-The JSON snippets below are individual route objects: add them to the array
+The JSON snippets below are also valid HJSON route objects: add them to the array
 or replace the corresponding sample route. Do not append a second route
-with the same path pattern. Separate objects with commas. Put specific
+with the same path pattern. HJSON allows newline-separated objects. Put specific
 rules and deny rules before broad rules; keep the `/*` fallback last.
 
 ### 2. Serve files from a local repository
@@ -112,8 +112,8 @@ To expose a public directory under `/static/`, use a subtree pattern and
 
 `/static/hello.txt` serves `./wapt-static/hello.txt`. The route prefix is
 removed. Relative paths are resolved from the process working directory,
-not the location of the JSON file. Disable directory listings unless they
-are intentionally public.
+not the location of the configuration file. Disable directory listings unless
+they are intentionally public.
 
 For a protected WAPT repository, keep the full request path by omitting
 `strip-prefix`:
@@ -192,11 +192,16 @@ set `strip-prefix` explicitly. For example:
 This sends `/api/status?check=1` to the origin as `/status?check=1`.
 The client certificate is still required by default.
 
-`forward-ssl-auth` sends the client identity and peer address derived
-from the frontend connection. For WAPT application routes, enable it so that the
-origin can use the trusted WAPT identity headers. The backend should be
-reachable only by trusted components: direct access to an origin that
-trusts these headers could bypass frontend authentication.
+Every reverse route automatically sends forwarding headers derived from
+the frontend request, including the resolved remote address and original
+HTTP authority. The original User-Agent and Host are preserved. Set
+`"rewrite-host": true` if the origin needs its configured authority instead.
+This does not change the dial address or TLS SNI.
+
+For WAPT application routes, enable `forward-ssl-auth` to send verified
+certificate identity. The backend should be reachable only by trusted
+components: direct access to an origin that trusts these headers could
+bypass frontend authentication.
 
 In this sample an async upstream must be plain HTTP over TCP, without
 credentials in the URL. The client-to-frontend connection remains HTTPS.
@@ -346,7 +351,7 @@ Availability depends on the selected source type.
 ### Command line
 
 ```text
-waptserver <routes.json> <address:port> <certificate.pem> <key.pem> <client-ca.pem>
+waptserver <routes.hjson> <address:port> <certificate.pem> <key.pem> <client-ca.pem>
 ```
 
 All five positional arguments are required, in this order. There are no
@@ -356,7 +361,7 @@ and exits with status `2`.
 
 | Argument | Description |
 | --- | --- |
-| `routes.json` | Path to the JSON route configuration file. |
+| `routes.hjson` | Path to the HJSON, JSON, JSON5 or JSONC route configuration file. |
 | `address:port` | Listener bind address and port, e.g. `127.0.0.1:8443` for testing or `0.0.0.0:443` for all IPv4 interfaces. Use an address appropriate for your network and firewall. |
 | `certificate.pem` | Listener certificate (with chain as needed). |
 | `key.pem` | Private key for the listener certificate. The sample has no private-key password argument. |
@@ -369,10 +374,15 @@ require additional OS privileges or capabilities.
 
 ### Route file format
 
-The usual format is a JSON array containing route objects. The underlying
-loader also accepts one JSON object. At least one enabled route is required.
-Use strict JSON: double-quoted property names/strings, JSON booleans,
-numbers, and arrays as shown, without comments or trailing commas. In this
+The usual format is an HJSON array containing route objects. The underlying
+loader also accepts one object. At least one enabled route is required.
+HJSON allows comments, unquoted property names and string values, and
+omitted commas between newline-separated entries. mORMot also accepts
+compact unquoted arrays such as `[get, head]`. A value starting with
+`/*` or `//` must be quoted so it is
+not interpreted as a comment; quote the catch-all path `"/*"`.
+The native `JsonNormalizeFromFile()` normalizes JSON, JSONC, JSON5 and
+HJSON regardless of extension before route validation. In this
 sample, property names and option flags use mORMot RTTI `scKebabCase`;
 HTTP method names are short strings. Unknown properties, methods and flags
 are rejected. Disabled entries are skipped. The old WAPT archive syntax is
@@ -497,10 +507,11 @@ its handler.
 | --- | --- | --- | --- |
 | `source` | String | Empty | Required except for a `return-status` handler. Existing local folder, HTTP(S) resource URL, CGI/FastCGI URI, or fixed file. Reverse WAPT routes accept only plain HTTP TCP origins without URL credentials. |
 | `reverse-proxy` | Boolean | `false` | Select the native reverse proxy for an HTTP origin instead of the cached GET/HEAD resource handler. |
+| `rewrite-host` | Boolean | `false` | Replace the original HTTP Host with the configured origin authority. By default the original Host is preserved when present. Does not change the connection address or TLS SNI. |
 | `stream-fixed-length` | Boolean | `false` (forced `true` on reverse routes) | Native streaming selector. The WAPT configuration overrides this field on every reverse route; setting it to `false` does not disable streaming here. |
 | `serve-file` | Boolean | `false` | With `reverse-proxy: false`, treat `source` as one fixed file, served on GET/HEAD. |
 | `return-status` | Integer | `0` | Return an HTTP error instead of using a source. Nonzero values must be in `400..599`; cannot be combined with `source`, `serve-file` or `reverse-proxy`. |
-| `forward-ssl-auth` | Boolean | `false` | On reverse routes, generate trusted WAPT identity and forwarding headers from the frontend connection. |
+| `forward-ssl-auth` | Boolean | `false` | On reverse routes, generate trusted WAPT certificate identity headers from the frontend connection. |
 | `websocket` | Boolean | `false` | Permit WebSocket upgrades on reverse routes. A disallowed or non-WebSocket upgrade gets `400`. The origin must support the upgrade. |
 | `allow-range` | Boolean | `false` | Allow Range request headers on reverse routes; otherwise a Range request gets `501`. Does not affect other source types. |
 | `max-request-bytes` | Integer (64-bit), bytes | `0` | Positive values enforce a per-route request body limit on reverse routes using the declared content length or buffered body length. Excess gets `413`. Zero/negative disables this extra check, not native limits. |
@@ -518,13 +529,32 @@ Source modes:
 | `source: "fcgi://127.0.0.1:9000/var/www"` | Native FastCGI application (see [CGI and FastCGI](#cgi-and-fastcgi)). |
 | `source: "cgi:///var/www/cgi-bin"` | Native CGI executable folder (see security warning below). |
 
-`forward-ssl-auth` adds the following headers to async upstream requests:
+All native reverse routes generate the following upstream request headers,
+independently of `forward-ssl-auth`:
 
 | Header | Value |
 | --- | --- |
-| `X-Real-IP` | TCP peer IP address, if available. |
-| `X-Forwarded-For` | TCP peer IP address, if available (not the client-supplied chain). |
-| `X-Forwarded-Proto` | `https` for the TLS listener. |
+| `X-Real-IP` | Resolved remote IP from the request context. |
+| `X-Forwarded-For` | The same resolved IP; no incoming chain is appended. |
+| `X-Forwarded-Proto` | `http` or `https` from the frontend connection. |
+| `X-Forwarded-Host` | Original HTTP Host, including an explicit port, when present. |
+| `X-Forwarded-Port` | Original authority port, defaulting to 80 or 443 for the frontend scheme. |
+| `X-Forwarded-Prefix` | Removed configured route mount, when nonempty. |
+
+The proxy preserves the original User-Agent when supplied. Incoming
+forwarding and identity headers are stripped. The default remote IP is
+the socket peer (including a loopback fallback for an empty local IP).
+If an application explicitly configures the native server's
+`RemoteIPHeader`, its resolved value is used instead. Configure such a
+header only behind a trusted ingress that replaces it with a single
+client IP; the header is not a trust or CIDR validation mechanism.
+The WAPT sample leaves it unset. IP ACLs continue checking the actual
+TCP peer.
+
+`forward-ssl-auth` adds only the following WAPT certificate headers:
+
+| Header | Value |
+| --- | --- |
 | `X-Ssl-Authenticated` | `SUCCESS` for a verified client certificate, `NONE` for an anonymous TLS peer. |
 | `X-Ssl-Client-Dn` | Verified certificate subject in nginx-compatible RFC 2253 form; only for verified clients. |
 | `X-Ssl-Client-Sha1` | SHA-1 fingerprint of the verified DER client certificate; only for verified clients. |
@@ -532,7 +562,8 @@ Source modes:
 The fingerprint identifies the client for WAPT compatibility; certificate
 verification itself is performed by the TLS provider. The native async
 proxy strips incoming identity assertions even when `forward-ssl-auth` is not
-enabled. The outbound `Host` authority comes from the configured origin.
+enabled. By default the outbound `Host` is the original HTTP authority;
+`rewrite-host: true` substitutes the configured origin authority.
 
 Allowed `response-headers` names:
 `Cache-Control`, `Pragma`, `Strict-Transport-Security`,

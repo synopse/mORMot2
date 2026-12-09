@@ -1079,6 +1079,7 @@ function JsonReformat(const Json: RawUtf8;
   Format: TTextWriterJsonFormat = jsonHumanReadable): RawUtf8;
 
 /// read a file content, and apply JsonReformat() to normalize it
+// - returns an empty string on read or reformat failure, never partial output
 function JsonNormalizeFromFile(const FileName: TFileName;
   Format: TTextWriterJsonFormat = jsonCompact): RawUtf8;
 
@@ -5350,8 +5351,13 @@ end;
 
 function JsonNormalizeFromFile(const FileName: TFileName;
   Format: TTextWriterJsonFormat): RawUtf8;
+var
+  json: RawUtf8;
 begin
-  JsonBufferReformat(pointer(RawUtf8FromFile(FileName)), result, Format);
+  json := RawUtf8FromFile(FileName);
+  if (StrLen(pointer(json)) <> length(json)) or
+     not JsonBufferReformat(pointer(json), result, Format) then
+    result := '';
 end;
 
 function JsonBufferReformatToFile(P: PUtf8Char; const Dest: TFileName;
