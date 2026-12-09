@@ -1333,16 +1333,19 @@ type
   // fsoReadYaml since our YAML parser raise exceptions so explicit LoadFromYaml
   // LoadFromFile methods are cleaner for this new feature
   // - fsoNoEnumsComment will customize SaveIfNeeded output
+  // - fsoWriteToml will force SaveIfNeeded to use TOML encoding; as for YAML,
+  // TOML is read by LoadFromTomlText or LoadFromFile with a .toml extension
   TSynJsonFileSettingsOption = (
     fsoDisableSaveIfNeeded,
     fsoReadIni,
     fsoWriteIni,
     fsoWriteYaml,
     fsoWriteHjson,
-    fsoNoEnumsComment);
+    fsoNoEnumsComment,
+    fsoWriteToml);
   TSynJsonFileSettingsOptions = set of TSynJsonFileSettingsOption;
 
-  /// abstract parent class able to store settings as JSON / INI / YAML file
+  /// abstract parent class able to store settings as JSON/INI/YAML/TOML file
   // - supports standard JSON, but also JSON5, JSONC or HJson variations
   // - fallback and try to read as INI or YAML file if no valid JSON is found
   TSynJsonFileSettings = class(TSynAutoCreateFields)
@@ -1358,12 +1361,12 @@ type
   public
     /// initialize this instance and all its published fields
     constructor Create; override;
-    /// read existing settings from a JSON or INI (not YAML) content
+    /// read existing settings from a JSON or INI (not YAML/TOML) content
     // - if the input is no JSON object, then .INI structure is tried
     // - if fsoReadIni options are set, only .INI format is tried, and no JSON
     // - since our YAML parser raise exceptions, we don't try YAML by default:
     // call explicitly the new LoadFromYaml() method or use .yaml/.yml explicit
-    // extension for LoadFromFile()
+    // extension for LoadFromFile() - and LoadFromTomlText() or .toml for TOML
     function LoadFromText(const aContent: RawUtf8;
       const aSectionName: RawUtf8 = 'Main'): boolean;
     {$ifndef PUREMORMOT2}
@@ -1381,8 +1384,10 @@ type
     /// read existing settings from a YAML content
     // - since YAML
     function LoadFromYamlText(const aYaml: RawUtf8): boolean;
-    /// read existing settings from a JSON or INI or YAML file
-    // - will guess the format for the .json .ini .yaml file extension, or
+    /// read existing settings from a TOML content
+    function LoadFromTomlText(const aToml: RawUtf8): boolean;
+    /// read existing settings from a JSON or INI or YAML or TOML file
+    // - will guess the format for the .json .ini .yaml .toml file extension, or
     // fallback to LoadFromText() to recognize JSON variants and INI format
     function LoadFromFile(const aFileName: TFileName;
       const aSectionName: RawUtf8 = 'Main'): boolean; virtual;
@@ -1393,6 +1398,7 @@ type
     // set; with a non-empty section name, only serialized sections are updated
     // - standalone comments and unknown keys are kept in simple INI sections
     // - will use the YAML format if it was used at loading, or fsoWriteYaml is set
+    // - will use TOML if it was used at loading, or if fsoWriteToml is set
     // - return TRUE if file has been modified, FALSE if was not needed or failed
     function SaveIfNeeded: boolean; virtual;
     /// optional persistence file name, as set by LoadFromFile()
@@ -9425,6 +9431,15 @@ begin
   result := AfterLoad(aYaml);
 end;
 
+function TSynJsonFileSettings.LoadFromTomlText(const aToml: RawUtf8): boolean;
+begin
+  result := JsonSettingsToObject(TomlToJson(aToml), self); // '' on error
+  if not result then
+    exit;
+  include(fSettingsOptions, fsoWriteToml); // save back as TOML
+  result := AfterLoad(aToml);
+end;
+
 function TSynJsonFileSettings.LoadFromText(const aContent: RawUtf8;
   const aSectionName: RawUtf8): boolean;
 begin
@@ -9456,12 +9471,14 @@ begin
   fCurrentHash := 0;
   fFileName := aFileName;
   ext := SameExt(aFileName,
-    ['yaml', 'yml', 'ini', 'json', 'jsonc', 'json5', 'hjson'], true);
+    ['yaml', 'yml', 'ini', 'json', 'jsonc', 'json5', 'hjson', 'toml'], true);
   if ext = 2 then
   begin
     fSectionName := aSectionName;
     include(fSettingsOptions, fsoWriteIni);
-  end;
+  end
+  else if ext = 7 then
+    include(fSettingsOptions, fsoWriteToml); // also for a new file, as INI
   text := RawUtf8FromFile(aFileName); // may detect BOM
   if text = '' then
     result := false
@@ -9473,6 +9490,8 @@ begin
         result := LoadFromIniText(text, aSectionName);
       3 .. 6:
         result := LoadFromJsonText(text); // JsonSettingsToObject supports those
+      7:
+        result := LoadFromTomlText(text);
     else
       result := LoadFromText(text, aSectionName); // detect JSON or INI
     end;
@@ -9517,7 +9536,8 @@ begin
      (fsoDisableSaveIfNeeded in fSettingsOptions) then
     exit;
   opt := SETTINGS_WRITEOPTIONS;
-  if fSettingsOptions * [fsoNoEnumsComment, fsoWriteYaml, fsoWriteIni] <> [] then
+  if fSettingsOptions *
+       [fsoNoEnumsComment, fsoWriteYaml, fsoWriteIni, fsoWriteToml] <> [] then
     exclude(opt, woHumanReadableEnumSetAsComment);
   if fsoWriteIni in fSettingsOptions then
     saved := ObjectToIniInternal(self, fSectionName, opt, 0, fIniOptions, @mergeSections)
@@ -9526,6 +9546,8 @@ begin
     saved := ObjectToJson(self, opt);
     if fsoWriteYaml in fSettingsOptions then
       saved := JsonToYaml(saved)
+    else if fsoWriteToml in fSettingsOptions then
+      saved := JsonToToml(saved)
     else if fsoWriteHjson in fSettingsOptions then
       saved := JsonReformat(saved, jsonH); // very human friendly
   end;

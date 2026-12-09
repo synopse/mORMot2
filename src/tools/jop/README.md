@@ -20,6 +20,7 @@ This `README.md` file documents the `jop` tool in its initial state of 20 Novemb
 jop convert input.json output.yaml
 jop convert catalog.json catalog.xml
 jop convert catalog.xml catalog.json --compact
+jop convert config.toml config.json
 jop convert input.json output.json --compact --no-expand
 jop convert input.json tables.md --to md
 jop convert input.json tables-pipe.md --to md-pipe
@@ -136,7 +137,7 @@ end;
 ```
 
 The optional final `Info: PRawUtf8` parameter receives contextual information,
-such as a YAML/XML parser location, an include failure, a file operation exception,
+such as a YAML/XML/TOML parser location, an include failure, a file operation exception,
 or native table remarks. It is cleared on entry. A routine enum error does not
 need an allocated description. Remarks accompany `jeSuccess`; they do not turn
 completed output into a failure.
@@ -199,7 +200,7 @@ class is required.
 
 `TJsonWriter` inherits from `TTextWriter`. Using that concrete capability in the
 writer signature removes the old runtime class check and temporary adapter for
-plain `TTextWriter` instances. It can still receive text, XML, CSV and Markdown bytes.
+plain `TTextWriter` instances. It can still receive text, XML, TOML, CSV and Markdown bytes.
 
 ## Formats and encoding
 
@@ -212,6 +213,7 @@ plain `TTextWriter` instances. It can still receive text, XML, CSV and Markdown 
 | `jfMorml` | Also permits an implicit root object | mORMl layout |
 | `jfYaml` | Native YAML 1.2 core-schema subset | Native YAML serializer |
 | `jfXml` | Native XML-to-variant mapping, string values | Native variant-to-XML mapping with UTF-8 declaration |
+| `jfToml` | Native TOML 1.1 parser, dates and times as strings | Native TOML 1.1 writer, from a root object |
 | `jfCsv` | Headered CSV, all cells retained as strings | Native relational CSV, one table for a single destination |
 | `jfText` | Text preprocessor | Text |
 | `jfMd` | Unsupported | Markdown sections with fenced CSV (`ttfMarkdownCsv`) |
@@ -220,8 +222,8 @@ plain `TTextWriter` instances. It can still receive text, XML, CSV and Markdown 
 `jfAuto` uses filename extensions for file calls. For in-memory calls it chooses
 JSON input; automatic output is text for text input and JSON otherwise.
 Aliases include `yml`, `txt`, `jop`, `markdown`, `md-csv`, `markdown-pipe` and `md-pipe`.
-`.ini`, `.cnf` and `.jop` are treated as text. `.xml` selects `jfXml`.
-`.md` and `.markdown` select
+`.ini`, `.cnf` and `.jop` are treated as text. `.xml` selects `jfXml`,
+and `.toml` selects `jfToml`. `.md` and `.markdown` select
 **`jfMd`**; choose `jfMdPipe` or `--to md-pipe` explicitly for pipe tables. Both
 Markdown modes use `.md` as their output extension and are output only.
 
@@ -253,7 +255,7 @@ The old private JSON grammar/state machine, generic escaped-NUL scanner and
 generic-writer adapter have been removed. Native syntax failures still report
 an error, and the shared formatter checks that containers were closed.
 
-For XML, YAML and table export, ordinary JSON is decoded directly in the supplied
+For XML, YAML, TOML and table export, ordinary JSON is decoded directly in the supplied
 buffer through `TDocVariantData(doc).InitJsonInPlace()` on a local
 `doc: variant`. Scalar roots retain native `JsonToAnyVariant` support.
 Native quoted-string skipping keeps URLs, apostrophes and literal dollar signs
@@ -286,7 +288,7 @@ case. `jofNoNamespaces` disables external namespace fallback while retaining
 local definitions. `jofNoComments` removes comments while keeping the selected
 JSON output layout.
 
-YAML, CSV and XML source text is expanded only when `jofPreprocessInput` is enabled.
+YAML, CSV, XML and TOML source text is expanded only when `jofPreprocessInput` is enabled.
 Converted data is never expanded a second time. `jofDebugComments` requires
 preprocessing and a compatible JSONC, JSON5, Hjson or text output; incompatible
 flag combinations return `jeInvalidOptions`.
@@ -385,6 +387,26 @@ Expansion runs on the source text before XML parsing, so replacement values
 must already be suitable XML text or markup. `--no-expand` takes precedence.
 Parsed strings are never expanded a second time.
 
+## TOML conversion
+
+TOML uses `TomlToVariant()` and `VariantToToml()` from `mormot.core.fmt`.
+As for XML, the parsed tree is used directly for any output but JSON, which
+serializes it once before its selected layout is applied.
+
+TOML tables are objects, and arrays of tables are arrays of objects. Names are
+case-sensitive. The four date and time types are read as strings, as written.
+The output writes the values of each table first, then its nested tables as
+`[table]` sections, and its arrays of objects as `[[array of tables]]`
+sections; other arrays are inline, with `{ inline tables }` for their objects.
+
+TOML has no null and no root array: the output requires a root object, skips
+null members and rejects a null within an array. These cases and parser
+failures return `jeInvalidToml`, with the native message in `Info`; parser
+messages include the line number.
+
+TOML preprocessing is opt-in through `--preprocess-input`, as for YAML, CSV
+and XML. `--no-expand` takes precedence.
+
 ## CSV and Markdown exporters
 
 JOP calls the trunk's `VariantToCsv` and `VariantToMd` functions. Its own code
@@ -469,8 +491,8 @@ read failure. `JopProcessFile` reports `jeRead` for that result and leaves an
 existing destination intact. A missing source is reported as `jeNoSource`.
 Empty in-memory text is still supported; empty includes are now errors.
 
-Existing output survives conversion failures, including `jeMultipleTables`
-and `jeInvalidXml`.
+Existing output survives conversion failures, including `jeMultipleTables`,
+`jeInvalidXml` and `jeInvalidToml`.
 Source/destination comparison uses normalized lexical paths. The core helper
 owns platform-specific replacement semantics; supported platforms still
 require their own build verification.

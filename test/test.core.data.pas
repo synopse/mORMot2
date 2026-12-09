@@ -201,6 +201,8 @@ type
     procedure TomlErrors;
     /// TDocVariant or JSON written as TOML, then parsed back
     procedure TomlWriter;
+    /// TSynJsonFileSettings loaded from and saved as a TOML file
+    procedure TomlSettings;
     /// run the valid and invalid TOML 1.1 cases of toml-lang/toml-test
     // - is skipped if its archive is not available and can not be downloaded
     procedure TomlConformance;
@@ -10428,6 +10430,7 @@ begin
   TomlTypes;
   TomlErrors;
   TomlWriter;
+  TomlSettings;
   TomlConformance;
 end;
 
@@ -11113,6 +11116,74 @@ begin
   TomlToVariant(u, doc);
   CheckEqual(VariantToToml(variant(doc)), u);
   CheckEqual(doc.U['s'], 'a"b\c'#10#9#127#1#127);
+end;
+
+type
+  // real-world settings, with nested objects, sets and arrays of objects
+  TTomlSettingsTest = class(TSynJsonFileSettings)
+  protected
+    fProxy: THttpProxyServerSettings;
+    fLines: TRawUtf8DynArray;
+  published
+    property Proxy: THttpProxyServerSettings
+      read fProxy;
+    property Lines: TRawUtf8DynArray
+      read fLines;
+  end;
+
+procedure TTestCoreProcess.TomlSettings;
+var
+  a, b: TTomlSettingsTest;
+  fn: TFileName;
+  toml: RawUtf8;
+begin
+  fn := WorkDir + 'test-settings.toml';
+  DeleteFile(fn);
+  a := TTomlSettingsTest.Create;
+  b := TTomlSettingsTest.Create;
+  try
+    // the .toml extension alone selects TOML for a missing file
+    Check(not a.LoadFromFile(fn));
+    Check(fsoWriteToml in a.SettingsOptions);
+    a.Proxy.Server.Port := '809';
+    a.Proxy.Server.Options := [psoReusePort, psoDisableGzip];
+    a.Proxy.AddProxy('http://ftp.debian.org', '/debian');
+    a.Proxy.AddProxy('http://ftp.ubuntu.org', '/ubuntu');
+    AddRawUtf8(a.fLines, 'one=1');
+    Check(a.SaveIfNeeded);
+    toml := RawUtf8FromFile(fn);
+    Check(PosEx('[Proxy.Server.Log]', toml) > 0, 'nested table');
+    Check(PosEx('[[Proxy.Url]]', toml) > 0, 'array of tables');
+    Check(PosEx('Options = ["psoReusePort", "psoDisableGzip"]', toml) > 0,
+      'set as an array of text, with no comment');
+    Check(not a.SaveIfNeeded, 'unchanged');
+    // read back from the file as the same settings, with no rewrite needed
+    Check(b.LoadFromFile(fn));
+    Check(fsoWriteToml in b.SettingsOptions);
+    CheckEqual(b.Proxy.Server.Port, '809');
+    Check(b.Proxy.Server.Options = a.Proxy.Server.Options);
+    CheckEqual(length(b.Proxy.Url), 2);
+    CheckEqual(RawUtf8ArrayToCsv(b.Lines), 'one=1');
+    CheckEqual(ObjectToJson(b), ObjectToJson(a));
+    Check(not b.SaveIfNeeded, 'loaded content is the saved content');
+    b.Proxy.Server.Port := '810';
+    Check(b.SaveIfNeeded);
+    Check(PosEx('Port = "810"', RawUtf8FromFile(fn)) > 0);
+  finally
+    b.Free;
+    a.Free;
+    DeleteFile(fn);
+  end;
+  a := TTomlSettingsTest.Create;
+  try
+    Check(not a.LoadFromTomlText('[Proxy.Server'#10'Port = "811"'));
+    Check(not (fsoWriteToml in a.SettingsOptions), 'invalid TOML');
+    Check(a.LoadFromTomlText('[Proxy.Server]'#10'Port = "811"'));
+    CheckEqual(a.Proxy.Server.Port, '811');
+    Check(fsoWriteToml in a.SettingsOptions);
+  finally
+    a.Free;
+  end;
 end;
 
 // convert a TOML date/time into its toml-test normalized text and type name

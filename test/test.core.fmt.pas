@@ -47,6 +47,8 @@ type
     procedure Yaml;
     /// XML nodes, native output conventions, preprocessing and conversion errors
     procedure Xml;
+    /// TOML tables, native conversions, preprocessing and conversion errors
+    procedure Toml;
     /// CSV input and native relational CSV output
     procedure Csv;
     /// all native tables, shared options, remarks, Markdown and escaping
@@ -244,6 +246,11 @@ begin
   Check(JopFormatFromFileName('nested/document.XML', resolved));
   Check(resolved = jfXml);
   Check(JOP_FORMAT_EXTENSIONS[jfXml] = '.xml', JOP_FORMAT_EXTENSIONS[jfXml]);
+  Check(JopFormatFromName('ToMl', resolved));
+  Check(resolved = jfToml);
+  Check(JopFormatFromFileName('nested/config.TOML', resolved));
+  Check(resolved = jfToml);
+  Check(JOP_FORMAT_EXTENSIONS[jfToml] = '.toml', JOP_FORMAT_EXTENSIONS[jfToml]);
   Check(JopFormatFromName('JsOn5', resolved));
   Check(resolved = jfJson5);
   Check(JopFormatFromName('yml', resolved));
@@ -619,6 +626,89 @@ begin
   end;
   o := JopOptions(jfXml, jfCsv);
   Expect('<r><name>Alice</name></r>', '__rowid,r.name'#10'1,Alice'#10, o);
+end;
+
+procedure TTestCoreJop.Toml;
+const
+  TOMLDOC = 'name = "Alice"'#10'count = 2'#10#10'[owner]'#10'id = 1'#10#10 +
+    '[[items]]'#10'a = 1'#10#10'[[items]]'#10'a = 2'#10;
+  JSONDOC = '{"name":"Alice","count":2,"owner":{"id":1},' +
+    '"items":[{"a":1},{"a":2}]}';
+var
+  o: TJopOptions;
+  stats: TJopStatistics;
+  output, info, yamlText: RawUtf8;
+  source, dest: TFileName;
+  ok: boolean;
+begin
+  o := JopOptions(jfToml, jfJson, [jofCompact]);
+  Expect(TOMLDOC, JSONDOC, o);
+  Expect('d = 1979-05-27'#10'A = 1'#10'a = 2.5',
+    '{"d":"1979-05-27","A":1,"a":2.5}', o);
+  Expect('', '{}', o); // a void TOML document is a void table
+  o.Flags := [jofCompact, jofValidateJson];
+  Expect(TOMLDOC, JSONDOC, o);
+  // [tables] and [[arrays of tables]] are written back from any input
+  Expect(JSONDOC, TOMLDOC, JopOptions(jfJson, jfToml));
+  Expect('{"pi":3.14159265,"A":1,"a":2}',
+    'pi = 3.14159265'#10'A = 1'#10'a = 2'#10, JopOptions(jfJson, jfToml));
+  Expect(TOMLDOC, TOMLDOC, JopOptions(jfToml, jfToml));
+  Expect(TOMLDOC, TOMLDOC, JopOptions(jfToml, jfToml, [jofValidateJson]));
+  yamlText := TestJopProcess(TOMLDOC, jfToml, jfYaml);
+  CheckEqual(yamlText, JsonToYaml(JSONDOC));
+  Expect(yamlText, TOMLDOC, JopOptions(jfYaml, jfToml));
+  Expect('[r]'#10'name = "Alice"', XMLUTF8_HEADER + '<r><name>Alice</name></r>',
+    JopOptions(jfToml, jfXml));
+  Expect('<r><name>Alice</name></r>', '[r]'#10'name = "Alice"'#10,
+    JopOptions(jfXml, jfToml));
+  Expect('[r]'#10'name = "Alice"', '__rowid,r.name'#10'1,Alice'#10,
+    JopOptions(jfToml, jfCsv));
+  // converted text is data, including macro syntax: expansion is opt-in
+  o := JopOptions(jfToml, jfJson, [jofCompact]);
+  SetLength(o.Defines, 1);
+  o.Defines[0] := 'name=Alice';
+  Expect('name = "$(name)"', '{"name":"$(name)"}', o);
+  include(o.Flags, jofPreprocessInput);
+  Expect('name = "$(name)"', '{"name":"Alice"}', o);
+  include(o.Flags, jofNoExpand);
+  Expect('name = "$(name)"', '{"name":"$(name)"}', o);
+  Reject(TOMLDOC, JopOptions(jfToml, jfJsonC, [jofDebugComments]),
+    jeInvalidOptions);
+  // core parser errors clear public results and are counted as failed input
+  o := JopOptions(jfToml, jfJson, [jofCompact]);
+  FillCharFast(stats, SizeOf(stats), 0);
+  output := 'old output';
+  Check(TestJopProcess('a = 1'#10'a = 2', o, output, @stats, @info) =
+    jeInvalidToml);
+  CheckEqual(output, '');
+  Check(PosEx('line 2', info) > 0, 'native TOML error context');
+  CheckEqual(stats.FilesFailed, 1);
+  CheckEqual(stats.FilesSucceeded, 0);
+  CheckEqual(stats.InputBytes, length('a = 1'#10'a = 2'));
+  CheckEqual(stats.OutputBytes, 0);
+  Reject('a = ', o, jeInvalidToml);
+  Reject('a = "' + TestJopBytes('e9') + '"', o, jeInvalidToml);
+  Reject('a = 1'#0, o, jeEmbeddedNul);
+  include(o.Flags, jofValidateUtf8);
+  Reject('a = "' + TestJopBytes('e9') + '"', o, jeInvalidUtf8);
+  // what TOML can not store is an error, not a silently altered document
+  Reject('[1,2]', JopOptions(jfJson, jfToml), jeInvalidToml);
+  Reject('{"a":[null]}', JopOptions(jfJson, jfToml), jeInvalidToml);
+  // file extensions select TOML input and output
+  source := FileName('config.toml');
+  dest := FileName('config.json');
+  Check(FileFromString(TOMLDOC, source));
+  o := JopOptions(jfAuto, jfAuto, [jofCompact]);
+  ok := JopProcessFile(source, dest, o, nil, @info) = jeSuccess;
+  CheckUtf8(ok, info);
+  CheckEqual(RawUtf8FromFile(dest), JSONDOC);
+  source := FileName('restored.toml');
+  ok := JopProcessFile(dest, source, o, nil, @info) = jeSuccess;
+  CheckUtf8(ok, info);
+  CheckEqual(RawUtf8FromFile(source), TOMLDOC);
+  Check(FileFromString('a = ', source));
+  Check(JopProcessFile(source, dest, o) = jeInvalidToml);
+  CheckEqual(RawUtf8FromFile(dest), JSONDOC, 'existing output survives');
 end;
 
 procedure TTestCoreJop.Csv;
