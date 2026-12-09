@@ -4,8 +4,9 @@ The `waptserver` sample terminates HTTPS, verifies WAPT client certificates,
 serves local files and forwards requests to an existing WAPT HTTP origin.
 It is a reverse proxy, not a replacement for the WAPT application server.
 
-This guide describes the command line and the HJSON/JSON settings available in
-this sample. See the [README](README.md) for build instructions and the
+This guide describes the command line and route settings available in
+this sample. HJSON is used throughout for human-edited configuration.
+See the [README](README.md) for build instructions and the
 [wapt-routes.example.hjson](wapt-routes.example.hjson) file for a six-route
 starting configuration.
 
@@ -89,24 +90,25 @@ Press Enter in the proxy terminal to stop it. Edit `wapt-routes.hjson` and
 restart to apply changes. There is no configuration reload command in this
 sample.
 
-The JSON snippets below are also valid HJSON route objects: add them to the array
-or replace the corresponding sample route. Do not append a second route
-with the same path pattern. HJSON allows newline-separated objects. Put specific
-rules and deny rules before broad rules; keep the `/*` fallback last.
+The HJSON snippets below are individual route objects: add them to the
+array or replace the corresponding sample route. Do not append a second
+route with the same path pattern. Separate entries with newlines; no
+commas are needed between objects. Put specific and deny rules before
+broad rules; keep the `/*` fallback last.
 
 ### 2. Serve files from a local repository
 
 To expose a public directory under `/static/`, use a subtree pattern and
 `strip-prefix` with an existing local directory as the source:
 
-```json
+```hjson
 {
-  "path": "/static/*",
-  "strip-prefix": "/static",
-  "source": "./wapt-static",
-  "methods": ["get", "head"],
-  "require-client-certificate": false,
-  "options": ["no-folder-html-index"]
+  path: /static/*
+  strip-prefix: /static
+  source: ./wapt-static
+  methods: [get, head]
+  require-client-certificate: false
+  options: [no-folder-html-index]
 }
 ```
 
@@ -118,12 +120,12 @@ they are intentionally public.
 For a protected WAPT repository, keep the full request path by omitting
 `strip-prefix`:
 
-```json
+```hjson
 {
-  "path": "/wapt-host/*",
-  "source": "./wapt-repository",
-  "require-client-certificate": true,
-  "options": ["no-folder-html-index"]
+  path: /wapt-host/*
+  source: ./wapt-repository
+  require-client-certificate: true
+  options: [no-folder-html-index]
 }
 ```
 
@@ -133,12 +135,12 @@ authentication is also enabled by default; it is written explicitly here for cla
 
 For a single fixed local file instead of a folder, use `serve-file`:
 
-```json
+```hjson
 {
-  "path": "/downloads/notice.txt",
-  "source": "./wapt-static/hello.txt",
-  "serve-file": true,
-  "require-client-certificate": false
+  path: /downloads/notice.txt
+  source: ./wapt-static/hello.txt
+  serve-file: true
+  require-client-certificate: false
 }
 ```
 
@@ -150,27 +152,27 @@ special handler. Only expose files intended for the selected audience.
 
 A public health check can be forwarded without a client certificate:
 
-```json
+```hjson
 {
-  "path": "/ping",
-  "methods": ["get", "head"],
-  "source": "http://127.0.0.1:8080",
-  "reverse-proxy": true,
-  "require-client-certificate": false,
-  "forward-ssl-auth": true
+  path: /ping
+  methods: [get, head]
+  source: http://127.0.0.1:8080
+  reverse-proxy: true
+  require-client-certificate: false
+  forward-ssl-auth: true
 }
 ```
 
 For the rest of the WAPT application, use a protected fallback:
 
-```json
+```hjson
 {
-  "path": "/*",
-  "methods": ["get", "head", "post", "put", "delete", "patch", "options"],
-  "source": "http://127.0.0.1:8080",
-  "reverse-proxy": true,
-  "require-client-certificate": true,
-  "forward-ssl-auth": true
+  path: "/*"
+  methods: [get, head, post, put, delete, patch, options]
+  source: http://127.0.0.1:8080
+  reverse-proxy: true
+  require-client-certificate: true
+  forward-ssl-auth: true
 }
 ```
 
@@ -180,12 +182,12 @@ For example, `/ping?check=1` is sent to the origin as `/ping?check=1`.
 To mount an origin below a public prefix without passing that prefix on,
 set `strip-prefix` explicitly. For example:
 
-```json
+```hjson
 {
-  "path": "/api/*",
-  "strip-prefix": "/api",
-  "source": "http://127.0.0.1:8080",
-  "reverse-proxy": true
+  path: /api/*
+  strip-prefix: /api
+  source: http://127.0.0.1:8080
+  reverse-proxy: true
 }
 ```
 
@@ -195,7 +197,7 @@ The client certificate is still required by default.
 Every reverse route automatically sends forwarding headers derived from
 the frontend request, including the resolved remote address and original
 HTTP authority. The original User-Agent and Host are preserved. Set
-`"rewrite-host": true` if the origin needs its configured authority instead.
+`rewrite-host: true` if the origin needs its configured authority instead.
 This does not change the dial address or TLS SNI.
 
 For WAPT application routes, enable `forward-ssl-auth` to send verified
@@ -215,15 +217,15 @@ Combine a verified client certificate with an IP allowlist for a private
 location. For example, allow only requests from IPv4 loopback or the
 specified management subnet (replace it with your own):
 
-```json
+```hjson
 {
-  "path": "/admin/*",
-  "source": "http://127.0.0.1:8080",
-  "reverse-proxy": true,
-  "require-client-certificate": true,
-  "forward-ssl-auth": true,
-  "allowed-ips": "127.0.0.1,192.0.2.0/24",
-  "methods": ["get", "head", "post"]
+  path: /admin/*
+  source: http://127.0.0.1:8080
+  reverse-proxy: true
+  require-client-certificate: true
+  forward-ssl-auth: true
+  allowed-ips: "127.0.0.1,192.0.2.0/24"
+  methods: [get, head, post]
 }
 ```
 
@@ -235,12 +237,12 @@ expected result is `401`. An address outside the allowlist gets `403`.
 For a location that must never be exposed, use a return handler, including
 all supported methods so that every such request receives the chosen status:
 
-```json
+```hjson
 {
-  "path": "/wapt-host/Packages*",
-  "methods": ["get", "head", "post", "put", "delete", "patch", "options"],
-  "return-status": 403,
-  "require-client-certificate": false
+  path: /wapt-host/Packages*
+  methods: [get, head, post, put, delete, patch, options]
+  return-status: 403
+  require-client-certificate: false
 }
 ```
 
@@ -259,15 +261,15 @@ case-sensitivity policy.
 
 A Socket.IO location must allow HTTP polling as well as WebSocket upgrades:
 
-```json
+```hjson
 {
-  "path": "/socket.io/*",
-  "methods": ["get", "post", "options"],
-  "source": "http://127.0.0.1:8080",
-  "reverse-proxy": true,
-  "require-client-certificate": true,
-  "forward-ssl-auth": true,
-  "websocket": true
+  path: /socket.io/*
+  methods: [get, post, options]
+  source: http://127.0.0.1:8080
+  reverse-proxy: true
+  require-client-certificate: true
+  forward-ssl-auth: true
+  websocket: true
 }
 ```
 
@@ -287,16 +289,16 @@ On an async HTTP route, set `max-request-bytes` to bound request bodies and
 `allow-range` to permit forwarding range requests. For example, add these
 fields to the protected fallback from step 3:
 
-```json
+```hjson
 {
-  "path": "/*",
-  "methods": ["get", "head", "post", "put", "delete", "patch", "options"],
-  "source": "http://127.0.0.1:8080",
-  "reverse-proxy": true,
-  "require-client-certificate": true,
-  "forward-ssl-auth": true,
-  "max-request-bytes": 10485760,
-  "allow-range": true
+  path: "/*"
+  methods: [get, head, post, put, delete, patch, options]
+  source: http://127.0.0.1:8080
+  reverse-proxy: true
+  require-client-certificate: true
+  forward-ssl-auth: true
+  max-request-bytes: 10485760
+  allow-range: true
 }
 ```
 
@@ -314,16 +316,16 @@ Use `response-headers` for response policies such as disabling
 client-side caching of a health check or adding a security header. The
 following replaces the `/ping` route from step 3:
 
-```json
+```hjson
 {
-  "path": "/ping",
-  "source": "http://127.0.0.1:8080",
-  "reverse-proxy": true,
-  "require-client-certificate": false,
-  "forward-ssl-auth": true,
-  "response-headers": {
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff"
+  path: /ping
+  source: http://127.0.0.1:8080
+  reverse-proxy: true
+  require-client-certificate: false
+  forward-ssl-auth: true
+  response-headers: {
+    Cache-Control: no-store
+    X-Content-Type-Options: nosniff
   }
 }
 ```
@@ -378,9 +380,12 @@ The usual format is an HJSON array containing route objects. The underlying
 loader also accepts one object. At least one enabled route is required.
 HJSON allows comments, unquoted property names and string values, and
 omitted commas between newline-separated entries. mORMot also accepts
-compact unquoted arrays such as `[get, head]`. A value starting with
-`/*` or `//` must be quoted so it is
-not interpreted as a comment; quote the catch-all path `"/*"`.
+compact unquoted arrays such as `[get, head]`. Use `#` for comments.
+Quote values that could be interpreted as syntax or a different type:
+for example, `path: "/*"` (otherwise a comment),
+`allowed-ips: "127.0.0.1,192.0.2.0/24"` (one CSV string, not separate
+values), or a string that looks like a number, boolean or `null`. Ordinary
+paths, URLs and enum names do not need quotes.
 The native `JsonNormalizeFromFile()` normalizes JSON, JSONC, JSON5 and
 HJSON regardless of extension before route validation. In this
 sample, property names and option flags use mORMot RTTI `scKebabCase`;
@@ -413,14 +418,14 @@ original RTTI set names such as `hpoNoFolderHtmlIndex`.
 For example, the following is a minimal file containing a single public
 static route (the directory must exist):
 
-```json
+```hjson
 [
   {
-    "path": "/static/*",
-    "strip-prefix": "/static",
-    "source": "./wapt-static",
-    "require-client-certificate": false,
-    "options": ["no-folder-html-index"]
+    path: /static/*
+    strip-prefix: /static
+    source: ./wapt-static
+    require-client-certificate: false
+    options: [no-folder-html-index]
   }
 ]
 ```
@@ -437,7 +442,7 @@ are not accepted as top-level configuration in this sample.
 | --- | --- | --- | --- |
 | `path` | String | Required | Exact or glob pattern on the normalized request path. See the table below. |
 | `strip-prefix` | String | Empty | Remove a literal leading path segment (or segments) before source dispatch. Empty retains the full request path. |
-| `methods` | String array | `["get", "head"]` | Allowed HTTP methods. Explicitly list all needed methods, including POST and OPTIONS for the relevant APIs. |
+| `methods` | String array | `[get, head]` | Allowed HTTP methods. Explicitly list all needed methods, including POST and OPTIONS for the relevant APIs. |
 | `require-client-certificate` | Boolean | `true` | Requires a verified TLS client certificate; anonymous requests receive `401`. The WAPT sample overrides the native default. |
 | `allowed-ips` | String (CSV) | Empty | Allows all TCP peers when empty; otherwise a comma-separated list of IPv4 addresses/CIDRs or `::1` (IPv6 loopback). A nonmatching peer receives `403`. Arbitrary IPv6 ranges and hostnames are not supported. |
 | `reject-csv` | String (CSV) | Empty | Rejects matching names/globs on the URI-decoded routed path with `403`; e.g. `"*.secret,*.tmp"`. Applies before the source handler. |
@@ -521,13 +526,13 @@ Source modes:
 
 | Configuration | Handler |
 | --- | --- |
-| `reverse-proxy: true`, `source: "http://127.0.0.1:8080"` | WAPT reverse proxy: forwards HTTP methods, supports streaming and optionally WebSocket upgrades. |
-| `source: "./wapt-static"` | Serve files from a local folder (GET/HEAD). |
-| `source: "https://repo.example.org/files"` | Native cached HTTP(S) resource proxy (GET/HEAD). Uses separate cache settings, not the WAPT reverse transport policy. |
-| `serve-file: true`, `source: "./notice.txt"` | Fixed file (GET/HEAD). |
+| `reverse-proxy: true`, `source: http://127.0.0.1:8080` | WAPT reverse proxy: forwards HTTP methods, supports streaming and optionally WebSocket upgrades. |
+| `source: ./wapt-static` | Serve files from a local folder (GET/HEAD). |
+| `source: https://repo.example.org/files` | Native cached HTTP(S) resource proxy (GET/HEAD). Uses separate cache settings, not the WAPT reverse transport policy. |
+| `serve-file: true`, `source: ./notice.txt` | Fixed file (GET/HEAD). |
 | `return-status: 403` | Immediate error response; method and access rules still apply. |
-| `source: "fcgi://127.0.0.1:9000/var/www"` | Native FastCGI application (see [CGI and FastCGI](#cgi-and-fastcgi)). |
-| `source: "cgi:///var/www/cgi-bin"` | Native CGI executable folder (see security warning below). |
+| `source: fcgi://127.0.0.1:9000/var/www` | Native FastCGI application (see [CGI and FastCGI](#cgi-and-fastcgi)). |
+| `source: cgi:///var/www/cgi-bin` | Native CGI executable folder (see security warning below). |
 
 All native reverse routes generate the following upstream request headers,
 independently of `forward-ssl-auth`:
@@ -595,7 +600,7 @@ WAPT application requests or personalized/authenticated HTTP responses.
 
 ### Cache objects
 
-`mem-cache` and `disk-cache` are nested JSON objects, not booleans. The
+`mem-cache` and `disk-cache` are nested objects, not booleans. The
 following settings belong to `THttpProxyMem` and are also published by its
 `THttpProxyDisk` subclass:
 
@@ -616,25 +621,25 @@ Disk cache is only used for the native cached HTTP resource handler, not
 for local folders or async WAPT routes. Its inherited `max-size-kb`,
 `ignore-csv` and `force-csv` fields are accepted, but the native download
 path does not enforce them as disk quotas or disk-cache filters. Do not
-assume `disk-cache: {"timeout-sec": 0}` disables disk caching. Size and protect
+assume `disk-cache: {timeout-sec: 0}` disables disk caching. Size and protect
 cache storage separately; the same cached resource may be shared by clients.
 
 For example, a local public repository with a small memory cache and no
 folder listing could be configured as follows (adjust the folder and policy
 for your deployment):
 
-```json
+```hjson
 {
-  "path": "/static/*",
-  "strip-prefix": "/static",
-  "source": "./wapt-static",
-  "require-client-certificate": false,
-  "options": ["no-folder-html-index"],
-  "cache-control-max-age-sec": 60,
-  "mem-cache": {
-    "max-size-kb": 64,
-    "timeout-sec": 60,
-    "ignore-csv": "*.tmp,*.log"
+  path: /static/*
+  strip-prefix: /static
+  source: ./wapt-static
+  require-client-certificate: false
+  options: [no-folder-html-index]
+  cache-control-max-age-sec: 60
+  mem-cache: {
+    max-size-kb: 64
+    timeout-sec: 60
+    ignore-csv: "*.tmp,*.log"
   }
 }
 ```
@@ -642,7 +647,7 @@ for your deployment):
 ### Route options flags
 
 Supply zero or more short kebab-case flag names in `options`, for example
-`"options": ["no-folder-html-index", "publish-sha-256"]`. The default
+`options: [no-folder-html-index, publish-sha-256]`. The default
 empty set enables none of these modifiers. These flags are inherited from
 `THttpProxyUrlOption`; they do not enable WAPT reverse-proxy authentication
 or transport policies.
@@ -678,7 +683,7 @@ body-size policy and WebSocket options do not apply to them.
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
 | `fast-cgi-timeout-sec` | Integer, seconds | `60` | FastCGI upstream inactivity timeout; timeout gives `504`. |
-| `fast-cgi-index` | String | Empty | Optional FastCGI front controller, e.g. `"index.php"`: serves existing static files (GET/HEAD), routes scripts to FastCGI and falls back to the index script for other paths. The root must also be accessible locally. Ignored in WSGI mode. |
+| `fast-cgi-index` | String | Empty | Optional FastCGI front controller, e.g. `index.php`: serves existing static files (GET/HEAD), routes scripts to FastCGI and falls back to the index script for other paths. The root must also be accessible locally. Ignored in WSGI mode. |
 | `cgi-interpreter` | String | Empty | Executable to invoke with the CGI script filename as its argument. Empty executes the script directly. |
 | `cgi-extensions` | String (CSV) | Empty | Allowlisted CGI script extensions, e.g. `"py,cgi"` (case-insensitive); empty accepts any extension. |
 | `cgi-timeout-sec` | Integer, seconds | `60` | Maximum CGI run time before a `504`; nonpositive disables this timeout. |
@@ -695,14 +700,14 @@ symbolic links. Keep the executable directory and all its parents writable
 only by trusted users, separate from documents and upload directories.
 Do not expose a writable repository as a CGI source. The native server-wide
 CGI limits also apply (64 concurrent processes and 262144 KiB of reserved
-CGI buffer capacity by default); this sample does not expose them in JSON.
+CGI buffer capacity by default); this sample does not expose them in the route file.
 
 ### Listener settings and limitations
 
 The sample uses ordered path routing, requests optional client
 certificates at TLS handshake time, and sets a 60-second inactivity
 window. It takes the listener address and TLS file paths from the command
-line, not from individual routes. There is no JSON setting to change
+line, not from individual routes. There is no route setting to change
 listener thread count, global cache defaults, log configuration, TLS key
 password, or native server flags (`pso...`). To customize such settings in
 an application, see `THttpProxyServerSettings` and
@@ -719,7 +724,7 @@ header, per-route spooling, per-route response limits, virtual hosts or
 per-route timeout tuning. These options from the old WAPT archive are not
 accepted as configuration fields.
 
-For diagnostics, check the exact JSON property names, source directory
+For diagnostics, check the exact configuration property names, source directory
 permissions, origin reachability, certificate chains, route precedence and
 HTTP method list. Common HTTP outcomes:
 
