@@ -10899,6 +10899,11 @@ begin
   // XML declaration and comments are ignored
   CheckEqual(XmlToJson(XMLUTF8_HEADER + '<a><!-- c --><b>1</b></a>'),
     '{"a":{"b":"1"}}');
+  // whitespace after the root element, e.g. a file ending with a line feed
+  CheckEqual(XmlToJson('<a>1</a>'#10), '{"a":"1"}');
+  CheckEqual(XmlToJson('<a>1</a><!-- c -->'#13#10#9' '), '{"a":"1"}');
+  CheckEqual(XmlToJson('<a>1</a>'#10, [xpoKeepWhiteSpace]),
+    '{"a":"1","#text":"\n"}');
   // namespace prefixes kept by default, stripped on request
   CheckEqual(XmlToJson('<s:e><s:b>x</s:b></s:e>'),
     '{"s:e":{"s:b":"x"}}');

@@ -3005,9 +3005,9 @@ begin
           while (p < e) and
                 (p^ <= ' ') do
             inc(p);
-          if (p < e) and
+          if (p = e) or
              (p^ = '<') then
-            continue; // ignore any pure-whitespace text
+            continue; // ignore any pure-whitespace text, also at the end
           p := fToken;
         end;
         Value.Buffer := p;

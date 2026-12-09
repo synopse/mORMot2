@@ -15,7 +15,6 @@
 - For XML, inserted text must already be suitable XML text or markup. A substituted value containing `&` or `<` can break XML unless escaped correctly at the source or insertion boundary.
 - Use `--no-expand` to bypass expansion even when other flags/definitions are supplied.
 - Avoid preprocessing untrusted XML/YAML as a shortcut to validation. Validate the generated data for its destination consumer.
-- In this supplied build, a trailing newline after the XML root may be represented as an additional `#text` property. That is a reminder that this is an XML **data** mapping.
 
 **Sources:** `template.yaml`, `template.xml`. **Generated:** literal and expanded JSON for each.
 

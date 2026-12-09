@@ -70,8 +70,7 @@ check(notice is not None and notice.attrib['lang'] == 'en' and notice.text == 'H
 values = data('04-xml-attributes/generated-values.json')
 check(values['settings']['@id'] == '007', 'XML attribute is a string')
 check(values['settings']['active'] == 'true' and values['settings']['code'] == '00123', 'XML text retains spelling and type')
-# Native XML parser in supplied build may preserve trailing root-level whitespace in #text.
-check('#text' not in values or isinstance(values['#text'], str), 'native trailing XML text is represented as string')
+check('#text' not in values, 'trailing XML whitespace after the root is ignored')
 
 # 05: definitions, CLI values, source override, and conditional generation.
 smart = data('05-preprocess/generated-smart.json')
