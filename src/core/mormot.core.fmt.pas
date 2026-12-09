@@ -8509,20 +8509,34 @@ var
   vm: TPreprocMarker;
   l, vallen: PtrInt; // @vallen = PPtrInt
   comment: PShortString;
+  quote: AnsiChar;   // within a "string" or 'string' of a template
   tmp: TSynTempAdder;
 begin
   tmp.Init;
   tmp.AddDirect(AnsiChar(m)); // type: #0=template #1="string" #2=const/num
+  quote := #0;
   repeat
     beg := v;
     while (v < ve) and (v^ <> '$') do
-      if (m = pmTemplate) and
-         ((v^ = '#') or
-          (cardinal(PWord(v)^) = SLASH_16)) and
-         (v[-1] <= ' ') then
-        break
-      else
-        inc(v);
+    begin
+      if m = pmTemplate then
+        if quote <> #0 then
+        begin
+          if v^ = quote then
+            quote := #0
+          else if (v^ = '\') and
+                  (quote = '"') and
+                  (v + 1 < ve) then
+            inc(v); // ignore \" within "string" (not within 'string')
+        end
+        else if v^ in ['"', ''''] then
+          quote := v^
+        else if ((v^ = '#') or
+                 (cardinal(PWord(v)^) = SLASH_16)) and
+                (v[-1] <= ' ') then
+          break; // # comment or // comment
+      inc(v);
+    end;
     tmp.Add(beg, v - beg);
     if v >= ve then
       break;
@@ -8530,6 +8544,10 @@ begin
       if (m = pmTemplate) and
          WasIf(v) then // $if$ $endif$
         continue
+      else if (m = pmTemplate) and
+              (quote = #0) and
+              (v[1] = '"') then
+        inc(v) // $".." is an ordinary ".." string within a template
       else
       begin
         // $ident$ ${ident} $env:NAME$ ${env:NAME} ExpandTo() into tmp
@@ -8545,7 +8563,8 @@ begin
           end
           else
             vm := pmPlainString;
-          if (m = pmEscapedString) and
+          if ((m = pmEscapedString) or
+              (quote = '"')) and
              (vm = pmPlainString) then
             AdderJsonEscape(tmp, val, val + vallen)
           else

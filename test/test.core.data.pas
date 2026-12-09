@@ -1586,6 +1586,23 @@ procedure TTestCoreProcess.TestJopProcess;
       '$$'#10 +
       '{data:{$(obj)}}',
       '{data:{a:123}}');
+    // within template strings, # and // are no comments, plain values are
+    // JSON-escaped, and $".." is expanded as an ordinary ".." string
+    TestJop(
+      '$$'#10 +
+      'obj = {a:"room #1 // b", b:''c #2''}'#10 +
+      '$$'#10 +
+      '{data:{$(obj)}}',
+      '{data:{a:"room #1 // b",b:"c #2"}}');
+    TestJop(
+      '$$'#10 +
+      'path = C:\work\test'#10 +
+      'name = say "hi"'#10 +
+      'obj = {d:''C:\'', a:"$(path)", b:"$(name)", c:$"in $(path)"}'#10 +
+      '$$'#10 +
+      '{data:{$(obj)}}',
+      '{data:{d:"C:\\",a:"C:\\work\\test",b:"say \"hi\"",' +
+        'c:"in C:\\work\\test"}}');
     TestJop(
       '$$'#10'empty=""'#10'$$'#10 +
       '[ $if empty$ 1 $else$ 2 $endif$ ]',
