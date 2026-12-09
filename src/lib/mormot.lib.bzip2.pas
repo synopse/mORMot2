@@ -77,7 +77,7 @@ type
     fTT: PCardinalArray;
     fSource: TStream;
     fBuf: RawByteString;
-    fSeqToUnseq: array[byte] of byte;
+    fSeqToUnseq: TByteToByte;
     fMinLen: array[0 .. BZ_N_GROUPS - 1] of byte;
     fLen: array[0 .. BZ_N_GROUPS - 1, 0 .. BZ_MAX_ALPHA_SIZE - 1] of byte;
     fPerm: array[0 .. BZ_N_GROUPS - 1, 0 .. BZ_MAX_ALPHA_SIZE - 1] of word;
@@ -86,7 +86,9 @@ type
     procedure SetError(Error: TBzip2Error);
     function ReadInput: boolean;
     procedure NeedInput;
-    function GetBits(Count: cardinal): cardinal;
+    function GetBits(const Count: cardinal): cardinal;
+      {$ifdef HASINLINE} inline; {$endif}
+    function GetOneBit: cardinal;
       {$ifdef HASINLINE} inline; {$endif}
     function GrowTT(Needed: integer): boolean;
     procedure MakeDecodeTables(Group, AlphaSize: PtrInt);
@@ -200,8 +202,8 @@ type
 var
   /// implement bzip2 compression as AlgoID = COMPRESS_BZIP2 = 12
   // - decompression is always available, in pure pascal code
-  // - compression uses libbz2, or stores the data uncompressed (as
-  // COMPRESS_STORED) if this library is not available
+  // - compression uses libbz2, or stores data uncompressed (COMPRESS_STORED)
+  // if this library is not available
   AlgoBzip2: TAlgoCompress;
 
 
@@ -226,17 +228,38 @@ var
   // returned as input after its end, until the decoding stops on fError
   BZ_ZERO: array[0 .. 15] of byte;
 
+procedure InitializeBzCrc;
+var
+  i, j: PtrInt;
+  c: cardinal;
+begin
+  // delayed initialization of the MSB-first CRC-32 table (not the same as zlib)
+  for i := 0 to 255 do
+  begin
+    c := cardinal(i) shl 24;
+    for j := 1 to 8 do
+      if c and $80000000 <> 0 then
+        c := (c shl 1) xor $04c11db7
+      else
+        c := c shl 1;
+    BZ_CRC[i] := c;
+  end;
+end;
+
+
 { TBzip2Reader }
 
 constructor TBzip2Reader.Create(Source: TStream);
 begin
-  inherited Create;
+  if BZ_CRC[high(BZ_CRC)] = 0 then
+    InitializeBzCrc;
   fSource := Source;
 end;
 
 constructor TBzip2Reader.Create(Source: pointer; SourceLen: PtrInt);
 begin
-  inherited Create;
+  if BZ_CRC[high(BZ_CRC)] = 0 then
+    InitializeBzCrc;
   fIn := Source;
   fInEnd := Source;
   if SourceLen > 0 then
@@ -263,7 +286,7 @@ begin
   if fSource = nil then
     exit;
   if fBuf = '' then
-    FastNewRawByteString(fBuf, 64 shl 10);
+    FastNewRawByteString(fBuf, 64 shl 10); // 64KB internal buffer
   n := fSource.Read(pointer(fBuf)^, length(fBuf));
   if n <= 0 then
     exit;
@@ -282,7 +305,7 @@ begin
   fInEnd := @BZ_ZERO[high(BZ_ZERO)];
 end;
 
-function TBzip2Reader.GetBits(Count: cardinal): cardinal;
+function TBzip2Reader.GetBits(const Count: cardinal): cardinal;
 begin
   while fBitsCount < Count do // Count <= 24
   begin
@@ -294,6 +317,29 @@ begin
   end;
   dec(fBitsCount, Count);
   result := (fBits shr fBitsCount) and ((cardinal(1) shl Count) - 1);
+end;
+
+function TBzip2Reader.GetOneBit: cardinal;
+var
+  n: cardinal;
+begin
+  n := fBitsCount;
+  if n <> 0 then
+  begin
+    dec(n);
+    fBitsCount := n;
+    result := (fBits shr n) and 1;
+  end
+  else
+  begin
+    if fIn = fInEnd then
+      NeedInput;
+    result := fIn^;
+    inc(fIn);
+    fBits := result;
+    fBitsCount := 7;
+    result := result shr 7;
+  end;
 end;
 
 function TBzip2Reader.GrowTT(Needed: integer): boolean;
@@ -316,7 +362,9 @@ end;
 
 procedure TBzip2Reader.MakeDecodeTables(Group, AlphaSize: PtrInt);
 var
-  i, j, pp, vec, minlen, maxlen: integer;
+  i, j, pp: PtrInt;
+  vec: integer;
+  b, minlen, maxlen: byte;
   len: PByteArray;
   limit, base: PIntegerArray;
   perm: PWordArray;
@@ -330,10 +378,11 @@ begin
   maxlen := 0;
   for i := 0 to AlphaSize - 1 do
   begin
-    if len[i] > maxlen then
-      maxlen := len[i];
-    if len[i] < minlen then
-      minlen := len[i];
+    b := len[i];
+    if b > maxlen then
+      maxlen := b;
+    if b < minlen then
+      minlen := b;
   end;
   fMinLen[Group] := minlen;
   pp := 0;
@@ -370,7 +419,7 @@ var
   uc: byte;
   tt: PCardinalArray;
   pos: array[0 .. BZ_N_GROUPS - 1] of byte;
-  mtf: array[byte] of byte;
+  mtf: TByteToByte;
   cftab: array[0 .. 256] of integer;
 label
   bad;
@@ -379,7 +428,7 @@ begin
   result := false;
   fBlockCrc := GetBits(16) shl 16;
   fBlockCrc := fBlockCrc or GetBits(16);
-  if GetBits(1) <> 0 then
+  if GetOneBit <> 0 then
     goto bad; // randomized block
   orig := GetBits(24);
   // the bytes used in this block
@@ -411,7 +460,7 @@ begin
   for i := 0 to nsel - 1 do
   begin
     v := 0;
-    while GetBits(1) <> 0 do
+    while GetOneBit <> 0 do
     begin
       inc(v);
       if v = ngroups then
@@ -436,12 +485,11 @@ begin
     for i := 0 to alpha - 1 do
     begin
       repeat
-        if (zn < 1) or
-           (zn > 20) then
+        if cardinal(zn - 1) >= 20 then
           goto bad;
-        if GetBits(1) = 0 then
+        if GetOneBit = 0 then
           break;
-        if GetBits(1) = 0 then
+        if GetOneBit = 0 then
           inc(zn)
         else
           dec(zn);
@@ -487,7 +535,7 @@ begin
       inc(zn);
       if zn > 20 then
         goto bad;
-      zvec := (zvec shl 1) or integer(GetBits(1));
+      zvec := (zvec shl 1) or integer(GetOneBit);
     end;
     dec(zvec, gbase[zn]);
     if cardinal(zvec) >= cardinal(alpha) then
@@ -741,12 +789,10 @@ begin
   begin
     libbz2 := lib;
     libbz2State := lsAvailable;
-  end
-  else
-  begin
-    lib.Free;
-    libbz2State := lsNotAvailable;
+    exit;
   end;
+  lib.Free;
+  libbz2State := lsNotAvailable;
 end;
 
 function Bzip2IsAvailable: boolean;
@@ -832,6 +878,8 @@ type
   public
     constructor Create; override;
     function AlgoCompressDestLen(PlainLen: integer): integer; override;
+    function AlgoDecompressPartial(Comp: pointer; CompLen: integer;
+      Partial: pointer; PartialLen, PartialLenMax: integer): integer; override;
   end;
 
 constructor TAlgoBzip2.Create;
@@ -852,56 +900,85 @@ var
   len: cardinal;
   level: integer;
   bz: TBzip2Reader;
+  dummy: byte;
 begin
-  if process = doCompress then
-  begin
-    result := srcLen; // >= PlainLen so that the caller stores the data
-    len := srcLen;    // BZ_OUTBUFF_FULL if no compression gain
-    // a block size just above the input size compresses as well as level 9,
-    // but faster and with less memory, e.g. 53us instead of 87us for 1.5KB
-    level := srcLen div 100000 + 1;
-    if level > 9 then
-      level := 9;
-    if Bzip2IsAvailable and
-       (libbz2.bzBuffToBuffCompress(dst, len, src, srcLen, level, 0, 0) = BZ_OK) then
-      result := len;
-    exit;
-  end;
   result := 0;
-  bz := TBzip2Reader.Create(src, srcLen);
-  try
-    if (bz.DoRead(dst, dstLen) = dstLen) and
-       ((process = doUncompressPartial) or
-        (bz.DoRead(@len, 1) = 0)) and // reached the end with no trailing data
-       (bz.fError = bzeNone) then
-      result := dstLen;
-  finally
-    bz.Free;
+  case process of
+    doCompress:
+      begin
+        result := srcLen; // fallback to COMPRESS_STORED if not available
+        len := MinPtrInt(srcLen, dstLen);
+        // a block size just above the input size compresses as well as level 9,
+        // but faster and with less memory, e.g. 53us instead of 87us for 1.5KB
+        level := srcLen div 100000 + 1;
+        if level > 9 then
+          level := 9;
+        if Bzip2IsAvailable and
+           (libbz2.bzBuffToBuffCompress(
+             dst, len, src, srcLen, level, 0, 0) = BZ_OK) then
+          result := len;
+      end;
+    doUnCompress,
+    doUncompressPartial:
+      begin
+        if (src = nil) or
+           (dst = nil) or
+           (srcLen <= 0) or
+           (dstLen <= 0) or
+           ((process = doUncompressPartial) and
+            (dstMax < dstLen)) then
+          exit;
+        bz := TBzip2Reader.Create(src, srcLen);
+        try
+          if bz.DoRead(dst, dstLen) <> dstLen then
+            exit;
+          if (process = doUnCompress) and
+             (bz.DoRead(@dummy, 1) <> 0) then
+            exit; // reached the end with no trailing data
+          if bz.fError = bzeNone then
+            result := dstLen;
+        finally
+          bz.Free;
+        end;
+      end;
   end;
 end;
 
-
-procedure InitializeUnit;
+function TAlgoBzip2.AlgoDecompressPartial(Comp: pointer; CompLen: integer;
+  Partial: pointer; PartialLen, PartialLenMax: integer): integer;
 var
-  i, j: PtrInt;
-  c: cardinal;
+  src, last: PByte;
+  n: cardinal;
+  process: TAlgoCompressWithNoDestLenProcess;
 begin
-  for i := 0 to 255 do
-  begin
-    c := cardinal(i) shl 24;
-    for j := 1 to 8 do
-      if c and $80000000 <> 0 then
-        c := (c shl 1) xor $04c11db7
-      else
-        c := c shl 1;
-    BZ_CRC[i] := c;
-  end;
-  AlgoBzip2 := TAlgoBzip2.Create;
+  result := 0;
+  if (Comp = nil) or
+     (CompLen <= 0) or
+     (Partial = nil) or
+     (PartialLen <= 0) or
+     (PartialLenMax < PartialLen) then
+    exit;
+  last := PByte(PAnsiChar(Comp) + CompLen);
+  src := FromVarUInt32Safe(PByte(Comp), last, n);
+  if (src = nil) or
+     (src = last) or
+     (n < cardinal(PartialLen)) or
+     (n > cardinal(MaxInt)) then
+    exit;
+  if PartialLenMax > integer(n) then
+    PartialLenMax := integer(n);
+  if PartialLen = integer(n) then
+    process := doUnCompress // enforce CRC and EOF validation
+  else
+    process := doUncompressPartial;
+  result := RawProcess(src, Partial,
+    PAnsiChar(last) - PAnsiChar(src),
+    PartialLen, PartialLenMax, process);
 end;
 
 
 initialization
-  InitializeUnit;
+  AlgoBzip2 := TAlgoBzip2.Create;
 
 finalization
   libbz2.Free;

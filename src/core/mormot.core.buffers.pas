@@ -617,7 +617,8 @@ const
   COMPRESS_RLE         = 8;
   COMPRESS_GZ          = 9;
   COMPRESS_GZFAST      = 10;
-  COMPRESS_BZIP2       = 12; // 11 is used by mormot.lib.zstd.pas
+  COMPRESS_ZSTD        = 11;
+  COMPRESS_BZIP2       = 12;
 
 
 /// fast concatenation of several AnsiStrings

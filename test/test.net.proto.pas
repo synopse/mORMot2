@@ -15546,7 +15546,7 @@ var
   script, text: RawUtf8;
   resp: TSynTempAdder;
   len, stdinrecs, appstatus, protstatus: integer;
-  pad: array[byte] of byte;
+  pad: TByteToByte;
   endreq: array[0..15] of byte;
   log: TSynLog;
   ilog: ISynLog;

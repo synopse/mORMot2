@@ -6179,7 +6179,7 @@ end;
 
 procedure TPollSockets.DrainWake;
 var
-  buf: array[byte] of byte;
+  buf: TByteToByte;
   n: integer;
 begin
   fWakeReceived := true;

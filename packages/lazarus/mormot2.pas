@@ -45,7 +45,7 @@ uses
   mormot.core.mvc, mormot.crypt.other, mormot.net.dhcp, mormot.core.fmt, 
   mormot.core.os.delphi, mormot.core.i18n, mormot.lib.uniscribe, 
   mormot.crypt.win, mormot.db.raw.duckdb, mormot.db.sql.duckdb, 
-  mormot.crypt.zip;
+  mormot.crypt.zip, mormot.lib.bzip2;
 
 implementation
 
