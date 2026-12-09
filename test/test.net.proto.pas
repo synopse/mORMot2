@@ -15468,8 +15468,8 @@ var
   const
     BASIC_AUTH: RawUtf8 = 'Authorization: Basic cmVhZGVyOnNlY3JldA==';
     BAD_AUTH: RawUtf8 = 'Authorization: Basic cmVhZGVyOmJhZA==';
-    BAD_CONFIG: array[0..10] of RawUtf8 = (
-      '[]', '[null]', '{"mode":"unknown"}',
+    BAD_CONFIG: array[0..11] of RawUtf8 = (
+      '{}', '[]', '[null]', '{"mode":"unknown"}',
       '{"mode":"kerberos","allowed-realms":[""]}',
       '{"mode":"kerberos","service-principal":"invalid"}',
       '{"mode":"basic","realm":"r","users":{}}',
@@ -15498,7 +15498,7 @@ var
       result := rules.AddEvent(rules.ShowLocation);
       result.Path := Path;
       result.Methods := [urmGet, urmHead, urmPost];
-      result.Authentication := _Json(Authentication);
+      result.Authentication := JsonToVariant(Authentication);
       result.AllowInsecureBasic := true;
       result.ResponseHeaders := _Json('{"X-Test-User":"$remote_user",' +
         '"X-Test-Scheme":"$auth_scheme","X-Test-Cred":"$http_authorization",' +
@@ -15527,7 +15527,7 @@ var
 
   begin
     TTestRouteAuthSettings.Register('basic-test-db', 'Basic');
-    HttpAuthCompile(_Json('null'), bindings);
+    HttpAuthCompile(Null, bindings);
     Check(bindings = nil);
     for i := low(BAD_CONFIG) to high(BAD_CONFIG) do
     begin

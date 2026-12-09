@@ -4311,8 +4311,8 @@ var
     ctxt.Status := status;
   end;
 
-  // Return 1 for one complete header block, 0 for an allowed idle timeout,
-  // -1 for a transport/protocol failure (DoRetry may already have run).
+  // return 1 for one complete header block, 0 for an allowed idle timeout,
+  // -1 for a transport/protocol failure (DoRetry may already have run)
   function ReadResponse(waitms: integer; allowtimeout: boolean): integer;
   var
     cmd: PUtf8Char;
@@ -4391,7 +4391,8 @@ var
     if status < 200 then
     begin
       inc(informational);
-      if (informational > 32) or (Http.ContentLength >= 0) or
+      if (informational > 32) or
+         (Http.ContentLength >= 0) or
          (hfTransferChunked in Http.HeaderFlags) then
       begin
         ProtocolError('Invalid or excessive informational HTTP response');
@@ -4531,9 +4532,9 @@ begin
       end;
       if not gotfinal and (ctxt.InStream <> nil) then
       begin
-        // A 100/103 can arrive during an upload, not just before it. Do not
-        // stop sending a stream on an informational response. If sending a
-        // chunk failed, never resume from its (possibly advanced) position.
+        // a 100/103 can arrive during an upload, not just before it: do not
+        // stop sending a stream on an informational response; if sending a
+        // chunk failed, never resume from its (possibly advanced) position
         SetLength(chunk, 1 shl 20);
         repeat
           rd := ctxt.InStream.Read(pointer(chunk)^, length(chunk));
@@ -4576,7 +4577,8 @@ begin
         include(Http.HeaderFlags, hfConnectionClose);
       // RFC 9112 6.3: HEAD, 204 and 304 are terminated by their headers
       if (ctxt.Status = HTTP_NOCONTENT) and
-         ((Http.ContentLength > 0) or (hfTransferChunked in Http.HeaderFlags)) then
+         ((Http.ContentLength > 0) or
+          (hfTransferChunked in Http.HeaderFlags)) then
         include(Http.HeaderFlags, hfConnectionClose); // malformed 204
       if (ctxt.Status <> HTTP_NOCONTENT) and
          (ctxt.Status <> HTTP_NOTMODIFIED) and
@@ -5563,7 +5565,8 @@ begin
     end
     else
     begin
-      if not FileInfoByName(fKeytab, fs, ft) or (fs <= 0) then
+      if not FileInfoByName(fKeytab, fs, ft) or
+         (fs <= 0) then
       begin
         ServerSspiReleaseAcceptor(fCredential);
         EDigest.RaiseUtf8('Kerberos keytab missing', []);
@@ -5594,8 +5597,10 @@ begin
   result := 1;
   while result <= length(Principal) do
     case Principal[result] of
-      '@': exit;
-      '\': inc(result, 2);
+      '@':
+        exit;
+      '\':
+        inc(result, 2);
     else
       inc(result);
     end;
@@ -5606,13 +5611,15 @@ function THttpNegotiateServer.Authenticate(const Scheme: RawUtf8;
   const Request: THttpAuthRequest; out User, Response: RawUtf8): TAuthServerResult;
 var
   principal, reply, realmname: RawUtf8;
-  i: PtrInt;
+  i {$ifdef OSWINDOWS}, j{$endif}: PtrInt;
 begin
   User := '';
   Response := '';
   result := asrRejected;
-  if not PropNameEquals(Scheme, 'Negotiate') or (Request.Token = '') or
-     (fRequireChannelBinding and (Request.ChannelBinding = '')) then
+  if not PropNameEquals(Scheme, 'Negotiate') or
+     (Request.Token = '') or
+     (fRequireChannelBinding and
+      (Request.ChannelBinding = '')) then
     exit;
   {$ifdef OSWINDOWS}
   if not fCredentialReady then
@@ -5630,22 +5637,26 @@ begin
     fSafe.ReadUnLock;
   end;
   {$endif OSWINDOWS}
-  if (principal = '') or (reply = '') then
+  if (principal = '') or
+     (reply = '') then
     exit;
   {$ifdef OSWINDOWS}
-  if PosExChar('\', principal) <> 0 then
+  j := PosExChar('\', principal);
+  if j <> 0 then
     i := 0 // a SAM-compatible name is not a native Kerberos realm assertion
   else
     i := KerberosRealmPos(principal);
   {$else}
   i := KerberosRealmPos(principal);
   {$endif OSWINDOWS}
-  if (i <= 1) or (i >= length(principal)) then
+  if (i <= 1) or
+     (i >= length(principal)) then
   begin
     {$ifdef OSWINDOWS}
-    // A native DOMAIN\user identity is usable, but not a DNS realm assertion.
-    if (fAllowedRealms <> nil) or (PosExChar('\', principal) <= 1) or
-       (PosExChar('\', principal) = length(principal)) then
+    // a native DOMAIN\user identity is usable, but not a DNS realm assertion
+    if (fAllowedRealms <> nil) or
+       (j <= 1) or
+       (j = length(principal)) then
       exit;
     {$else}
     exit; // retain the authenticated realm, including cross-realm users
@@ -5681,7 +5692,8 @@ begin
   if fServicePrincipal <> '' then
   begin
     p := KerberosRealmPos(fServicePrincipal);
-    if (p <= 1) or (p = length(fServicePrincipal)) or
+    if (p <= 1) or
+       (p = length(fServicePrincipal)) or
        HasControlChars(pointer(fServicePrincipal), length(fServicePrincipal)) then
       EDigest.RaiseUtf8('Invalid Kerberos ServicePrincipal (expected full principal)', []);
   end;
@@ -7140,14 +7152,16 @@ var
 begin
   s := TCurlHttp(clientp);
   if Assigned(s.OnUploadProgress) and
-     ((ulnow <> s.fLast.ulNow) or (ultotal <> s.fLast.ulTotal)) then
+     ((ulnow <> s.fLast.ulNow) or
+      (ultotal <> s.fLast.ulTotal)) then
   begin
     s.OnUploadProgress(s, ulnow, ultotal);
     s.fLast.ulTotal := ultotal;
     s.fLast.ulNow := ulnow;
   end;
   if Assigned(s.OnDownloadProgress) and
-     ((dlnow <> s.fLast.dlNow) or (dltotal <> s.fLast.dlTotal)) then
+     ((dlnow <> s.fLast.dlNow) or
+      (dltotal <> s.fLast.dlTotal)) then
   begin
     s.OnDownloadProgress(s, dlnow, dltotal);
     s.fLast.dlTotal := dltotal;
@@ -7301,7 +7315,7 @@ function StillPacked(const aEncoding: RawUtf8; const aBody: RawByteString): bool
 begin
   // under iOS, NSURLSession unpacks gzip/deflate itself but keeps
   // reporting Content-Encoding - unpacking it a second time then fails with
-  // "gzip uncompress error". So we decide by the content, not by the header.
+  // "gzip uncompress error". So we decide by the content, not by the header
   result := false;
   if (aEncoding = '') or
      (length(aBody) < 2) then
@@ -7766,7 +7780,8 @@ begin
   end;
   if Assigned(fOnLog) then
     fOnLog(sllServiceCall,
-      FMT_REQ[((jcoLogFullRequest in fOptions) or (length(b) < 1024))],
+      FMT_REQ[((jcoLogFullRequest in fOptions) or
+               (length(b) < 1024))],
       [Method, Action, b], self);
   if Assigned(fOnBefore) then
     fOnBefore(self, Method, Action, b);

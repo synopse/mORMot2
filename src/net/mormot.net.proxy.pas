@@ -3291,8 +3291,8 @@ begin
   exchange.Policy.InitEvent(Ctxt, Settings.OnDownstreamResponseHeaders,
     Route.fResponsePolicy, ResponseValues);
   if Ctxt.AuthenticationOpaque <> nil then
-    exchange.FrontendAuthResponse :=
-      THttpAsyncServerConnection(Ctxt.Connection).Http.ResponseHeaders;
+    exchange.FrontendAuthResponse := TrimU(
+      THttpAsyncServerConnection(Ctxt.Connection).Http.ResponseHeaders);
   // Start consumes the initial reference: no route object is retained
   result := exchange.Start(THttpAsyncServerConnection(Ctxt.Connection),
     Remote, Addr, Head.Headers, Head.Upgrade, Head.UpstreamHost);

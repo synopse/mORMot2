@@ -5369,7 +5369,7 @@ var
       EDigest.RaiseUtf8('Expected HTTP authentication object with Mode', []);
     index := HttpAuthRegistration(mode);
     if index < 0 then
-      EDigest.RaiseUtf8('Unknown HTTP authentication mode', []);
+      EDigest.RaiseUtf8('Unknown HTTP authentication mode=%', [mode]);
     reg := @HttpAuthRegistry[index];
     n := length(compiled);
     for j := 0 to n - 1 do
