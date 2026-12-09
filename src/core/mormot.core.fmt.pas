@@ -703,8 +703,9 @@ const
   /// TDocVariant flavor for TOML, with case-sensitive names, as JSON_XML
   JSON_TOML = JSON_FAST_FLOAT + [dvoNameCaseSensitive];
 
-  /// maximum nesting of arrays and inline tables in TOML input and output
-  // - also the maximum nesting of [tables] in TOML output
+  /// maximum nesting of tables and arrays in TOML input and output
+  // - the root table is at level 0, and any table or array is one level
+  // deeper than its parent, so an [[array of tables]] uses two levels
   TOML_MAX_DEPTH = 255;
 
 /// parse TOML 1.1 UTF-8 text into a TDocVariant document
@@ -718,8 +719,6 @@ const
 // - comments are ignored, and key names are case-sensitive
 // - a void "" key is refused, since TDocVariant does not support such a name
 // - a \u0000 escape is decoded as '?', as our JSON parser does
-// - for simplicity, some invalid input is accepted, e.g. a [table] defined
-// twice, or an inline table or a static array extended later
 // - raises ETomlException with the line number on any error
 procedure TomlToVariant(const Toml: RawUtf8; out Doc: TDocVariantData;
   Options: TDocVariantOptions = JSON_TOML);
@@ -738,9 +737,11 @@ function TomlToJson(const Toml: RawUtf8): RawUtf8;
 
 /// serialize a TDocVariant object as TOML 1.1 UTF-8 text
 // - each object is written with its values first, then its nested objects as
-// [tables] - arrays are written inline, with their objects as { inline tables }
+// [tables], and its arrays of objects as [[arrays of tables]] - other arrays
+// are written inline, with their objects as { inline tables }
 // - a null member is skipped, since TOML has no null
-// - raises ETomlException if Doc is not an object, or if an array contains null
+// - raises ETomlException if Doc is not an object, if an array contains null,
+// if an unsigned integer is above High(Int64), or if TOML_MAX_DEPTH is exceeded
 function VariantToToml(const Doc: variant): RawUtf8;
 
 /// convert JSON UTF-8 text into TOML 1.1 UTF-8 text
@@ -5135,6 +5136,7 @@ type
     teVoidKey,
     teMissingEqual,
     teDuplicateKey,
+    teDuplicateTable,
     teInvalidTable,
     teInvalidValue,
     teInvalidString,
@@ -5146,9 +5148,32 @@ type
     teExpectEol,
     teTooMuchNesting);
 
-  // TOML 1.1 parser, filling a TDocVariantData with no JSON in between
-  // - each [header] walks its path from the root, then only its own table is
-  // appended to, so the PDocVariantData of the current table remains valid
+  // how a table of the TTomlParser pool was created
+  TTomlTableKind = (
+    ttkImplicit, // as parent of a [header]: can still have its own [header]
+    ttkDotted,   // by a dotted key: can't have its own [header] any more
+    ttkHeader,   // by its own [header] - also for the root and an inline table
+    ttkArray);   // array of tables: each [[header]] appends one of them
+
+  // one table of the TTomlParser pool
+  TTomlTable = record
+    // the object, or the array of objects for ttkArray
+    Doc: TDocVariantData;
+    // where Doc should be eventually stored: Tables[Parent].Doc.Values[Slot]
+    Parent, Slot: integer;
+    // the nesting level of Doc, from 0 for the root up to TOML_MAX_DEPTH
+    Depth: integer;
+    Kind: TTomlTableKind;
+  end;
+  PTomlTable = ^TTomlTable;
+  TTomlTableDynArray = array of TTomlTable;
+
+  // TOML 1.1 parser, filling some TDocVariantData with no JSON in between
+  // - a table can be reopened from anywhere in the document, with rules which
+  // depend on how it was created: so tables are kept in a flat pool, and are
+  // identified by their index, until the end of the parsing; meanwhile, their
+  // slot in the parent holds a TOML_LINK to this index, which makes it differ
+  // from a plain value, an inline table or a static array, which are frozen
   {$ifdef USERECORDWITHMETHODS}
   TTomlParser = record
   {$else}
@@ -5156,12 +5181,17 @@ type
   {$endif USERECORDWITHMETHODS}
   private
     P, Start: PUtf8Char;
-    Root, Current: PDocVariantData; // Current is the table of the last [header]
-    Depth: integer; // of arrays and inline tables
+    Tables: TTomlTableDynArray;
+    TableCount: integer;
+    Current: integer; // Tables[] index of the last [header]
     DocType: array[boolean] of cardinal; // false = object, true = array
     AllowDouble: boolean;
     Error: TTomlError; // teNone, or the first error, as found at P position
     Temp: TSynTempAdder; // unescaped content of the last "basic" string
+    function NewTable(Kind: TTomlTableKind; Depth: integer): PtrInt;
+    function NewChild(Parent: PtrInt; Name: PUtf8Char; Len: PtrInt;
+      Kind: TTomlTableKind): PtrInt;
+    procedure Resolve(First: PtrInt);
     function SkipComment: boolean;
     function SkipLines: boolean;
     function ParseEol: boolean;
@@ -5169,18 +5199,18 @@ type
     function ParseString(AllowMulti: boolean; out Text: PUtf8Char;
       out Len: PtrInt): boolean;
     function ParseKey(out Text: PUtf8Char; out Len: PtrInt): boolean;
-    function Enter(var Table: PDocVariantData; Name: PUtf8Char; Len: PtrInt;
+    function Enter(var Tab: PtrInt; Name: PUtf8Char; Len: PtrInt;
       Header: boolean): boolean;
-    function ParseKeyPath(var Table: PDocVariantData; Header: boolean;
+    function ParseKeyPath(var Tab: PtrInt; Header: boolean;
       out Text: PUtf8Char; out Len: PtrInt): boolean;
-    function ParseKeyValue(Table: PDocVariantData): boolean;
+    function ParseKeyValue(Tab: PtrInt): boolean;
     function ParseHeader: boolean;
     function ParseRadix(Dest: PVarData): boolean;
     function ParseDateTime(Dest: PVarData): boolean;
     function ParseNumber(Dest: PVarData): boolean;
-    function ParseArray(Dest: PVarData): boolean;
-    function ParseInlineTable(Dest: PVarData): boolean;
-    function ParseValue(Dest: PVarData): boolean;
+    function ParseArray(Dest: PVarData; Depth: integer): boolean;
+    function ParseInlineTable(Dest: PVarData; Depth: integer): boolean;
+    function ParseValue(Dest: PVarData; Depth: integer): boolean;
   public
     // parse the whole Toml document into Doc, which should be zeroed
     function Parse(const Toml: RawUtf8; var Doc: TDocVariantData;
@@ -5198,6 +5228,7 @@ const
     'void "" key is not supported',           // teVoidKey
     'key expects "="',                        // teMissingEqual
     'duplicate key',                          // teDuplicateKey
+    'table is already defined',               // teDuplicateTable
     'table header expects "]"',               // teInvalidTable
     'invalid value',                          // teInvalidValue
     'invalid or unfinished string',           // teInvalidString
@@ -5209,12 +5240,73 @@ const
     'unexpected text before end of line',     // teExpectEol
     'too much nesting');                      // teTooMuchNesting
 
+  // TVarData.VType of a parent slot, with the Tables[] index as VInteger
+  // - is a simple type, with nothing to release, never set by the parser
+  TOML_LINK = varLongWord;
+
 var
   // filled by InitializeUnit
   TOML_CHARS: TTomlCharsLookup;
 
 
 { TTomlParser }
+
+function TTomlParser.NewTable(Kind: TTomlTableKind; Depth: integer): PtrInt;
+var
+  t: PTomlTable;
+begin
+  result := TableCount;
+  if result = length(Tables) then
+    SetLength(Tables, NextGrow(result));
+  inc(TableCount);
+  t := @Tables[result]; // was zeroed by SetLength() or Resolve()
+  PCardinal(@t^.Doc)^ := DocType[Kind = ttkArray]; // fast Init()
+  t^.Depth := Depth;
+  t^.Kind := Kind;
+end;
+
+function TTomlParser.NewChild(Parent: PtrInt; Name: PUtf8Char; Len: PtrInt;
+  Kind: TTomlTableKind): PtrInt;
+var
+  t: PTomlTable;
+  d: PDocVariantData;
+  v: PVarData;
+  depth: integer;
+begin
+  depth := Tables[Parent].Depth + 1;
+  if depth > TOML_MAX_DEPTH then
+  begin
+    Error := teTooMuchNesting;
+    result := -1;
+    exit;
+  end;
+  result := NewTable(Kind, depth); // may reallocate Tables[]
+  t := @Tables[result];
+  t^.Parent := Parent;
+  d := @Tables[Parent].Doc;
+  if Name = nil then
+    v := pointer(d^.NewItem()) // append to a ttkArray
+  else
+    v := pointer(d^.NewItem(Name, Len));
+  t^.Slot := d^.Count - 1;
+  v^.VType := TOML_LINK;
+  v^.VInteger := result;
+end;
+
+procedure TTomlParser.Resolve(First: PtrInt);
+var
+  t: PTomlTable;
+  i: PtrInt;
+begin
+  // a table is always after its parent in Tables[], so is moved before it
+  for i := TableCount - 1 downto First do
+  begin
+    t := @Tables[i];
+    PVarData(@Tables[t^.Parent].Doc.Values[t^.Slot])^ := PVarData(@t^.Doc)^;
+    ZeroFill(@t^.Doc); // is now owned by its parent
+  end;
+  TableCount := First;
+end;
 
 function TTomlParser.SkipComment: boolean;
 var
@@ -5522,39 +5614,50 @@ begin
   result := true;
 end;
 
-function TTomlParser.Enter(var Table: PDocVariantData; Name: PUtf8Char;
-  Len: PtrInt; Header: boolean): boolean;
+function TTomlParser.Enter(var Tab: PtrInt; Name: PUtf8Char; Len: PtrInt;
+  Header: boolean): boolean;
+const
+  KIND: array[boolean] of TTomlTableKind = (ttkDotted, ttkImplicit);
 var
   ndx: PtrInt;
-  t: PDocVariantData;
+  v: PVarData;
+  t: PTomlTable;
 begin
-  result := false;
-  ndx := Table^.GetValueIndex(Name, Len, {casesensitive=}true);
+  ndx := Tables[Tab].Doc.GetValueIndex(Name, Len, {casesensitive=}true);
   if ndx < 0 then
   begin
-    t := pointer(Table^.NewItem(Name, Len));
-    PCardinal(t)^ := DocType[false]; // fast Init() of a new table
-  end
-  else
-  begin
-    t := @Table^.Values[ndx];
-    if Header and
-       (cardinal(PVarData(t)^.VType) = DocVariantVType) and
-       t^.IsArray and
-       (t^.Count <> 0) then
-      t := @t^.Values[t^.Count - 1]; // [a.b] within the last [[a]] table
-    if (cardinal(PVarData(t)^.VType) <> DocVariantVType) or
-       not t^.IsObject then
-    begin
-      Error := teDuplicateKey; // a value, or [[a]] for a dotted key
-      exit;
-    end;
+    Tab := NewChild(Tab, Name, Len, KIND[Header]);
+    result := Tab >= 0;
+    exit;
   end;
-  Table := t;
+  result := false;
+  v := @Tables[Tab].Doc.Values[ndx];
+  if v^.VType <> TOML_LINK then
+  begin
+    Error := teDuplicateKey; // a value, an inline table or a static array
+    exit;
+  end;
+  ndx := v^.VInteger;
+  t := @Tables[ndx];
+  if Header then
+  begin
+    // [a.b.c] can go through any kind of table
+    if t^.Kind = ttkArray then // within the last table of this array
+      ndx := PVarData(@t^.Doc.Values[t^.Doc.Count - 1])^.VInteger;
+  end
+  // a.b.c = can only go through a table without any [header] of its own
+  else if t^.Kind = ttkImplicit then
+    t^.Kind := ttkDotted
+  else if t^.Kind <> ttkDotted then
+  begin
+    Error := teDuplicateTable;
+    exit;
+  end;
+  Tab := ndx;
   result := true;
 end;
 
-function TTomlParser.ParseKeyPath(var Table: PDocVariantData; Header: boolean;
+function TTomlParser.ParseKeyPath(var Tab: PtrInt; Header: boolean;
   out Text: PUtf8Char; out Len: PtrInt): boolean;
 begin
   result := false;
@@ -5571,45 +5674,51 @@ begin
     until (P^ <> ' ') and
           (P^ <> #9);
     // Text/Len may be in Temp: use it before parsing the next key
-    if not Enter(Table, Text, Len, Header) then
+    if not Enter(Tab, Text, Len, Header) then
       exit;
   until false;
   result := true;
 end;
 
-function TTomlParser.ParseKeyValue(Table: PDocVariantData): boolean;
+function TTomlParser.ParseKeyValue(Tab: PtrInt): boolean;
 var
   name: PUtf8Char;
   len: PtrInt;
+  d: PDocVariantData;
   v: PVariant;
 begin
   result := false;
-  if not ParseKeyPath(Table, {header=}false, name, len) then
+  if not ParseKeyPath(Tab, {header=}false, name, len) then
     exit;
   if P^ <> '=' then
   begin
     Error := teMissingEqual;
     exit;
   end;
-  if Table^.GetValueIndex(name, len, {casesensitive=}true) >= 0 then
+  d := @Tables[Tab].Doc;
+  if d^.GetValueIndex(name, len, {casesensitive=}true) >= 0 then
   begin
     Error := teDuplicateKey;
     exit;
   end;
-  v := Table^.NewItem(name, len); // set before the value may overwrite Temp
+  v := d^.NewItem(name, len); // set before the value may overwrite Temp
   repeat
     inc(P);
   until (P^ <> ' ') and
         (P^ <> #9);
-  result := ParseValue(pointer(v)); // v^ is stable: Table won't change
+  // v^ is stable: its table won't change, even if Tables[] is reallocated
+  result := ParseValue(pointer(v), Tables[Tab].Depth);
 end;
 
 function TTomlParser.ParseHeader: boolean;
+const
+  KIND: array[boolean] of TTomlTableKind = (ttkHeader, ttkArray);
 var
   name: PUtf8Char;
-  len, ndx: PtrInt;
+  len, tab, ndx: PtrInt;
   arr: boolean;
-  t: PDocVariantData;
+  v: PVarData;
+  t: PTomlTable;
 begin
   result := false;
   inc(P); // P^ = '['
@@ -5619,8 +5728,8 @@ begin
   while (P^ = ' ') or
         (P^ = #9) do
     inc(P);
-  t := Root;
-  if not ParseKeyPath(t, {header=}true, name, len) then
+  tab := 0; // from root
+  if not ParseKeyPath(tab, {header=}true, name, len) then
     exit;
   if (P^ <> ']') or
      (arr and
@@ -5630,28 +5739,41 @@ begin
     exit;
   end;
   inc(P, 1 + ord(arr));
-  ndx := t^.GetValueIndex(name, len, {casesensitive=}true);
+  ndx := Tables[tab].Doc.GetValueIndex(name, len, {casesensitive=}true);
   if ndx < 0 then
-  begin
-    t := pointer(t^.NewItem(name, len));
-    PCardinal(t)^ := DocType[arr]; // fast Init() of a new table or array
-  end
+    ndx := NewChild(tab, name, len, KIND[arr])
   else
   begin
-    t := @t^.Values[ndx];
-    if (cardinal(PVarData(t)^.VType) <> DocVariantVType) or
-       (t^.IsArray <> arr) then
+    v := @Tables[tab].Doc.Values[ndx];
+    if v^.VType <> TOML_LINK then
     begin
-      Error := teDuplicateKey; // [a] is not an array, and [[a]] is
+      Error := teDuplicateKey; // a value, an inline table or a static array
+      exit;
+    end;
+    ndx := v^.VInteger;
+    t := @Tables[ndx];
+    if arr then
+    begin
+      if t^.Kind <> ttkArray then
+      begin
+        Error := teDuplicateTable;
+        exit;
+      end;
+    end
+    else if t^.Kind = ttkImplicit then
+      t^.Kind := ttkHeader // only once
+    else
+    begin
+      Error := teDuplicateTable;
       exit;
     end;
   end;
-  if arr then
-  begin
-    t := pointer(t^.NewItem()); // [[a]] appends a new table
-    PCardinal(t)^ := DocType[false];
-  end;
-  Current := t;
+  if arr and
+     (ndx >= 0) then
+    ndx := NewChild(ndx, nil, 0, ttkHeader); // append a new table
+  if ndx < 0 then
+    exit; // too much nesting
+  Current := ndx;
   result := true;
 end;
 
@@ -5896,7 +6018,7 @@ begin
   result := true;
 end;
 
-function TTomlParser.ParseArray(Dest: PVarData): boolean;
+function TTomlParser.ParseArray(Dest: PVarData; Depth: integer): boolean;
 begin
   result := false;
   if Depth = TOML_MAX_DEPTH then
@@ -5904,7 +6026,7 @@ begin
     Error := teTooMuchNesting;
     exit;
   end;
-  inc(Depth);
+  inc(Depth); // of this array
   inc(P); // P^ = '['
   PCardinal(Dest)^ := DocType[true]; // fast Init() of this static array
   repeat
@@ -5913,7 +6035,7 @@ begin
     if P^ = ']' then
       break;
     // Dest^ is stable: its own table or array won't change until we finish
-    if not ParseValue(pointer(PDocVariantData(Dest)^.NewItem())) or
+    if not ParseValue(pointer(PDocVariantData(Dest)^.NewItem()), Depth) or
        not SkipLines then
       exit;
     if P^ = ',' then
@@ -5925,11 +6047,12 @@ begin
     end;
   until false;
   inc(P);
-  dec(Depth);
   result := true;
 end;
 
-function TTomlParser.ParseInlineTable(Dest: PVarData): boolean;
+function TTomlParser.ParseInlineTable(Dest: PVarData; Depth: integer): boolean;
+var
+  first: PtrInt;
 begin
   result := false;
   if Depth = TOML_MAX_DEPTH then
@@ -5937,16 +6060,15 @@ begin
     Error := teTooMuchNesting;
     exit;
   end;
-  inc(Depth);
   inc(P); // P^ = '{'
-  PCardinal(Dest)^ := DocType[false]; // fast Init() of this inline table
+  // use Tables[] during the parsing, to track the tables of any dotted key
+  first := NewTable(ttkHeader, Depth + 1);
   repeat
     if not SkipLines then
       exit;
     if P^ = '}' then
       break;
-    // Dest^ is stable: its own table or array won't change until we finish
-    if not ParseKeyValue(pointer(Dest)) or
+    if not ParseKeyValue(first) or
        not SkipLines then
       exit;
     if P^ = ',' then
@@ -5958,16 +6080,20 @@ begin
     end;
   until false;
   inc(P);
-  dec(Depth);
+  // an inline table is complete and frozen once closed: no need of Tables[]
+  Resolve(first + 1);
+  Dest^ := PVarData(@Tables[first].Doc)^;
+  ZeroFill(@Tables[first].Doc);
+  TableCount := first;
   result := true;
 end;
 
-function TTomlParser.ParseValue(Dest: PVarData): boolean;
+function TTomlParser.ParseValue(Dest: PVarData; Depth: integer): boolean;
 var
   text: PUtf8Char;
   len: PtrInt;
 begin
-  // Dest^ is a new slot, so is filled with zeros
+  // Dest^ is a new slot, so is filled with zeros, within a Depth container
   result := false;
   case P^ of
     '"',
@@ -5979,9 +6105,9 @@ begin
         result := true;
       end;
     '[':
-      result := ParseArray(Dest);
+      result := ParseArray(Dest, Depth);
     '{':
-      result := ParseInlineTable(Dest);
+      result := ParseInlineTable(Dest, Depth);
     't':
       if (P[1] = 'r') and
          (P[2] = 'u') and
@@ -6016,14 +6142,13 @@ function TTomlParser.Parse(const Toml: RawUtf8; var Doc: TDocVariantData;
 begin
   P := pointer(Toml);
   Start := P;
-  Depth := 0;
+  TableCount := 0;
+  Current := 0;
   DocType[false] := _VType(Options, dvObject);
   DocType[true] := _VType(Options, dvArray);
   AllowDouble := dvoAllowDoubleValue in Options;
   Error := teNone;
-  PCardinal(@Doc)^ := DocType[false]; // fast Init() of the root table
-  Root := @Doc;
-  Current := @Doc;
+  NewTable(ttkHeader, 0); // Tables[0] is the root
   if P <> nil then
     if not IsValidUtf8NotVoid(P, length(Toml)) then
       // so that #0 is always the end of input, and no parser check is needed
@@ -6058,7 +6183,10 @@ begin
     end;
   result := Error = teNone;
   if not result then
-    Doc.Clear; // no partial content
+    exit; // Tables[] will be released with this parser instance
+  Resolve(1);
+  PVarData(@Doc)^ := PVarData(@Tables[0].Doc)^;
+  ZeroFill(@Tables[0].Doc);
 end;
 
 procedure TTomlParser.ErrorMessage(var Msg: RawUtf8);
@@ -6089,10 +6217,12 @@ type
   {$endif USERECORDWITHMETHODS}
   private
     W: TJsonWriter;
-    Level: integer; // of the current [path], or of nested inline values
+    Level: integer; // nesting of the current table, or of nested inline values
+    Keys: integer;  // number of names in Path[]
     Path: array[0 .. TOML_MAX_DEPTH - 1] of PRawUtf8;
     procedure AddString(Text: PUtf8Char; Len: PtrInt);
     procedure AddKey(const Name: RawUtf8);
+    procedure AddHeader(TableArray: boolean);
     procedure AddFloat(v: PVarData);
     procedure AddValue(v: PVarData);
     procedure AddTable(const dv: TDocVariantData);
@@ -6116,12 +6246,34 @@ begin
     result := nil;
 end;
 
-// true if v, as returned by TomlValue(), is an object to be written as [table]
+// true if v, as returned by TomlValue(), is to be written as [table] or
+// [[array of tables]], i.e. is an object, or a non-void array of objects only
 function TomlIsTable(v: PVarData): boolean;
-  {$ifdef HASINLINE} inline; {$endif}
+var
+  dv: PDocVariantData;
+  item: PVariant;
+  n: integer;
 begin
-  result := (cardinal(v^.VType) = DocVariantVType) and
-            PDocVariantData(v)^.IsObject;
+  result := false;
+  if cardinal(v^.VType) <> DocVariantVType then
+    exit;
+  if not PDocVariantData(v)^.IsArray then
+  begin
+    result := true;
+    exit;
+  end;
+  n := PDocVariantData(v)^.Count;
+  if n = 0 then
+    exit;
+  item := pointer(PDocVariantData(v)^.Values);
+  repeat
+    if not _Safe(item^, dv) or
+       not dv^.IsObject then
+      exit;
+    inc(item);
+    dec(n);
+  until n = 0;
+  result := true;
 end;
 
 procedure TTomlWriter.AddString(Text: PUtf8Char; Len: PtrInt);
@@ -6161,6 +6313,26 @@ begin
     W.AddNoJsonEscape(pointer(Name), length(Name)) // bare key
   else
     AddString(pointer(Name), length(Name));
+end;
+
+procedure TTomlWriter.AddHeader(TableArray: boolean);
+var
+  i: PtrInt;
+begin
+  if W.TextLength <> 0 then
+    W.Add(#10); // void line before each [path] or [[path]]
+  W.Add('[');
+  if TableArray then
+    W.Add('[');
+  for i := 0 to Keys - 1 do
+  begin
+    if i <> 0 then
+      W.Add('.');
+    AddKey(Path[i]^);
+  end;
+  if TableArray then
+    W.Add(']');
+  W.Add(']', #10);
 end;
 
 const
@@ -6227,9 +6399,14 @@ begin
       varByte,
       varWord,
       varLongWord,
-      varInt64,
-      varWord64:
+      varInt64:
         W.AddVariant(PVariant(v)^, twNone);
+      varWord64:
+        if v^.VInt64 >= 0 then
+          W.Add(v^.VInt64)
+        else // a TOML integer is a signed 64-bit value
+          ETomlException.RaiseU(
+            'VariantToToml: integer does not fit in signed 64-bit');
       varSingle,
       varDouble,
       varCurrency:
@@ -6294,7 +6471,9 @@ end;
 procedure TTomlWriter.AddTable(const dv: TDocVariantData);
 var
   v: PVarData;
-  i, j: PtrInt;
+  sub: PDocVariantData;
+  item: PVariant;
+  i, j, n: PtrInt;
   tables: boolean;
 begin
   // 1. key = value lines, with their arrays and inline tables
@@ -6316,29 +6495,37 @@ begin
   end;
   if not tables then
     exit;
-  if Level = TOML_MAX_DEPTH then
-    ETomlException.RaiseU('VariantToToml: too much nesting');
-  // 2. nested objects as [path] tables
+  // 2. nested objects as [path], and arrays of objects as [[path]]
   for i := 0 to dv.Count - 1 do
   begin
     v := TomlValue(@dv.Values[i]);
     if (v = nil) or
        not TomlIsTable(v) then
       continue;
-    Path[Level] := @dv.Names[i];
-    inc(Level);
-    if W.TextLength <> 0 then
-      W.Add(#10); // void line before each [path]
-    W.Add('[');
-    for j := 0 to Level - 1 do
+    sub := pointer(v);
+    n := 1 + ord(sub^.IsArray); // an array of tables, then each of its tables
+    inc(Level, n);
+    if Level > TOML_MAX_DEPTH then
+      ETomlException.RaiseU('VariantToToml: too much nesting');
+    Path[Keys] := @dv.Names[i];
+    inc(Keys);
+    if n = 1 then
     begin
-      if j <> 0 then
-        W.Add('.');
-      AddKey(Path[j]^);
+      AddHeader({array=}false);
+      AddTable(sub^);
+    end
+    else
+    begin
+      item := pointer(sub^.Values);
+      for j := 1 to sub^.Count do
+      begin
+        AddHeader({array=}true);
+        AddTable(PDocVariantData(TomlValue(pointer(item)))^);
+        inc(item);
+      end;
     end;
-    W.Add(']', #10);
-    AddTable(PDocVariantData(v)^);
-    dec(Level);
+    dec(Keys);
+    dec(Level, n);
   end;
 end;
 
@@ -6384,6 +6571,7 @@ begin
      not dv^.IsObject then
     ETomlException.RaiseU('VariantToToml: TOML root should be an object');
   writer.Level := 0;
+  writer.Keys := 0;
   writer.W := TJsonWriter.CreateOwnedStream(tmp);
   try
     writer.AddTable(dv^);

@@ -10351,6 +10351,7 @@ const
   TE_VOIDKEY = 'void "" key is not supported';
   TE_EQUAL   = 'key expects "="';
   TE_DUPKEY  = 'duplicate key';
+  TE_DUPTAB  = 'table is already defined';
   TE_TABLE   = 'table header expects "]"';
   TE_VALUE   = 'invalid value';
   TE_STRING  = 'invalid or unfinished string';
@@ -10466,25 +10467,40 @@ const
     (Name: 'values-as-keys';
      Toml: 'true = 1'#10'inf = 2'#10'1979-05-27 = 3'#10'[false]'#10'nan = 4';
      ExpectedJson: '{"true":1,"inf":2,"1979-05-27":3,"false":{"nan":4}}'),
-    // for simplicity, a date is not checked, and tables can be extended
+    // for simplicity, a date/time is not checked
     (Name: 'not-validated';
-     Toml: 'd = 2024-02-30'#10'c = {d = 1}'#10'c.e = 2'#10'f = [1]'#10 +
-           '[a]'#10'x = 1'#10'[b]'#10'[a]'#10'y = 2'#10'[[f]]';
-     ExpectedJson: '{"d":"2024-02-30","c":{"d":1,"e":2},"f":[1,{}],' +
-       '"a":{"x":1,"y":2},"b":{}}'));
+     Toml: 'd = 2024-02-30'#10't = 24:60';
+     ExpectedJson: '{"d":"2024-02-30","t":"24:60"}'));
 
   // invalid TOML documents, with their expected error and its line number
-  TOML_ERRORS: array[0..54] of TTomlErrorCase = (
+  TOML_ERRORS: array[0..69] of TTomlErrorCase = (
     (Toml: 'a = 1'#10'a = 2';                Error: TE_DUPKEY;  Line: 2),
     (Toml: 'a = 1'#10'a.b = 2';              Error: TE_DUPKEY;  Line: 2),
     (Toml: 'a = 1'#10'[a]';                  Error: TE_DUPKEY;  Line: 2),
     (Toml: 'a = 1'#10'[a.b]';                Error: TE_DUPKEY;  Line: 2),
-    (Toml: 'a = [1]'#10'[a.b]';              Error: TE_DUPKEY;  Line: 2),
     (Toml: 'a = {b = 1, b = 2}';             Error: TE_DUPKEY;  Line: 1),
     (Toml: 'a = {b = 1, b.c = 2}';           Error: TE_DUPKEY;  Line: 1),
-    (Toml: '[[a]]'#10'[a]';                  Error: TE_DUPKEY;  Line: 2),
-    (Toml: '[a]'#10'[[a]]';                  Error: TE_DUPKEY;  Line: 2),
-    (Toml: '[[a.b]]'#10'[a]'#10'b.c = 1';    Error: TE_DUPKEY;  Line: 3),
+    // an inline table or a static array can't be extended
+    (Toml: 'a = {}'#10'[a]';                 Error: TE_DUPKEY;  Line: 2),
+    (Toml: 'a = {b = 1}'#10'[a.c]';          Error: TE_DUPKEY;  Line: 2),
+    (Toml: 'a = {b = 1}'#10'a.c = 2';        Error: TE_DUPKEY;  Line: 2),
+    (Toml: 'a = {b.c = 1}'#10'a.b.d = 2';    Error: TE_DUPKEY;  Line: 2),
+    (Toml: 'a = {b = {c = 1}, b.d = 2}';     Error: TE_DUPKEY;  Line: 1),
+    (Toml: 'a = [1]'#10'[a.b]';              Error: TE_DUPKEY;  Line: 2),
+    (Toml: 'a = []'#10'[[a]]';               Error: TE_DUPKEY;  Line: 2),
+    (Toml: 'a = [{}]'#10'[[a]]';             Error: TE_DUPKEY;  Line: 2),
+    (Toml: 'a = [{}]'#10'[a.b]';             Error: TE_DUPKEY;  Line: 2),
+    // a table is defined once, by its [header] or by dotted keys
+    (Toml: '[a]'#10'[a]';                    Error: TE_DUPTAB;  Line: 2),
+    (Toml: '[a]'#10'x = 1'#10'[b]'#10'[a]';  Error: TE_DUPTAB;  Line: 4),
+    (Toml: '[a.b]'#10'[a]'#10'[a.b]';        Error: TE_DUPTAB;  Line: 3),
+    (Toml: 'a.b = 1'#10'[a]';                Error: TE_DUPTAB;  Line: 2),
+    (Toml: '[a]'#10'b.c = 1'#10'[a.b]';      Error: TE_DUPTAB;  Line: 3),
+    (Toml: '[a.b]'#10'[a]'#10'b.c = 1';      Error: TE_DUPTAB;  Line: 3),
+    (Toml: '[a.b.c]'#10'[a]'#10'b.d = 1'#10'[a.b]'; Error: TE_DUPTAB; Line: 4),
+    (Toml: '[[a]]'#10'[a]';                  Error: TE_DUPTAB;  Line: 2),
+    (Toml: '[a]'#10'[[a]]';                  Error: TE_DUPTAB;  Line: 2),
+    (Toml: '[[a.b]]'#10'[a]'#10'b.c = 1';    Error: TE_DUPTAB;  Line: 3),
     (Toml: 'a = ';                           Error: TE_VALUE;   Line: 1),
     (Toml: 'a = x';                          Error: TE_VALUE;   Line: 1),
     (Toml: 'a = True';                       Error: TE_VALUE;   Line: 1),
@@ -10786,6 +10802,28 @@ begin
     u := '{a=' + u + '}';
   Check(TryTomlToVariant('a = ' + u, doc));
   TomlExpectError('a = [' + u + ']', TE_NESTING, 1);
+  // TOML_MAX_DEPTH is for the whole document: the root table is at level 0,
+  // and any table or array is one level deeper than its parent
+  u := 'a';
+  for i := 2 to TOML_MAX_DEPTH do
+    u := u + '.a'; // TOML_MAX_DEPTH keys
+  Check(TryTomlToVariant('[' + u + ']', doc), 'header');
+  CheckEqual(length(doc.ToJson), TOML_MAX_DEPTH * 6 + 2);
+  TomlExpectError('[' + u + '.a]'#10'b = 1', TE_NESTING, 1);
+  Check(TryTomlToVariant(u + '.a = 1', doc), 'dotted');
+  TomlExpectError(u + '.a.a = 1', TE_NESTING, 1);
+  Check(TryTomlToVariant('[' + u + ']'#10'b = 1', doc));
+  TomlExpectError('[' + u + ']'#10'b = []', TE_NESTING, 2);
+  TomlExpectError('[' + u + ']'#10'b.c = 1', TE_NESTING, 2);
+  Check(TryTomlToVariant('x = {' + u + ' = 1}', doc), 'inline');
+  TomlExpectError('x = {' + u + '.a = 1}', TE_NESTING, 1);
+  // an array of tables uses two levels: the array, then each of its tables
+  delete(u, 1, 2); // TOML_MAX_DEPTH - 1 keys
+  Check(TryTomlToVariant('[[' + u + ']]', doc), 'array of tables');
+  TomlExpectError('[[a.' + u + ']]'#10'b = 1', TE_NESTING, 1);
+  TomlExpectError('[[' + u + ']]'#10'b = {}', TE_NESTING, 2);
+  Check(TryTomlToVariant('[[a]]'#10'[' + u + ']', doc));
+  TomlExpectError('[[a]]'#10'[' + u + '.a]', TE_NESTING, 2);
   // a number of 251 chars is fine, a longer one is refused
   u := 'a = 0.' + RawUtf8OfChar('1', 249);
   Check(TryTomlToVariant(u, doc));
@@ -10804,26 +10842,29 @@ const
   REF_TOML =
     'title = "x"'#10'n = 1'#10'f = 1.5'#10'd = 3.14159265'#10'b = true'#10 +
     'arr = [1, 2]'#10'empty = []'#10 +
-    'pts = [{ x = 1 }, { x = 2, sub = { k = "v" } }]'#10 +
     'mix = [1, { a = 1, b = [{ c = 2 }] }, [2], {}]'#10'"odd key" = "v"'#10 +
     'last = "value"'#10 +
     #10'[srv]'#10'host = "h"'#10'port = 80'#10 +
     #10'[srv.tls]'#10'on = true'#10 +
+    #10'[[pts]]'#10'x = 1'#10 +
+    #10'[[pts]]'#10'x = 2'#10 +
+    #10'[pts.sub]'#10'k = "v"'#10 +
     #10'[e]'#10 +
     #10'[deep]'#10 +
     #10'[deep.er]'#10'k = 1'#10;
   // null members are lost, and each [table] is after the values of its parent
   REF_BACK = '{"title":"x","n":1,"f":1.5,"d":3.14159265,"b":true,' +
-    '"arr":[1,2],"empty":[],"pts":[{"x":1},{"x":2,"sub":{"k":"v"}}],' +
-    '"mix":[1,{"a":1,"b":[{"c":2}]},[2],{}],"odd key":"v","last":"value",' +
-    '"srv":{"host":"h","port":80,"tls":{"on":true}},"e":{},' +
-    '"deep":{"er":{"k":1}}}';
+    '"arr":[1,2],"empty":[],"mix":[1,{"a":1,"b":[{"c":2}]},[2],{}],' +
+    '"odd key":"v","last":"value",' +
+    '"srv":{"host":"h","port":80,"tls":{"on":true}},' +
+    '"pts":[{"x":1},{"x":2,"sub":{"k":"v"}}],"e":{},"deep":{"er":{"k":1}}}';
 var
   doc: TDocVariantData;
   u, json: RawUtf8;
   d: double;
   s: single;
   c: currency;
+  q: QWord;
   i: PtrInt;
   v: variant;
 
@@ -10853,10 +10894,18 @@ begin
   CheckEqual(JsonToToml('{}'), '');
   CheckEqual(JsonToToml('{"a":null}'), '');
   CheckEqual(JsonToToml('{"a":{}}'), '[a]'#10);
-  CheckEqual(JsonToToml('{"a":[{}]}'), 'a = [{}]'#10);
   CheckEqual(JsonToToml('{"a":{"b":null}}'), '[a]'#10);
   CheckEqual(JsonToToml('{"a":{"b":[1,2]}}'), '[a]'#10'b = [1, 2]'#10);
   CheckEqual(JsonToToml('{"a":'), '');
+  // an array of objects only is an [[array of tables]], even void ones
+  CheckEqual(JsonToToml('{"a":[{}]}'), '[[a]]'#10);
+  CheckEqual(JsonToToml('{"a":[{"b":1},{}]}'),
+    '[[a]]'#10'b = 1'#10#10'[[a]]'#10);
+  CheckEqual(JsonToToml('{"a":[{"b":[{"c":1}]}],"d":1}'),
+    'd = 1'#10#10'[[a]]'#10#10'[[a.b]]'#10'c = 1'#10);
+  CheckEqual(JsonToToml('{"a":[{"b":1},2]}'), 'a = [{ b = 1 }, 2]'#10);
+  CheckEqual(JsonToToml('{"a":{"b":[{"c":[{}]}]}}'),
+    '[a]'#10#10'[[a.b]]'#10#10'[[a.b.c]]'#10);
   // what TOML can't store is an error, and not a silently altered document
   ExpectRaise(_JsonFast('[{"a":1}]'), 'TOML root should be an object');
   ExpectRaise(12, 'TOML root should be an object');
@@ -10891,6 +10940,29 @@ begin
   doc.Clear;
   Check(doc.InitJson(u, JSON_TOML));
   ExpectRaise(variant(doc), 'too much nesting');
+  // an [[array of tables]] uses two levels, as TomlToVariant() expects
+  json := '{"k":1}';
+  for i := 1 to TOML_MAX_DEPTH shr 1 do
+    json := '{"a":[' + json + ']}';
+  json := '{"b":' + json + '}'; // {"k":1} is at level TOML_MAX_DEPTH
+  doc.Clear;
+  Check(doc.InitJson(json, JSON_TOML));
+  u := VariantToToml(variant(doc));
+  CheckEqual(TomlToJson(u), json);
+  json := '{"c":' + json + '}';
+  doc.Clear;
+  Check(doc.InitJson(json, JSON_TOML));
+  ExpectRaise(variant(doc), 'too much nesting');
+  // a TOML integer is a signed 64-bit value
+  doc.Clear;
+  doc.Init(JSON_TOML, dvObject);
+  q := High(Int64);
+  doc.AddValue('q', q);
+  Check(TVarData(doc.Values[0]).VType = varWord64);
+  CheckEqual(VariantToToml(variant(doc)), 'q = 9223372036854775807'#10);
+  inc(q);
+  doc.AddValue('r', q);
+  ExpectRaise(variant(doc), 'integer does not fit in signed 64-bit');
   // a TOML float always has a fraction or an exponent
   doc.Clear;
   doc.Init(JSON_TOML, dvObject);
@@ -11096,15 +11168,52 @@ procedure TTestCoreProcess.TomlConformance;
 const
   // https://github.com/toml-lang/toml-test at a fixed commit of 2026-10-27
   TOMLTEST = '96fd088448ec0f4d9f061c730ed7854399c46faf';
+  // invalid/*.toml files which are accepted, since date/time values are only
+  // recognized by their first characters, then stored as text with no check
+  TOMLTEST_ACCEPTED =
+    'datetime/day-zero datetime/feb-29 datetime/feb-30 datetime/hour-over ' +
+    'datetime/mday-over datetime/mday-under datetime/minute-over ' +
+    'datetime/month-over datetime/month-under datetime/no-date-time-sep ' +
+    'datetime/no-leads datetime/no-leads-month datetime/no-leads-with-milli ' +
+    'datetime/no-mins datetime/no-t datetime/offset-minus-minute-1digit ' +
+    'datetime/offset-minus-no-hour-minute ' +
+    'datetime/offset-minus-no-hour-minute-sep ' +
+    'datetime/offset-minus-no-minute ' +
+    'datetime/offset-overflow-hour datetime/offset-overflow-minute ' +
+    'datetime/offset-plus-minute-1digit ' +
+    'datetime/offset-plus-no-hour-minute ' +
+    'datetime/offset-plus-no-hour-minute-sep datetime/offset-plus-no-minute ' +
+    'datetime/second-over datetime/second-trailing-dot ' +
+    'datetime/second-trailing-dotz datetime/time-no-leads ' +
+    'local-date/day-1digit local-date/feb-29 local-date/feb-30 ' +
+    'local-date/mday-over local-date/mday-under local-date/month-over ' +
+    'local-date/month-under local-date/no-leads ' +
+    'local-date/no-leads-with-milli local-date/trailing-t ' +
+    'local-date/with-timezone-offset-01 local-date/with-timezone-offset-02 ' +
+    'local-datetime/feb-29 local-datetime/feb-30 local-datetime/hour-over ' +
+    'local-datetime/mday-over local-datetime/mday-under ' +
+    'local-datetime/minute-over local-datetime/month-over ' +
+    'local-datetime/month-under local-datetime/no-leads ' +
+    'local-datetime/no-leads-with-milli local-datetime/no-mins ' +
+    'local-datetime/no-t local-datetime/second-over ' +
+    'local-datetime/time-no-leads ' +
+    'local-time/hour-over local-time/minute-over local-time/second-over ' +
+    'local-time/time-no-leads-02 local-time/trailing-dot ' +
+    'local-time/trailing-dotdot local-time/with-timezone-offset-01 ' +
+    'local-time/with-timezone-offset-02 ';
+  // valid/*.toml files which are refused, since a TDocVariant has no "" name
+  TOMLTEST_VOIDKEY =
+    'key/dotted-empty key/empty-01 key/empty-02 key/empty-03 key/empty-04 ' +
+    'key/empty-05 table/array-empty-name table/empty-name ';
 var
   zipdata, bin: RawByteString;
   zip: TZipRead;
   tests: TFileName;
-  list, name, toml, toml2, json, msg: RawUtf8;
+  list, name, toml, toml2, json, msg, accepted, voidkey: RawUtf8;
   p: PUtf8Char;
   i: PtrInt;
   doc, doc2, expected: TDocVariantData;
-  valid, invalid, accepted, voidkey: integer;
+  valid, invalid: integer;
 begin
   // direct link, since github.com/toml-lang/toml-test/archive is a 302
   zipdata := DownloadFile('https://codeload.github.com/toml-lang/toml-test/' +
@@ -11113,8 +11222,6 @@ begin
     exit; // no Internet access: the above tests should be enough
   valid := 0;
   invalid := 0;
-  accepted := 0;
-  voidkey := 0;
   zip := TZipRead.Create(pointer(zipdata), length(zipdata));
   try
     if not Check(zip.Count > 1000, 'toml-test zip') then
@@ -11145,14 +11252,14 @@ begin
       begin
         inc(invalid);
         if TryTomlToVariant(toml, doc) then
-          inc(accepted); // some checks are skipped, for simplicity
+          Append(accepted, [copy(name, 9, length(name) - 13), ' ']);
         continue;
       end;
       inc(valid);
       if not TryTomlToVariant(toml, doc, JSON_TOML, @msg) then
       begin
         if EndWith(msg, 'KEY IS NOT SUPPORTED') then
-          inc(voidkey) // a TDocVariant can't store a void "" name
+          Append(voidkey, [copy(name, 7, length(name) - 11), ' '])
         else
           CheckUtf8(false, '% = %', [name, msg]);
         continue;
@@ -11178,9 +11285,8 @@ begin
   end;
   CheckEqual(valid, 218, 'valid');
   CheckEqual(invalid, 502, 'invalid');
-  // 63 date/time values are not checked, and 22 tables are extended
-  CheckEqual(accepted, 85, 'accepted invalid');
-  CheckEqual(voidkey, 8, 'void key'); // in valid/key and valid/table
+  CheckEqual(accepted, TOMLTEST_ACCEPTED, 'accepted invalid');
+  CheckEqual(voidkey, TOMLTEST_VOIDKEY, 'void key');
 end;
 
 procedure TTestCoreProcess._XML;
