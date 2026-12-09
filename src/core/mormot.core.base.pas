@@ -1802,8 +1802,13 @@ function PtrUIntScanExists(P: PPtrUIntArray; Count: PtrInt; Value: PtrUInt): boo
 // - Count is the number of byte entries in P^
 // - return index of P^[index]=Value, -1 if Value was not found
 // - is implemented with SSE2 asm on i386 and x86_64
+// - on ARM/AARCH64 POSIX, mormot.core.os would redirect to optimized libc memchr()
+{$ifdef CPUARM3264}
+var ByteScanIndex: function(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
+{$else}
 function ByteScanIndex(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
   {$ifndef ASMINTEL} inline; {$endif}
+{$endif CPUARM3264}
 
 /// fast search of an unsigned Word value position in a Word array
 // - Count is the number of Word entries in P^
@@ -11222,10 +11227,12 @@ end;
 
 // fallback to pure pascal (or FPC RTL) for non-Intel CPUs
 
+{$ifndef CPUARM3264} // ByteScanIndex() is a variable on ARM/AARCH64
 function ByteScanIndex(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
 begin
   result := ByteScanIndexPas(P, Count, Value);
 end;
+{$endif CPUARM3264}
 
 function WordScanIndex(P: PWordArray; Count: PtrInt; Value: Word): PtrInt;
 begin
@@ -14815,6 +14822,9 @@ begin
   MoveFast := @Move;
   FillCharFast := @_FillChar;
   {$endif ASMINTELNOTPIC}
+  {$ifdef CPUARM3264}
+  ByteScanIndex := @ByteScanIndexPas;
+  {$endif CPUARM3264}
   // initialize CPU-specific asm
   TestCpuFeatures;
   {$ifndef ASMINTELNOTPIC}

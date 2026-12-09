@@ -6804,6 +6804,9 @@ function libc_memmove(dst, src: pointer; n: SizeInt): pointer;
 function libc_memset(dst: pointer; c: integer; n: SizeInt): pointer;
   cdecl external clib name 'memset';
 
+function libc_memchr(s: pointer; c: integer; n: SizeInt): pointer;
+  cdecl external clib name 'memchr';
+
 function StrLenLibc(s: PAnsiChar): SizeInt;
 begin
   if s = nil then
@@ -6824,6 +6827,19 @@ begin
   if (@dest <> nil) and
      (count > 0) then
     libc_memset(@dest, value, count);
+end;
+
+function ByteScanIndexLibC(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
+var
+  found: PByte;
+begin
+  result := -1;
+  if (P = nil) or
+     (Count <= 0) then
+    exit;
+  found := libc_memchr(P, Value, Count);
+  if found <> nil then
+    result := PAnsiChar(found) - PAnsiChar(P);
 end;
 
 {$endif CPUARM3264}
@@ -6888,6 +6904,7 @@ begin
   StrLen := @StrLenLibc; // libc version is faster than plain pascal or RTL code
   MoveFast := @MoveFastLibC;
   FillCharFast := @FillCharLibC;
+  ByteScanIndex := @ByteScanIndexLibC; // FPC RTL IndexByte() is a byte loop
   {$ifdef ARMV8STATIC}
   if ahcCrc32 in CpuFeatures then
     try
