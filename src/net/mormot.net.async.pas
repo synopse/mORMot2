@@ -150,6 +150,8 @@ type
     fRWSafe: array[0..1] of TMultiLightLock;
     /// low-level TLS context
     fSecure: INetTls;
+    fTlsServerName: RawUtf8;
+    fTlsHostIndex: integer;
     /// the thread currently set by ProcessRead - maybe nil e.g. on write
     fReadThread: TSynThread;
     // how many bytes have been transmitted via Send() and Recv() methods
@@ -252,6 +254,9 @@ type
     /// read-only access to the socket number associated with this connection
     property Socket: TNetSocket
       read fSocket;
+    /// selected virtual host group (0 for a non-virtual listener)
+    property TlsHostIndex: integer
+      read fTlsHostIndex;
     /// read-only access to the low-level TLS context
     property Secure: INetTls
       read fSecure;
@@ -1080,6 +1085,7 @@ type
     fServer: TCrtSocket; // for proper complex binding (including TLS)
     fMaxPending: integer;
     fMaxConnections: integer;
+    fSelectCredential: TOnNetTlsSelectCredential;
     fTlsHandshakeCount: integer;
     fTlsHandshakeLimit: integer;
     fAccepted: Int64;
@@ -1469,6 +1475,7 @@ type
     fClientSockets: THttpAsyncClientConnections; // allocated when needed
     fOnEarlyRequest: TOnHttpServerRequest;       // only installed by a streaming consumer
     fOnResolveRemoteIP: TOnHttpResolveRemoteIP;
+    fSelectCredential: TOnNetTlsSelectCredential;
     fHttpDateNowUtc: THttpDateNowUtc;            // set by IdleEverySecond
     function GetHttpQueueLength: cardinal; override;
     procedure SetHttpQueueLength(aValue: cardinal); override;
@@ -1485,6 +1492,9 @@ type
     function GetApiVersion: RawUtf8; override; // 'WinIocp'
     {$endif OSWINDOWS}
   public
+    /// install credential selection before the listener starts accepting
+    constructor CreateVirtualHosts(const Port: RawUtf8; Threads: integer;
+      Options: THttpServerOptions; Log: TSynLogClass; const Select: TOnNetTlsSelectCredential);
     /// create an event-driven HTTP Server
     constructor Create(const aPort: RawUtf8; const OnStart, OnStop: TOnNotifyThread;
       const ProcessName: RawUtf8; ServerThreadPoolCount: integer = 32;
@@ -3768,6 +3778,8 @@ begin
   fRWSafe[0].Init;
   fRWSafe[1].Init;
   fSecure := nil;
+  fTlsHostIndex := 0;
+  fTlsServerName := '';
   fLastOperation := 0;
   {$ifdef USE_WINIOCP}
   fIocpSub := nil;
@@ -6026,6 +6038,13 @@ begin
     Sender.fSecure := NewNetTls;
     try
       Sender.fSecure.AfterAccept(Sender.fSocket, fServer.TLS, nil, nil);
+      if Assigned(fServer.TLS.OnSelectCredential) then
+      begin
+        Sender.fTlsHostIndex := Sender.fSecure.GetServerName(Sender.fTlsServerName);
+        if (Sender.fTlsServerName = '') or
+           (Sender.fTlsHostIndex <= 0) then
+          EAsyncConnections.RaiseUtf8('%.Missing negotiated virtual host', [self]);
+      end;
     except
       // ProcessRead will close the socket: don't attempt TLS close_notify
       if Sender.fSecure <> nil then
@@ -6104,6 +6123,11 @@ begin
     // with unacknowledged data - ask for a normal asynchronous close instead
     // (a client completing its handshake before this line still inherits it)
     fServer.Sock.SetLinger(-1);
+    if Assigned(fSelectCredential) then
+    begin
+      fServer.TLS.OnSelectCredential := fSelectCredential;
+      fServer.DoTlsAfter(cstaBind); // prepare TLS before accepting any connection
+    end;
     {$ifdef USE_WINIOCP}
     fIocpAcceptSub := fIocpAccept.Subscribe(fServer.Sock, 0);
     if not fIocpAccept.PrepareNext('first', fIocpAcceptSub, wieAccept) then
@@ -7554,6 +7578,7 @@ var
   status: integer;
   len: integer; // warning: len should be defined as integer, not PtrInt
   p: PByte;
+  name, port: RawUtf8;
 begin
   // finalize the headers
   result := soClose;
@@ -7565,8 +7590,19 @@ begin
       result := DoReject(HTTP_BADREQUEST);
     exit;
   end;
+  // SNI is immutable for this connection: compare every request, including
+  // pipelined and kept-alive requests, before any route or body is processed
+  if fTlsHostIndex <> 0 then
+    if not HttpParseHostAuthority(fHttp.Host, name, port) or
+       not IdemPropNameU(name, fTlsServerName) then
+    begin
+      fKeepAliveMaxSec := 0;
+      result := DoReject(HTTP_MISDIRECTED_REQUEST, 'Connection: close'#13#10);
+      exit;
+    end;
   if (hroStrictRequestHost in fHttp.Options) and
-     not (rfHttp10 in fHttp.ResponseFlags) and (fHttp.Host = '') then
+     not (rfHttp10 in fHttp.ResponseFlags) and
+     (fHttp.Host = '') then
   begin
     result := DoReject(HTTP_BADREQUEST); // HTTP/1.1 requires Host
     exit;
@@ -7769,7 +7805,8 @@ begin
     if (Front = nil) or
        not (Front.fHttp.State in [hrsGetBodyContentLengthFirst, hrsWaitProcessing]) or
        (hfTransferChunked in Front.fHttp.HeaderFlags) or
-       ((Upgrade = '') and (hfConnectionUpgrade in Front.fHttp.HeaderFlags)) or
+       ((Upgrade = '') and
+        (hfConnectionUpgrade in Front.fHttp.HeaderFlags)) or
        ((Upgrade <> '') and
         (not HttpTokenValid(pointer(Upgrade), length(Upgrade)) or
          (Front.fHttp.ContentLength > 0) or
@@ -8221,12 +8258,14 @@ var
 
   function NeedInput: boolean;
   begin
-    result := not Aborted and SlotEmpty(d) and
-      (((d = ardForward) and
-        ((fUpgraded in fFlags) or (fFlags * [fRequestDone, fStopUpload] = []))) or
-       ((d = ardReverse) and
-        not (fResponseDone in fFlags) and
-        (fHead = '')));
+    result := not Aborted and
+              SlotEmpty(d) and
+              (((d = ardForward) and
+                ((fUpgraded in fFlags) or
+                 (fFlags * [fRequestDone, fStopUpload] = []))) or
+               ((d = ardReverse) and
+                not (fResponseDone in fFlags) and
+                (fHead = '')));
   end;
 
 begin
@@ -8753,6 +8792,15 @@ end;
 
 { THttpAsyncServer }
 
+constructor THttpAsyncServer.CreateVirtualHosts(const Port: RawUtf8;
+  Threads: integer; Options: THttpServerOptions; Log: TSynLogClass;
+  const Select: TOnNetTlsSelectCredential);
+begin
+  fSelectCredential := Select;
+  Create(Port, nil, nil, '', Threads, 30000,
+    Options + [hsoEnableTls, hsoStrictRequestHost], Log);
+end;
+
 constructor THttpAsyncServer.Create(const aPort: RawUtf8;
   const OnStart, OnStop: TOnNotifyThread; const ProcessName: RawUtf8;
   ServerThreadPoolCount: integer; KeepAliveTimeOut: integer;
@@ -8813,6 +8861,7 @@ begin
     fConnectionClass, fProcessName, TSynLog, aco, ServerThreadPoolCount);
   // publish every relationship needed by fAsync.DoExecute and Start + Bind
   fAsync.fAsyncServer := self;
+  fAsync.fSelectCredential := fSelectCredential;
   fAsync.fBanned := THttpAcceptBan.Create; // for hsoBan40xIP and BlackList
   fAsync.Start;                            // eventually launch fAsync.DoExecute
   fAsync.WaitStarted(10);                  // wait for actual port binding

@@ -1,0 +1,266 @@
+"""Wire-level WAPT virtual host regression (Python 3.8+, OpenSSL CLI).
+
+Run: python3 test_virtual_hosts.py /path/to/waptserver [--schannel] [--tls13]
+On Windows run again with --schannel; --tls13 needs OS/provider TLS 1.3.
+"""
+import argparse
+import http.client
+import json
+from pathlib import Path
+import socket
+import ssl
+import subprocess
+import tempfile
+import time
+
+
+NAMES = ("agent.example.org", "repo.example.org", "strict.example.org")
+
+
+def openssl(*args):
+    subprocess.run(["openssl", *map(str, args)], check=True,
+                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def prepare(root, port, schannel, tls13):
+    hosts = []
+    trust = ssl.create_default_context()
+    certs = {}
+    for name in NAMES:
+        prefix = name.split(".")[0]
+        cert, key = root / (prefix + ".pem"), root / (prefix + "-key.pem")
+        openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                "-subj", "/CN=" + name, "-addext", "subjectAltName=DNS:" + name,
+                "-addext", "extendedKeyUsage=serverAuth",
+                "-addext", "basicConstraints=critical,CA:FALSE",
+                "-keyout", key, "-out", cert)
+        trust.load_verify_locations(cafile=str(cert))
+        certs[name] = ssl.PEM_cert_to_DER_cert(cert.read_text())
+        routes = root / (prefix + ".json")
+        status = 404 if prefix == "repo" else 403
+        route_list = [{"path": "/probe", "return-status": status,
+                       "require-client-certificate": False}]
+        host = {"names": [name], "routes-file": routes.name}
+        if schannel:
+            pfx = root / (prefix + ".pfx")
+            openssl("pkcs12", "-export", "-inkey", key, "-in", cert, "-out", pfx,
+                    "-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES",
+                    "-macalg", "sha1", "-passout", "pass:vhost-test")
+            host.update({"certificate-file": pfx.name,
+                         "private-key-password": "vhost-test"})
+        else:
+            host.update({"certificate-file": cert.name, "private-key-file": key.name})
+        if prefix != "repo":
+            ca, ca_key = root / (prefix + "-ca.pem"), root / (prefix + "-ca-key.pem")
+            client, client_key = root / (prefix + "-client.pem"), root / (prefix + "-client-key.pem")
+            csr, ext = root / (prefix + ".csr"), root / (prefix + ".ext")
+            openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=" + prefix + " CA", "-addext", "basicConstraints=critical,CA:TRUE",
+                    "-keyout", ca_key, "-out", ca)
+            openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" + prefix,
+                    "-keyout", client_key, "-out", csr)
+            ext.write_text("extendedKeyUsage=clientAuth\nkeyUsage=digitalSignature\n")
+            openssl("x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key,
+                    "-CAcreateserial", "-days", "1", "-extfile", ext, "-out", client)
+            host["ca-certificates-file"] = ca.name
+            host["optional-client-certificates" if prefix == "agent" else
+                 "require-client-certificates"] = True
+            route_list.append({"path": "/protected", "return-status": 403,
+                               "require-client-certificate": True})
+        routes.write_text(json.dumps(route_list))
+        hosts.append(host)
+    config = root / "server.json"
+    config.write_text(json.dumps({"server": {"port": "127.0.0.1:" + str(port),
+                                              "thread-count": 4}, "hosts": hosts}))
+    version = ssl.TLSVersion.TLSv1_3 if tls13 else ssl.TLSVersion.TLSv1_2
+    trust.minimum_version = trust.maximum_version = version
+    return config, trust, certs
+
+
+def request(sock, host, expected, path="/probe"):
+    sock.sendall(("GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\n\r\n").encode())
+    response = http.client.HTTPResponse(sock)
+    response.begin()
+    response.read()
+    assert response.status == expected, (host, response.status, expected)
+    if expected == 421:
+        assert response.getheader("Connection", "").lower() == "close"
+        assert sock.recv(1) == b"", "mismatch did not close the TLS connection"
+
+
+def fragment_client_hello(data):
+    """Split the initial cleartext handshake record, not its transcript bytes."""
+    assert len(data) >= 5 and data[0] == 22 and data[5] == 1
+    size = int.from_bytes(data[3:5], "big")
+    assert size + 5 <= len(data)
+    payload = data[5:5 + size]
+    offset = 0
+    # Split the four-byte handshake header itself and cross SNI/list boundaries.
+    for count in (1, 2, 1, 7, 11, 13):
+        chunk = payload[offset:offset + count]
+        if not chunk:
+            break
+        yield data[:3] + len(chunk).to_bytes(2, "big") + chunk
+        offset += len(chunk)
+    # Further fragments of 17 bytes ensure hostname/extension fragmentation.
+    while offset < len(payload):
+        chunk = payload[offset:offset + 17]
+        yield data[:3] + len(chunk).to_bytes(2, "big") + chunk
+        offset += len(chunk)
+    if 5 + size < len(data):
+        yield data[5 + size:]
+
+
+class FragmentedTls:
+    """Use a real TLS client, altering only the record layer of its ClientHello."""
+    def __init__(self, sock, context, name):
+        self.sock = sock
+        self.incoming, self.outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.tls = context.wrap_bio(self.incoming, self.outgoing, server_hostname=name)
+        self.first = True
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.call(self.tls.do_handshake)
+        assert not self.first, "ClientHello was not fragmented"
+
+    def flush(self):
+        while self.outgoing.pending:
+            data = self.outgoing.read()
+            if self.first:
+                self.first = False
+                for record in fragment_client_hello(data):
+                    # Independently split TCP writes inside each TLS record header.
+                    self.sock.sendall(record[:2])
+                    time.sleep(0.001)
+                    self.sock.sendall(record[2:])
+            else:
+                self.sock.sendall(data)
+
+    def call(self, operation, *args):
+        while True:
+            try:
+                result = operation(*args)
+            except ssl.SSLWantReadError:
+                self.flush()
+                data = self.sock.recv(16384)
+                if not data:
+                    raise EOFError("TLS handshake/read closed")
+                self.incoming.write(data)
+            except ssl.SSLWantWriteError:
+                self.flush()
+            else:
+                self.flush()
+                return result
+
+    def check_request(self, host, status):
+        data = ("GET /probe HTTP/1.1\r\nHost: " + host +
+                "\r\nConnection: close\r\n\r\n").encode()
+        assert self.call(self.tls.write, data) == len(data)
+        reply = b""
+        while b"\r\n" not in reply:
+            part = self.call(self.tls.read, 4096)
+            assert part, "connection closed before HTTP response"
+            reply += part
+        assert int(reply.split(b" ")[1]) == status, reply
+
+
+def run(executable, schannel=False, tls13=False):
+    with tempfile.TemporaryDirectory() as working:
+        root = Path(working)
+        with socket.socket() as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            address = reserve.getsockname()
+        config, trust, certs = prepare(root, address[1], schannel, tls13)
+        # Running from a different directory also tests relative TLS/route paths.
+        elsewhere = root / "cwd"
+        elsewhere.mkdir()
+        command = [executable, str(config)] + (["--schannel"] if schannel else [])
+        process = subprocess.Popen(command, cwd=elsewhere, stdin=subprocess.PIPE)
+        try:
+            until = time.monotonic() + 10
+            while True:
+                try:
+                    with socket.create_connection(address, timeout=3):
+                        break
+                except ConnectionRefusedError:
+                    if process.poll() is not None or time.monotonic() > until:
+                        raise
+                    time.sleep(0.05)
+
+            def connect(name, context=trust, session=None):
+                sock = socket.create_connection(address, timeout=5)
+                try:
+                    return context.wrap_socket(sock, server_hostname=name, session=session)
+                except BaseException:
+                    sock.close()
+                    raise
+
+            def client_context(prefix):
+                ctx = ssl.create_default_context()
+                for name in NAMES:
+                    ctx.load_verify_locations(cafile=str(root / (name.split(".")[0] + ".pem")))
+                ctx.minimum_version = ctx.maximum_version = trust.minimum_version
+                ctx.load_cert_chain(root / (prefix + "-client.pem"),
+                                    root / (prefix + "-client-key.pem"))
+                return ctx
+
+            agent, repo, strict = NAMES
+            with connect(agent) as tls:
+                assert tls.getpeercert(binary_form=True) == certs[agent]
+                request(tls, agent, 403)
+                request(tls, agent.upper() + ":" + str(address[1]), 403)
+                session = tls.session
+                request(tls, repo, 421)
+            with connect(repo, session=session) as tls:
+                assert not tls.session_reused, "session reused across virtual hosts"
+                assert tls.getpeercert(binary_form=True) == certs[repo]
+                request(tls, repo, 404)
+                request(tls, agent, 421)
+            with connect(repo) as tls:
+                request(tls, agent, 421)  # mismatch on the very first request
+            with connect(agent) as tls:
+                request(tls, agent, 401, "/protected")
+            with connect(agent, client_context("agent")) as tls:
+                request(tls, agent, 403, "/protected")
+            with connect(strict, client_context("strict")) as tls:
+                assert tls.getpeercert(binary_form=True) == certs[strict]
+                request(tls, strict, 403, "/protected")
+
+            def rejected(name, ctx):
+                try:
+                    with connect(name, ctx) as tls:
+                        # TLS 1.3 alerts may only be observed on the first read.
+                        tls.sendall(("GET /probe HTTP/1.1\r\nHost: " +
+                                     (name or agent) + "\r\n\r\n").encode())
+                        assert tls.recv(1) == b"", "unexpected HTTP response"
+                except (ssl.SSLError, ConnectionResetError, BrokenPipeError):
+                    pass
+
+            unverified = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            unverified.check_hostname = False
+            unverified.verify_mode = ssl.CERT_NONE
+            unverified.minimum_version = unverified.maximum_version = trust.minimum_version
+            rejected("unknown.example.org", unverified)
+            rejected(None, unverified)
+            rejected(strict, trust)  # missing required client certificate
+            rejected(strict, client_context("agent"))  # wrong host CA
+            for name, status in ((agent, 403), (repo, 404)):
+                with socket.create_connection(address, timeout=5) as sock:
+                    tls = FragmentedTls(sock, trust, name)
+                    assert tls.tls.getpeercert(binary_form=True) == certs[name]
+                    tls.check_request(name, status)
+        finally:
+            try:
+                process.communicate(b"\n", timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                raise
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("executable")
+    parser.add_argument("--schannel", action="store_true")
+    parser.add_argument("--tls13", action="store_true")
+    args = parser.parse_args()
+    run(str(Path(args.executable).resolve()), args.schannel, args.tls13)

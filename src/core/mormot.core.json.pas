@@ -3495,7 +3495,8 @@ ident:    Value := P;
         begin
           inc(P);
           Value := P;
-          while (P^ <> #0) and (P^ <> #10) do
+          while (P^ <> #0) and
+                (P^ <> #10) do
             inc(P);
           if jrfComments in Fmt then
             goto comment;

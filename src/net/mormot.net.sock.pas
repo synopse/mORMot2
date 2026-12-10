@@ -967,6 +967,13 @@ procedure RegisterKnownHost(const HostName, Ip4: RawUtf8);
 type
   /// pointer to TLS Options and Information for a given TCrtSocket connection
   PNetTlsContext = ^TNetTlsContext;
+  INetTls = interface;
+
+  /// return a prepared provider and policy index and INetTls for a given host via SNI
+  // - retain the Tls interface before using Context.AcceptCert and keep it
+  // or its native credential reference alive
+  TOnNetTlsSelectCredential = function(const Name: RawUtf8;
+    Context: PNetTlsContext; var Tls: INetTls): integer of object;
 
   /// callback raised by INetTls.AfterConnection to return a private key
   // password - typically prompting the user for it
@@ -1244,6 +1251,13 @@ type
     // - used e.g. by TAcmeLetsEncryptServer to allow SNI per-host certificate
     // - not implemented on SChannel
     OnAcceptServerName: TOnNetTlsAcceptServerName;
+    /// select a prepared credential during the server-side TLS handshake
+    // - return nil for an unknown/absent SNI; HostIndex must be positive
+    // - on OpenSSL only certificate and peer verification policy may differ:
+    //   protocol and cipher configuration belong to the listener
+    OnSelectCredential: TOnNetTlsSelectCredential;
+    /// a prepared virtual-host credential (no legacy SNI callback or resumption)
+    VirtualHostCredential: boolean;
     /// opaque pointer used by INetTls.AfterBind/AfterAccept to propagate the
     // bound server certificate context into each accepted connection
     // - so that certificates are decoded only once in AfterBind
@@ -1278,6 +1292,8 @@ type
     // and should remain valid for the accepted connection lifetime
     procedure AfterAccept(Socket: TNetSocket; const BoundContext: TNetTlsContext;
       LastError, CipherName: PRawUtf8);
+    /// selected virtual host after a successful server handshake (zero if unused)
+    function GetServerName(var HostName: RawUtf8): integer;
     /// retrieve the textual name of the cipher used following AfterAccept()
     function GetCipherName: RawUtf8;
     /// return the low-level TLS instance used, depending on the engine
@@ -1290,7 +1306,7 @@ type
     /// return the local leaf certificate in DER, as selected for this connection
     // - returns empty if no local certificate is available (e.g. an anonymous client)
     // - optionally returns its signature algorithm hash, as with GetRawCert()
-    function GetLocalCertificate(SignHashName: PRawUtf8 = nil): RawByteString;
+    function GetRawLocal(SignHashName: PRawUtf8 = nil): RawByteString;
     /// the verified client leaf certificate in DER
     // - returns empty outside a server-side connection with a verified client
     function VerifiedClientCertificate: RawByteString;

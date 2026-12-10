@@ -3394,7 +3394,8 @@ begin
   if last < n then
   begin
     if (Authority[last + 1] <> ':') or
-       (n - last < 2) or (n - last > 6) then
+       (n - last < 2) or
+       (n - last > 6) then
       exit;
     p := 0;
     for i := last + 2 to n do
@@ -3403,7 +3404,8 @@ begin
         exit;
       p := p * 10 + ord(Authority[i]) - ord('0');
     end;
-    if (p = 0) or (p > 65535) then
+    if (p = 0) or
+       (p > 65535) then
       exit;
     Port := copy(Authority, last + 2, MaxInt);
   end;
@@ -3450,7 +3452,8 @@ begin
      IdemPChar(P, 'HOST:') then
   begin
     Header := hhHost;
-    if (Host <> '') or (v = e) then
+    if (Host <> '') or
+       (v = e) then
       exit; // duplicate or empty Host, including an identical duplicate
     FastSetString(authority, v, e - v);
     if not HttpParseHostAuthority(authority, name, port) then
@@ -3492,7 +3495,8 @@ begin
   begin
     Header := KnownHttpHeader(P);
     if (Header in [hhContentLength, hhTransferEncoding]) or
-       ((hroStrictRequestHost in Options) and (Header = hhHost)) then
+       ((hroStrictRequestHost in Options) and
+        (Header = hhHost)) then
       Header := hhUnknown; // no approximate match for framing fields
   end;
   result := true;
@@ -3896,7 +3900,8 @@ begin
     end;
   end;
   // extract CommandUri and check HTTP/1.x trailer
-  if (hroStrictRequestHost in Options) and (P^ <> '/') then
+  if (hroStrictRequestHost in Options) and
+     (P^ <> '/') then
     // virtual-host reverse proxy only accepts origin-form request targets:
     // do not discard an absolute-form authority before comparing Host
     exit;

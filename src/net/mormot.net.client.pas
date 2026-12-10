@@ -4511,7 +4511,8 @@ begin
         waitms := fExtendedOptions.ExpectContinueTimeoutMS;
         if waitms <= 0 then
           waitms := 1000;
-        if (ReceiveTimeout > 0) and (waitms > ReceiveTimeout) then
+        if (ReceiveTimeout > 0) and
+           (waitms > ReceiveTimeout) then
           waitms := ReceiveTimeout;
         deadline := mormot.core.os.GetTickCount64 + waitms;
         repeat
@@ -4547,7 +4548,8 @@ begin
             break;
           sent := TrySndLow(pointer(chunk), rd, @res, @loerr);
           repeat
-            if (SockInPending(-1) <= 0) and (SockReceiveHasData <= 0) then
+            if (SockInPending(-1) <= 0) and
+               (SockReceiveHasData <= 0) then
               break;
             rr := ReadResponse(0, {allowtimeout=}true);
             if rr < 0 then
@@ -5418,9 +5420,11 @@ begin
       GssCheck(major, minor, 'KerberosServerAuthToken: inquire context');
       if (Credential <> nil) and not gss_compare_oid(mech, GSS_C_MECH_KRB5) then
         exit; // reject NTLM even when hidden within SPNEGO
-      if (CbtHash <> '') and ((flags and GSS_C_CHANNEL_BOUND_FLAG) = 0) then
+      if (CbtHash <> '') and
+         ((flags and GSS_C_CHANNEL_BOUND_FLAG) = 0) then
         exit;
-      if (Credential <> nil) and (ExpectedService <> '') then
+      if (Credential <> nil) and
+         (ExpectedService <> '') then
       begin
         ServerSspiAuthPrincipal(ctx, target, true);
         if target <> ExpectedService then
@@ -5445,7 +5449,8 @@ begin
       end
       else
         ServerSspiAuthUser(ctx, AuthUser^);
-    if (bout = '') and (Credential <> nil) then
+    if (bout = '') and
+       (Credential <> nil) then
       result := 'WWW-Authenticate: Negotiate'
     else
       result := BinToBase64(bout, SECPKGNAMEHTTPWWWAUTHENTICATE, '', false);
@@ -5512,7 +5517,7 @@ begin
     ServerSspiAcquireAcceptor(fCredential);
     fCredentialReady := true;
   except
-    EDigest.RaiseUtf8('Cannot acquire Windows Negotiate acceptor', []);
+    EDigest.RaiseU('Cannot acquire Windows Negotiate acceptor');
   end;
   {$else}
   if Settings.fKeytab <> '' then
@@ -5562,7 +5567,7 @@ begin
   try
     if fKeytab = '' then
     begin
-      // the OS manages default credentials. No explicit file to watch
+      // the OS manages default credentials: no explicit file to watch
       if fCredential <> nil then
         exit;
       fs := 0;
@@ -5574,9 +5579,11 @@ begin
          (fs <= 0) then
       begin
         ServerSspiReleaseAcceptor(fCredential);
-        EDigest.RaiseUtf8('Kerberos keytab missing', []);
+        EDigest.RaiseU('Kerberos keytab missing');
       end;
-      if (fCredential <> nil) and (fs = fKeytabSize) and (ft = fKeytabTime) then
+      if (fCredential <> nil) and
+         (fs = fKeytabSize) and
+         (ft = fKeytabTime) then
         exit;
     end;
     try
@@ -5584,7 +5591,7 @@ begin
     except
       // do not keep accepting with a removed/invalid replacement keytab
       ServerSspiReleaseAcceptor(fCredential);
-      EDigest.RaiseUtf8('Cannot acquire Kerberos acceptor credentials', []);
+      EDigest.RaiseU('Cannot acquire Kerberos acceptor credentials');
     end;
     ServerSspiReleaseAcceptor(fCredential);
     fCredential := cred;
@@ -5671,7 +5678,8 @@ begin
   begin
     realmname := copy(principal, i + 1, MaxInt);
     i := 0;
-    while (i < length(fAllowedRealms)) and (fAllowedRealms[i] <> realmname) do
+    while (i < length(fAllowedRealms)) and
+          (fAllowedRealms[i] <> realmname) do
       inc(i);
     if i = length(fAllowedRealms) then
       exit;
@@ -5700,18 +5708,20 @@ begin
     if (p <= 1) or
        (p = length(fServicePrincipal)) or
        HasControlChars(pointer(fServicePrincipal), length(fServicePrincipal)) then
-      EDigest.RaiseUtf8('Invalid Kerberos ServicePrincipal (expected full principal)', []);
+      EDigest.RaiseUtf8('Invalid Kerberos ServicePrincipal % (expected full principal)',
+        [fServicePrincipal]);
   end;
   {$endif OSPOSIX}
   {$ifdef OSWINDOWS}
-  if fRequireChannelBinding and (OSVersion < wSeven) then
-    EDigest.RaiseUtf8('Kerberos channel binding requires Windows 7 or later', []);
+  if fRequireChannelBinding and
+     (OSVersion < wSeven) then
+    EDigest.RaiseU('Kerberos channel binding requires Windows 7 or later');
   {$endif OSWINDOWS}
   for i := 0 to high(fAllowedRealms) do
     if (fAllowedRealms[i] = '') or
        HasControlChars(pointer(fAllowedRealms[i]), length(fAllowedRealms[i])) or
        (PosExChar('@', fAllowedRealms[i]) <> 0) then
-      EDigest.RaiseUtf8('Invalid Kerberos AllowedRealms entry', []);
+      EDigest.RaiseU('Invalid Kerberos AllowedRealms entry');
   result := THttpNegotiateServer.Create(self);
 end;
 

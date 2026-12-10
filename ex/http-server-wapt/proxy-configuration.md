@@ -38,6 +38,7 @@ For these examples, assume:
 - the WAPT origin is listening on `127.0.0.1:8080`;
 - `server-cert.pem` and `server-key.pem` are the HTTPS listener certificate
   and private key, with a certificate valid for `localhost`;
+- `repo-cert.pem` and `repo-key.pem` identify the second host, `repo.example.org`;
 - `client-ca.pem` contains the CA certificates used to verify WAPT clients;
 - `server-ca.pem` is the CA that issued the listener certificate;
 - `agent-cert.pem` and `agent-key.pem` are a valid WAPT client certificate
@@ -49,14 +50,13 @@ Prepare the sample folders and make a working copy of the configuration:
 mkdir -p wapt-static wapt-repository/wapt-host
 printf 'public file\n' > wapt-static/hello.txt
 printf 'protected file\n' > wapt-repository/wapt-host/hello.txt
-cp ex/http-server-wapt/wapt-routes.example.hjson wapt-routes.hjson
+cp ex/http-server-wapt/{waptserver,wapt-routes,public-routes}.example.hjson .
 ```
 
 Start the proxy in the foreground:
 
 ```sh
-ex/http-server-wapt/waptserver wapt-routes.hjson \
-  127.0.0.1:8443 server-cert.pem server-key.pem client-ca.pem
+ex/http-server-wapt/waptserver waptserver.example.hjson
 ```
 
 Use a second terminal to make requests:
@@ -86,7 +86,7 @@ untrusted certificate fails the TLS handshake instead of receiving an HTTP
 status. Keep server-certificate validation enabled in `curl`; the client CA
 and the server CA are not necessarily the same.
 
-Press Enter in the proxy terminal to stop it. Edit `wapt-routes.hjson` and
+Press Enter in the proxy terminal to stop it. Edit `wapt-routes.example.hjson` and
 restart to apply changes. There is no configuration reload command in this
 sample.
 
@@ -371,26 +371,37 @@ Availability depends on the selected source type.
 ### Command line
 
 ```text
-waptserver <routes.hjson> <address:port> <certificate.pem> <key.pem> <client-ca.pem>
+waptserver <waptserver.hjson> [--schannel]
 ```
 
-All five positional arguments are required, in this order. There are no
-named switches, subcommands or dedicated `--help`/`--version` commands;
-calling the executable with a different number of arguments prints usage
-and exits with status `2`.
+The top-level `server` object accepts the published listener settings,
+including `port`, `thread-count`, `options`, `log` and `trusted-proxies`.
+Global cache and CGI settings belong alongside `server`. Put TLS files in
+each member of `hosts` as shown in [the example](waptserver.example.hjson).
 
-| Argument | Description |
+| Host setting | Meaning |
 | --- | --- |
-| `routes.hjson` | Path to the HJSON, JSON, JSON5 or JSONC route configuration file. |
-| `address:port` | Listener bind address and port, e.g. `127.0.0.1:8443` for testing or `0.0.0.0:443` for all IPv4 interfaces. Use an address appropriate for your network and firewall. |
-| `certificate.pem` | Listener certificate (with chain as needed). |
-| `key.pem` | Private key for the listener certificate. The sample has no private-key password argument. |
-| `client-ca.pem` | Trust anchors used by the listener to verify client certificates. |
+| `names` | Exact DNS names and aliases. Names are case-insensitive and must be unique across the listener. |
+| `routes-file` | Ordered routes belonging to this host. Relative filenames resolve next to the main configuration. |
+| `certificate-file`, `private-key-file` | OpenSSL server certificate chain and key. Relative credential paths resolve next to the main configuration. |
+| `private-key-password` | Optional password for an encrypted server key. Restrict access to configuration containing passwords. |
+| `optional-client-certificates`, `ca-certificates-file` | Request a client certificate and verify it against this host's CA. Use this for hosts with both public and protected routes. |
+| `require-client-certificates` | Require a verified certificate for every connection to this host, including requests to public routes. Mutually exclusive with optional mode. |
 
-OpenSSL support and an available OpenSSL library are required. TLS client
-certificates are optional at the listener level; routes enforce whether a
-verified certificate is mandatory. A privileged port such as 443 may
-require additional OS privileges or capabilities.
+The WAPT sample uses OpenSSL for its certificate subject formatting. By default the listener uses OpenSSL. On Windows, `--schannel` selects the native
+SChannel backend, with a PFX containing the host key and certificate instead
+of PEM certificate/key files (omit `private-key-file`). Its existing client-certificate mode requires Windows 7 or later.
+
+Applications can call `ReloadHostCertificate(index)` after replacing the
+configured files. A successful reload applies to new handshakes. Active
+connections retain the credential they selected. A failed credential build
+leaves the previous credential available. Serialize configuration changes and
+reload workers with Start/Stop. OpenSSL virtual hosts share listener-wide TLS
+protocol/cipher/group settings; certificate and client trust policy are selected
+per host. OpenSSL session resumption and renegotiation are disabled on these
+listeners to avoid carrying credentials across names or generations. SChannel
+requests non-resumable credentials using SCH_CRED_DISABLE_RECONNECTS; verify
+that behavior on the target Windows version.
 
 ### Route file format
 
@@ -509,19 +520,16 @@ never falls through to another rule. If no rule matches, the router
 returns `404`. Identical host/path pairs are rejected at startup (host
 patterns are compared without regard to ASCII case).
 
-An optional `host` selects the original HTTP Host hostname without its port.
-It is case-insensitive and uses `*` (any sequence, including dots) and `?`
-(one byte). For instance `*.example.org` matches `a.example.org` and
-`a.b.example.org`, but not `example.org`. Omit `host` for any authority.
-Use bracketed IPv6 literals, e.g. `"[::1]"`; matching is textual, not binary
-IPv6 equivalence. A final DNS dot is not removed. A host-specific route
-requires `path`, and the first matching host/path pair wins. On host-aware
-listeners, HTTP/1.1 requires one valid Host; HTTP/1.0 may omit it and then
-only host-independent rules match. Duplicate/malformed authorities and
-non-origin-form targets are rejected before routing. Host does not select
-a TLS certificate or change the configured origin address or `rewrite-host`.
-The implicit listener favicon is disabled on these listeners; configure
-an explicit `/favicon.ico` route if needed.
+In the multi-host configuration, TLS selects one host and its ordered route
+table. Each HTTP request must have a valid Host matching the negotiated DNS
+name, including requests on a reused connection. The comparison ignores
+ASCII case and an optional port. A mismatch returns 421 and closes the
+connection. Aliases share routes and credentials but each request uses its
+negotiated name. Configure an explicit `/favicon.ico` route if needed.
+
+The generic flat route loader still supports a per-route `host` glob.
+A virtual host's route file must omit that field.
+
 
 When specified, `strip-prefix` must be a nonempty literal leading segment
 of the pattern
@@ -548,7 +556,7 @@ its handler.
 | `rewrite-host` | Boolean | `false` | Replace the original HTTP Host with the configured origin authority. By default the original Host is preserved when present. Does not change the connection address or TLS SNI. |
 | `stream-fixed-length` | Boolean | `false` (forced `true` on reverse routes) | Native streaming selector. The WAPT configuration overrides this field on every reverse route; setting it to `false` does not disable streaming here. |
 | `serve-file` | Boolean | `false` | With `reverse-proxy: false`, treat `source` as one fixed file, served on GET/HEAD. |
-| `host` | String | Empty | Optional case-insensitive hostname pattern, without port. |
+| `host` | String | Empty | Legacy flat configurations only. Omit in a virtual host route file. |
 | `return-status` | Integer | `0` | Without redirect, return a native HTTP error in `400..599`. With redirect, accept `301`, `302`, `303`, `307`, `308`; zero defaults to `302`. Cannot be combined with `source`, `serve-file` or `reverse-proxy`. |
 | `redirect` | String | Empty | Native redirect target with compiled variables. Absolute path or HTTP(S) URL with a fixed authority. |
 | `forward-ssl-auth` | Boolean | `false` | On reverse routes, generate trusted WAPT certificate identity headers from the frontend connection. |
@@ -830,15 +838,9 @@ CGI buffer capacity by default); this sample does not expose them in the route f
 
 ### Listener settings and limitations
 
-The sample uses ordered path routing, requests optional client
-certificates at TLS handshake time, and sets a 60-second inactivity
-window. It takes the listener address and TLS file paths from the command
-line, not from individual routes. There is no route setting to change
-listener thread count, global cache defaults, log configuration, TLS key
-password, or native server flags (`pso...`). To customize such settings in
-an application, see `THttpProxyServerSettings` and
-`THttpProxyServerMainSettings` in the native proxy unit and the setup in
-[`waptserver.dpr`](waptserver.dpr).
+The sample uses ordered paths inside each virtual host and a 60-second
+inactivity window. The listener and host objects are described under
+[Command line](#command-line).
 
 The WAPT async path forces native streaming for plain HTTP TCP upstreams.
 Fixed-length request bodies can be streamed; incoming chunked requests use

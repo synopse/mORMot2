@@ -223,7 +223,7 @@ const
           _PU = '';
         {$endif CPUINTEL}
         // regular OpenSSL 3 from https://synopse.info/files/OpenSSLMacX64.tgz
-        // and https://synopse.info/files/OpenSSLMacA64.tgz (for arm).
+        // and https://synopse.info/files/OpenSSLMacA64.tgz (for arm)
         // the system dylib fails as "xxx is loading libcrypto in an unsafe way"
         // because Apple deprecates its OpenSSL API since 10.7 days (2011) in
         // favor of its own "Cryptographic Services", so we won't try to load
@@ -815,13 +815,14 @@ const
   SSL_CTRL_SET_TLS_EXT_SRP_PASSWORD = 81;
   DTLS_CTRL_GET_TIMEOUT = 73;
   DTLS_CTRL_HANDLE_TIMEOUT = 74;
+  SSL_CTRL_SET_VERIFY_CERT_STORE = 106;
   SSL_CTRL_SET_MIN_PROTO_VERSION = 123;
   SSL_CTRL_SET_MAX_PROTO_VERSION = 124;
   SSL_CTRL_SET_GROUPS_LIST = 92;
   SSL_CTRL_GET_NEGOTIATED_GROUP = 134; // OpenSSL 3.0+
 
   TLSEXT_NAMETYPE_host_name = 0;
-  TLSEXT_STATUSTYPE_ocsp = 1;
+  TLSEXT_STATUSTYPE_ocsp    = 1;
 
   TLS1_VERSION = $0301;
   TLS1_1_VERSION = $0302;
@@ -1309,6 +1310,7 @@ type
     function PeerCertificates(acquire: boolean = false): PX509DynArray;
     function PeerCertificatesAsPEM: RawUtf8;
     function PeerCertificatesAsText: RawUtf8;
+    function ServerHostName: RawUtf8;
     function IsVerified(msg: PRawUtf8 = nil): boolean;
     procedure Free;
       {$ifdef HASINLINE} inline; {$endif}
@@ -2211,6 +2213,10 @@ function SSL_CTX_clear_options(ctx: PSSL_CTX; op: QWord): QWord; cdecl;
 function SSL_CTX_callback_ctrl(p1: PSSL_CTX; p2: integer; p3: SSL_CTX_callback_ctrl_): clong; cdecl;
 function SSL_new(ctx: PSSL_CTX): PSSL; cdecl;
 function SSL_set_SSL_CTX(ssl: PSSL; ctx: PSSL_CTX): PSSL_CTX; cdecl;
+procedure SSL_set_verify(ssl: PSSL; mode: integer; callback: SSL_verify_cb); cdecl;
+function SSL_CTX_get_client_CA_list(ctx: PSSL_CTX): Pstack_st_X509_NAME; cdecl;
+function SSL_dup_CA_list(list: Pstack_st_X509_NAME): Pstack_st_X509_NAME; cdecl;
+procedure SSL_set_client_CA_list(ssl: PSSL; list: Pstack_st_X509_NAME); cdecl;
 function SSL_shutdown(s: PSSL): integer; cdecl;
 function SSL_get_error(s: PSSL; ret_code: integer): integer; cdecl;
 function SSL_ctrl(ssl: PSSL; cmd: integer; larg: clong; parg: pointer): clong; cdecl;
@@ -3135,6 +3141,10 @@ type
     SSL_CTX_callback_ctrl: function(p1: PSSL_CTX; p2: integer; p3: SSL_CTX_callback_ctrl_): clong; cdecl;
     SSL_new: function(ctx: PSSL_CTX): PSSL; cdecl;
     SSL_set_SSL_CTX: function(ssl: PSSL; ctx: PSSL_CTX): PSSL_CTX; cdecl;
+    SSL_set_verify: procedure(ssl: PSSL; mode: integer; callback: SSL_verify_cb); cdecl;
+    SSL_CTX_get_client_CA_list: function(ctx: PSSL_CTX): Pstack_st_X509_NAME; cdecl;
+    SSL_dup_CA_list: function(list: Pstack_st_X509_NAME): Pstack_st_X509_NAME; cdecl;
+    SSL_set_client_CA_list: procedure(ssl: PSSL; list: Pstack_st_X509_NAME); cdecl;
     SSL_shutdown: function(s: PSSL): integer; cdecl;
     SSL_get_error: function(s: PSSL; ret_code: integer): integer; cdecl;
     SSL_ctrl: function(ssl: PSSL; cmd: integer; larg: clong; parg: pointer): clong; cdecl;
@@ -3181,7 +3191,7 @@ type
   end;
 
 const
-  LIBSSL_ENTRIES: array[0..64] of PAnsiChar = (
+  LIBSSL_ENTRIES: array[0..68] of PAnsiChar = (
     'SSL_CTX_new',
     'SSL_CTX_free',
     'SSL_CTX_set_timeout',
@@ -3204,6 +3214,10 @@ const
     'SSL_CTX_callback_ctrl',
     'SSL_new',
     'SSL_set_SSL_CTX',
+    'SSL_set_verify',
+    'SSL_CTX_get_client_CA_list',
+    'SSL_dup_CA_list',
+    'SSL_set_client_CA_list',
     'SSL_shutdown',
     'SSL_get_error',
     'SSL_ctrl',
@@ -3372,6 +3386,26 @@ end;
 function SSL_set_SSL_CTX(ssl: PSSL; ctx: PSSL_CTX): PSSL_CTX;
 begin
   result := libssl.SSL_set_SSL_CTX(ssl, ctx);
+end;
+
+procedure SSL_set_verify(ssl: PSSL; mode: integer; callback: SSL_verify_cb);
+begin
+  libssl.SSL_set_verify(ssl, mode, callback);
+end;
+
+function SSL_CTX_get_client_CA_list(ctx: PSSL_CTX): Pstack_st_X509_NAME;
+begin
+  result := libssl.SSL_CTX_get_client_CA_list(ctx);
+end;
+
+function SSL_dup_CA_list(list: Pstack_st_X509_NAME): Pstack_st_X509_NAME;
+begin
+  result := libssl.SSL_dup_CA_list(list);
+end;
+
+procedure SSL_set_client_CA_list(ssl: PSSL; list: Pstack_st_X509_NAME);
+begin
+  libssl.SSL_set_client_CA_list(ssl, list);
 end;
 
 function SSL_shutdown(s: PSSL): integer;
@@ -6655,6 +6689,18 @@ function SSL_new(ctx: PSSL_CTX): PSSL; cdecl;
 function SSL_set_SSL_CTX(ssl: PSSL; ctx: PSSL_CTX): PSSL_CTX; cdecl;
   external LIB_SSL name _PU + 'SSL_set_SSL_CTX';
 
+procedure SSL_set_verify(ssl: PSSL; mode: integer; callback: SSL_verify_cb); cdecl;
+  external LIB_SSL name _PU + 'SSL_set_verify';
+
+function SSL_CTX_get_client_CA_list(ctx: PSSL_CTX): Pstack_st_X509_NAME; cdecl;
+  external LIB_SSL name _PU + 'SSL_CTX_get_client_CA_list';
+
+function SSL_dup_CA_list(list: Pstack_st_X509_NAME): Pstack_st_X509_NAME; cdecl;
+  external LIB_SSL name _PU + 'SSL_dup_CA_list';
+
+procedure SSL_set_client_CA_list(ssl: PSSL; list: Pstack_st_X509_NAME); cdecl;
+  external LIB_SSL name _PU + 'SSL_set_client_CA_list';
+
 function SSL_shutdown(s: PSSL): integer; cdecl;
   external LIB_SSL name _PU + 'SSL_shutdown';
 
@@ -8173,6 +8219,11 @@ end;
 function SSL.PeerCertificatesAsText: RawUtf8;
 begin
   result := PX509DynArrayToText(PeerCertificates);
+end;
+
+function SSL.ServerHostName: RawUtf8;
+begin
+  result := RawUtf8(SSL_get_servername(@self, TLSEXT_NAMETYPE_host_name));
 end;
 
 function SSL.IsVerified(msg: PRawUtf8): boolean;
@@ -11683,13 +11734,17 @@ type
   TOpenSslNetTls = class(TInterfacedObject, INetTls)
   private
     fSocket: TNetSocket;
-    fContext: PNetTlsContext; // the client-side TCrtSocket context
+    fContext: PNetTlsContext; // the client-side or private accept context
+    fAcceptContext: TNetTlsContext;
+    fSelectedCredential: INetTls; // pins the selected provider until SSL_free
+    fTlsServerName: RawUtf8;
     fLastError: PRawUtf8;
     fCtx: PSSL_CTX;
     fSsl: PSSL;
     fPeer: PX509;
     fCipherName, fServerAddress: RawUtf8;
     fVerifiedClientCertificate: RawByteString;
+    fTlsHostIndex: integer;
     fClientSide: boolean;
     fDoSslShutdown: boolean;
     procedure CheckRes(const method: ShortString; res: integer = 0);
@@ -11710,10 +11765,11 @@ type
       const ServerAddress: RawUtf8);
     procedure AfterAccept(Socket: TNetSocket; const BoundContext: TNetTlsContext;
       LastError, CipherName: PRawUtf8);
+    function GetServerName(var HostName: RawUtf8): integer;
     function GetCipherName: RawUtf8;
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
-    function GetLocalCertificate(SignHashName: PRawUtf8): RawByteString;
+    function GetRawLocal(SignHashName: PRawUtf8): RawByteString;
     function VerifiedClientCertificate: RawByteString;
     function Receive(Buffer: pointer; var Length: integer): TNetResult;
     function ReceivePending: integer;
@@ -12157,7 +12213,8 @@ begin
   else if fContext^.CertificateRaw <> nil then
     CheckRes('SetupCtx CertificateRaw',
       SSL_CTX_use_certificate(fCtx, fContext^.CertificateRaw))
-  else if not fClientSide then
+  else if not fClientSide and
+          not Assigned(fContext^.OnSelectCredential) then
     raise EOpenSslNetTls.Create('AfterBind: Certificate required');
   if fContext^.PrivateKeyFile <> '' then
   begin
@@ -12179,7 +12236,9 @@ begin
     CheckRes('SetupCtx check_private_key raw',
       SSL_CTX_check_private_key(fCtx));
   end
-  else if (not fClientSide) and (pk = nil) then
+  else if (not fClientSide) and
+          (pk = nil) and
+          not Assigned(fContext^.OnSelectCredential) then
     raise EOpenSslNetTls.Create('AfterBind: PrivateKey required');
   if fContext^.CipherList = '' then
     fContext^.CipherList := SAFE_CIPHERLIST[HasHWAes]; // our own default
@@ -12245,6 +12304,93 @@ begin
   end;
 end;
 
+// this callback is separate from the historical ACME certificate-only callback:
+// SSL_set_SSL_CTX alone does NOT switch the per-SSL verification mode/store
+function AfterAcceptVirtualHost(s: PSSL; ad: PInteger; arg: pointer): integer; cdecl;
+var
+  c: TOpenSslNetTls;
+  name: RawUtf8;
+  context: TNetTlsContext;
+  provider: INetTls;
+  sslctx: PSSL_CTX;
+  ca, names: Pstack_st_X509_NAME;
+  index, mode: integer;
+  cb: SSL_verify_cb;
+begin
+  result := SSL_TLSEXT_ERR_ALERT_FATAL;
+  c := _PeerVerify;
+  if (c <> nil) and
+     (c.fSsl = s) then
+  try
+    name := s.ServerHostName;
+    if not IsDnsHostName(pointer(name)) then
+      exit;
+    if c.fTlsHostIndex <> 0 then // never switch identities on another ClientHello
+    begin
+      if PropNameEquals(name, c.fTlsServerName) then
+        result := SSL_TLSEXT_ERR_OK;
+      exit;
+    end;
+    if (c.fContext = nil) or
+       not Assigned(c.fContext^.OnSelectCredential) then
+      exit;
+    index := c.fContext^.OnSelectCredential(name, @context, provider);
+    if (provider = nil) or
+       (index <= 0) or
+       (context.AcceptCert = nil) then
+      exit;
+    // the SNI callback is too late for protocol-version negotiation:
+    // keep listener-wide protocol/cipher settings instead of silently weakening them
+    if (context.AllowDeprecatedTls <> c.fContext^.AllowDeprecatedTls) or
+       (context.DisableTls13 <> c.fContext^.DisableTls13) or
+       (context.CipherList <> c.fContext^.CipherList) or
+       (context.CipherSuites <> c.fContext^.CipherSuites) or
+       (context.Groups <> c.fContext^.Groups) then
+      exit;
+    sslctx := context.AcceptCert;
+    if SSL_set_SSL_CTX(s, sslctx) = nil then
+      exit;
+    // keep a reference to the published credential generation (including CA)
+    c.fSelectedCredential := provider;
+    mode := SSL_VERIFY_NONE;
+    cb := nil;
+    if not context.IgnoreCertificateErrors or
+       context.ClientCertificateAuthentication or
+       context.ClientCertificateOptional then
+    begin
+      mode := SSL_VERIFY_PEER;
+      if context.ClientCertificateAuthentication then
+        mode := mode or SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+      if context.ClientVerifyOnce then
+        mode := mode or SSL_VERIFY_CLIENT_ONCE;
+      if Assigned(context.OnEachPeerVerify) then
+        cb := @AfterConnectionPeerVerify;
+      // SSL_set1_verify_cert_store macro: SSL holds its own store reference.
+      if SSL_ctrl(s, SSL_CTRL_SET_VERIFY_CERT_STORE, 1,
+           SSL_CTX_get_cert_store(sslctx)) <> OPENSSLSUCCESS then
+        exit;
+    end;
+    SSL_set_verify(s, mode, cb);
+    ca := SSL_CTX_get_client_CA_list(sslctx);
+    names := nil;
+    if ca <> nil then
+    begin
+      names := SSL_dup_CA_list(ca);
+      if names = nil then
+        exit;
+    end;
+    SSL_set_client_CA_list(s, names); // transfers ownership, also clears old list
+    c.fAcceptContext := context;
+    c.fContext := @c.fAcceptContext;
+    c.fTlsHostIndex := index;
+    c.fTlsServerName := name;
+    result := SSL_TLSEXT_ERR_OK;
+  except
+    // Never propagate an exception through the OpenSSL C stack.
+    result := SSL_TLSEXT_ERR_ALERT_FATAL;
+  end;
+end;
+
 procedure TOpenSslNetTls.AfterBind(Socket: TNetSocket;
   var Context: TNetTlsContext; const ServerAddress: RawUtf8);
 var
@@ -12264,9 +12410,20 @@ begin
   prev := peer^;        // make TLS callbacks reentrant
   peer^ := self;
   try
+    if Assigned(Context.OnSelectCredential) then
+      Context.IgnoreCertificateErrors := true; // bootstrap has no peer policy
     SetupCtx;
-    // allow SNI per-server certificate via OnAcceptServerName callback
-    if EnableOnNetTlsAcceptServerName then
+    if Assigned(Context.OnSelectCredential) or
+       Context.VirtualHostCredential then
+    begin
+      // SNI is processed after resumption: do not reuse sessions across hosts
+      SSL_CTX_set_session_cache_mode(fCtx, 0); // SSL_SESS_CACHE_OFF
+      SSL_CTX_set_options(fCtx, SSL_OP_NO_TICKET or SSL_OP_NO_RENEGOTIATION);
+      if Assigned(Context.OnSelectCredential) then
+        SSL_CTX_set_tlsext_servername_callback(fCtx, AfterAcceptVirtualHost);
+    end
+    // allow SNI per-server certificate via the historical ACME callback
+    else if EnableOnNetTlsAcceptServerName then
     begin
       SSL_CTX_set_tlsext_servername_callback(fCtx, AfterAcceptSNI);
       SSL_CTX_set_tlsext_servername_arg(fCtx, @Context);
@@ -12292,16 +12449,16 @@ procedure TOpenSslNetTls.AfterAccept(Socket: TNetSocket;
     cert := fSsl.PeerCertificate; // SSL_get_peer_certificate() needs X509_free
     if cert = nil then
     begin
-      if BoundContext.ClientCertificateAuthentication then
+      if fContext^.ClientCertificateAuthentication then
         raise EOpenSslNetTls.Create(
           'AfterAccept: missing required client certificate');
       exit;
     end;
     try
       verified := fSsl.IsVerified;
-      if Assigned(BoundContext.OnAfterPeerValidate) then
+      if Assigned(fContext^.OnAfterPeerValidate) then
       begin
-        context := BoundContext;
+        context := fContext^;
         context.PeerCert := cert;
         context.CipherName := GetCipherName;
         context.PeerIssuer := cert^.IssuerName;
@@ -12328,7 +12485,10 @@ begin
   // this method is called on the Server side for each accepted client TCP socket
   fSocket := Socket;
   fVerifiedClientCertificate := '';
-  fContext := @BoundContext; // main context may be shared e.g. for TAsyncServer
+  fTlsHostIndex := 0;
+  fTlsServerName := '';
+  fAcceptContext := BoundContext; // private, including for later peer callbacks
+  fContext := @fAcceptContext;
   // reset output information
   fLastError := LastError;
   peer := @_PeerVerify; // resolve threadvar once
@@ -12345,16 +12505,26 @@ begin
       SSLSetFdNoSigPipe(fSsl, Socket.Socket)); // MSG_NOSIGNAL on OpenSSL 4+
     // server TLS negotiation with server
     CheckProc(@SSL_accept, 'AfterAccept SSL_accept');
+    if Assigned(BoundContext.OnSelectCredential) and
+       ((fTlsHostIndex = 0) or
+        not PropNameEquals(fTlsServerName, fSsl.ServerHostName)) then
+      raise EOpenSslNetTls.Create('AfterAccept: missing virtual host selection');
     fDoSslShutdown := true; // need explicit SSL_shutdown() at closing
-    if BoundContext.ClientCertificateAuthentication or
-       BoundContext.ClientCertificateOptional then
+    if fContext^.ClientCertificateAuthentication or
+       fContext^.ClientCertificateOptional then
       SaveClientCertificate;
     if CipherName <> nil then
       CipherName^ := GetCipherName;
   finally
-    fLastError := nil; // main fContext is shared, but not as error state
+    fLastError := nil; // error pointer belongs to the caller, not the connection
     peer^ := prev;
   end;
+end;
+
+function TOpenSslNetTls.GetServerName(var HostName: RawUtf8): integer;
+begin
+  HostName := fTlsServerName;
+  result := fTlsHostIndex;
 end;
 
 function TOpenSslNetTls.GetCipherName: RawUtf8;
@@ -12401,7 +12571,7 @@ begin
   x^.Free;
 end;
 
-function TOpenSslNetTls.GetLocalCertificate(SignHashName: PRawUtf8): RawByteString;
+function TOpenSslNetTls.GetRawLocal(SignHashName: PRawUtf8): RawByteString;
 var
   x: PX509;
 begin

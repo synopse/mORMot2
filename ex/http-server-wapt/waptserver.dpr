@@ -1,4 +1,4 @@
-/// Run the WAPT HTTPS frontend with an HJson or JSON route array
+/// Run the WAPT HTTPS frontend with a multi-host configuration
 program waptserver;
 
 {$I ..\..\src\mormot.defines.inc}
@@ -9,6 +9,7 @@ uses
   mormot.core.base,
   mormot.core.os,
   mormot.core.unicode,
+  mormot.net.sock,
   mormot.net.proxy,
   {$ifdef USE_OPENSSL}
   mormot.lib.openssl11,
@@ -21,9 +22,10 @@ var
   server: TWaptProxyServer;
 
 begin
-  if ParamCount <> 5 then
+  if (ParamCount < 1) or (ParamCount > 2) or
+     ((ParamCount = 2) and (ParamStr(2) <> '--schannel')) then
   begin
-    writeln('Usage: waptserver <routes.hjson> <address:port> <certificate.pem> <key.pem> <client-ca.pem>');
+    writeln('Usage: waptserver <waptserver.hjson> [--schannel]');
     Halt(2);
   end;
   {$ifdef USE_OPENSSL}
@@ -32,15 +34,17 @@ begin
     EHttpProxyServer.RaiseUtf8('WAPT certificate subject formatting requires OpenSSL', []);
   {$else}
   EHttpProxyServer.RaiseUtf8('WAPT certificate subject formatting requires OpenSSL', []);
+  NewNetTls := NewOpenSslNetTls;
   {$endif USE_OPENSSL}
+  if ParamCount = 2 then
+    {$ifdef OSWINDOWS}
+    NewNetTls := NewSChannelNetTls;
+    {$else}
+    EHttpProxyServer.RaiseUtf8('SChannel requires Windows', []);
+    {$endif OSWINDOWS}
   settings := TWaptProxySettings.Create;
   try
-    settings.LoadRoutes(ParamStr(1));
-    settings.Server.Port := StringToUtf8(ParamStr(2));
-    settings.Server.CertificateFile := ParamStr(3);
-    settings.Server.PrivateKeyFile := ParamStr(4);
-    settings.Server.CACertificatesFile := ParamStr(5);
-    settings.Server.OptionalClientCertificates := true;
+    settings.LoadVirtualHosts(ParamStr(1));
     server := TWaptProxyServer.Create(settings);
     try
       server.Start;

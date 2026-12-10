@@ -31,12 +31,31 @@ mkdir -p wapt-static wapt-repository/wapt-host
 printf 'public file\n' > wapt-static/hello.txt
 printf 'protected file\n' > wapt-repository/wapt-host/hello.txt
 
-ex/http-server-wapt/waptserver ex/http-server-wapt/wapt-routes.example.hjson \
-  127.0.0.1:8443 server-cert.pem server-key.pem client-ca.pem
+ex/http-server-wapt/waptserver ex/http-server-wapt/waptserver.example.hjson
 ```
 
-Use an HTTPS server certificate and its private key for the listener.
-`client-ca.pem` is the CA that signed the WAPT client certificates.
+The [listener configuration](waptserver.example.hjson) serves two names on
+one port. Supply a certificate and key for each. The `localhost` host also
+loads `client-ca.pem` for WAPT agents. The repository host serves only the
+public static route. Use exact DNS names covered by each certificate.
+
+TLS SNI selects the host and its client trust policy once per connection.
+HTTP/1.1 keep-alive is supported. A request whose Host names another site
+receives 421 and closes the connection, including after an earlier valid request.
+Unknown or absent SNI closes the connection during handshake.
+
+The native `_VirtualHosts` regression in `test.net.proto.pas` exercises
+certificate selection, failed/successful replacement and kept-alive requests
+with OpenSSL and (on Windows) SChannel. The wire-level test also checks host
+client-certificate policy and fragments the ClientHello across TLS records:
+
+```sh
+python3 test_virtual_hosts.py ./waptserver
+python3 test_virtual_hosts.py ./waptserver --tls13
+# On Windows (TLS 1.3 requires Windows 11 / Server 2022 or newer):
+python3 test_virtual_hosts.py ./waptserver.exe --schannel
+python3 test_virtual_hosts.py ./waptserver.exe --schannel --tls13
+```
 
 ## How the sample routes work
 

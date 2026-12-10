@@ -1422,7 +1422,8 @@ begin
           GSS_C_ACCEPT, @store, result, nil, nil);
       end;
       GssCheck(maj, min, 'Failed to acquire explicit acceptor credentials');
-      if (maj <> GSS_S_COMPLETE) or (result = nil) then
+      if (maj <> GSS_S_COMPLETE) or
+         (result = nil) then
         raise EGssApi.CreateFmt('Incomplete Kerberos acceptor credentials', []);
     except
       ServerSspiReleaseAcceptor(result);

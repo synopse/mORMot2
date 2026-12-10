@@ -340,6 +340,10 @@ type
     procedure IPAddresses;
     /// validate mormot.net.openapi unit
     procedure OpenAPI;
+    {$ifdef USE_OPENSSL}
+    /// virtual host selection, HTTP keep-alive and credential generation lifetime
+    procedure _VirtualHosts;
+    {$endif USE_OPENSSL}
     {$ifdef SCHANNEL_VERIFY}
     /// validate SChannel mTLS HTTPS server using a plain OpenSSL client
     // - override the main NewNetTls so can't be run in the background
@@ -377,10 +381,11 @@ type
       const ServerAddress: RawUtf8);
     procedure AfterAccept(Socket: TNetSocket; const BoundContext: TNetTlsContext;
       LastError, CipherName: PRawUtf8);
+    function GetServerName(var HostName: RawUtf8): integer;
     function GetCipherName: RawUtf8;
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
-    function GetLocalCertificate(SignHashName: PRawUtf8): RawByteString;
+    function GetRawLocal(SignHashName: PRawUtf8): RawByteString;
     function VerifiedClientCertificate: RawByteString;
     function Receive(Buffer: pointer; var Length: integer): TNetResult; virtual;
     function ReceivePending: integer;
@@ -416,6 +421,12 @@ procedure TFakeNetTls.AfterAccept(Socket: TNetSocket;
 begin
 end;
 
+function TFakeNetTls.GetServerName(var HostName: RawUtf8): integer;
+begin
+  HostName := '';
+  result := 0;
+end;
+
 function TFakeNetTls.GetCipherName: RawUtf8;
 begin
   result := '';
@@ -431,7 +442,7 @@ begin
   result := '';
 end;
 
-function TFakeNetTls.GetLocalCertificate(SignHashName: PRawUtf8): RawByteString;
+function TFakeNetTls.GetRawLocal(SignHashName: PRawUtf8): RawByteString;
 begin
   result := '';
   if SignHashName <> nil then
@@ -14219,7 +14230,7 @@ var
 begin
   tls := THttpAsyncServerConnection(Ctxt.Connection).Secure;
   if tls <> nil then
-    LocalCertificate := tls.GetLocalCertificate(@LocalCertHash);
+    LocalCertificate := tls.GetRawLocal(@LocalCertHash);
   cert := THttpAsyncServerConnection(Ctxt.Connection).VerifiedClientCertificate;
   if cert = '' then
     exit;
@@ -14384,7 +14395,7 @@ begin
     Check(env.LocalCertificate = serverCert.Save(cccCertOnly, '', ccfBinary),
       'local server certificate must not be the authenticated client leaf');
     CheckEqual(env.LocalCertHash, 'SHA256');
-    Check(c.Secure.GetLocalCertificate = clientCert.Save(cccCertOnly, '', ccfBinary),
+    Check(c.Secure.GetRawLocal = clientCert.Save(cccCertOnly, '', ccfBinary),
       'local TLS client certificate');
     CheckEqual(c.HeaderGetValue('X-ORIGIN-IP'), '127.0.0.1');
     CheckEqual(c.HeaderGetValue('X-ORIGIN-PROTO'), 'https');
@@ -17690,6 +17701,202 @@ begin
   end;
 end;
 
+{$ifdef USE_OPENSSL}
+type
+  TVirtualHostTestSocket = class(THttpSocket)
+  public
+    procedure StartTls(const Port, Name: RawUtf8);
+  end;
+
+procedure TVirtualHostTestSocket.StartTls(const Port, Name: RawUtf8);
+begin
+  OpenBind('127.0.0.1', Port, false);
+  InitNetTlsContext(TLS);
+  TLS.IgnoreCertificateErrors := true;
+  fSecure := NewOpenSslNetTls;
+  fSecure.AfterConnection(Sock, TLS, Name);
+  TLS.Enabled := true;
+  CreateSockIn;
+end;
+
+procedure TNetworkProtocols._VirtualHosts;
+var
+  algo: TCryptCertAlgo;
+  ca, first, second, replacement: ICryptCert;
+  previous: TNewNetTls;
+  settings: THttpProxyServerSettings;
+  proxy: THttpProxyServer;
+  old, fresh: TVirtualHostTestSocket;
+  folder, config, cert1, cert2, routes1, routes2: TFileName;
+  port: RawUtf8;
+  rejected: boolean;
+
+  function SavePfx(const Cert: ICryptCert; const FileName: TFileName): boolean;
+  begin
+    result := FileFromString(Cert.Save(cccCertWithPrivateKey,
+      '3des=vhost-test', ccfBinary), FileName);
+  end;
+
+  function Connect(const Name: RawUtf8): TVirtualHostTestSocket;
+  begin
+    result := TVirtualHostTestSocket.Create(5000);
+    try
+      result.StartTls(port, Name);
+    except
+      result.Free;
+      raise;
+    end;
+  end;
+
+  procedure Expect(Sock: TVirtualHostTestSocket; const Host: RawUtf8;
+    Status: integer);
+  var
+    line, expected: RawUtf8;
+  begin
+    Sock.SndLow('GET /probe HTTP/1.1'#13#10'Host: ' + Host + #13#10#13#10);
+    Sock.SockRecvLn(line);
+    FormatUtf8(' % ', [Status], expected);
+    CheckUtf8(PosEx(expected, line) > 0, 'virtual host response: ' + line);
+    if Check(Sock.GetHeader(true)) then
+    begin
+      if Status = HTTP_MISDIRECTED_REQUEST then
+        CheckEqual(Sock.Http.HeaderGetValue('CONNECTION'), 'close');
+      Sock.GetBody;
+    end;
+  end;
+
+  procedure RejectName(const Name: RawUtf8);
+  var
+    c: TVirtualHostTestSocket;
+  begin
+    c := nil;
+    rejected := false;
+    try
+      try
+        c := Connect(Name);
+      except
+        on Exception do
+          rejected := true;
+      end;
+      Check(rejected, 'missing or unknown SNI rejected');
+    finally
+      c.Free;
+    end;
+  end;
+
+  procedure RunBackend;
+  begin
+    settings := THttpProxyServerSettings.Create;
+    proxy := nil;
+    old := nil;
+    fresh := nil;
+    try
+      Check(SavePfx(first, cert1));
+      Check(SavePfx(second, cert2));
+      settings.LoadVirtualHosts(config);
+      proxy := THttpProxyServer.Create(settings);
+      proxy.Start;
+      port := proxy.Server.Async.Server.Port;
+      old := Connect('a.example.org');
+      Check(old.Secure.GetRawCert = first.Save(cccCertOnly, '', ccfBinary),
+        'first host certificate');
+      Expect(old, 'a.example.org', HTTP_FORBIDDEN);
+      Expect(old, 'A.EXAMPLE.ORG:' + port, HTTP_FORBIDDEN);
+      fresh := Connect('b.example.org');
+      Check(fresh.Secure.GetRawCert = second.Save(cccCertOnly, '', ccfBinary),
+        'second host certificate');
+      Expect(fresh, 'b.example.org', 404);
+      FreeAndNil(fresh);
+      RejectName('unknown.example.org');
+      RejectName('');
+      // A replacement is fully prepared before publication. Keep the old
+      // connection alive across a successful and a failed replacement.
+      Check(SavePfx(replacement, cert1));
+      proxy.ReloadHostCertificate(0);
+      Expect(old, 'a.example.org', HTTP_FORBIDDEN);
+      Check(old.Secure.GetRawCert = first.Save(cccCertOnly, '', ccfBinary));
+      fresh := Connect('a.example.org');
+      Check(fresh.Secure.GetRawCert = replacement.Save(cccCertOnly, '', ccfBinary),
+        'replacement selected for new TLS connection');
+      Expect(fresh, 'a.example.org', HTTP_FORBIDDEN);
+      FreeAndNil(fresh);
+      Check(FileFromString('invalid certificate', cert1));
+      rejected := false;
+      try
+        proxy.ReloadHostCertificate(0);
+      except
+        on Exception do
+          rejected := true;
+      end;
+      Check(rejected, 'invalid certificate replacement rejected');
+      fresh := Connect('a.example.org');
+      Check(fresh.Secure.GetRawCert = replacement.Save(cccCertOnly, '', ccfBinary),
+        'failed replacement preserves published credential');
+      // first request mismatch
+      Expect(fresh, 'b.example.org', HTTP_MISDIRECTED_REQUEST);
+      // same route group is still mismatch
+      Expect(old, 'alias.example.org', HTTP_MISDIRECTED_REQUEST);
+      FreeAndNil(fresh);
+      fresh := Connect('alias.example.org');
+      Expect(fresh, 'alias.example.org', HTTP_FORBIDDEN);
+      // mismatch after a valid request
+      Expect(fresh, 'b.example.org', HTTP_MISDIRECTED_REQUEST);
+    finally
+      fresh.Free;
+      old.Free;
+      proxy.Free;
+      settings.Free;
+    end;
+  end;
+
+begin
+  if not OpenSslIsAvailable then
+    exit;
+  algo := CryptCertOpenSsl[caaES256];
+  if not Check(algo <> nil) then
+    exit;
+  ca := algo.Generate([cuCA, cuKeyCertSign], 'virtual host test CA');
+  first := algo.Generate([cuTlsServer], 'a.example.org', ca);
+  second := algo.Generate([cuTlsServer], 'b.example.org', ca);
+  replacement := algo.Generate([cuTlsServer], 'a.example.org', ca);
+  if not Check((first <> nil) and (second <> nil) and (replacement <> nil)) then
+    exit;
+  folder := EnsureDirectoryExists(WorkDir + 'virtual-hosts' + PathDelim);
+  config := folder + 'server.json';
+  cert1 := folder + 'a.pfx';
+  cert2 := folder + 'b.pfx';
+  routes1 := folder + 'a.json';
+  routes2 := folder + 'b.json';
+  previous := NewNetTls;
+  try
+    Check(FileFromString('[{"Path":"/probe","ReturnStatus":403}]', routes1));
+    Check(FileFromString('[{"Path":"/probe","ReturnStatus":404}]', routes2));
+    Check(FileFromString('{"Server":{"Port":"127.0.0.1:0","ThreadCount":4},"Hosts":[' +
+      '{"Names":["a.example.org","alias.example.org"],"CertificateFile":"a.pfx",' +
+      '"PrivateKeyPassword":"vhost-test","RoutesFile":"a.json"},' +
+      '{"Names":["b.example.org"],"CertificateFile":"b.pfx",' +
+      '"PrivateKeyPassword":"vhost-test","RoutesFile":"b.json"}]}', config));
+    NewNetTls := NewOpenSslNetTls;
+    RunBackend;
+    {$ifdef SCHANNEL_VERIFY}
+    if OSVersion >= wSeven then
+    begin
+      NewNetTls := NewSChannelNetTls;
+      RunBackend;
+    end;
+    {$endif SCHANNEL_VERIFY}
+  finally
+    NewNetTls := previous;
+    DeleteFile(config);
+    DeleteFile(cert1);
+    DeleteFile(cert2);
+    DeleteFile(routes1);
+    DeleteFile(routes2);
+    RemoveDir(folder);
+  end;
+end;
+{$endif USE_OPENSSL}
+
 procedure TNetworkProtocols._THttpProxyCache;
 
   procedure TryOne(const force, ignore: RawUtf8;
@@ -18016,7 +18223,7 @@ begin
   tls := THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection).Secure;
   if tls <> nil then
   begin
-    cert := tls.GetLocalCertificate(@hash);
+    cert := tls.GetRawLocal(@hash);
     fLocalCertMatches := (cert = Server.Save(cccCertOnly, '', ccfBinary)) and
       (HashForChannelBinding(cert, hash, digest) = 32);
   end;
@@ -18151,9 +18358,9 @@ begin
     if result and (stfExpected in Flags) then
     begin
       if Certificate = nil then
-        Test.Check(secure.GetLocalCertificate = '', 'no TLS client certificate')
+        Test.Check(secure.GetRawLocal = '', 'no TLS client certificate')
       else
-        Test.Check(secure.GetLocalCertificate =
+        Test.Check(secure.GetRawLocal =
           Certificate.Save(cccCertOnly, '', ccfBinary), 'local TLS client leaf');
       Test.Check(secure.GetRawCert = Server.Save(cccCertOnly, '', ccfBinary),
         'remote TLS server leaf');

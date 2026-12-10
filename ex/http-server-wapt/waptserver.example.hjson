@@ -1,0 +1,22 @@
+{
+  server: {
+    port: "127.0.0.1:8443"
+    thread-count: 4
+  }
+  hosts: [
+    {
+      names: ["localhost"]
+      certificate-file: server-cert.pem
+      private-key-file: server-key.pem
+      ca-certificates-file: client-ca.pem
+      optional-client-certificates: true
+      routes-file: wapt-routes.example.hjson
+    }
+    {
+      names: ["repo.example.org"]
+      certificate-file: repo-cert.pem
+      private-key-file: repo-key.pem
+      routes-file: public-routes.example.hjson
+    }
+  ]
+}

@@ -2580,6 +2580,8 @@ type
     fServerContext: TSChannelServerContext;
     fServerContextRef: IInterface; // thread-safe shared sever-side credentials
     fAcceptContext: TNetTlsContext; // private mTLS policy for SEC_I_RENEGOTIATE
+    fTlsServerName: RawUtf8;
+    fTlsHostIndex: integer;
     fPeerInfo: TWinCertInfo;
     fVerifiedClientCertificate: RawByteString;
     procedure ESChannelRaiseError(const ctx: ShortString; res: cardinal);
@@ -2593,6 +2595,7 @@ type
     function SendRawAll(const ctx: ShortString; buf: PByte;
       len, timeout: integer): TNetResult;
     function RecvRaw(const ctx: ShortString; buf: PByte; len: integer): integer;
+    procedure ReadClientHello;
     function HandshakeStep(buf: PByteArray; var len: integer): cardinal;
     procedure HandshakeLoop(NeedRecv: boolean = true);
     function CompleteHandshakeToken(const ctx: ShortString;
@@ -2608,10 +2611,11 @@ type
       const ServerAddress: RawUtf8);
     procedure AfterAccept(Socket: TNetSocket; const BoundContext: TNetTlsContext;
       LastError, CipherName: PRawUtf8);
+    function GetServerName(var HostName: RawUtf8): integer;
     function GetCipherName: RawUtf8;
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
-    function GetLocalCertificate(SignHashName: PRawUtf8): RawByteString;
+    function GetRawLocal(SignHashName: PRawUtf8): RawByteString;
     function VerifiedClientCertificate: RawByteString;
     function Receive(Buffer: pointer; var Length: integer): TNetResult;
     function ReceivePending: integer;
@@ -3017,6 +3021,8 @@ begin
   if clientauth then
     LoadClientTrust(Context);
   flags := SCH_CRED_CACHE_ONLY_URL_RETRIEVAL_ON_CREATE; // no blocking OS calls
+  if Context.VirtualHostCredential then
+    flags := flags or SCH_CRED_DISABLE_RECONNECTS; // no stale host credentials
   if clientauth then
     flags := flags or SCH_CRED_NO_SYSTEM_MAPPER;
   CredInit(fParameters, Context, flags, @fCertificate, fClientRootStore);
@@ -3351,62 +3357,218 @@ procedure TSChannelNetTls.AfterBind(Socket: TNetSocket;
 begin
   Context.AcceptCert := nil;
   fServerAddressW := SynUnicode(ServerAddress);
+  if Assigned(Context.OnSelectCredential) then
+    exit; // the per-host credentials have already been prepared
   fServerContext := TSChannelServerContext.Create(Socket, Context);
   fServerContextRef := fServerContext; // initiate ref-counting lifetime
   // this TSChannelServerContext instance will be shared for all connections
   Context.AcceptCert := fServerContext;
 end;
 
+// collect the complete first handshake message across TLS records: the record
+// and handshake lengths are independent, including for TLS 1.3 (legacy version):
+// keep fInput/fInputCount unchanged for the first AcceptSecurityContext call
+procedure TSChannelNetTls.ReadClientHello;
+const
+  MAX_HELLO = 256 shl 10;
+  MAX_WIRE = MAX_HELLO * 6 + 16384; // allow even one-byte record fragments
+var
+  hello: RawByteString;
+  offset, used, size, posi, limit, extEnd, namesEnd, typ, n: integer;
+  seenSni: boolean;
+
+  procedure Invalid;
+  begin
+    raise ESChannel.Create('Invalid TLS ClientHello');
+  end;
+
+  procedure Need(count: integer);
+  var
+    available: integer;
+  begin
+    if count > MAX_WIRE then
+      Invalid;
+    while fInputCount < count do
+    begin
+      CheckHandshakeDeadline;
+      EnsureLength(fInput, fInputCount, TLS_IN_MIN, MAX_WIRE);
+      available := length(fInput) - fInputCount;
+      if available > MAX_WIRE - fInputCount then
+        available := MAX_WIRE - fInputCount;
+      inc(fInputCount, RecvRaw('ClientHello',
+        @PByteArray(fInput)[fInputCount], available));
+    end;
+  end;
+
+  function Take(bytes: integer): integer;
+  begin
+    if bytes > limit - posi + 1 then
+      Invalid;
+    result := posi;
+    inc(posi, bytes);
+  end;
+
+  function Number(bytes: integer): integer;
+  var
+    i, start: integer;
+  begin
+    result := 0;
+    start := Take(bytes);
+    for i := start to start + bytes - 1 do
+      result := (result shl 8) or ord(hello[i]);
+  end;
+
+begin
+  offset := 0;
+  used := 0;
+  size := MAX_HELLO;
+  repeat
+    Need(offset + 5);
+    // TLS 1.0..1.3 use the same handshake framing: TLS 1.3's outer record
+    // version is deliberately a legacy version, not the negotiated version
+    if (fInput[offset + 1] <> #22) or
+       (fInput[offset + 2] <> #3) or
+       not (fInput[offset + 3] in [#1, #2, #3]) then
+      Invalid;
+    n := (ord(fInput[offset + 4]) shl 8) + ord(fInput[offset + 5]);
+    if (n = 0) or
+       (n > 16384) then
+      Invalid;
+    inc(offset, 5);
+    Need(offset + n);
+    if used + n > MAX_HELLO + 16384 then
+      Invalid;
+    EnsureLength(hello, used + n, TLS_IN_MIN, MAX_HELLO + 16384);
+    MoveFast(fInput[offset + 1], hello[used + 1], n);
+    inc(offset, n);
+    inc(used, n);
+    if used >= 4 then
+    begin
+      if hello[1] <> #1 then
+        Invalid;
+      size := 4 + (ord(hello[2]) shl 16) + (ord(hello[3]) shl 8) + ord(hello[4]);
+      if size > MAX_HELLO then
+        Invalid;
+    end;
+  until used >= size;
+  // SslGetServerIdentity (Windows 8/Server 2012+) does not document how to
+  // reassemble fragmented records. Use the same bounded parser on every OS
+  posi := 5;
+  limit := size;
+  if Number(1) <> 3 then
+    Invalid;
+  Take(33); // legacy minor version and random
+  n := Number(1);
+  if n > 32 then
+    Invalid;
+  Take(n); // session id
+  n := Number(2);
+  if (n = 0) or
+     odd(n) then
+    Invalid;
+  Take(n); // cipher suites
+  n := Number(1);
+  if n = 0 then
+    Invalid;
+  Take(n); // compression methods
+  if posi > limit then
+    Invalid; // missing SNI
+  n := Number(2);
+  if n <> limit - posi + 1 then
+    Invalid;
+  seenSni := false;
+  while posi <= limit do
+  begin
+    typ := Number(2);
+    n := Number(2);
+    extEnd := posi + n - 1;
+    if typ <> 0 then
+    begin
+      Take(n);
+      continue;
+    end;
+    if seenSni or
+       (extEnd > limit) then
+      Invalid;
+    seenSni := true;
+    limit := extEnd;
+    n := Number(2);
+    namesEnd := posi + n - 1;
+    if namesEnd <> limit then
+      Invalid;
+    while posi <= namesEnd do
+    begin
+      typ := Number(1);
+      n := Number(2);
+      if typ = 0 then
+      begin
+        if (fTlsServerName <> '') or
+           (n = 0) or
+           (n > 253) then
+          Invalid;
+        fTlsServerName := copy(hello, Take(n), n);
+        if (length(fTlsServerName) <> StrLen(pointer(fTlsServerName))) or
+           not IsDnsHostName(pointer(fTlsServerName)) then
+          Invalid;
+      end
+      else
+        Take(n);
+    end;
+    limit := size;
+  end;
+  if fTlsServerName = '' then
+    Invalid;
+end;
+
 procedure TSChannelNetTls.AfterAccept(Socket: TNetSocket;
   const BoundContext: TNetTlsContext; LastError, CipherName: PRawUtf8);
 var
   ctx: TObject;
-
-  procedure InitialHandshake;
-  begin
-    fHandshakeDeadline := GetTickCount64 + 5000;
-    try
-      HandshakeLoop;
-    finally
-      fHandshakeDeadline := 0;
-    end;
-  end;
-
+  bound: INetTls;
+  clientauth: boolean;
 begin
-  // prepare execution context
   ResetState(Socket);
   fAccept := true;
-  // reuse the inbound credential; only fCtxt belongs to this connection
-  ctx := BoundContext.AcceptCert;
-  if ctx = nil then
-    raise ESChannel.Create('AfterAccept: missing AfterBind');
-  fServerContext := ctx as TSChannelServerContext;
-  fServerContextRef := fServerContext; // increment RefCount
-  fFlags := ASC_REQ_FLAGS;
-  if not (BoundContext.ClientCertificateAuthentication or
-          BoundContext.ClientCertificateOptional) then
-  begin
-    // preserve the lightweight historical path for ordinary TLS/HTTPS
-    InitialHandshake;
-    if CipherName <> nil then
-      CipherName^ := GetCipherName;
-    exit;
-  end;
-  // mTLS validation uses a private connection copy of the server context
-  fAcceptContext := BoundContext; // may be reused during SEC_I_RENEGOTIATE
-  ResetNetTlsContext(fAcceptContext);
-  fFlags := fFlags or ASC_REQ_MUTUAL_AUTH;
+  fTlsServerName := '';
+  fTlsHostIndex := 0;
+  fAcceptContext := BoundContext;
+  fHandshakeDeadline := GetTickCount64 + 5000;
   try
-    InitialHandshake;
-    fAcceptContext.CipherName := GetCipherName;
-    fServerContext.ValidateClientCertificate(
-      Socket, fAcceptContext, @fCtxt, {callafter=}true, fVerifiedClientCertificate);
-    if fAcceptContext.ClientVerifyOnce then
-      // keep the authenticated identity without requesting a replacement
-      // certificate during later renegotiation/post-handshake processing
-      fFlags := fFlags and not ASC_REQ_MUTUAL_AUTH;
+    if Assigned(BoundContext.OnSelectCredential) then
+    begin
+      ReadClientHello; // RecvRaw waits for socket readiness using this deadline
+      bound := BoundContext.OnSelectCredential(fTlsServerName,
+        @fAcceptContext, fTlsHostIndex);
+      if (bound = nil) or
+         (fTlsHostIndex <= 0) then
+        raise ESChannel.Create('Unrecognized TLS server name');
+    end;
+    // only the security context belongs to this connection: the reference is
+    // taken while bound still pins the credential selected by the callback
+    ctx := fAcceptContext.AcceptCert;
+    if ctx = nil then
+      raise ESChannel.Create('AfterAccept: missing AfterBind');
+    fServerContext := ctx as TSChannelServerContext;
+    fServerContextRef := fServerContext;
+    ResetNetTlsContext(fAcceptContext);
+    fFlags := ASC_REQ_FLAGS;
+    clientauth := fAcceptContext.ClientCertificateAuthentication or
+                  fAcceptContext.ClientCertificateOptional;
+    if clientauth then
+      fFlags := fFlags or ASC_REQ_MUTUAL_AUTH;
+    HandshakeLoop(fInputCount = 0); // submit ALL the buffered wire bytes to SSPI
+    if clientauth or
+       (CipherName <> nil) then
+      fAcceptContext.CipherName := GetCipherName;
+    if clientauth then
+    begin
+      fServerContext.ValidateClientCertificate(
+        Socket, fAcceptContext, @fCtxt, {callafter=}true, fVerifiedClientCertificate);
+      if fAcceptContext.ClientVerifyOnce then
+        fFlags := fFlags and not ASC_REQ_MUTUAL_AUTH;
+    end;
   finally
-    // preserve the INetTls output-pointer contract on validation failures
+    fHandshakeDeadline := 0;
     if (LastError <> nil) and
        (fAcceptContext.LastError <> '') then
       LastError^ := fAcceptContext.LastError;
@@ -3414,6 +3576,12 @@ begin
        (fAcceptContext.CipherName <> '') then
       CipherName^ := fAcceptContext.CipherName;
   end;
+end;
+
+function TSChannelNetTls.GetServerName(var HostName: RawUtf8): integer;
+begin
+  HostName := fTlsServerName;
+  result := fTlsHostIndex;
 end;
 
 function TSChannelNetTls.GetCipherName: RawUtf8;
@@ -3437,7 +3605,7 @@ begin
     SignHashName^ := CertAlgoHash(oid);
 end;
 
-function TSChannelNetTls.GetLocalCertificate(SignHashName: PRawUtf8): RawByteString;
+function TSChannelNetTls.GetRawLocal(SignHashName: PRawUtf8): RawByteString;
 var
   oid: RawUtf8;
 begin

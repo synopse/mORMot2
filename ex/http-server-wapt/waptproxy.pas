@@ -40,8 +40,6 @@ type
       const Json: RawUtf8): boolean; override;
   public
     constructor Create; override;
-    /// load the HJson or JSON route array for the WAPT frontend
-    procedure LoadRoutes(const FileName: TFileName);
   end;
 
   TWaptProxyServer = class(THttpProxyServer)
@@ -190,12 +188,6 @@ begin
     TWaptRouteSettings(One).Configure;
 end;
 
-procedure TWaptProxySettings.LoadRoutes(const FileName: TFileName);
-begin
-  if AddFromFile(FileName) = 0 then
-    EHttpProxyServer.RaiseUtf8('No enabled WAPT routes in %', [FileName]);
-end;
-
 procedure TWaptProxyServer.SetServer(var Options: THttpServerOptions);
 begin
   inherited SetServer(Options);
@@ -206,6 +198,8 @@ end;
 initialization
   // Application-level JSON naming policy, including inherited properties,
   // nested cache settings and enum/set identifiers.
+  Rtti.ByClass[TWaptProxySettings].Props.NameChangeCase(scKebabCase, true, true);
+  Rtti.ByClass[THttpProxyVirtualHost].Props.NameChangeCase(scKebabCase, true, true);
   Rtti.ByClass[TWaptRouteSettings].Props.NameChangeCase(scKebabCase, true, true);
 
 end.

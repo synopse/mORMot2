@@ -855,6 +855,7 @@ type
   /// store THttpProxyUrl.Settings options for a given URI
   THttpProxyUrlOptions = set of THttpProxyUrlOption;
 
+  THttpProxyVirtualHost = class;
   THttpProxyUrlSettings = class;
 
   /// callback function prototype for THttpProxyServerSettings.AddEvent()
@@ -895,6 +896,7 @@ type
     fDiskCache: THttpProxyDisk;
     fRejectCsv: RawUtf8;
     fLocalFolder: TFileName;
+    fVirtualHost: THttpProxyVirtualHost;
     fOnRemoteClient: TOnHttpProxyUrlClient;
     fOnRequest: TOnHttpProxyServerRequest;
     fRequestHeaders, fResponseHeaders, fAuthentication: variant;
@@ -1138,17 +1140,60 @@ type
   /// a set of available options for THttpProxyServerMainSettings
   THttpProxyServerOptions = set of THttpProxyServerOption;
 
-  /// define the THttpProxyServer HTTP(S) server settings
-  THttpProxyServerMainSettings = class(TSynAutoCreateFields)
+  /// store settings about a given TLS host certificates
+  THttpProxyTlsSettings = class(TSynAutoCreateFields)
   protected
-    fPort: RawUtf8;
-    fOptions: THttpProxyServerOptions;
-    fOptionalClientCertificates: boolean;
-    fThreadCount: integer;
+    fOptionalClientCertificates, fRequireClientCertificates: boolean;
     fCertificateFile: TFileName;
     fCACertificatesFile: TFileName;
     fPrivateKeyFile: TFileName;
     fPrivateKeyPassword: SpiUtf8;
+  public
+    /// assign the HTTPS/TLS settings to a context
+    function SetupTls(var tls: TNetTlsContext): boolean;
+  published
+    /// optional HTTPS certificate file name
+    // - should also set PrivateKeyFile and PrivateKeyPassword
+    property CertificateFile: TFileName
+      read fCertificateFile write fCertificateFile;
+    /// optional HTTPS private key file name
+    property PrivateKeyFile: TFileName
+      read fPrivateKeyFile write fPrivateKeyFile;
+    /// optional HTTPS private key file password
+    property PrivateKeyPassword: SpiUtf8
+      read fPrivateKeyPassword write fPrivateKeyPassword;
+    /// optional HTTPS certificates authorities file
+    property CACertificatesFile: TFileName
+      read fCACertificatesFile write fCACertificatesFile;
+    /// require a verified client certificate during the handshake
+    property RequireClientCertificates: boolean
+      read fRequireClientCertificates write fRequireClientCertificates;
+    /// request a client certificate on HTTPS; routes choose whether to require it
+    // - requires a configured server certificate and client CA file
+    property OptionalClientCertificates: boolean
+      read fOptionalClientCertificates write fOptionalClientCertificates;
+  end;
+
+  THttpProxyVirtualHost = class(THttpProxyTlsSettings)
+  protected
+    fRouteGroup: integer;
+    fNames: TRawUtf8DynArray;
+    fRoutesFile: TFileName;
+  published
+    property Names: TRawUtf8DynArray
+      read fNames write fNames;
+    property RoutesFile: TFileName
+      read fRoutesFile write fRoutesFile;
+  end;
+
+  THttpProxyVirtualHostObjArray = array of THttpProxyVirtualHost;
+
+  /// define the THttpProxyServer HTTP(S) server settings
+  THttpProxyServerMainSettings = class(THttpProxyTlsSettings)
+  protected
+    fPort: RawUtf8;
+    fOptions: THttpProxyServerOptions;
+    fThreadCount: integer;
     fServerName: RawUtf8;
     fLog: THttpLoggerSettings;
     fFaviconFile: TFileName;
@@ -1156,8 +1201,6 @@ type
   public
     /// initialize the default settings
     constructor Create; override;
-    /// assign the HTTPS/TLS settings to a context
-    function SetupTls(var tls: TNetTlsContext): boolean;
   published
     /// the local port used for HTTP/HTTPS content delivery
     // - is '8098' by default (THttpPeerCache uses 8099), unassigned by IANA
@@ -1176,23 +1219,6 @@ type
     // - e.g. to override default LOGFORMAT_COMBINED output, or rotation settings
     property Log: THttpLoggerSettings
       read fLog write fLog;
-    /// optional HTTPS certificate file name
-    // - should also set PrivateKeyFile and PrivateKeyPassword
-    property CertificateFile: TFileName
-      read fCertificateFile write fCertificateFile;
-    /// optional HTTPS private key file name
-    property PrivateKeyFile: TFileName
-      read fPrivateKeyFile write fPrivateKeyFile;
-    /// optional HTTPS private key file password
-    property PrivateKeyPassword: SpiUtf8
-      read fPrivateKeyPassword write fPrivateKeyPassword;
-    /// optional HTTPS certificates authorities file
-    property CACertificatesFile: TFileName
-      read fCACertificatesFile write fCACertificatesFile;
-    /// request a client certificate on HTTPS; routes choose whether to require it
-    // - requires a configured server certificate and client CA file
-    property OptionalClientCertificates: boolean
-      read fOptionalClientCertificates write fOptionalClientCertificates;
     /// optional alternate favicon.ico file name
     property FaviconFile: TFileName
       read fFaviconFile write fFaviconFile;
@@ -1215,6 +1241,7 @@ type
   /// define the THttpProxyServer forward proxy process
   THttpProxyServerSettings = class(TSynAutoCreateFields)
   protected
+    fHosts: THttpProxyVirtualHostObjArray;
     fServer: THttpProxyServerMainSettings;
     fMemCache: THttpProxyMem;
     fDiskCache: THttpProxyDisk;
@@ -1230,6 +1257,8 @@ type
   public
     /// initialize the default settings
     constructor Create; override;
+    /// main parsing method of all settings from a host-oriented file
+    procedure LoadVirtualHosts(const FileName: TFileName);
     /// append and own a given THttpProxyUrlSettings definition at runtime
     // - this instance will be stored and owned in Url[].Settings array
     function AddUrl(one: THttpProxyUrlSettings): THttpProxyUrlSettings;
@@ -1288,6 +1317,9 @@ type
     // overhead, temporary copies or responses already handed to the HTTP server
     property CgiMaxBufferedKB: integer
       read fCgiMaxBufferedKB write fCgiMaxBufferedKB;
+    /// define all Hosts supported by this server, and their options (e.g. TLS)
+    property Hosts: THttpProxyVirtualHostObjArray
+      read fHosts write fHosts;
     /// define the HTTP/HTTPS server configuration
     property Server: THttpProxyServerMainSettings
       read fServer write fServer;
@@ -1476,12 +1508,20 @@ type
     fGC: TObjectDynArray;
     fPartials: THttpPartials;
     fHttpServerClass: THttpAsyncServerClass;
-    fBackgroundCount: integer; // detached workers still referencing this proxy
+    fCredentialLock: TLightLock;
+    fCredentials: array of record
+      Context: TNetTlsContext;
+      Provider: INetTls;
+    end;
     fCgi: TCgiProcessDynArray;
     fCgiReservedBytes: Int64;
+    fBackgroundCount: integer; // detached workers still referencing this proxy
     fCgiStopping: boolean;
     fCgiSafe: TOSLightLock; // guards registration, counts, budget and shutdown
     fTrustedNetworks: TIpSubNets; // immutable while serving
+    function SelectCredential(const Name: RawUtf8; Context: PNetTlsContext;
+      var Tls: INetTls): integer;
+    procedure PrepareVirtualHosts;
     procedure CompileTrustedProxies;
     function IsTrustedProxy(const Ip: TIpAddr): boolean;
     procedure ResolveRemoteIP(Connection: THttpAsyncServerConnection;
@@ -1519,6 +1559,10 @@ type
     constructor Create(aSettings: THttpProxyServerSettings); reintroduce; virtual;
     /// finalize this class instance
     destructor Destroy; override;
+    /// rebuild a configured host credential, then publish to future handshakes
+    // - settings and the process-wide NewNetTls factory must remain stable
+    // - serialize reload workers with each other and with server Start/Stop
+    procedure ReloadHostCertificate(HostIndex: integer);
     /// actually start the HTTP/HTTPS server
     // - you can specify a private key password if not already in Settings
     // - may raise some exceptions if the HTTP server cannot be started
@@ -4070,7 +4114,7 @@ begin
   tls := THttpAsyncServerConnection(Ctxt.Connection).Secure;
   if tls = nil then
     exit;
-  cert := tls.GetLocalCertificate(@algo);
+  cert := tls.GetRawLocal(@algo);
   n := HashForChannelBinding(cert, algo, temp);
   if n <= 0 then
     exit;
@@ -4138,7 +4182,8 @@ begin
       if (req.Token <> '') and
          (fAuthentication[selected].Runtime.Authenticate(
            fAuthentication[selected].Scheme, req, user, response) = asrMatch) and
-         (user <> '') and (PosExChar(#127, user) = 0) and
+         (user <> '') and
+         (PosExChar(#127, user) = 0) and
          not HasControlChars(pointer(user), length(user)) then
       begin
         if PropNameEquals(fAuthentication[selected].Scheme, 'Basic') then
@@ -4638,24 +4683,33 @@ begin
   fPort := '8098';
 end;
 
-function THttpProxyServerMainSettings.SetupTls(var tls: TNetTlsContext): boolean;
+function THttpProxyTlsSettings.SetupTls(var tls: TNetTlsContext): boolean;
+var
+  password: RawUtf8;
 begin
   if (self <> nil) and
-     fOptionalClientCertificates and
+     fRequireClientCertificates and
+     fOptionalClientCertificates then
+    EHttpProxyServer.RaiseU('Conflicting client certificate settings');
+  if (self <> nil) and
+     (fOptionalClientCertificates or
+      fRequireClientCertificates) and
      ((fCertificateFile = '') or
       (fCACertificatesFile = '')) then
-    EHttpProxyServer.RaiseUtf8(
-      'OptionalClientCertificates requires a server certificate and client CA file', []);
+    EHttpProxyServer.RaiseU(
+      'Client authentication requires a server certificate and client CA file');
   result := (self <> nil) and
             ((fCertificateFile <> '') or
              (fCACertificatesFile <> ''));
   if not result then
     exit;
-  if tls.PrivatePassword = '' then
-    tls.PrivatePassword := fPrivateKeyPassword;
+  password := tls.PrivatePassword;
+  if password = '' then
+    password := fPrivateKeyPassword;
   InitNetTlsContext(tls, {server=}true, fCertificateFile,
-    fPrivateKeyFile, tls.PrivatePassword, fCACertificatesFile);
+    fPrivateKeyFile, password, fCACertificatesFile);
   tls.ClientCertificateOptional := fOptionalClientCertificates;
+  tls.ClientCertificateAuthentication := fRequireClientCertificates;
 end;
 
 
@@ -4674,6 +4728,51 @@ begin
   fMemCache.TimeoutSec := 15 * SecsPerMin;  // TTL in memory = 15 minutes
   if fUrlSettingsClass = nil then
     fUrlSettingsClass := THttpProxyUrlSettings;
+end;
+
+procedure THttpProxyServerSettings.LoadVirtualHosts(const FileName: TFileName);
+var
+  i, j, first: integer;
+  routes: TFileName;
+  settings: THttpProxyServerSettings;
+  json: RawUtf8;
+
+  procedure ResolveFile(var fn: TFileName);
+  begin
+    if (fn <> '') and
+       (ExtractFileDrive(fn) = '') and
+       not (fn[1] in ['/', '\']) then
+      fn := ExtractFilePath(FileName) + fn;
+  end;
+
+begin
+  if (fUrl <> nil) or
+     (fHosts <> nil) then
+    EHttpProxyServer.RaiseU('LoadVirtualHosts requires empty settings');
+  settings := self; // ObjectLoadJson takes a var parameter, not Self
+  json := JsonNormalizeFromFile(FileName);
+  if (json = '') or
+     (GotoNextNotSpace(pointer(json))^ <> '{') or
+     not IsValidJson(json, {strict=}true) or
+     not ObjectLoadJson(settings, json, nil, [jpoHandleCustomVariants]) or
+     (fHosts = nil) or
+     (fUrl <> nil) then
+    EHttpProxyServer.RaiseUtf8('Invalid virtual host configuration %', [FileName]);
+  for i := 0 to length(fHosts) - 1 do
+  begin
+    if fHosts[i] = nil then
+      EHttpProxyServer.RaiseUtf8('Empty virtual host in %', [FileName]);
+    ResolveFile(fHosts[i].fCertificateFile);
+    ResolveFile(fHosts[i].fPrivateKeyFile);
+    ResolveFile(fHosts[i].fCACertificatesFile);
+    routes := fHosts[i].RoutesFile;
+    ResolveFile(routes);
+    first := length(fUrl);
+    if AddFromFile(routes) = 0 then
+      EHttpProxyServer.RaiseUtf8('Missing virtual host routes in %', [routes]);
+    for j := first to length(fUrl) - 1 do
+      fUrl[j].fVirtualHost := fHosts[i];
+  end;
 end;
 
 function THttpProxyServerSettings.AddUrl(
@@ -4806,16 +4905,16 @@ begin
   // validate the exact expected JSON input format (less tolerant than RTTI)
   if not fields.InitJson(Json, JSON_FAST) or
      not fields.IsObject then
-    EHttpProxyServer.RaiseUtf8('Missing proxy route settings', []);
+    EHttpProxyServer.RaiseU('Missing proxy route settings');
   ValidateProxySet(fields, 'methods', TypeInfo(TUriRouterMethods));
   ValidateProxySet(fields, 'options', TypeInfo(THttpProxyUrlOptions));
   // RTTI JSON decoding and compiling
   if not ObjectLoadJson(One, Json, nil, [jpoHandleCustomVariants]) then
-    EHttpProxyServer.RaiseUtf8('Invalid proxy route settings', []);
+    EHttpProxyServer.RaiseU('Invalid proxy route settings');
   if not One.Disabled then
   begin
     if One.Path = '' then
-      EHttpProxyServer.RaiseUtf8('Missing proxy path pattern', []);
+      EHttpProxyServer.RaiseUtf8('Missing proxy path pattern in %', [One]);
     // report bad file entries here; compile the immutable runtime copy at Start
     try
       HttpAuthCompile(One.Authentication, authentication);
@@ -4852,7 +4951,7 @@ var
           exit;
         one := AddUrl(one);
         if one = nil then
-          EHttpProxyServer.RaiseUtf8('Missing proxy source or request handler', []);
+          EHttpProxyServer.RaiseU('Missing proxy source or request handler');
         one := nil; // now owned by fUrl[]
       except
         on E: EHttpProxyServer do
@@ -5011,12 +5110,13 @@ type
     constructor Create(Route: THttpProxyUrl; const OnExecute: TOnHttpServerRequest);
     destructor Destroy; override;
   end;
+  THttpProxyLocationObjArray = array of THttpProxyLocation;
 
   THttpProxyLocationRouter = class(TUriRouter)
   protected
     fOwner: THttpProxyServer;
-    fLocations: array of THttpProxyLocation;
-    function SelectLocation(const Path, Host: RawUtf8;
+    fLocations: array of THttpProxyLocationObjArray; // group zero for legacy routes
+    function SelectLocation(Group: integer; const Path, Host: RawUtf8;
       Met: TUriRouterMethod): THttpProxyLocation;
     function DoDispatch(Ctxt: THttpServerRequestAbstract; Early: boolean): cardinal;
   public
@@ -5118,23 +5218,32 @@ begin
 end;
 
 destructor THttpProxyLocationRouter.Destroy;
+var
+  i: PtrInt;
 begin
-  ObjArrayClear(fLocations);
+  for i := 0 to length(fLocations) - 1 do
+    ObjArrayClear(fLocations[i]);
   inherited Destroy;
 end;
 
 procedure THttpProxyLocationRouter.Build(const Routes: THttpProxyUrlObjArray);
 var
   loc, other: THttpProxyLocation;
-  i, j: PtrInt;
+  i, j, group: PtrInt;
 begin
+  SetLength(fLocations, length(fOwner.Settings.Hosts) + 1);
   for i := 0 to length(Routes) - 1 do
   begin
     loc := THttpProxyLocation.Create(Routes[i], fOwner.OnExecute);
     try
-      for j := 0 to length(fLocations) - 1 do
+      group := 0;
+      if loc.Settings.fVirtualHost <> nil then
+        group := loc.Settings.fVirtualHost.fRouteGroup;
+      if PtrUInt(group) >= PtrUInt(length(fLocations)) then
+        EHttpProxyServer.RaiseUtf8('Invalid virtual host route group=%', [group]);
+      for j := 0 to length(fLocations[group]) - 1 do
       begin
-        other := fLocations[j];
+        other := fLocations[group][j];
         if (loc.HostPattern = other.HostPattern) and
            (((loc.Matcher <> nil) and
              (other.Matcher <> nil) and
@@ -5145,7 +5254,7 @@ begin
           EHttpProxyServer.RaiseUtf8('Duplicate location % %',
             [loc.Settings.Host, loc.Settings.Path + loc.Settings.Url]);
       end;
-      PtrArrayAdd(fLocations, loc); // preserve rule declaration order
+      PtrArrayAdd(fLocations[group], loc); // preserve rule declaration order
       loc := nil;
     finally
       loc.Free;
@@ -5155,7 +5264,7 @@ begin
   Run(LOCATION_METHODS, '/*', DispatchRequest);
 end;
 
-function THttpProxyLocationRouter.SelectLocation(const Path, Host: RawUtf8;
+function THttpProxyLocationRouter.SelectLocation(Group: integer; const Path, Host: RawUtf8;
   Met: TUriRouterMethod): THttpProxyLocation;
 var
   loc: THttpProxyLocation;
@@ -5163,9 +5272,11 @@ var
 begin
   result := nil;
   prefixlen := -1;
-  for i := 0 to length(fLocations) - 1 do
+  if cardinal(Group) >= cardinal(length(fLocations)) then
+    exit;
+  for i := 0 to length(fLocations[Group]) - 1 do
   begin
-    loc := fLocations[i];
+    loc := fLocations[Group][i];
     if loc.HostPattern <> '' then
       if Host = '' then
         continue
@@ -5206,6 +5317,7 @@ function THttpProxyLocationRouter.DoDispatch(Ctxt: THttpServerRequestAbstract;
   Early: boolean): cardinal;
 var
   path, host, port, authority: RawUtf8;
+  group: integer;
   front: THttpAsyncServerConnection;
   met: TUriRouterMethod;
   loc: THttpProxyLocation;
@@ -5216,6 +5328,7 @@ begin
   result := HTTP_NOTALLOWED;
   if not UriMethod(Ctxt.Method, met) then
     exit;
+  group := 0;
   if fVirtualHosts in fOwner.fFlags then
   begin
     result := HTTP_BADREQUEST;
@@ -5223,6 +5336,14 @@ begin
        not (THttpServerRequest(Ctxt).Connection is THttpAsyncServerConnection) then
       exit;
     front := THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection);
+    group := front.TlsHostIndex;
+    if (fOwner.Settings.Hosts <> nil) and
+       ((group <= 0) or
+        (group >= length(fLocations))) then
+    begin
+      result := HTTP_MISDIRECTED_REQUEST;
+      exit;
+    end;
     authority := front.Http.Host;
     if authority <> '' then
     begin
@@ -5232,7 +5353,7 @@ begin
     end;
   end;
   result := HTTP_NOTFOUND;
-  loc := SelectLocation(path, host, met);
+  loc := SelectLocation(group, path, host, met);
   if loc = nil then
     exit;
   result := HTTP_NOTALLOWED;
@@ -5373,7 +5494,7 @@ var
   i: PtrInt;
 begin
   SetLength(fTrustedNetworks, length(fSettings.Server.TrustedProxies));
-  for i := 0 to high(fTrustedNetworks) do
+  for i := 0 to length(fTrustedNetworks) - 1 do
     if not IpSubNetFromText(fSettings.Server.TrustedProxies[i], fTrustedNetworks[i]) or
        (fTrustedNetworks[i].Prefix = 0) then // never trust the whole Internet
       EHttpProxyServer.RaiseUtf8('Invalid TrustedProxies entry "%"',
@@ -5442,9 +5563,118 @@ begin
   inherited Destroy;
 end;
 
+procedure THttpProxyServer.ReloadHostCertificate(HostIndex: integer);
+var
+  host: THttpProxyVirtualHost;
+  tls: TNetTlsContext;
+  next, previous: INetTls;
+begin
+  if cardinal(HostIndex) >= cardinal(length(fCredentials)) then
+    EHttpProxyServer.RaiseUtf8('Invalid virtual host index %', [HostIndex]);
+  host := fSettings.Hosts[HostIndex];
+  if (host.CertificateFile = '') or
+     not host.SetupTls(tls) then
+    EHttpProxyServer.RaiseUtf8('Missing certificate for %', [host.Names[0]]);
+  // Read once. An empty PFX must never select the default Windows store.
+  tls.CertificateBin := StringFromFile(host.CertificateFile);
+  if tls.CertificateBin = '' then
+    EHttpProxyServer.RaiseUtf8('Empty or unreadable certificate for %', [host.Names[0]]);
+  if Assigned(NewNetTls) then
+    next := NewNetTls;
+  if next = nil then
+    EHttpProxyServer.RaiseU('TLS provider unavailable');
+  tls.VirtualHostCredential := true;
+  next.AfterBind(nil, tls, host.Names[0]);
+  if tls.AcceptCert = nil then
+    EHttpProxyServer.RaiseUtf8('Missing prepared TLS credential for %', [host.Names[0]]);
+  fCredentialLock.Lock;
+  try
+    previous := fCredentials[HostIndex].Provider;
+    fCredentials[HostIndex].Context := tls;
+    fCredentials[HostIndex].Provider := next;
+  finally
+    fCredentialLock.UnLock;
+  end;
+  previous := nil;
+end;
+
+function THttpProxyServer.SelectCredential(const Name: RawUtf8;
+  Context: PNetTlsContext; var Tls: INetTls): integer;
+var
+  i: PtrInt;
+begin
+  result := 0;
+  Tls := nil;
+  if IsDnsHostName(pointer(Name)) and
+     (StrLen(pointer(Name)) = length(Name)) then
+    for i := 0 to length(fSettings.Hosts) - 1 do
+      if FindPropName(pointer(fSettings.Hosts[i].Names), Name,
+                      length(fSettings.Hosts[i].Names)) >= 0 then
+      begin
+        fCredentialLock.Lock;
+        try
+          Context^ := fCredentials[i].Context;
+          Tls := fCredentials[i].Provider;
+          result := i + 1;
+        finally
+          fCredentialLock.UnLock;
+        end;
+        exit;
+      end;
+end;
+
+procedure THttpProxyServer.PrepareVirtualHosts;
+var
+  i, j: PtrInt;
+  names: TRawUtf8DynArray;
+  name: RawUtf8;
+begin
+  if fSettings.Hosts = nil then
+    exit;
+  if (psoHttpsSelfSigned in fSettings.Server.Options) or
+     (fSettings.Server.CertificateFile <> '') or
+     (fSettings.Server.PrivateKeyFile <> '') or
+     (fSettings.Server.PrivateKeyPassword <> '') or
+     (fSettings.Server.CACertificatesFile <> '') or
+     fSettings.Server.OptionalClientCertificates or
+     fSettings.Server.RequireClientCertificates then
+    EHttpProxyServer.RaiseU('Specify certificates on each virtual host');
+  for i := 0 to high(fSettings.Url) do
+    if (fSettings.Url[i].fVirtualHost = nil) or
+       (fSettings.Url[i].Host <> '') then
+      EHttpProxyServer.RaiseUtf8('Ambiguous virtual host route %', [fSettings.Url[i].Path])
+    else if fSettings.Url[i].RequireClientCertificate and
+            not (fSettings.Url[i].fVirtualHost.OptionalClientCertificates or
+                 fSettings.Url[i].fVirtualHost.RequireClientCertificates) then
+      EHttpProxyServer.RaiseUtf8('Client authentication disabled for %', [fSettings.Url[i].Path]);
+  SetLength(fCredentials, length(fSettings.Hosts));
+  for i := 0 to high(fCredentials) do
+  begin
+    if (fSettings.Hosts[i] = nil) or
+       (fSettings.Hosts[i].Names = nil) then
+      EHttpProxyServer.RaiseU('Missing virtual host names');
+    fSettings.Hosts[i].fRouteGroup := i + 1;
+    for j := 0 to high(fSettings.Hosts[i].Names) do
+    begin
+      name := fSettings.Hosts[i].Names[j];
+      if not IsDnsHostName(pointer(name)) or
+         (StrLen(pointer(name)) <> length(name)) or
+         (FindPropName(pointer(names), name, length(names)) >= 0) then
+        EHttpProxyServer.RaiseUtf8('Invalid or duplicate virtual host %', [name]);
+      SetLength(names, length(names) + 1);
+      names[high(names)] := name;
+    end;
+    ReloadHostCertificate(i);
+  end;
+end;
+
 procedure  THttpProxyServer.SetServer(var aOptions: THttpServerOptions);
 begin
-  fServer := fHttpServerClass.Create(fSettings.Server.Port, nil, nil, '',
+  if fCredentials <> nil then
+    fServer := fHttpServerClass.CreateVirtualHosts(fSettings.Server.Port,
+      fSettings.Server.ThreadCount, aOptions, fLog, SelectCredential)
+  else
+    fServer := fHttpServerClass.Create(fSettings.Server.Port, nil, nil, '',
     fSettings.Server.ThreadCount, 30000, aOptions, fLog);
   if fSettings.Server.ServerName <> '' then
     fServer.ServerName := fSettings.Server.ServerName; // override 'mORMot (OS)'
@@ -5468,6 +5698,13 @@ begin
     include(fFlags, fHasLog);
   if fServer <> nil then
     EHttpProxyServer.RaiseUtf8('Duplicated %.Start', [self]);
+  fCredentials := nil; // no listener or handshakes yet
+  try
+    PrepareVirtualHosts;
+  except
+    fCredentials := nil;
+    raise;
+  end;
   CompileTrustedProxies; // validate before opening the listener
   fCgiStopping := false;
   if fSettings.CgiMaxProcesses <= 0 then
@@ -5496,6 +5733,8 @@ begin
     include(hso, hsoHeadersUnfiltered);
   // async proxy routes need the original end-to-end request headers
   fFlags := fFlags - [fLocationRouting, fVirtualHosts];
+  if fCredentials <> nil then
+    fFlags := fFlags + [fLocationRouting, fVirtualHosts];
   early := false;
   responsepolicies := false;
   authroutes := false;
@@ -5512,11 +5751,13 @@ begin
     if s.Path <> '' then
       include(fFlags, fLocationRouting)
     else if s.StripPrefix <> '' then
-      EHttpProxyServer.RaiseUtf8('StripPrefix requires a Path pattern', []);
-    if s.Host <> '' then
+      EHttpProxyServer.RaiseUtf8(
+        'StripPrefix=% requires a Path pattern', [s.StripPrefix]);
+    if (s.fVirtualHost <> nil) or
+       (s.Host <> '') then
     begin
       if s.Path = '' then
-        EHttpProxyServer.RaiseUtf8('Host requires a Path pattern', []);
+        EHttpProxyServer.RaiseU('Host requires a Path pattern');
       include(fFlags, fVirtualHosts);
       include(hso, hsoStrictRequestHost);
     end;
@@ -5538,12 +5779,14 @@ begin
         include(hso, hsoRelayWork);
     end;
   end;
-  if fSettings.Server.OptionalClientCertificates and
+  if (fSettings.Server.OptionalClientCertificates or
+      fSettings.Server.RequireClientCertificates) and
      (psoHttpsSelfSigned in fSettings.Server.Options) then
-    EHttpProxyServer.RaiseUtf8(
-      'OptionalClientCertificates requires a configured TLS certificate', []);
+    EHttpProxyServer.RaiseU(
+      'OptionalClientCertificates requires a configured TLS certificate');
   tls.PrivatePassword := aPrivateKeyPassword; // if not in fSettings
-  if (psoHttpsSelfSigned in fSettings.Server.Options) or
+  if (fCredentials <> nil) or
+     (psoHttpsSelfSigned in fSettings.Server.Options) or
      SetupTls(tls) then
     include(hso, hsoEnableTls);
   // launch the HTTP(S) server
@@ -5659,6 +5902,12 @@ begin
   FreeAndNil(fPartials);
   exclude(fFlags, fUrlSet);
   ObjArrayClear(fUrl);
+  fCredentialLock.Lock;
+  try
+    fCredentials := nil; // listener and its handshakes have been joined
+  finally
+    fCredentialLock.UnLock;
+  end;
 end;
 
 procedure THttpProxyServer.BackgroundFinished(Sender: TObject);
@@ -6435,7 +6684,8 @@ begin
     CaptureProxyHeaderValues(Ctxt, one.fResponseCapture, values);
   headers := Ctxt.OutCustomHeaders;
   // verified frontend response headers are appended by SetupResponse, not edited
-  if (Ctxt.AuthenticationOpaque = nil) and (Http.ResponseHeaders <> '') then
+  if (Ctxt.AuthenticationOpaque = nil) and
+     (Http.ResponseHeaders <> '') then
     AppendLine(headers, [Http.ResponseHeaders]);
   result := ApplyProxyHeaderPolicy(one.fResponsePolicy, values,
     fServer.HeadersMaximumSize, headers);
@@ -6628,6 +6878,8 @@ end;
 
 initialization
   {$ifndef HASDYNARRAYTYPE}
+  Rtti.RegisterObjArray(
+    TypeInfo(THttpProxyVirtualHostObjArray), THttpProxyVirtualHost);
   Rtti.RegisterObjArray(
     TypeInfo(THttpProxyUrlObjArray), THttpProxyUrl);
   Rtti.RegisterObjArray(

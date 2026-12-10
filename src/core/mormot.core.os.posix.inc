@@ -2269,8 +2269,9 @@ function FileOpenSequentialRead(const FileName: TFileName): integer;
 begin
   // SysUtils.FileOpen = fpOpen + fpFlock
   repeat
-    result := PosixOpen(FileName, O_RDONLY);        // no fpFlock() call
-  until (result >= 0) or (fpgeterrno <> ESysEINTR); // see FPC FileOpen()
+    result := PosixOpen(FileName, O_RDONLY); // no fpFlock() call
+  until (result >= 0) or
+        (fpgeterrno <> ESysEINTR); // see FPC FileOpen()
 end;
 
 function FileIsReadable(const aFileName: TFileName): boolean;
@@ -4091,7 +4092,8 @@ begin
   dest[0] := #0; // callers expect a #0 terminated buffer, even on error
   repeat
     h := FpOpen(fn, O_RDONLY); // direct PAnsiChar syscall with no fpFlock()
-  until (PtrInt(h) >= 0) or (fpgeterrno <> ESysEINTR); // as FileOpen()
+  until (PtrInt(h) >= 0) or
+        (fpgeterrno <> ESysEINTR); // as FileOpen()
   if PtrInt(h) < 0 then // fd=0 is valid, e.g. a daemon with closed stdin
     exit;
   result := FileRead(h, dest, SizeOf(dest) - 1); // read up to 4KB
@@ -5676,7 +5678,8 @@ begin
       // RunUntilSigTerminated() below should eventually delete the .pid file
       SleepHiRes(10);
       pidnew := GetInteger(pointer(StringFromFile(pidfile)));
-      result := (pidnew = 0) or (pidnew <> pid); // stopped or restarted
+      result := (pidnew = 0) or
+                (pidnew <> pid); // stopped or restarted
       if result then
         {$ifdef OPENBSD}
         fpExit(0); // avoid "bogus pointer (double free?)" error
@@ -6533,7 +6536,8 @@ begin
     if p[i].revents <> 0 then
     begin
       fd := p[i].fd;
-      if (fStdinPosition <> 0) and (fd = fStdin) then
+      if (fStdinPosition <> 0) and
+         (fd = fStdin) then
         PumpStdin
       else if fd = fWakeUpRead then
         fpread(fd, @buf, 16) // from DoWakeUp: the caller checks fTerminated

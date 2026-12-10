@@ -10385,7 +10385,7 @@ var
       if not GetJpegSize(result.Memory, result.Size, jw, jh, jbits) then
         jbits := 24;
       if jbits = 32 then
-        EPdfInvalidValue.RaiseUtf8('TPdfImage.Create: CMYK JPEG not supported', []);
+        EPdfInvalidValue.RaiseUtf8('%.Create: CMYK JPEG not supported', [self]);
     except
       result.Free;
       raise;
@@ -13752,7 +13752,8 @@ begin
           if tmp[i] = ' ' then
             inc(nspace);
         if (po = tpSetTextJustification) and
-           ((nspace = 0) or (({%H-}w - mw) < nspace)) then
+           ((nspace = 0) or
+            (({%H-}w - mw) < nspace)) then
           po := tpKerningFromAveragePosition;
         if (po = tpExactTextCharacterPositining) and
            (Font.spec.angle <> 0) then

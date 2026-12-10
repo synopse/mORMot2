@@ -10654,7 +10654,7 @@ end;
 
 const
   // last item is fake HTTP status 513 = 'Invalid Request'
-  INDEX_HTTP_INVALID = 47;
+  INDEX_HTTP_INVALID = 48;
   // sorted by actual usage order for WordScanIndex() in matching HTTP_CODE[]
   HTTP_REASON: array[0 .. INDEX_HTTP_INVALID] of RawUtf8 = (
    'OK',                                // HTTP_SUCCESS - should be first
@@ -10692,6 +10692,7 @@ const
    'Unsupported Media Type',            // HTTP_UNSUPPORTEDMEDIATYPE
    'Requested Range Not Satisfiable',   // HTTP_RANGENOTSATISFIABLE
    'I''m a teapot',                     // HTTP_TEAPOT
+   'Misdirected Request',               // HTTP_MISDIRECTED_REQUEST
    'Unprocessable Content',             // HTTP_UNPROCESSABLE_CONTENT
    'Upgrade Required',                  // HTTP_UPGRADE_REQUIRED
    'Too Many Requests',                 // HTTP_TOO_MANY_REQUESTS
@@ -10741,6 +10742,7 @@ const
     HTTP_UNSUPPORTEDMEDIATYPE,
     HTTP_RANGENOTSATISFIABLE,
     HTTP_TEAPOT,
+    HTTP_MISDIRECTED_REQUEST,
     HTTP_UNPROCESSABLE_CONTENT,
     HTTP_UPGRADE_REQUIRED,
     HTTP_TOO_MANY_REQUESTS,

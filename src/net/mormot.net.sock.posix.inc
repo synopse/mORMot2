@@ -1697,7 +1697,8 @@ begin
         AppendShort('/flags'#0, fn);
         LoadProcFileTrimed(@fn[1], f);
         if (length(f) > 2) and // e.g. '0x40' or '0x1043'
-           (ParseHex0x(pointer(f)) and (IFF_UP or IFF_LOOPBACK) = IFF_UP) then
+           (ParseHex0x(pointer(f)) and
+           (IFF_UP or IFF_LOOPBACK) = IFF_UP) then
         begin
           fn[0] := fnlen;
           AppendShort('/address'#0, fn);
@@ -1815,12 +1816,14 @@ begin
     exit;
   rd := TNetSocket(PtrUInt(fd[0]));
   wr := TNetSocket(PtrUInt(fd[1]));
-  result := (rd <> nil) and (wr <> nil) and
+  result := (rd <> nil) and
+            (wr <> nil) and
             {$ifndef OSLINUX}
             (fpfcntl(fd[0], F_SETFD, 1) = 0) and
             (fpfcntl(fd[1], F_SETFD, 1) = 0) and
             {$endif OSLINUX}
-            (rd.MakeAsync = nrOk) and (wr.MakeAsync = nrOk);
+            (rd.MakeAsync = nrOk) and
+            (wr.MakeAsync = nrOk);
   if not result then
   begin
     FileClose(fd[0]);
@@ -1865,7 +1868,8 @@ constructor TPollSocketPoll.Create(aOwner: TPollSockets);
 begin
   inherited Create(aOwner);
   fMaxSockets := 20000;
-  if (aOwner <> nil) and (aOwner.fWakeRead <> nil) then
+  if (aOwner <> nil) and
+     (aOwner.fWakeRead <> nil) then
     Subscribe(aOwner.fWakeRead, [pseRead], 0); // permanent first slot, included in capacity
 end;
 
@@ -2081,7 +2085,9 @@ begin
     exit;
   // here fCount=0 would not permit next async subscription
   n := PollNoEintr(pointer(fFD), fFDCount, timeoutMS, err); // ignoring EINTR
-  if (n > 0) and (fOwner <> nil) and (fOwner.fWakeRead <> nil) and
+  if (n > 0) and
+     (fOwner <> nil) and
+     (fOwner.fWakeRead <> nil) and
      (fFD[0].revents <> 0) then
   begin
     fOwner.DrainWake;
@@ -2267,8 +2273,11 @@ begin
   one := 1;
   repeat
     n := fpwrite(fWakeFD, @one, SizeOf(one));
-  until (n >= 0) or (fpgeterrno <> ESysEINTR);
-  result := (n = SizeOf(one)) or ((n < 0) and (fpgeterrno = ESysEAGAIN));
+  until (n >= 0) or
+        (fpgeterrno <> ESysEINTR);
+  result := (n = SizeOf(one)) or
+            ((n < 0) and
+             (fpgeterrno = ESysEAGAIN));
 end;
 
 procedure TPollSocketEpoll.Terminate;
@@ -2339,7 +2348,8 @@ begin
      (fEPFD <= 0) or
      (PtrUInt(socket) = PtrUInt(fEPFD)) or
      (PtrUInt(socket) = PtrUInt(fWakeFD)) or
-     ((events = []) and (mode <> EPOLLONESHOT)) then
+     ((events = []) and
+      (mode <> EPOLLONESHOT)) then
     exit;
   e.data.ptr := pointer(tag); // don't use data.u64
   if pseRead in events then
@@ -2439,7 +2449,8 @@ begin
   ee := @tmp;
   er := pointer(results.Events);
   repeat
-    if (fOwner <> nil) and (fOwner.fWakeRead <> nil) and
+    if (fOwner <> nil) and
+       (fOwner.fWakeRead <> nil) and
        (ee^.data.ptr = @fOwner.fWakeRead) then
       fOwner.DrainWake
     else if (ee^.data.ptr <> @fWakeFD) and

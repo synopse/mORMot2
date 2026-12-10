@@ -1,0 +1,10 @@
+[
+  {
+    path: "/static/*"
+    strip-prefix: /static
+    source: ./wapt-static
+    methods: [get, head]
+    require-client-certificate: false
+    options: [no-folder-html-index]
+  }
+]

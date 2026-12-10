@@ -2550,7 +2550,8 @@ begin
       if borrowed or (status < 0) then
         CheckOK('Server CompleteAuthToken', status);
     end
-    else if (status < 0) or (borrowed and not result) then
+    else if (status < 0) or
+            (borrowed and not result) then
       CheckOK('Server AcceptSecurityContext', status);
     FastSetRawByteString(aOutData, outDesc.Data[0].pvBuffer,
       outDesc.Data[0].cbBuffer);
@@ -2584,7 +2585,8 @@ begin
   finally
     if names.ClientName <> nil then
       FreeContextBuffer(names.ClientName);
-    if (names.ServerName <> nil) and (names.ServerName <> names.ClientName) then
+    if (names.ServerName <> nil) and
+       (names.ServerName <> names.ClientName) then
       FreeContextBuffer(names.ServerName);
   end;
 end;

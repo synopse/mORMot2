@@ -8718,7 +8718,7 @@ end;
 function TRttiCustomProps.FromTextPrepare(const PropName: RawUtf8): integer;
 begin
   if PropName = '' then
-    ERttiException.RaiseUtF8('FromTextPrepare: Void property name', []);
+    ERttiException.RaiseU('FromTextPrepare: Void property name');
   if Find(PropName) <> nil then
     ERttiException.RaiseUtf8('Duplicated % property name', [PropName]);
   result := Count;
@@ -8751,7 +8751,7 @@ begin
        (p^.OffsetGet >= 0) then
     begin
       if not Assigned(p^.Value.fCopy) then
-        ERttiException.RaiseUtf8('Paranoid managed Value.Copy', []);
+        ERttiException.RaiseU('Paranoid managed Value.Copy');
       include(result, rcfHasNestedManagedProperties);
       Managed[n] := p;
       inc(n);
@@ -8907,7 +8907,8 @@ var
   i: integer;
 begin
   p := pointer(List);
-  result := (p = nil) or (Data = nil);
+  result := (p = nil) or
+            (Data = nil);
   if result then
     exit;
   for i := 1 to Count do

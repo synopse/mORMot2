@@ -5191,7 +5191,8 @@ begin
             if aes = nil then // no realm stored in encrypted file
               GetNextItemTrimed(l, ':', r);
             if (u <> '') and
-               ((aes <> nil) or (r = fRealm)) and
+               ((aes <> nil) or
+                (r = fRealm)) and
                mormot.core.text.HexToBin(pointer(l), @h, fAlgoSize) then
               fUsers.Add(u, h);
           end;
@@ -5311,17 +5312,18 @@ class procedure THttpAuthServerSettings.Register(const aMode, aScheme: RawUtf8);
 var
   i, n: PtrInt;
 begin
-  if (aMode = '') or (aScheme = '') then
-    EDigest.RaiseUtf8('Empty HTTP authentication mode or scheme', []);
+  if (aMode = '') or
+     (aScheme = '') then
+    EDigest.RaiseU('Empty HTTP authentication mode or scheme');
   for i := 1 to length(aScheme) do
     if not (aScheme[i] in ['A'..'Z', 'a'..'z', '0'..'9', '-', '_', '.']) then
-      EDigest.RaiseUtf8('Invalid HTTP authentication scheme', []);
+      EDigest.RaiseU('Invalid HTTP authentication scheme');
   n := HttpAuthRegistration(aMode);
   if n >= 0 then
   begin
     if (HttpAuthRegistry[n].SettingsClass <> self) or
        not PropNameEquals(aScheme, HttpAuthRegistry[n].Scheme) then
-      EDigest.RaiseUtf8('Conflicting HTTP authentication registration', []);
+      EDigest.RaiseU('Conflicting HTTP authentication registration');
     exit;
   end;
   n := length(HttpAuthRegistry);
@@ -5366,7 +5368,7 @@ var
     if not _SafeObject(Item, fields) or
        not fields^.GetAsRawUtf8('mode', mode) or
        (mode = '') then
-      EDigest.RaiseUtf8('Expected HTTP authentication object with Mode', []);
+      EDigest.RaiseU('Expected HTTP authentication object with Mode');
     index := HttpAuthRegistration(mode);
     if index < 0 then
       EDigest.RaiseUtf8('Unknown HTTP authentication mode=%', [mode]);
@@ -5374,7 +5376,7 @@ var
     n := length(compiled);
     for j := 0 to n - 1 do
       if PropNameEquals(compiled[j].Scheme, reg^.Scheme) then
-        EDigest.RaiseUtf8('Duplicate HTTP authentication scheme', []);
+        EDigest.RaiseU('Duplicate HTTP authentication scheme');
     meta := Rtti.ByClass[reg^.SettingsClass];
     normalized.InitFast(dvObject);
     for j := 0 to fields^.Count - 1 do
@@ -5385,11 +5387,12 @@ var
             not (PropNameEquals(key, meta.Props.List[k].Name) or
                  PropNameEquals(key, SetCase(meta.Props.List[k].Name, scKebabCase))) do
         inc(k);
-      if (key = '') or (k = meta.Props.Count) then
-        EDigest.RaiseUtf8('Unknown HTTP authentication property', []);
+      if (key = '') or
+         (k = meta.Props.Count) then
+        EDigest.RaiseU('Unknown HTTP authentication property');
       key := meta.Props.List[k].Name;
       if normalized.GetValueIndex(key) >= 0 then
-        EDigest.RaiseUtf8('Duplicate HTTP authentication property', []);
+        EDigest.RaiseU('Duplicate HTTP authentication property');
       normalized.AddValue(key, fields^.Values[j]);
     end;
     settings := reg^.SettingsClass.Create;
@@ -5397,7 +5400,7 @@ var
       json := normalized.ToJson;
       try
         if not ObjectLoadJson(settings, json, nil, [jpoHandleCustomVariants]) then
-          EDigest.RaiseUtf8('Invalid HTTP authentication settings', []);
+          EDigest.RaiseU('Invalid HTTP authentication settings');
       finally
         FillZero(json);
       end;
@@ -5406,10 +5409,10 @@ var
       compiled[n].Server := settings.NewServer;
       if (compiled[n].Server = nil) or
          not (compiled[n].Server.Instance is THttpAuthServer) then
-        EDigest.RaiseUtf8('Invalid HTTP authentication provider', []);
+        EDigest.RaiseU('Invalid HTTP authentication provider');
       compiled[n].Runtime := THttpAuthServer(compiled[n].Server.Instance);
       if compiled[n].Runtime.Challenge(reg^.Scheme, 0) = '' then
-        EDigest.RaiseUtf8('Provider does not implement its registered scheme', []);
+        EDigest.RaiseU('Provider does not implement its registered scheme');
     finally
       settings.Free;
     end;
@@ -5422,7 +5425,7 @@ begin
   if _SafeArray(Value, list) then
   begin
     if list^.Count = 0 then
-      EDigest.RaiseUtf8('Empty HTTP authentication array', []);
+      EDigest.RaiseU('Empty HTTP authentication array');
     for i := 0 to list^.Count - 1 do
       Add(list^.Values[i]);
   end
@@ -5436,10 +5439,11 @@ var
   i: PtrInt;
 begin
   if fRealm = '' then
-    EDigest.RaiseUtf8('Missing authentication Realm', []);
+    EDigest.RaiseU('Missing authentication Realm');
   for i := 1 to length(fRealm) do
-    if (fRealm[i] < ' ') or (fRealm[i] in ['"', '\', #127]) then
-      EDigest.RaiseUtf8('Invalid authentication Realm', []);
+    if (fRealm[i] < ' ') or
+       (fRealm[i] in ['"', '\', #127]) then
+      EDigest.RaiseUtf8('Invalid authentication Realm=%', [fRealm]);
 end;
 
 constructor THttpAuthDigestSettings.Create;
@@ -5453,7 +5457,7 @@ function THttpAuthDigestSettings.GetAlgo: TDigestAlgo;
 begin
   CheckRealm;
   if fRequestExpSec <= 0 then
-    EDigest.RaiseUtf8('Invalid authentication RequestExpSec', []);
+    EDigest.RaiseUtf8('Invalid authentication RequestExpSec=%', [fRequestExpSec]);
   for result := low(DIGEST_NAME) to high(DIGEST_NAME) do
     if PropNameEquals(fAlgo, DIGEST_NAME[result]) or
        PropNameEquals(fAlgo, HttpAuthPropertyKey(DIGEST_NAME[result])) or
@@ -5461,7 +5465,7 @@ begin
          pointer(fAlgo), length(fAlgo)) then
       exit;
   result := daUndefined; // make Delphi compiler happy
-  EDigest.RaiseUtf8('Invalid authentication Algo', []);
+  EDigest.RaiseUtf8('Invalid authentication Algo=%', [fAlgo]);
 end;
 
 function THttpAuthMemorySettings.NewServer: IHttpAuthServer;
@@ -5471,8 +5475,9 @@ var
   password: RawUtf8;
   i: PtrInt;
 begin
-  if not _SafeObject(fUsers, users) or (users^.Count = 0) then
-    EDigest.RaiseUtf8('Expected nonempty authentication Users object', []);
+  if not _SafeObject(fUsers, users) or
+     (users^.Count = 0) then
+    EDigest.RaiseU('Expected nonempty authentication Users object');
   mem := TDigestAuthServerMem.Create(fRealm, GetAlgo);
   result := mem; // reference counted before any SetCredential exception
   mem.RequestExpSec := fRequestExpSec;
@@ -5480,8 +5485,9 @@ begin
   begin
     if (users^.Names[i] = '') or
        not VarIsString(users^.Values[i]) or
-       not VariantToUtf8(users^.Values[i], password) or (password = '') then
-      EDigest.RaiseUtf8('Invalid authentication credential', []);
+       not VariantToUtf8(users^.Values[i], password) or
+       (password = '') then
+      EDigest.RaiseU('Invalid authentication credential');
     try
       mem.SetCredential(users^.Names[i], password);
     finally
@@ -5502,12 +5508,13 @@ var
   algo: TDigestAlgo;
 begin
   algo := GetAlgo;
-  if (fFileName = '') or not FileExists(fFileName) then
-    EDigest.RaiseUtf8('Missing authentication credential file', []);
+  if (fFileName = '') or
+     not FileExists(fFileName) then
+    EDigest.RaiseUtf8('Missing authentication credential file %', [fFileName]);
   fileauth := TDigestAuthServerFile.Create(fRealm, fFileName, fFilePassword, algo);
   result := fileauth;
   if fileauth.Count = 0 then
-    EDigest.RaiseUtf8('No matching credentials in authentication file', []);
+    EDigest.RaiseUtf8('No matching credentials in authentication file %', [fFileName]);
   fileauth.RequestExpSec := fRequestExpSec;
 end;
 
@@ -7377,7 +7384,8 @@ var
 begin
   vt := AsnNextBuffer(pos, Buffer, raw);
   result := false;
-  if (raw.Len < 12) or (raw.Len > 60) then
+  if (raw.Len < 12) or
+     (raw.Len > 60) then
     exit;
   tmp[0] := #0;
   case vt of

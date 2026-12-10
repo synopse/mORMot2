@@ -175,6 +175,8 @@ const
   HTTP_RANGENOTSATISFIABLE = 416;
   /// HTTP Status Code for "I'm a teapot"
   HTTP_TEAPOT = 418;
+  /// HTTP Status Code for "Misdirected Request"
+  HTTP_MISDIRECTED_REQUEST = 421;
   /// HTTP Status Code for "Unprocessable Content"
   HTTP_UNPROCESSABLE_CONTENT = 422;
   /// HTTP Status Code for "Upgrade Required"
