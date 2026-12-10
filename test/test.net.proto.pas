@@ -7187,10 +7187,108 @@ var
     Check(NetIsIP6(pointer(txt)));
   end;
 
+  procedure TestIpAddr;
+  var
+    a: TIpAddr;
+    net: TIpSubNet;
+    ip6, saved: TNetIP6;
+    socketaddr: TNetAddr;
+
+    procedure Invalid(const Text: RawUtf8);
+    begin
+      Check(not IpAddrFromText(Text, a, {strict=}true));
+      Check(a.Family = nfUnknown);
+    end;
+
+    procedure Match(const Text: RawUtf8; Expected: boolean);
+    begin
+      if Check(IpAddrFromText(Text, a, {strict=}true)) then
+        Check(IpSubNetMatch(net, a) = Expected, Text);
+    end;
+
+  begin
+    Check(IpAddrFromText('192.0.2.1', a, {strict=}true));
+    Check(a.Family = nfIP4);
+    CheckEqual(a.Ip4, ToIP4('192.0.2.1'));
+    Check(not IpAddrIsLoopback(a));
+    Check(IpAddrFromText('127.9.8.7', a, {strict=}true));
+    Check(IpAddrIsLoopback(a));
+    Check(IpAddrFromText('0.0.0.0', a, {strict=}true));
+    CheckEqual(a.Ip4, 0);
+    Check(IpAddrFromText('255.255.255.255', a, {strict=}true));
+    CheckEqual(a.Ip4, cAnyHost32);
+    Check(IpAddrFromText('192.0.2.1/24', a)); // legacy permissive decoding
+    Check(IpAddrFromText('[::1]', a));
+    Check(a.Family = nfIP6);
+    Check(IpAddrIsLoopback(a));
+    Check(IpAddrFromText('::1', a, {strict=}true));
+    Check(IpAddrIsLoopback(a));
+    Check(IpAddrFromText('::', a, {strict=}true));
+    Check(not IpAddrIsLoopback(a));
+    Check(IpAddrFromText('::ffff:192.0.2.1', a, {strict=}true));
+    Check(a.Family = nfIP6);
+    Check(not IpAddrIsLoopback(a));
+    Invalid('');
+    Invalid('192.0.02.1');
+    Invalid('192.0.2.256');
+    Invalid('192.0.2');
+    Invalid('192.0.2.1.1');
+    Invalid('192.0.2.1 ');
+    Invalid('192.0.2.1'#0'junk');
+    Invalid('192.0.2.1/24');
+    Invalid('192.0.2.1:80');
+    Invalid('192.0.2.1,192.0.2.2');
+    Invalid('192.0. 2.1');
+    Invalid('example.com');
+    Invalid('[::1]');
+    Invalid('[::1]:80');
+    Invalid('::1%lo');
+    Invalid('::1'#0'junk');
+    Invalid('::ffff:192.0.02.1');
+    Invalid('2001:::1');
+    Check(IpSubNetFromText('192.0.2.129/25', net));
+    CheckEqual(net.Prefix, 25);
+    Match('192.0.2.128', true);
+    Match('192.0.2.255', true);
+    Match('192.0.2.127', false);
+    Match('::ffff:192.0.2.129', false);
+    Check(IpSubNetFromText('2001:db8:0:1:abcd::1/65', net));
+    CheckEqual(net.Prefix, 65);
+    Match('2001:db8:0:1:8000::', true);
+    Match('2001:db8:0:1:ffff::', true);
+    Match('2001:db8:0:1:7fff::', false);
+    Match('192.0.2.1', false);
+    Check(IpSubNetFromText('2001:db8::1', net));
+    CheckEqual(net.Prefix, 128);
+    Match('2001:db8::1', true);
+    Match('2001:db8::2', false);
+    Check(IpSubNetFromText('0.0.0.0/0', net));
+    Match('192.0.2.1', true);
+    Match('::1', false);
+    Check(IpSubNetFromText('::/0', net));
+    Match('2001:db8::1', true);
+    Match('192.0.2.1', false);
+    Check(not IpSubNetFromText('192.0.2.1/33', net));
+    Check(net.Family = nfUnknown);
+    Check(not IpSubNetFromText('::/129', net));
+    Check(not IpSubNetFromText('::/64junk', net));
+    Check(not IpSubNetFromText('::/', net));
+    Check(not IpSubNetFromText('::/64/1', net));
+    Check(ToIP6('2001:db8::1234', saved));
+    socketaddr.Clear;
+    Check(socketaddr.SetIP6Port(saved, 80) = nrOk);
+    Check(socketaddr.IP6(ip6));
+    Check(IsEqual(ip6.b, saved.b));
+    Check(socketaddr.SetIP4Port(cLocalhost32, 80) = nrOk);
+    Check(not socketaddr.IP6(ip6));
+    Check(IsEqual(ip6.b, saved.b), 'non-IPv6 leaves output untouched');
+  end;
+
 begin
   CheckEqual(SizeOf(TNetIP4), 4);
   CheckEqual(SizeOf(TNetIP6), 16);
   CheckEqual(SizeOf(TNetAddr), SOCKADDR_SIZE);
+  TestIpAddr;
   txt := '1.2.3.4';
   Check(IPToCardinal(txt, ip4));
   CheckEqual(ip4, $04030201);

@@ -240,6 +240,9 @@ type
     // - returns 0 (i.e. 0.0.0.0) for AF_INET6 or AF_UNIX
     function IP4: TNetIP4;
       {$ifdef FPC}inline;{$endif}
+    /// retrieve the 128-bit IPv6 value without a temporary result copy
+    // - return false and leave value unchanged for other families
+    function IP6(var value: TNetIP6): boolean;
     /// convert an IPv4 value into text, or '' for AF_INET6 or AF_UNIX
     function IP4Short: TShort16;
       {$ifdef FPC} inline; {$endif}
@@ -2043,6 +2046,7 @@ type
     function ToBroadCast: RawUtf8;
   end;
   PIp4SubNet = ^TIp4SubNet;
+  TIp4SubNetDynArray = array of TIp4SubNet;
 
   /// store one TIp4SubNets CIDR mask definition
   TIp4SubNetMask = record
@@ -2103,6 +2107,27 @@ type
       read fSubNet;
   end;
 
+  /// compact numeric IPv4/IPv6 address, in network byte order
+  // - only the member selected by Family is meaningful
+  // - nfUnknown and nfUnix have no IP value
+  TIpAddr = record
+    case Family: TNetFamily of
+      nfIP4: (Ip4: TNetIP4);
+      nfIP6: (Ip6: TNetIP6);
+  end;
+  PIpAddr = ^TIpAddr;
+
+  /// compiled IPv4 or IPv6 CIDR network, with its normalized address and mask
+  // - a plain address is equivalent to /32 or /128, and /0 is valid
+  TIpSubNet = record
+    Prefix: byte;
+    case Family: TNetFamily of
+      nfIP4: (Ip4: TIp4SubNet);
+      nfIP6: (Ip6, Mask6: TNetIP6);
+  end;
+  TIpSubNets = array of TIpSubNet;
+  PIpSubNet = ^TIpSubNet;
+
 const
   /// 'MEL1' 32-bit magic marker used for TIp4SubNets.SaveToBinary format
   IP4SUBNET_MAGIC: cardinal = $314c454d;
@@ -2116,6 +2141,25 @@ function IP4SubNetMatch(P: PCardinalArray; ip4: TNetIP4): boolean; overload;
 /// check if a textual IPv4 matches a registered CIDR sub-network binary buffer
 function IP4SubNetMatch(const bin: RawByteString; const ip4: RawUtf8): boolean; overload;
 
+/// decode a numeric IPv4 or IPv6 address (no DNS lookup)
+// - strict expects the whole input to be an unadorned IP literal: no spaces,
+// brackets, ports, CIDRs, scope IDs, embedded nulls or IPv4 leading zeros
+// - otherwise retain the permissive NetIsIP4/ToIP6 parsing conventions
+// - on failure, Ip.Family is nfUnknown
+function IpAddrFromText(const Text: RawUtf8; var Ip: TIpAddr;
+  Strict: boolean = false): boolean;
+
+/// check an IPv4 loopback (127/8) or the IPv6 loopback (::1)
+function IpAddrIsLoopback(const Ip: TIpAddr): boolean;
+
+/// decode a strict numeric IP address or CIDR, including /0
+// - on failure, SubNet.Family is nfUnknown
+function IpSubNetFromText(const Text: RawUtf8; var SubNet: TIpSubNet): boolean;
+
+/// check a compiled CIDR network against a binary address of the same family
+// - IPv4-mapped IPv6 addresses are IPv6, not implicitly converted to IPv4
+function IpSubNetMatch(const SubNet: TIpSubNet; const Ip: TIpAddr): boolean;
+  {$ifdef HASINLINE}inline;{$endif}
 
 const
   /// the default TCP port as text, as DEFAULT_PORT[Https]
@@ -3224,6 +3268,15 @@ begin
     result := ad4.sin_addr // may be cLocalhost32
   else
     result := 0; // AF_INET6 or AF_UNIX return 0
+end;
+
+function TNetAddr.IP6(var value: TNetIP6): boolean;
+var
+  ad6: TSockAddrIn6 absolute Addr;
+begin
+  result := ad6.sin6_family = AF_INET6;
+  if result then
+    value := ad6.sin6_addr;
 end;
 
 function TNetAddr.IP4Short: TShort16;
@@ -6811,6 +6864,197 @@ begin
             (PCardinal(bin)^ = IP4SUBNET_MAGIC) and
             NetIsIP4(pointer(ip4), @ip32) and
             IP4SubNetMatch(pointer(bin), ip32{%H-});
+end;
+
+
+{ TIpAddr and TIpSubNet }
+
+// unlike NetIsIP4(), consume exactly the supplied bytes, without accepting
+// a separator, internal spaces or ambiguous leading zeros
+function StrictIP4(P: PUtf8Char; Len: PtrInt; var Value: TNetIP4): boolean;
+var
+  i, n, digits, octet: PtrInt;
+begin
+  result := false;
+  if (Len < 7) or
+     (Len > 15) then
+    exit;
+  n := 0;
+  digits := 0;
+  octet := 0;
+  for i := 0 to Len - 1 do
+    case P[i] of
+      '0' .. '9':
+        begin
+          if (digits <> 0) and
+             (octet = 0) then
+            exit; // no leading zeros
+          octet := octet * 10 + ord(P[i]) - ord('0');
+          if octet > 255 then
+            exit;
+          inc(digits);
+        end;
+      '.':
+        begin
+          if (digits = 0) or
+             (n = 3) then
+            exit;
+          PByteArray(@Value)^[n] := octet;
+          inc(n);
+          digits := 0;
+          octet := 0;
+        end;
+    else
+      exit;
+    end;
+  if (n <> 3) or
+     (digits = 0) then
+    exit;
+  PByteArray(@Value)^[3] := octet;
+  result := true;
+end;
+
+function IpAddrFromText(const Text: RawUtf8; var Ip: TIpAddr;
+  Strict: boolean): boolean;
+var
+  i, len, colon: PtrInt;
+  dotted: boolean;
+  ip4: TNetIP4;
+begin
+  Ip.Family := nfUnknown;
+  result := false;
+  if not Strict then
+  begin
+    if NetIsIP4(pointer(Text), @Ip.Ip4) then
+      Ip.Family := nfIP4
+    else if ToIP6(Text, Ip.Ip6) then
+      Ip.Family := nfIP6;
+    result := Ip.Family <> nfUnknown;
+    exit;
+  end;
+  len := length(Text);
+  if (len = 0) or
+     (len > 45) then
+    exit;
+  colon := PosExChar(':', Text);
+  if colon = 0 then
+  begin
+    if not StrictIP4(pointer(Text), len, Ip.Ip4) then
+      exit;
+    Ip.Family := nfIP4;
+  end
+  else
+  begin
+    dotted := false;
+    for i := 1 to len do
+      case Text[i] of
+        ':':
+          colon := i;
+        '.':
+          dotted := true;
+        '0' .. '9', 'a' .. 'f', 'A' .. 'F':
+          ;
+      else
+        exit;
+      end;
+    // enforce the same strict IPv4 syntax for embedded IPv4 addresses,
+    // independently of the platform's inet_pton implementation
+    if dotted and
+       not StrictIP4(PUtf8Char(pointer(Text)) + colon, len - colon, ip4) then
+      exit;
+    if not ToIP6(Text, Ip.Ip6) then
+      exit;
+    Ip.Family := nfIP6;
+  end;
+  result := true;
+end;
+
+function IpAddrIsLoopback(const Ip: TIpAddr): boolean;
+begin
+  case Ip.Family of
+    nfIP4:
+      result := PByte(@Ip.Ip4)^ = 127;
+    nfIP6:
+      with Ip.Ip6 do
+        result := (c0 = 0) and (c1 = 0) and (c2 = 0) and (c3 = $01000000);
+  else
+    result := false;
+  end;
+end;
+
+function IpSubNetFromText(const Text: RawUtf8; var SubNet: TIpSubNet): boolean;
+var
+  ip: TIpAddr;
+  address: RawUtf8;
+  i, slash, bits, maxbits: PtrInt;
+  mask: byte;
+begin
+  result := false;
+  SubNet.Family := nfUnknown;
+  slash := PosExChar('/', Text);
+  if slash = 0 then
+    address := Text
+  else
+    address := copy(Text, 1, slash - 1);
+  if not IpAddrFromText(address, ip, {strict=}true) then
+    exit;
+  if ip.Family = nfIP4 then
+    maxbits := 32
+  else
+    maxbits := 128;
+  bits := maxbits;
+  if slash <> 0 then
+  begin
+    i := length(Text) - slash;
+    if (i = 0) or
+       (i > 3) then
+      exit;
+    bits := 0;
+    for i := slash + 1 to length(Text) do
+    begin
+      if not (Text[i] in ['0' .. '9']) then
+        exit;
+      bits := bits * 10 + ord(Text[i]) - ord('0');
+    end;
+    if bits > maxbits then
+      exit;
+  end;
+  SubNet.Prefix := bits;
+  SubNet.Family := ip.Family;
+  if ip.Family = nfIP4 then
+  begin
+    SubNet.Ip4.mask := IP4Netmask(integer(bits));
+    SubNet.Ip4.ip := ip.Ip4 and SubNet.Ip4.mask;
+  end
+  else
+    for i := 0 to 15 do
+    begin
+      if bits >= 8 then
+        mask := $ff
+      else if bits > 0 then
+        mask := byte($ff and ($ff shl (8 - bits)))
+      else
+        mask := 0;
+      PByteArray(@SubNet.Mask6)^[i] := mask;
+      PByteArray(@SubNet.Ip6)^[i] := PByteArray(@ip.Ip6)^[i] and mask;
+      dec(bits, 8);
+    end;
+  result := true;
+end;
+
+function IpSubNetMatch(const SubNet: TIpSubNet; const Ip: TIpAddr): boolean;
+begin
+  result := false;
+  if SubNet.Family = Ip.Family then
+    case Ip.Family of
+      nfIP4:
+        result := SubNet.Ip4.Match(Ip.Ip4);
+      nfIP6:
+        result := ((Ip.Ip6.c0 and SubNet.Mask6.c0) = SubNet.Ip6.c0) and
+                  ((Ip.Ip6.c1 and SubNet.Mask6.c1) = SubNet.Ip6.c1) and
+                  ((Ip.Ip6.c2 and SubNet.Mask6.c2) = SubNet.Ip6.c2) and
+                  ((Ip.Ip6.c3 and SubNet.Mask6.c3) = SubNet.Ip6.c3);
+    end;
 end;
 
 
