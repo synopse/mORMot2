@@ -168,6 +168,16 @@ Automatic Certificate Management Environment (ACME v2) Client
 - Let's Encrypt - ZeroSSL TLS / HTTPS Encryption Certificates Support
 - HTTP-01 Let's Encrypt - ZeroSSL Challenges HTTP Server on port 80
 
+For an OpenSSL reverse proxy with virtual hosts, use
+`TAcmeHttpProxySettings` and `TAcmeHttpProxyServer` from this unit.
+Load the host configuration with `Settings.LoadVirtualHosts`, set
+`Settings.Acme.KeyStoreFolder` in the configuration or in code, then pass
+the settings to the server's constructor and call `Start`. The WAPT
+sample shows the [domain and listener configuration](../../ex/http-server-wapt/proxy-configuration.md#acme-http-01-and-https-redirects).
+The same classes handle HTTP-01, first issuance and renewal. Hosts with no
+credential yet reject TLS until their own certificate and client CA
+settings have been loaded.
+
 ### mormot.net.ldap
 
 Simple LDAP Protocol Client

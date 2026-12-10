@@ -1,6 +1,6 @@
 """Wire-level WAPT virtual host regression (Python 3.8+, OpenSSL CLI).
 
-Run: python3 test_virtual_hosts.py /path/to/waptserver [--schannel | --acme] [--tls13]
+Run: python3 test_virtual_hosts.py /path/to/waptserver [--schannel | --acme | --acme-pending] [--tls13]
 On Windows run again with --schannel; --tls13 needs OS/provider TLS 1.3.
 """
 import argparse
@@ -166,7 +166,7 @@ class FragmentedTls:
         assert int(reply.split(b" ")[1]) == status, reply
 
 
-def enable_acme(root, config, http_port):
+def enable_acme(root, config, http_port, pending=False):
     settings = json.loads(config.read_text())
     store = root / "acme"
     store.mkdir()
@@ -174,7 +174,8 @@ def enable_acme(root, config, http_port):
     for field, suffix in (("certificate-file", ".crt.pem"),
                           ("private-key-file", ".key.pem")):
         name = "strict" + suffix
-        copyfile(root / host[field], store / name)
+        if not pending:
+            copyfile(root / host[field], store / name)
         host[field] = "acme/" + name
     (store / "strict.json").write_text(json.dumps({
         "contact": "mailto:admin@example.org", "subjects": host["names"],
@@ -185,10 +186,14 @@ def enable_acme(root, config, http_port):
     return store
 
 
-def check_acme(store, http_port):
+def check_acme(store, http_port, pending):
     assert (store / "strict.acme.pem").is_file()
-    assert (store / "strict.crt.pem").read_bytes() == (store.parent / "strict.pem").read_bytes()
-    assert (store / "strict.key.pem").read_bytes() == (store.parent / "strict-key.pem").read_bytes()
+    for pem, source in (("strict.crt.pem", "strict.pem"),
+                        ("strict.key.pem", "strict-key.pem")):
+        if pending:
+            assert not (store / pem).exists()
+        else:
+            assert (store / pem).read_bytes() == (store.parent / source).read_bytes()
     for method, path, status, location in (
             ("GET", "/probe?q=1", 301, "https://strict.example.org/probe?q=1"),
             ("POST", "/probe", 308, "https://strict.example.org/probe"),
@@ -204,7 +209,8 @@ def check_acme(store, http_port):
             conn.close()
 
 
-def run(executable, schannel=False, tls13=False, acme=False):
+def run(executable, schannel=False, tls13=False, acme=False, pending=False):
+    acme = acme or pending
     with tempfile.TemporaryDirectory() as working:
         root = Path(working)
         with socket.socket() as reserve, socket.socket() as http_reserve:
@@ -215,7 +221,7 @@ def run(executable, schannel=False, tls13=False, acme=False):
                 http_port = http_reserve.getsockname()[1]
         config, trust, certs = prepare(root, address[1], schannel, tls13)
         if acme:
-            store = enable_acme(root, config, http_port)
+            store = enable_acme(root, config, http_port, pending)
         # Running from a different directory also tests relative configuration paths.
         elsewhere = root / "cwd"
         elsewhere.mkdir()
@@ -234,7 +240,7 @@ def run(executable, schannel=False, tls13=False, acme=False):
                 raise AssertionError("timed out waiting for WAPT startup")
             assert banner.startswith("WAPT HTTPS frontend listening on "), banner
             if acme:
-                check_acme(store, http_port)
+                check_acme(store, http_port, pending)
 
             def connect(name, context=trust, session=None):
                 sock = socket.create_connection(address, timeout=5)
@@ -271,9 +277,16 @@ def run(executable, schannel=False, tls13=False, acme=False):
                 request(tls, agent, 401, "/protected")
             with connect(agent, client_context("agent")) as tls:
                 request(tls, agent, 403, "/protected")
-            with connect(strict, client_context("strict")) as tls:
-                assert tls.getpeercert(binary_form=True) == certs[strict]
-                request(tls, strict, 403, "/protected")
+            if pending:
+                try:
+                    with connect(strict, client_context("strict")):
+                        raise AssertionError("TLS accepted a host with no credential")
+                except (ssl.SSLError, ConnectionResetError):
+                    pass
+            else:
+                with connect(strict, client_context("strict")) as tls:
+                    assert tls.getpeercert(binary_form=True) == certs[strict]
+                    request(tls, strict, 403, "/protected")
 
             def rejected(name, ctx):
                 try:
@@ -314,6 +327,8 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--schannel", action="store_true")
     mode.add_argument("--acme", action="store_true")
+    mode.add_argument("--acme-pending", action="store_true")
     parser.add_argument("--tls13", action="store_true")
     args = parser.parse_args()
-    run(str(Path(args.executable).resolve()), args.schannel, args.tls13, args.acme)
+    run(str(Path(args.executable).resolve()), args.schannel, args.tls13,
+        args.acme, args.acme_pending)

@@ -1258,7 +1258,7 @@ type
     /// initialize the default settings
     constructor Create; override;
     /// main parsing method of all settings from a host-oriented file
-    procedure LoadVirtualHosts(const FileName: TFileName);
+    procedure LoadVirtualHosts(const FileName: TFileName); virtual;
     /// append and own a given THttpProxyUrlSettings definition at runtime
     // - this instance will be stored and owned in Url[].Settings array
     function AddUrl(one: THttpProxyUrlSettings): THttpProxyUrlSettings;
@@ -1522,6 +1522,9 @@ type
     function SelectCredential(const Name: RawUtf8; Context: PNetTlsContext;
       var Tls: INetTls): integer;
     procedure PrepareVirtualHosts;
+    // load the credential before listening: an override may leave this slot
+    // empty until it can publish a credential with ReloadHostCertificate
+    procedure LoadHostCertificate(HostIndex: integer); virtual;
     procedure CompileTrustedProxies;
     function IsTrustedProxy(const Ip: TIpAddr): boolean;
     procedure ResolveRemoteIP(Connection: THttpAsyncServerConnection;
@@ -5596,6 +5599,11 @@ begin
   previous := nil;
 end;
 
+procedure THttpProxyServer.LoadHostCertificate(HostIndex: integer);
+begin
+  ReloadHostCertificate(HostIndex);
+end;
+
 function THttpProxyServer.SelectCredential(const Name: RawUtf8;
   Context: PNetTlsContext; var Tls: INetTls): integer;
 var
@@ -5611,9 +5619,12 @@ begin
       begin
         fCredentialLock.Lock;
         try
-          Context^ := fCredentials[i].Context;
           Tls := fCredentials[i].Provider;
-          result := i + 1;
+          if Tls <> nil then
+          begin
+            Context^ := fCredentials[i].Context;
+            result := i + 1;
+          end;
         finally
           fCredentialLock.UnLock;
         end;
@@ -5662,7 +5673,7 @@ begin
       SetLength(names, length(names) + 1);
       names[high(names)] := name;
     end;
-    ReloadHostCertificate(i);
+    LoadHostCertificate(i);
   end;
 end;
 

@@ -60,16 +60,17 @@ python3 test_virtual_hosts.py ./waptserver.exe --schannel --tls13
 ## ACME HTTP-01 and HTTPS redirects
 
 With OpenSSL, an optional top-level `acme` block enables the plain HTTP
-listener for ACME HTTP-01 and HTTPS redirects. Start with a PEM certificate
-and key for every SNI host. For hosts managed by ACME, use the matching
-keystore paths as described in the [ACME configuration guide](proxy-configuration.md#acme-http-01-and-https-redirects).
-Renewed server certificates are loaded into the corresponding SNI host for
-new connections, using its configured client CA and certificate policy.
+listener for ACME HTTP-01 and HTTPS redirects. A host managed by ACME can
+start with empty certificate and key destinations. It rejects TLS until
+its first certificate is issued and loaded with its configured client CA
+and certificate policy. Supply a certificate and key at startup for each
+unmanaged host. See the [ACME configuration guide](proxy-configuration.md#acme-http-01-and-https-redirects).
 
 Run the offline wire check with ACME enabled:
 
 ```sh
 python3 test_virtual_hosts.py ./waptserver --acme
+python3 test_virtual_hosts.py ./waptserver --acme-pending
 ```
 
 ## How the sample routes work

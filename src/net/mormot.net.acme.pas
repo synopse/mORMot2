@@ -50,7 +50,8 @@ uses
   mormot.net.http,
   mormot.net.client, // for TJwsHttpClient
   mormot.net.server, // for the standalone HTTP-01 challenge server
-  mormot.net.async;
+  mormot.net.async,
+  mormot.net.proxy;
 
 
 { **************** JWS HTTP-client implementation }
@@ -473,6 +474,49 @@ type
 
 
 { **************** HTTP/HTTPS Fully Featured Multi-Host Web Server }
+
+type
+  /// optional ACME HTTP-01 settings for a native OpenSSL reverse proxy
+  TAcmeProxySettings = class(TSynPersistent)
+  protected
+    fKeyStoreFolder: TFileName;
+    fHttpPort, fDirectoryUrl, fKeyAlgo: RawUtf8;
+    fPrivateKeyPassword: SpiUtf8;
+    fRenewBeforeEndDays, fRenewWaitForSeconds: integer;
+  public
+    constructor Create; override;
+  published
+    property KeyStoreFolder: TFileName read fKeyStoreFolder write fKeyStoreFolder;
+    property HttpPort: RawUtf8 read fHttpPort write fHttpPort;
+    property DirectoryUrl: RawUtf8 read fDirectoryUrl write fDirectoryUrl;
+    property KeyAlgo: RawUtf8 read fKeyAlgo write fKeyAlgo;
+    property PrivateKeyPassword: SpiUtf8 read fPrivateKeyPassword write fPrivateKeyPassword;
+    property RenewBeforeEndDays: integer read fRenewBeforeEndDays write fRenewBeforeEndDays;
+    property RenewWaitForSeconds: integer read fRenewWaitForSeconds write fRenewWaitForSeconds;
+  end;
+
+  /// virtual-host proxy settings with an optional top-level Acme object
+  TAcmeHttpProxySettings = class(THttpProxyServerSettings)
+  protected
+    fAcme: TAcmeProxySettings;
+  public
+    procedure LoadVirtualHosts(const FileName: TFileName); override;
+  published
+    property Acme: TAcmeProxySettings read fAcme;
+  end;
+
+  /// add HTTP-01, HTTPS redirects and certificate renewal to a reverse proxy
+  // - pass a TAcmeHttpProxySettings instance to Create and set Acme.KeyStoreFolder
+  // - each ACME domain JSON must match one host's names and PEM destination paths
+  // - a host awaiting its first credential rejects TLS until issuance succeeds
+  TAcmeHttpProxyServer = class(THttpProxyServer)
+  protected
+    function AcmeSettings: TAcmeProxySettings;
+    function AcmeHostIndex(Client: TAcmeLetsEncryptClient): integer;
+    procedure AcmeCertificateRenewed(Client: TAcmeLetsEncryptClient);
+    procedure LoadHostCertificate(HostIndex: integer); override;
+    procedure AfterServerStarted; override;
+  end;
 
 
 implementation
@@ -1354,7 +1398,8 @@ begin
         continue; // paranoid
       sub := c.Subject[0];
       if GetClient(sub) = c then // avoid duplicated names confusion
-        if not cc.LoadFromFile(c.fSignedCert) or // needs generation
+        if not FileExists(c.fPrivKey) or // incomplete certificate pair
+           not cc.LoadFromFile(c.fSignedCert) or // needs generation
            (cc.GetNotAfter < expired) then       // needs renewal
           AddRawUtf8(needed, sub);
     end;
@@ -1743,6 +1788,145 @@ end;
 
 { **************** HTTP/HTTPS Fully Featured Multi-Host Web Server }
 
+{ TAcmeHttpProxyServer }
+
+constructor TAcmeProxySettings.Create;
+begin
+  inherited Create;
+  fRenewBeforeEndDays := 30;
+  fRenewWaitForSeconds := 30;
+end;
+
+procedure TAcmeHttpProxySettings.LoadVirtualHosts(const FileName: TFileName);
+var
+  config: TFileName;
+begin
+  config := ExpandFileName(FileName);
+  inherited LoadVirtualHosts(config);
+  if (fAcme <> nil) and
+     (fAcme.KeyStoreFolder <> '') then
+  begin
+    if not IsExpandedPath(fAcme.KeyStoreFolder) then
+      fAcme.KeyStoreFolder := ExtractPath(config) + fAcme.KeyStoreFolder;
+    fAcme.KeyStoreFolder := ExpandFileName(fAcme.KeyStoreFolder);
+  end;
+end;
+
+function TAcmeHttpProxyServer.AcmeHostIndex(Client: TAcmeLetsEncryptClient): integer;
+var
+  i, j: integer;
+  host: THttpProxyVirtualHost;
+  samecert, samekey: boolean;
+begin
+  result := -1;
+  for i := 0 to high(Settings.Hosts) do
+  begin
+    host := Settings.Hosts[i];
+    samecert := AnsiCompareFileName(ExpandFileName(host.CertificateFile),
+      Client.CertificateFile) = 0;
+    samekey := AnsiCompareFileName(ExpandFileName(host.PrivateKeyFile),
+      Client.PrivateKeyFile) = 0;
+    if not (samecert or samekey) then
+      continue;
+    if not (samecert and samekey) or (result >= 0) then
+      EHttpProxyServer.RaiseUtf8('ACME certificate and key must belong to one virtual host: %',
+        [Client.CertificateFile]);
+    result := i;
+  end;
+  if result < 0 then
+    EHttpProxyServer.RaiseUtf8('ACME certificate and key do not match any virtual host: %',
+      [Client.CertificateFile]);
+  host := Settings.Hosts[result];
+  if length(host.Names) <> length(Client.Subject) then
+    EHttpProxyServer.RaiseUtf8('ACME subjects must match the host names for %',
+      [Client.CertificateFile]);
+  for j := 0 to high(host.Names) do
+    if not Client.MatchAny(host.Names[j]) then
+      EHttpProxyServer.RaiseUtf8('ACME subjects must match the host names for %',
+        [Client.CertificateFile]);
+end;
+
+procedure TAcmeHttpProxyServer.AcmeCertificateRenewed(Client: TAcmeLetsEncryptClient);
+begin
+  // ReloadHostCertificate builds a full new credential with the same client CA
+  // settings. The HTTPS server joins this renewal worker before Stop clears it.
+  ReloadHostCertificate(AcmeHostIndex(Client));
+end;
+
+function TAcmeHttpProxyServer.AcmeSettings: TAcmeProxySettings;
+begin
+  result := nil;
+  if Settings is TAcmeHttpProxySettings then
+    result := TAcmeHttpProxySettings(Settings).Acme;
+  if (result <> nil) and
+     (result.KeyStoreFolder = '') then
+    result := nil;
+end;
+
+procedure TAcmeHttpProxyServer.LoadHostCertificate(HostIndex: integer);
+var
+  host: THttpProxyVirtualHost;
+  tls: TNetTlsContext;
+begin
+  if AcmeSettings <> nil then
+  begin
+    host := Settings.Hosts[HostIndex];
+    if (host.CertificateFile <> '') and
+       (host.PrivateKeyFile <> '') and
+       (not FileExists(host.CertificateFile) or not FileExists(host.PrivateKeyFile)) then
+    begin
+      // Check the configured mTLS mode now. The TLS provider loads the CA when
+      // the full credential is built. AfterServerStarted checks the ACME mapping.
+      host.SetupTls(tls);
+      if (host.CACertificatesFile <> '') and
+         not FileExists(host.CACertificatesFile) then
+        EHttpProxyServer.RaiseUtf8('Missing client CA file for %', [host.Names[0]]);
+      exit; // the empty slot fails SNI selection until issuance
+    end;
+  end;
+  inherited LoadHostCertificate(HostIndex);
+end;
+
+procedure TAcmeHttpProxyServer.AfterServerStarted;
+var
+  config: TAcmeProxySettings;
+  acme: TAcmeLetsEncryptServer;
+  managed: TBooleanDynArray;
+  i, host: integer;
+begin
+  inherited AfterServerStarted;
+  config := AcmeSettings;
+  if config = nil then
+    exit;
+  if Settings.Hosts = nil then
+    EHttpProxyServer.RaiseU('ACME proxy requires virtual hosts');
+  if @NewNetTls <> @NewOpenSslNetTls then
+    EHttpProxyServer.RaiseU('ACME proxy requires OpenSSL TLS');
+  if config.RenewWaitForSeconds <= 0 then
+    EHttpProxyServer.RaiseU('ACME renew-wait-for-seconds must be positive');
+  acme := TAcmeLetsEncryptServer.CreateAsync(Server, ExpandFileName(config.KeyStoreFolder),
+    config.HttpPort, config.DirectoryUrl, config.KeyAlgo,
+    config.PrivateKeyPassword, AcmeCertificateRenewed);
+  acme.RenewBeforeEndDays := 0;
+  acme.RenewWaitForSeconds := config.RenewWaitForSeconds;
+  acme.LoadFromKeyStoreFolder;
+  if acme.Client = nil then
+    EHttpProxyServer.RaiseU('No ACME domain definitions were loaded');
+  SetLength(managed, length(Settings.Hosts));
+  for i := 0 to high(acme.Client) do
+  begin
+    host := AcmeHostIndex(acme.Client[i]);
+    managed[host] := true;
+    if Settings.Hosts[host].PrivateKeyPassword <> config.PrivateKeyPassword then
+      EHttpProxyServer.RaiseUtf8('ACME and virtual host private key passwords differ for %',
+        [acme.Client[i].PrivateKeyFile]);
+  end;
+  for host := 0 to high(managed) do
+    if not managed[host] and (fCredentials[host].Provider = nil) then
+      EHttpProxyServer.RaiseUtf8('No ACME domain definition for host % with missing PEM files',
+        [Settings.Hosts[host].Names[0]]);
+  acme.RenewBeforeEndDays := config.RenewBeforeEndDays;
+end;
 
 
 initialization

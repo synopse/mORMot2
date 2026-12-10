@@ -859,7 +859,7 @@ acme: {
 | `directory-url` | Let's Encrypt staging | ACME directory URL. Use staging to validate the setup before specifying a production directory. Staging certificates use a test CA. |
 | `key-algo` | `x509-es256` | mORMot certificate algorithm used by the ACME client. |
 | `private-key-password` | Empty | Optional password for issued server keys. Set the same password on each managed host. Restrict access to configuration and key files. |
-| `renew-before-end-days` | `30` | Check for certificates that expire within this window at startup and roughly twice a day. Set to `0` to disable automatic renewal while keeping the HTTP listener and redirects. |
+| `renew-before-end-days` | `30` | Check for missing certificates and certificates that expire within this window at startup and roughly twice a day. Set to `0` to disable automatic issuance and renewal while keeping the HTTP listener and redirects. |
 | `renew-wait-for-seconds` | `30` | Positive ACME wait budget per certificate. |
 
 Put one JSON domain definition per managed WAPT host in the keystore.
@@ -884,13 +884,18 @@ base filename for the PEM certificate and key in the host block:
 }
 ```
 
-Install an initial valid certificate/key pair at those paths before
-starting WAPT. For first issuance, a short-lived bootstrap certificate
-that expires within the renewal window is enough to start the listener.
+For first issuance, configure the PEM destination paths and leave the
+files absent. Keep `renew-before-end-days` positive. The HTTP listener
+starts immediately and serves the CA's challenge while the pending host
+rejects TLS. On success, WAPT loads the issued certificate and key with
+that host's existing client CA and certificate policy. If issuance fails,
+the host remains unavailable over HTTPS and ACME retries on its normal
+schedule. Other hosts continue to serve their own HTTPS traffic.
+
 ACME creates a separate `.acme.pem` account key when needed. Providers
 that require External Account Binding accept the existing `eab` object
 with `algo`, `kid` and `mac_key` in the domain JSON. Hosts without a
-domain JSON keep using their configured certificates.
+domain JSON still need a configured certificate and key at startup.
 
 On the plain HTTP listener, active challenge tokens are served directly
 and inactive tokens return `404`. Other requests redirect to the same
