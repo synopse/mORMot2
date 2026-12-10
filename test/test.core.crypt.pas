@@ -74,6 +74,7 @@ type
     procedure Kdf(a: TSignAlgo; const key, exp, msg: RawUtf8;
       const lab: RawUtf8 = 'kerberos'; const ctx: RawUtf8 = '');
     procedure TestSCript(api: TSCriptRaw; const name: RawUtf8);
+    procedure TestArgon2id(api: TArgon2Raw; const name: RawUtf8);
     procedure OpenSslTest(Algo: THashAlgo; const msg, exp: RawUtf8); overload;
     procedure OpenSslTest(Algo: THashAlgo; const msg, key, exp: RawUtf8); overload;
   published
@@ -228,6 +229,45 @@ begin
       'deb2b9830d69de5492651e4506ae5776d96d40f67aaee37e1777b8ad5c3111432' +
       'bb3b6f7e1264401879e641ae', 'this is a long '#0' password',
       'and this is a long '#0' salt', 16384, 8, 1);
+  NotifyTestSpeed('%', [name], 0, 0, @timer, fOwner.MultiThread);
+end;
+
+procedure TTestCoreCrypto.TestArgon2id(api: TArgon2Raw; const name: RawUtf8);
+
+  procedure One(const Expected, Password, Salt: RawByteString; M, T, P: cardinal);
+  begin
+    CheckEqual(BinToHexLower(api(Password, Salt, M, T, P, length(Expected) shr 1)),
+      Expected, name);
+  end;
+
+var
+  timer: TPrecisionTimer;
+begin
+  if not Assigned(api) then
+    exit;
+  timer.Start;
+  // reference values from phc-winner-argon2 and argon2-cffi
+  One('09316115d5cf24ed5a15a31a3ba326e5cf32edc24702987c02b6566f61913cf7',
+      'password', 'somesalt', 65536, 2, 1);
+  One('6d093c501fd5999645e0ea3bf620d7b8be7fd2db59c20d9fff9539da2bf57037',
+      'password', 'somesalt', 256, 2, 2);
+  One('f25048ec48311a804ea9edd74e08c30765aa0f8d47c2a5b5a6097243cdf2e5ce',
+      'password', 'somesaltsomesalt', 32, 3, 4); // M = 8 * P
+  One('1c52926f8d62e9fe93c74ac27f3e6fc68c8d5b09cd1f9b6272945209dafc3d76',
+      '', 'somesalt', 64, 1, 1);
+  One('399ba35595cf694e5f9c60c7e5add144626adf42e52411367bf08fba844da660d' +
+      '8bd5ddccb0284fb323136193b91b3d3b1fa53bdf3b98eeedabf13c3ee5f31ea',
+      'this is a password'#0, HexToBin('0102030405060708090a0b0c0d0e0f10'),
+      1024, 1, 8);
+  One('f4eb36616f43f2a0bf33d7b44f44a38e',
+      'password', HexToBin('688d91d21a43c8b9b796d2dafb5febbd'), 512, 2, 2);
+  // invalid parameters
+  CheckEqual(api('password', 'saltsal', 64, 2, 1, 32), '', 'salt<8');
+  CheckEqual(api('password', 'somesalt', 15, 2, 2, 32), '', 'M<8*P');
+  CheckEqual(api('password', 'somesalt', 64, 0, 1, 32), '', 'T=0');
+  CheckEqual(api('password', 'somesalt', 64, 2, 0, 32), '', 'P=0');
+  CheckEqual(api('password', 'somesalt', 64, 2, 1, 3), '', 'DestLen<4');
+  CheckEqual(api('password', 'somesalt', 1 shl 20 + 1, 1, 1, 32), '', '1GB');
   NotifyTestSpeed('%', [name], 0, 0, @timer, fOwner.MultiThread);
 end;
 
@@ -2201,7 +2241,7 @@ var
   unalign: PtrInt;
   n, rnd, dig: integer;
   i64: Int64;
-  logN, blocksize, parallel, r,
+  logN, blocksize, parallel, r, mem, iter,
   exp321, exp322, exp323, exp324, exp325, exp326: cardinal;
   exp641, exp642: QWord;
   h, h2: THashAlgo;
@@ -2473,9 +2513,83 @@ begin
   exp := '$scrypt$ln=8,r=8,p=1$WKs1xljLudd6z9kbY0wpJQ$yCR4iDZYDKv+iEJj6yHY0lv/epnfB6f/w1EbXrsJOuQ';
   Check(ModularCryptVerify('password', exp) = mcfSCrypt);
   Check(ModularCryptVerify('pAssword', exp) = mcfInvalid);
+  // Argon2id is implemented by OpenSSL 3.2+ only
+  TestArgon2id(Argon2id, 'Argon2id');
+  {$ifdef USE_OPENSSL}
+  if OpenSslIsAvailable and
+     not Assigned(Argon2id) then // OpenSSL 1.1/3.0/3.1
+    CheckEqual(OpenSslArgon2id('password', 'somesalt', 64, 2, 1, 32), '');
+  {$endif USE_OPENSSL}
+  r := Argon2idRounds; // default values
+  Argon2idRoundsDecode(r, mem, iter, parallel);
+  Check(r = $04000064);
+  CheckEqual(mem, 65536);
+  CheckEqual(iter, 3);
+  CheckEqual(parallel, 4);
+  Argon2idRoundsDecode(0, mem, iter, parallel);
+  CheckEqual(mem, 65536);
+  CheckEqual(iter, 3);
+  CheckEqual(parallel, 4);
+  Check(Argon2idRounds(4, 1, 2) = Argon2idRounds(16, 1, 2), 'M>=8*P');
+  Argon2idRoundsDecode(Argon2idRounds(4194303, 31, 31), mem, iter, parallel);
+  CheckEqual(mem, 4194303);
+  CheckEqual(iter, 31);
+  CheckEqual(parallel, 31);
+  exp := '$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc';
+  nfo := '';
+  Check(ModularCryptIdentify(exp, @nfo) = mcfArgon2id);
+  CheckEqual(nfo, '$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$');
+  Check(ModularCryptIdentify('#argon2id$v=19$m=8,t=1,p=1$c29tZXNhbHQ$') = mcfArgon2id);
+  Check(ModularCryptIdentify('$argon2id$v=19$m=4194303,t=31,p=31$c29tZXNhbHQ$') = mcfArgon2id);
+  Check(ModularCryptIdentify('$argon2id$v=19$m=248,t=1,p=31$c29tZXNhbHQ$') = mcfArgon2id);
+  Check(ModularCryptIdentify('$argon2id$v=16$m=65536,t=2,p=1$c29tZXNhbHQ$') = mcfInvalid);
+  Check(ModularCryptIdentify('$argon2id$m=65536,t=2,p=1$c29tZXNhbHQ$') = mcfInvalid);
+  Check(ModularCryptIdentify('$argon2id$v=19$m=65536,p=1,t=2$c29tZXNhbHQ$') = mcfInvalid);
+  Check(ModularCryptIdentify('$argon2id$v=19$m=65536,t=0,p=1$c29tZXNhbHQ$') = mcfInvalid);
+  Check(ModularCryptIdentify('$argon2id$v=19$m=65536,t=32,p=1$c29tZXNhbHQ$') = mcfInvalid);
+  Check(ModularCryptIdentify('$argon2id$v=19$m=65536,t=2,p=0$c29tZXNhbHQ$') = mcfInvalid);
+  Check(ModularCryptIdentify('$argon2id$v=19$m=65536,t=2,p=32$c29tZXNhbHQ$') = mcfInvalid);
+  Check(ModularCryptIdentify('$argon2id$v=19$m=7,t=1,p=1$c29tZXNhbHQ$') = mcfInvalid);
+  Check(ModularCryptIdentify('$argon2id$v=19$m=247,t=1,p=31$c29tZXNhbHQ$') = mcfInvalid);
+  Check(ModularCryptIdentify('$argon2id$v=19$m=4194304,t=1,p=1$c29tZXNhbHQ$') = mcfInvalid);
+  Check(ModularCryptIdentify('$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ!$') = mcfInvalid);
+  Check(ModularCryptIdentify('$argon2i$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$') = mcfUnknown);
+  if Assigned(Argon2id) then
+  begin
+    Check(ModularCryptVerify('password', exp) = mcfArgon2id);
+    Check(ModularCryptVerify('pAssword', exp) = mcfInvalid);
+    Check(ModularCryptVerify('password', exp, [],
+      Argon2idRounds(65536, 2, 1)) = mcfArgon2id);
+    Check(ModularCryptVerify('password', exp, [],
+      Argon2idRounds(65535, 31, 31)) = mcfInvalid, 'maxrounds');
+    exp := '$argon2id$v=19$m=512,t=2,p=2$aI2R0hpDyLm3ltLa+1/rvQ$9Os2YW9D8qC/M9e0T0Sjjg';
+    Check(ModularCryptVerify('password', exp) = mcfArgon2id, '16 bytes');
+    CheckEqual(Argon2idHash('password', 'aI2R0hpDyLm3ltLa+1/rvQ', 512, 2, 2,
+      nil, 16), exp);
+    SetLength(exp, length(exp) - 1);
+    Check(ModularCryptVerify('password', exp) = mcfInvalid, 'truncated');
+    exp := '$argon2id$v=19$m=512,t=2,p=2$aI2R0hpDyLm3ltLa+1/rvQ$' +
+      'BvC6V6GBOvEZSlfVsQlVOIIHKhcUzBWRQpm1yfcyLLk'; // from passlib
+    Check(ModularCryptVerify('password', exp) = mcfArgon2id, 'passlib');
+    CheckEqual(ModularCryptHash(
+      '$argon2id$v=19$m=65536,t=3,p=4$aI2R0hpDyLm3ltLa+1/rvQ$', 'password'),
+      '$argon2id$v=19$m=65536,t=3,p=4$aI2R0hpDyLm3ltLa+1/rvQ$' +
+      'TDzt25RFmB353b+Mhn54hy4C41IuUbKDo2+WO1Pznck'); // from argon2-cffi
+  end
+  else
+  begin
+    CheckEqual(ModularCryptHash(mcfArgon2id, 'password'), '', 'no OpenSSL 3.2');
+    Check(ModularCryptVerify('password', exp) = mcfInvalid, 'no OpenSSL 3.2');
+  end;
+  for n := 1 to 200 do // OpenSSL 3.2+ may not be available on the client side
+    Check(ModularCryptIdentify(ModularCryptFakeInfo(UInt32ToUtf8(n))) in
+      [succ(mcfMd5Crypt) .. mcfSCrypt], 'fake');
   // validate "Modular Crypt" formats
   for mcf := mcfMd5Crypt to high(mcf) do
   begin
+    if (mcf = mcfArgon2id) and
+       not Assigned(Argon2id) then
+      continue; // OpenSSL 3.2+ is required
     for n := 1 to 10 do
     begin
       RandomByteString(n * 7, pw); // should reach at least 64 bytes = 512-bit
@@ -2490,6 +2604,14 @@ begin
             SCryptRoundsDecode(rnd, logN, blocksize, parallel);
             CheckEqual(logN, 4 + (n shr 2));
             CheckEqual(blocksize, 8);
+            CheckEqual(parallel, n);
+          end;
+        mcfArgon2id:
+          begin
+            rnd := Argon2idRounds(64 * n, 1 + (n shr 2), n);
+            Argon2idRoundsDecode(rnd, mem, iter, parallel);
+            CheckEqual(mem, 64 * n);
+            CheckEqual(iter, 1 + (n shr 2));
             CheckEqual(parallel, n);
           end;
       else
@@ -2549,6 +2671,9 @@ begin
   end;
   for mcf := mcfMd5Crypt to high(mcf) do
   begin
+    if (mcf = mcfArgon2id) and
+       not Assigned(Argon2id) then
+      continue; // OpenSSL 3.2+ is required
     timer.Start; // output password hash with default values
     u := ModularCryptHash(mcf, 'password');
     if not fOwner.MultiThread then

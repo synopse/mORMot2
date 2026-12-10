@@ -171,6 +171,10 @@ type
   TSCriptRaw = function(const Password: RawUtf8; const Salt: RawByteString;
     N, R, P, DestLen: PtrUInt): RawByteString;
 
+  /// the prototype of our Argon2id() raw function
+  TArgon2Raw = function(const Password: RawUtf8; const Salt: RawByteString;
+    M, T, P: cardinal; DestLen: PtrUInt): RawByteString;
+
 var
   /// 32-bit truncation of GoLang runtime aeshash, using aesni opcode
   // - just a wrapper around AesNiHash128() with proper 32-bit zeroing
@@ -213,6 +217,15 @@ var
   // function directly with e.g. N=1048576=2^20, R=8, P=1 (1.23s and 1GB) to
   // compute the binary encryption key
   SCrypt: TSCriptRaw;
+
+  /// Argon2id raw implementation function
+  // - injected by mormot.crypt.openssl.pas with OpenSSL 3.2 and later, so is
+  // nil if no such library is available
+  // - as defined by RFC 9106, with M the memory size in KB, T the number of
+  // passes and P the degree of parallelism (lanes)
+  // - for password storage and interactive login, consider Argon2idHash() from
+  // mormot.crypt.secure.pas with default M=65536 (64MB), T=3 and P=4
+  Argon2id: TArgon2Raw;
 
 
 { *************** 256-bit BigInt Low-Level Computation for ECC }

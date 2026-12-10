@@ -594,6 +594,10 @@ const
   EVP_PKEY_CTRL_SCRYPT_P = EVP_PKEY_ALG_CTRL + 12;
   EVP_PKEY_CTRL_SCRYPT_MAXMEM_BYTES = EVP_PKEY_ALG_CTRL + 13;
 
+  OSSL_PARAM_UNSIGNED_INTEGER = 2;
+  OSSL_PARAM_OCTET_STRING = 5;
+  OSSL_PARAM_UNMODIFIED = PtrUInt(-1);
+
   EVP_F_EVP_PKEY_DERIVE = 153;
   EVP_F_EVP_PKEY_DERIVE_INIT = 154;
   EVP_F_EVP_PKEY_DERIVE_SET_PEER = 155;
@@ -1443,6 +1447,20 @@ type
 
   POSSL_LIB_CTX = type pointer;
   POSSL_PROVIDER = type pointer;
+
+  PEVP_KDF = type pointer;
+  PEVP_KDF_CTX = type pointer;
+
+  /// OpenSSL 3.x parameter item, as used e.g. by EVP_KDF_derive()
+  // - an array of OSSL_PARAM should end with a key = nil item
+  OSSL_PARAM = record
+    key: PUtf8Char;
+    data_type: cardinal;
+    data: pointer;
+    data_size: PtrUInt;
+    return_size: PtrUInt;
+  end;
+  POSSL_PARAM = ^OSSL_PARAM;
 
   PBIO_METHOD = type pointer;
   PPBIO_METHOD = ^PBIO_METHOD;
@@ -2700,6 +2718,12 @@ function OpenSSL_version(typ: integer): PUtf8Char; cdecl;
 function OSSL_PROVIDER_load(libctx: POSSL_LIB_CTX; name: PAnsiChar): POSSL_PROVIDER; cdecl;
 function OSSL_PROVIDER_set_default_search_path(libctx: POSSL_LIB_CTX; path: PAnsiChar): integer; cdecl;
 function OSSL_PROVIDER_available(libctx: POSSL_LIB_CTX; name: PAnsiChar): integer; cdecl;
+function EVP_KDF_fetch(libctx: POSSL_LIB_CTX; algorithm, properties: PAnsiChar): PEVP_KDF; cdecl;
+procedure EVP_KDF_free(kdf: PEVP_KDF); cdecl;
+function EVP_KDF_CTX_new(kdf: PEVP_KDF): PEVP_KDF_CTX; cdecl;
+procedure EVP_KDF_CTX_free(ctx: PEVP_KDF_CTX); cdecl;
+function EVP_KDF_derive(ctx: PEVP_KDF_CTX; key: PByte; keylen: PtrUInt;
+  params: POSSL_PARAM): integer; cdecl;
 function X509_print(bp: PBIO; x: PX509): integer; cdecl;
 
 
@@ -2917,6 +2941,17 @@ function ParsePkcs12(const Saved: RawByteString; const Password: SpiUtf8;
 // on non-Intel (e.g. ARM) platforms - where RawSCrypt() is less optimized
 function OpenSslSCrypt(const Password: RawUtf8; const Salt: RawByteString;
   N, R, P, DestLen: PtrUInt): RawByteString;
+
+/// low-level Argon2id hash computation with OpenSSL 3.2 and later
+// - as defined by RFC 9106, with M the memory size in KB, T the number of
+// passes (iterations), P the degree of parallelism (lanes), and no secret nor
+// associated data - computed in a single thread, which gives the same result
+// - returns '' if Argon2id is not available, e.g. on OpenSSL 1.1, 3.0 or 3.1,
+// or if the parameters are invalid: Salt should be at least 8 bytes, M at
+// least 8 * P, DestLen at least 4 bytes, and M is limited to 1GB of RAM
+// - assigned with OpenSSL 3.2+ to mormot.crypt.core.pas Argon2id() redirection
+function OpenSslArgon2id(const Password: RawUtf8; const Salt: RawByteString;
+  M, T, P: cardinal; DestLen: PtrUInt): RawByteString;
 
 type
   /// a convenient PX509 array wrapper to leverage mormot.core.os.security PEM cache
@@ -4000,12 +4035,17 @@ type
     OSSL_PROVIDER_load: function(libctx: POSSL_LIB_CTX; name: PAnsiChar): POSSL_PROVIDER; cdecl;
     OSSL_PROVIDER_set_default_search_path: function(libctx: POSSL_LIB_CTX; path: PAnsiChar): integer; cdecl;
     OSSL_PROVIDER_available: function(libctx: POSSL_LIB_CTX; name: PAnsiChar): integer; cdecl;
+    EVP_KDF_fetch: function(libctx: POSSL_LIB_CTX; algorithm, properties: PAnsiChar): PEVP_KDF; cdecl;
+    EVP_KDF_free: procedure(kdf: PEVP_KDF); cdecl;
+    EVP_KDF_CTX_new: function(kdf: PEVP_KDF): PEVP_KDF_CTX; cdecl;
+    EVP_KDF_CTX_free: procedure(ctx: PEVP_KDF_CTX); cdecl;
+    EVP_KDF_derive: function(ctx: PEVP_KDF_CTX; key: PByte; keylen: PtrUInt; params: POSSL_PARAM): integer; cdecl;
     // expected to be the last entry in OpenSslInitialize() below
     X509_print: function(bp: PBIO; x: PX509): integer; cdecl;
   end;
 
 const
-  LIBCRYPTO_ENTRIES: array[0..366] of PAnsiChar = (
+  LIBCRYPTO_ENTRIES: array[0..371] of PAnsiChar = (
     'CRYPTO_malloc',
     'CRYPTO_set_mem_functions',
     'CRYPTO_free',
@@ -4371,6 +4411,11 @@ const
     '?OSSL_PROVIDER_load',                    // OpenSSL 3 only
     '?OSSL_PROVIDER_set_default_search_path', // OpenSSL 3 only
     '?OSSL_PROVIDER_available',               // OpenSSL 3 only
+    '?EVP_KDF_fetch',                         // OpenSSL 3 only
+    '?EVP_KDF_free',
+    '?EVP_KDF_CTX_new',
+    '?EVP_KDF_CTX_free',
+    '?EVP_KDF_derive',
     'X509_print',
     nil);
 
@@ -6343,6 +6388,43 @@ begin
     result := 0; // unsupported in openssl 1.1 - 0 indicates an OpenSSL error
 end;
 
+function EVP_KDF_fetch(libctx: POSSL_LIB_CTX; algorithm, properties: PAnsiChar): PEVP_KDF;
+begin
+  if Assigned(libcrypto.EVP_KDF_fetch) then
+    result := libcrypto.EVP_KDF_fetch(libctx, algorithm, properties)
+  else
+    result := nil; // unsupported in openssl 1.1
+end;
+
+procedure EVP_KDF_free(kdf: PEVP_KDF);
+begin
+  if Assigned(libcrypto.EVP_KDF_free) then
+    libcrypto.EVP_KDF_free(kdf);
+end;
+
+function EVP_KDF_CTX_new(kdf: PEVP_KDF): PEVP_KDF_CTX;
+begin
+  if Assigned(libcrypto.EVP_KDF_CTX_new) then
+    result := libcrypto.EVP_KDF_CTX_new(kdf)
+  else
+    result := nil; // unsupported in openssl 1.1
+end;
+
+procedure EVP_KDF_CTX_free(ctx: PEVP_KDF_CTX);
+begin
+  if Assigned(libcrypto.EVP_KDF_CTX_free) then
+    libcrypto.EVP_KDF_CTX_free(ctx);
+end;
+
+function EVP_KDF_derive(ctx: PEVP_KDF_CTX; key: PByte; keylen: PtrUInt;
+  params: POSSL_PARAM): integer;
+begin
+  if Assigned(libcrypto.EVP_KDF_derive) then
+    result := libcrypto.EVP_KDF_derive(ctx, key, keylen, params)
+  else
+    result := 0; // unsupported in openssl 1.1 - 0 indicates an OpenSSL error
+end;
+
 function X509_print(bp: PBIO; x: PX509): integer;
 begin
   result := libcrypto.X509_print(bp, x);
@@ -8023,6 +8105,30 @@ function OSSL_PROVIDER_set_default_search_path(libctx: POSSL_LIB_CTX; path: PAns
 
 function OSSL_PROVIDER_available(libctx: POSSL_LIB_CTX; name: PAnsiChar): integer; cdecl;
   external LIB_CRYPTO name _PU + 'OSSL_PROVIDER_available';
+
+function EVP_KDF_fetch(libctx: POSSL_LIB_CTX; algorithm, properties: PAnsiChar): PEVP_KDF; cdecl;
+begin
+  result := nil; // only OpenSSL 1.1 is supported yet as static linking
+end;
+
+procedure EVP_KDF_free(kdf: PEVP_KDF); cdecl;
+begin
+end;
+
+function EVP_KDF_CTX_new(kdf: PEVP_KDF): PEVP_KDF_CTX; cdecl;
+begin
+  result := nil; // only OpenSSL 1.1 is supported yet as static linking
+end;
+
+procedure EVP_KDF_CTX_free(ctx: PEVP_KDF_CTX); cdecl;
+begin
+end;
+
+function EVP_KDF_derive(ctx: PEVP_KDF_CTX; key: PByte; keylen: PtrUInt;
+  params: POSSL_PARAM): integer; cdecl;
+begin
+  result := 0; // only OpenSSL 1.1 is supported yet as static linking
+end;
 
 function X509_print(bp: PBIO; x: PX509): integer; cdecl;
   external LIB_CRYPTO name _PU + 'X509_print';
@@ -11682,6 +11788,64 @@ begin
      FastAssignNew(result);
   finally
     EVP_PKEY_CTX_free(ctx);
+  end;
+end;
+
+procedure SetParam(var p: OSSL_PARAM; key: PUtf8Char; typ: cardinal;
+  data: pointer; len: PtrUInt);
+begin
+  p.key := key;
+  p.data_type := typ;
+  p.data := data;
+  p.data_size := len;
+  p.return_size := OSSL_PARAM_UNMODIFIED;
+end;
+
+function OpenSslArgon2id(const Password: RawUtf8; const Salt: RawByteString;
+  M, T, P: cardinal; DestLen: PtrUInt): RawByteString;
+var
+  kdf: PEVP_KDF;
+  ctx: PEVP_KDF_CTX;
+  pwd: pointer;
+  empty: byte;
+  v: array[0..2] of cardinal;
+  par: array[0..5] of OSSL_PARAM;
+begin
+  FastAssignNew(result);
+  // validate parameters - see RFC 9106 #3.1
+  if (DestLen < 4) or
+     (length(Salt) < 8) or
+     (T = 0) or
+     (P = 0) or
+     (P > $ffffff) or
+     (M < P * 8) or
+     (M > 1 shl 20) then // consume up to 1GB of RAM
+    exit;
+  kdf := EVP_KDF_fetch(nil, 'ARGON2ID', nil);
+  if kdf = nil then
+    exit; // OpenSSL 3.2+ is required
+  ctx := EVP_KDF_CTX_new(kdf);
+  EVP_KDF_free(kdf); // ctx owns its own reference
+  if ctx <> nil then
+  try
+    empty := 0; // OpenSSL rejects nil data pointers even for a zero-length input
+    pwd := pointer(Password);
+    if pwd = nil then
+      pwd := @empty;
+    v[0] := T;
+    v[1] := M;
+    v[2] := P;
+    SetParam(par[0], 'pass', OSSL_PARAM_OCTET_STRING, pwd, length(Password));
+    SetParam(par[1], 'salt', OSSL_PARAM_OCTET_STRING, pointer(Salt), length(Salt));
+    SetParam(par[2], 'iter', OSSL_PARAM_UNSIGNED_INTEGER, @v[0], 4);
+    SetParam(par[3], 'memcost', OSSL_PARAM_UNSIGNED_INTEGER, @v[1], 4);
+    SetParam(par[4], 'lanes', OSSL_PARAM_UNSIGNED_INTEGER, @v[2], 4);
+    FillCharFast(par[5], SizeOf(par[5]), 0); // key = nil to end the list
+    if EVP_KDF_derive(ctx, FastNewRawByteString(result, DestLen), DestLen,
+         @par) <> OPENSSLSUCCESS then
+      FastAssignNew(result);
+  finally
+    EVP_KDF_CTX_free(ctx);
   end;
 end;
 

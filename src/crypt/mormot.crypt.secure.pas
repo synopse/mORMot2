@@ -826,6 +826,9 @@ type
   // any password, e.g. > than 72 bytes (following passlib.hash.bcrypt_sha256)
   // - mcfSCrypt is the SCrypt memory-intensive hashing algorithm, implemented in
   // mormot.crypt.other.pas or in mormot.crypt.openssl.pas via global SCrypt()
+  // - mcfArgon2id is the Argon2id memory-hard hashing algorithm, following the
+  // passlib.hash.argon2 format, and implemented only by mormot.crypt.openssl.pas
+  // with OpenSSL 3.2 or later via global Argon2id()
   // - in practice: use safest mcfBCryptSha256 or mcfSCrypt if possible
   TModularCryptFormat = (
     mcfInvalid,
@@ -839,7 +842,8 @@ type
     mcfPbkdf2Sha3,
     mcfBCrypt,
     mcfBCryptSha256,
-    mcfSCrypt);
+    mcfSCrypt,
+    mcfArgon2id);
   PModularCryptFormat = ^TModularCryptFormat;
   /// allow to specify several ModularCryptIdentify/ModularCryptVerify algorithms
   TModularCryptFormats = set of TModularCryptFormat;
@@ -1209,13 +1213,15 @@ procedure Pbkdf2HmacSha512(const password, salt: RawByteString;
 const
   MCF_ALGO: array[TModularCryptFormat] of THashAlgo = (hfShake128, hfShake128,
     hfMD5, hfSHA256, hfSHA512, hfSHA1, hfSHA256, hfSHA512, hfSHA3_512,
-    hfShake128, hfSHA256, hfSHA256);
+    hfShake128, hfSHA256, hfSHA256, hfSHA256);
 
 /// compute the "Modular Crypt" hash of a given password
 // - as returned by the python passlib library
 // - see associated ModularCryptIdentify/ModularCryptVerify() functions
 // - for mcfBCrypt, rounds is the 2^Cost value, so should be in 4..31 range
 // - for mcfSCrypt, rounds is <logN:5-bit:1..31><R:14-bit:1..16384><P:13-bit:1..8192>
+// - for mcfArgon2id, rounds is <M:22-bit:8..4194303><T:5-bit:1..31><P:5-bit:1..31>
+// as computed by Argon2idRounds(), and it returns '' without OpenSSL 3.2+
 // - with default rounds=0 timings on a Core i5-13500 with SHA-NI are Md5Crypt=77us
 // Sha256Crypt=35.91ms Sha512Crypt=94.18ms Pbkdf2Sha1=68.28ms Pbkdf2Sha256=35.89ms
 // Pbkdf2Sha512=110.55ms Pbkdf2Sha3=112.58ms BCrypt=169.59ms BCryptSha256=170.85ms
@@ -1249,12 +1255,15 @@ function ModularCryptIdentify(const hash: RawUtf8;
 // - if allowed is not default [], it would return mcfUnknown if not in this set
 // - you can also specify maxrounds, if you want to avoid any potential DoS
 // from forged hash values with artificially high number of rounds
+// - for mcfArgon2id, maxrounds is compared with Argon2idRounds(), whose high
+// bits are the memory size, e.g. Argon2idRounds(65536, 31, 31) limits to 64MB
 function ModularCryptVerify(const password, hash: RawUtf8;
   allowed: TModularCryptFormats = []; maxrounds: cardinal = 0): TModularCryptFormat;
 
 /// low-level parsing function used by TSynHasher.UnixCryptVerify() and
 // ModularCryptIdentify/ModularCryptVerify
 // - for mcfSCrypt, rounds is <logN:5-bit:1..31><R:14-bit:1..16384><P:13-bit:1..8192>
+// - for mcfArgon2id, rounds is <M:22-bit:8..4194303><T:5-bit:1..31><P:5-bit:1..31>
 function ModularCryptParse(var P: PUtf8Char; var rounds: cardinal;
   var salt: RawUtf8): TModularCryptFormat;
 
@@ -1294,6 +1303,36 @@ procedure SCryptRoundsDecode(Rounds: cardinal; out LogN, BlockSize, Parallel: ca
 function SCryptHash(const Password: RawUtf8; const Salt: RawUtf8 = '';
   LogN: PtrUInt = 16; BlockSize: PtrUInt = 8; Parallel: PtrUInt = 2;
   HashPos: PInteger = nil; Api: TSCriptRaw = nil): RawUtf8;
+
+/// compute the fake "rounds" value for ModularCryptHash(mcfArgon2id)
+// - i.e. <M:22-bit:8..4194303><T:5-bit:1..31><P:5-bit:1..31>
+// - accepts MemoryKB as [8*Parallel..4194303], Iterations as [1..31] and
+// Parallel as [1..31] - out of range values are truncated
+// - default is M=65536 (64MB), T=3, P=4 as recommended by RFC 9106 #4
+function Argon2idRounds(MemoryKB: cardinal = 65536; Iterations: cardinal = 3;
+  Parallel: cardinal = 4): cardinal;
+
+/// decode the fake "rounds" value for ModularCryptHash(mcfArgon2id)
+// - is the reverse function of Argon2idRounds()
+// - for Rounds = 0, returns default M=65536 (64MB), T=3, P=4 values
+procedure Argon2idRoundsDecode(Rounds: cardinal;
+  out MemoryKB, Iterations, Parallel: cardinal);
+
+/// Argon2id password hashing function compatible with passlib.hash.argon2
+// - as defined by RFC 9106, version 0x13, with no secret nor associated data
+// - returning '$argon2id$v=19$m=<m>,t=<t>,p=<p>$salt$<checksum>' passlib format
+// - MemoryKB is the memory size in KB (m), Iterations the number of passes (t)
+// and Parallel the number of lanes (p) - default is m=65536 (64MB), t=3 and
+// p=4, as recommended by RFC 9106 #4 and used by argon2-cffi - which consume
+// 64MB of RAM and take around 110ms on a Ryzen AI MAX+ 395 x86_64 and 850ms
+// on a RK3566 Cortex-A55 aarch64 with OpenSSL 3.5
+// - HashLen is the binary checksum size - 32 bytes by default, as argon2-cffi
+// and passlib
+// - will call the global Argon2id() function, i.e. OpenSSL 3.2+ from
+// mormot.crypt.openssl.pas, or a custom Api - and return '' if none is set
+function Argon2idHash(const Password: RawUtf8; const Salt: RawUtf8 = '';
+  MemoryKB: cardinal = 65536; Iterations: cardinal = 3; Parallel: cardinal = 4;
+  HashPos: PInteger = nil; HashLen: PtrUInt = 32; Api: TArgon2Raw = nil): RawUtf8;
 
 { SCRAM Client/Server mutual authentication as defined in RFC 5802/7677 }
 
@@ -3465,7 +3504,7 @@ end;
 const
   MCF_IDENT: array[mcfMd5Crypt.. high(TModularCryptFormat)] of RawUtf8 = (
     '1', '5', '6', 'pbkdf2', 'pbkdf2-sha256', 'pbkdf2-sha512', 'pbkdf2-sha3',
-    '2b', 'bcrypt-sha256', 'scrypt');
+    '2b', 'bcrypt-sha256', 'scrypt', 'argon2id');
   MCF_SIGN: array[mcfPbkdf2Sha1 .. mcfPbkdf2Sha3] of TSignAlgo = (
     saSHA1, saSHA256, saSHA512, saSha3512);
   HASH64_ENC: TChar64 = // the current encoding used by "$pbkdf2" passlib
@@ -3819,6 +3858,7 @@ function ModularCryptParse(var P: PUtf8Char; var rounds: cardinal;
   var salt: RawUtf8): TModularCryptFormat;
 var
   sLogN, sR, sP: cardinal;
+  aM, aT, aP: PtrUInt;
 begin
   result := mcfInvalid;
   if (P = nil) or
@@ -3914,6 +3954,35 @@ begin
         result := mcfSCrypt;
         exit; // $scrypt$ charset is standard base64 and not passlib b64valid()
       end;
+    mcfArgon2id:
+      begin // '$argon2id$v=19$m=<m>,t=<t>,p=<p>$salt$<checksum>'
+        result := mcfInvalid;
+        if not IdemPChar(P, 'V=19$M=') then // only current version 0x13
+          exit;
+        inc(P, 7);
+        aM := GetNextItemCardinal(P, ',');   // M in [8*P..4194303]
+        if not IdemPChar(P, 'T=') then
+          exit;
+        inc(P, 2);
+        aT := GetNextItemCardinal(P, ',');   // T in [1..31]
+        if not IdemPChar(P, 'P=') then
+          exit;
+        inc(P, 2);
+        aP := GetNextItemCardinal(P, '$');   // P in [1..31]
+        if (aT = 0) or
+           (aT > 31) or
+           (aP = 0) or
+           (aP > 31) or
+           (aM < aP * 8) or
+           (aM > 4194303) then
+          exit;
+        rounds := Argon2idRounds(aM, aT, aP);
+        GetNextItem(P, '$', salt);
+        if not Base64uriValid(pointer(salt), @ConvertBase64ToBin) then
+          exit;
+        result := mcfArgon2id;
+        exit; // standard base64 charset, as $scrypt$
+      end;
   else
     begin
       result := mcfUnknown;
@@ -3965,6 +4034,11 @@ var
       begin // rounds=<logN:5-bit:1..31><R:14-bit:1..16384><P:13-bit:1..8192>
         SCryptRoundsDecode(rounds, logN, R, P);
         result := SCryptHash(password, salt, logN, R, P);
+      end;
+    mcfArgon2id:
+      begin // rounds=<M:22-bit:8..4194303><T:5-bit:1..31><P:5-bit:1..31>
+        Argon2idRoundsDecode(rounds, logN, R, P);
+        result := Argon2idHash(password, salt, logN, R, P);
       end;
   else
     FastAssignNew(result);
@@ -4030,6 +4104,12 @@ begin
         SCryptRoundsDecode(rounds, logN, R, P);
         h := SCryptHash(password, salt, logN, R, P, @pos);
       end;
+    mcfArgon2id: // checksum may be of any size, not only our default 32 bytes
+      begin
+        Argon2idRoundsDecode(rounds, logN, R, P);
+        h := Argon2idHash(password, salt, logN, R, P, @pos,
+          (StrLen(checksum) * 3) shr 2);
+      end;
   else
     begin
       result := mcfUnknown;
@@ -4048,7 +4128,8 @@ var
   sha: TSha256;
   salt: TShort23 absolute sha;
 const
-  RANGE = cardinal(high(TModularCryptFormat)) - cardinal(mcfMd5Crypt); // = 9
+  // = 9 - mcfArgon2id is excluded since OpenSSL 3.2+ may not be available
+  RANGE = cardinal(mcfSCrypt) - cardinal(mcfMd5Crypt);
 begin
   sha.Init;
   sha.Update(@SystemEntropy.Startup, SizeOf(SystemEntropy.Startup));
@@ -4058,7 +4139,7 @@ begin
     format := TModularCryptFormat(h.b[0] mod RANGE + byte(succ(mcfMd5Crypt)));
   Join(['$', MCF_IDENT[format], '$'], result);
   enc := @HASH64_CHARS;
-  if format = mcfSCrypt then
+  if format in [mcfSCrypt, mcfArgon2id] then
     enc := @ConvertToBase64;
   salt[0] := #22;  // return consistent salt between calls for the same id
   Base64uriEncode(@salt[1], @h.Hi, 16, enc);
@@ -4073,6 +4154,8 @@ begin
       Append(result, ['v=2,t=2b,r=12$', salt, '$']);
     mcfSCrypt:
       Append(result, ['ln=16,r=8,p=2$', salt, '$']);
+    mcfArgon2id:
+      Append(result, ['v=19$m=65536,t=3,p=4$', salt, '$']);
   end;
 end;
 
@@ -4142,6 +4225,67 @@ begin
   if hash = '' then
     exit;
   Make(['$scrypt$ln=', LogN, ',r=', BlockSize, ',p=', Parallel, '$',
+        saltb64, '$'], result);
+  if HashPos <> nil then
+    HashPos^ := length(result) + 1;
+  Append(result, BinToBase64uri(hash, @ConvertToBase64));
+end;
+
+function Argon2idRounds(MemoryKB, Iterations, Parallel: cardinal): cardinal;
+begin // = <M:22-bit:8..4194303><T:5-bit:1..31><P:5-bit:1..31>
+  if Parallel = 0 then
+    Parallel := 4
+  else if Parallel > 31 then
+    Parallel := 31;
+  if Iterations = 0 then
+    Iterations := 3
+  else if Iterations > 31 then
+    Iterations := 31;
+  if MemoryKB = 0 then
+    MemoryKB := 65536
+  else if MemoryKB > 4194303 then
+    MemoryKB := 4194303;
+  if MemoryKB < Parallel * 8 then
+    MemoryKB := Parallel * 8;
+  result := (MemoryKB shl 10) + (Iterations shl 5) + Parallel;
+end;
+
+procedure Argon2idRoundsDecode(Rounds: cardinal;
+  out MemoryKB, Iterations, Parallel: cardinal);
+begin
+  MemoryKB := Rounds shr 10;
+  if MemoryKB = 0 then
+    MemoryKB := 65536; // default 64MB as recommended by RFC 9106 #4
+  Iterations := (Rounds shr 5) and 31;
+  if Iterations = 0 then
+    Iterations := 3;
+  Parallel := Rounds and 31;
+  if Parallel = 0 then
+    Parallel := 4;
+end;
+
+const
+  ARGON2_SALTLEN = 16; // 16-byte default salt = 22 chars
+
+function Argon2idHash(const Password: RawUtf8; const Salt: RawUtf8;
+  MemoryKB, Iterations, Parallel: cardinal; HashPos: PInteger; HashLen: PtrUInt;
+  Api: TArgon2Raw): RawUtf8;
+var
+  saltbin, saltb64, hash: RawByteString;
+begin
+  FastAssignNew(result);
+  if not Assigned(Api) then
+    Api := @Argon2id; // from mormot.crypt.openssl
+  if not Assigned(Api) or
+     (HashLen < 4) then
+    exit;
+  if not TAesPrng.Main.RandomSalt(saltbin, saltb64, ARGON2_SALTLEN, Salt,
+           @ConvertToBase64, @ConvertBase64ToBin) then
+    exit; // expects standard base64 but without trailing '='
+  hash := Api(Password, saltbin, MemoryKB, Iterations, Parallel, HashLen);
+  if hash = '' then
+    exit;
+  Make(['$argon2id$v=19$m=', MemoryKB, ',t=', Iterations, ',p=', Parallel, '$',
         saltb64, '$'], result);
   if HashPos <> nil then
     HashPos^ := length(result) + 1;

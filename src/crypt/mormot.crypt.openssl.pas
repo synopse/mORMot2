@@ -4032,6 +4032,7 @@ procedure RegisterOpenSsl;
 var
   caa: TCryptAsymAlgo;
   cka: TCryptKeyAlgo;
+  kdf: PEVP_KDF;
 begin
   if HasOpenSsl or
      not OpenSslIsAvailable then
@@ -4098,6 +4099,13 @@ begin
   if OpenSslVersion >= OPENSSL3_VERNUM then // OpenSSL 1.1 use macros for SCrypt
     SCrypt := @OpenSslSCrypt;
   {$endif ASMSSE2}
+  // Argon2id is available since OpenSSL 3.2
+  kdf := EVP_KDF_fetch(nil, 'ARGON2ID', nil);
+  if kdf <> nil then
+  begin
+    EVP_KDF_free(kdf);
+    Argon2id := @OpenSslArgon2id;
+  end;
   // we can use OpenSSL for StuffExeCertificate() stuffed certificate generation
   CreateDummyCertificate := _CreateDummyCertificate;
   // and also for X.509 parsing
