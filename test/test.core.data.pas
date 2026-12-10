@@ -3653,6 +3653,13 @@ var
     end;
   end;
 
+  function Reformatted(const src: RawUtf8): boolean;
+  var
+    dest: RawUtf8;
+  begin
+    result := JsonBufferReformat(pointer(src), dest, jsonCompact);
+  end;
+
 begin
   JsonConstants;
   TestSimpleEnum;
@@ -4229,6 +4236,22 @@ begin
   Check(not JsonBufferReformat(pointer(U2), J2, jsonCompact), 'open object');
   U2 := '[hello';
   Check(not JsonBufferReformat(pointer(U2), J2, jsonCompact), 'open array');
+  // a name with no value should not take the next member as its value
+  Check(not Reformatted('{a:1,b,c:2}'), 'shifted value');
+  Check(not Reformatted('{"a":1,"b","c":2}'), 'shifted quoted value');
+  Check(not Reformatted('{''a'':1,''b'',''c'':2}'), 'shifted quoted value');
+  Check(not Reformatted('{a:1,2,c:3}'), 'shifted number name');
+  Check(not Reformatted('{a:1,true,c:3}'), 'shifted constant name');
+  Check(not Reformatted('a:1'#10'b'#10'c:2'#10), 'shifted Hjson value');
+  Check(not Reformatted('a:1'#13#10'b'#13#10'c:2'), 'shifted Hjson value');
+  Check(not Reformatted('a:1'#10'b'#10), 'missing last Hjson value');
+  Check(not Reformatted('{a:1,b}'), 'missing last value');
+  Check(not Reformatted('{a:{"b"}}'), 'missing nested value');
+  Check(not Reformatted('[{a}]'), 'missing value within array');
+  TestReformat('{"a"'#10':1}', '{"a":1}', jsonCompact);
+  TestReformat('{a'#9'= 1}', '{"a":1}', jsonCompact);
+  Check(Reformatted('{"a" /* c */ :1}'), 'comment before colon');
+  Check(Reformatted('{"a" "b"}'), 'missing colon is still tolerated');
   TestReformat('[hello]', '["hello"]', jsonCompact);
   // content bigger than the TTextWriterStackBuffer (was a stack overflow)
   U2 := RawUtf8OfChar('1', 70000);

@@ -3303,7 +3303,7 @@ var
   Value: PUtf8Char;
   ValueLen: PtrInt;
 label
-  dquote, ident, ident0, comment;
+  dquote, ident, ident0, endvalue, comment;
 begin
   result := false;
   {$ifndef CPUX86}
@@ -3329,7 +3329,7 @@ dquote:   ReformatBeginValue;
               W.AddNoJsonEscapeForcedUnicode(Value, ValueLen) // all \u####
             else // jsonEscapeNoUnicode:
               W.AddNoJsonEscapeForcedNoUnicode(Value, ValueLen); // pure UTF-8
-          ReformatEndValue;
+          goto endvalue;
         end;
       jtSingleQuote: // 'string'
         begin
@@ -3354,7 +3354,7 @@ dquote:   ReformatBeginValue;
             if not AddUnquoted(Value, ValueLen, {ident=}false) then
               W.AddJsonStringBuffer(Value, ValueLen); // as "string"
           end;
-          ReformatEndValue;
+          goto endvalue;
         end;
       jtFirstDigit: // '-', '0'..'9'
         begin
@@ -3365,7 +3365,7 @@ dquote:   ReformatBeginValue;
           begin
             W.AddNoJsonEscape(P, Value - P); // true number, unbounded length
             P := Value;
-            ReformatEndValue;
+            goto endvalue;
           end
           else
             goto ident;
@@ -3378,7 +3378,7 @@ dquote:   ReformatBeginValue;
           begin
             W.AddShort4(NULL_LOW);
             inc(P, 4);
-            ReformatEndValue;
+            goto endvalue;
           end
           else
             goto ident;
@@ -3391,7 +3391,7 @@ dquote:   ReformatBeginValue;
           begin
             W.AddShort4(TRUE_LOW, 4);
             inc(P, 4);
-            ReformatEndValue;
+            goto endvalue;
           end
           else
             goto ident;
@@ -3404,7 +3404,7 @@ dquote:   ReformatBeginValue;
           begin
             W.AddShorter(BOOL_STR[false]);
             inc(P, 5);
-            ReformatEndValue;
+            goto endvalue;
           end
           else
             goto ident;
@@ -3445,7 +3445,19 @@ ident:    Value := P;
             dec(ValueLen);
           if not AddUnquoted(Value, ValueLen, {ident=}true) then
             W.AddJsonStringBuffer(Value, ValueLen); // as regular "string"
-          ReformatEndValue;
+endvalue: ReformatEndValue;
+          if State = stObjectValue then // a property name was just written
+          begin
+            P := GotoNextNotSpaceSameLine(P);
+            if P^ in [#10, #13] then
+            begin
+              P := GotoNextNotSpace(P);
+              if not (P^ in [':', '=', '{', '[', '/', '#']) then
+                exit; // e.g. a:1#10b#10c:2 would make "c:2" the "b" value
+            end
+            else if P^ in [',', ']', '}'] then
+              exit; // e.g. {a:1,b,c:2} would make "c:2" the "b" value
+          end;
         end;
       jtObjectStart, jtArrayStart: // { [
         begin
