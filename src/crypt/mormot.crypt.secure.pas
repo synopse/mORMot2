@@ -3919,7 +3919,7 @@ begin
   if (P = nil) or
      (Len < (MinLen * 4 + 2) div 3) or
      (Len > (MaxLen * 4 + 2) div 3) or
-     not Base64uriToBin(P, Len, bin, @ConvertBase64ToBin) or
+     not Base64uriToBin(pointer(P), Len, bin, @ConvertBase64ToBin) or
      (length(bin) < MinLen) or
      (length(bin) > MaxLen) then
     exit;
@@ -4134,7 +4134,7 @@ begin
     exit;
   if mcf = mcfArgon2id then
   begin
-    len := length(format) - (PtrUInt(P) - PtrUInt(pointer(format)));
+    len := length(format) - (P - pointer(format));
     if (len <> 0) and
        (Argon2idMcfBase64Len(P, len, 32, 32) = 0) then
       exit; // only the default checksum size can be reconstructed
@@ -4191,7 +4191,7 @@ begin
     result := mcfInvalid;
     exit;
   end;
-  len := length(hash) - (PtrUInt(checksum) - PtrUInt(pointer(hash)));
+  len := length(hash) - (checksum - pointer(hash));
   if StrLen(checksum) <> len then
   begin
     result := mcfInvalid;
@@ -4233,8 +4233,8 @@ begin
     end;
   end;
   if (pos = 0) or
-     (pos > length(h)) or
-     (len <> length(h) - pos + 1) or
+     (PtrInt(pos) > length(h)) or
+     (len <> length(h) - PtrInt(pos) + 1) or
      not IsEqual(checksum^, PUtf8Char(pointer({%H-}h))[pos - 1], len) then
     result := mcfInvalid; // constant-time comparison of equal-length checksums
 end;
