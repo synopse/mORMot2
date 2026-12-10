@@ -7669,11 +7669,13 @@ begin
     if fHttp.Content = '' then
       fHttp.Content := 'HTTP/1.0 404 Not Found'#13#10'Connection: close'#13#10 +
                        'Content-Length: 0'#13#10#13#10;
-    fHttp.State := hrsWaitAsyncProcessing; // disable further reads
-    SetFlag(fHttpReadOnce);                // pause reads from now on
+    // the writer owns this single response, even if input was pipelined
+    exclude(fPipelineState, pWrite);
+    fHttp.State := hrsWaitAsyncProcessing;
+    SetFlag(fHttpReadOnce); // pause reads until the writer closes the connection
     if fOwner.fSockets.WriteNoClose(self,
          pointer(fHttp.Content), length(fHttp.Content), 1000) then
-      result := soContinue;  // eventually close after next AfterWrire
+      result := soContinue; // AfterWrite closes once all output is sent
     exit;
   end;
   // never inherit a resolved address from a previous keep-alive request
@@ -8561,8 +8563,8 @@ begin
       result := DoHeaders;
       if (result <> soContinue) or
          HasFlagFast(fHttpExchange) or
-         (fHttp.State in [hrsGetCommand, hrsUpgraded]) then
-        exit; // rejected or upgraded to WebSockets
+         (fHttp.State in [hrsGetCommand, hrsWaitAsyncProcessing, hrsUpgraded]) then
+        exit; // handled by DoHeaders, or upgraded to WebSockets
     end;
   // move any body stream supplied by OnBodyDownload aside, before the response
   // process could reuse the ContentStream field - it remains available to the

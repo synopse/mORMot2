@@ -230,6 +230,7 @@ type
     {$endif USE_WINIOCP}
     /// regressions #743 and #750: early async replies and failed sends
     procedure DoHttpAsyncResponses(Sender: TObject);
+    procedure DoHttpAsyncPort(Sender: TObject);
     /// ending a streamed response must not block the producer thread
     procedure DoHttpAsyncChunkedClose(Sender: TObject);
     {$ifdef USE_OPENSSL}
@@ -800,6 +801,7 @@ begin
   Run(DoTWebSocketAsyncServer, self, 'WSBroadcast',           true, false);
   Run(DoHttpAsyncShutdown,     self, 'HttpAsyncShutdown',     true, false);
   Run(DoHttpAsyncResponses,    self, 'HttpAsyncResponses',    true, false);
+  Run(DoHttpAsyncPort,         self, 'HttpAsyncPort',         true, false);
   Run(DoHttpAsyncChunkedClose, self, 'HttpAsyncChunkedClose', true, false);
   Run(DoHttpKeepAliveOptions,  self, 'HttpKeepAliveOptions',  true, false);
   {$ifdef USE_OPENSSL}
@@ -1825,6 +1827,79 @@ begin
     RequestError := 'client reset was not signaled to handler';
   SleepHiRes(DelayMS);
   result := HTTP_ASYNCRESPONSE;
+end;
+
+type
+  THttpAsyncPortTestListener = class(THttpAsyncPortListener);
+
+  THttpAsyncPortTestServer = class(THttpAsyncServer)
+  public
+    MainCalls: integer;
+    function MainRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+    procedure SimpleRequest(var Http: THttpRequestContext);
+    function CallbackPort: RawUtf8;
+  end;
+
+const
+  HTTP_CALLBACK_RESPONSE: RawUtf8 = 'HTTP/1.0 200 OK'#13#10 +
+    'Content-Length: 2'#13#10'Connection: close'#13#10#13#10'ok';
+
+function THttpAsyncPortTestServer.MainRequest(
+  Ctxt: THttpServerRequestAbstract): cardinal;
+begin
+  LockedInc32(@MainCalls);
+  result := HTTP_NOTFOUND;
+end;
+
+procedure THttpAsyncPortTestServer.SimpleRequest(var Http: THttpRequestContext);
+begin
+  Http.Content := HTTP_CALLBACK_RESPONSE;
+end;
+
+function THttpAsyncPortTestServer.CallbackPort: RawUtf8;
+begin
+  result := THttpAsyncPortTestListener(fHttp10Listener).fListener.Port;
+end;
+
+procedure TNetworkProtocols.DoHttpAsyncPort(Sender: TObject);
+var
+  srv: THttpAsyncPortTestServer;
+  client: TNetSocket;
+  reply: RawByteString;
+
+  procedure Request(const Headers: RawUtf8);
+  begin
+    if not Check(NewTcpClientSocket('127.0.0.1', srv.CallbackPort, 5000,
+             client) = nrOk, 'connect to the callback port') then
+      exit;
+    try
+      Check(client.SendAll(pointer(Headers), length(Headers)) = nrOk);
+      SetLength(reply, length(HTTP_CALLBACK_RESPONSE));
+      Check(client.RecvAll(5000, pointer(reply), length(reply)) = nrOk);
+      CheckEqual(reply, HTTP_CALLBACK_RESPONSE, 'one complete callback response');
+      Check(client.RecvWait(5000, reply) = nrClosed, 'callback closes after send');
+    finally
+      client.Close;
+    end;
+  end;
+
+begin
+  srv := THttpAsyncPortTestServer.Create('127.0.0.1:0', nil, nil, 'http-port',
+    2, 30000, [hsoEnablePipelining]);
+  try
+    // Ensure even small replies take the deferred write path.
+    srv.Async.Sockets.Options := srv.Async.Sockets.Options + [paoWritePollOnly];
+    srv.OnRequest := srv.MainRequest;
+    srv.AddHttpPort('127.0.0.1:0', srv.SimpleRequest);
+    Request('GET / HTTP/1.1'#13#10'Host: localhost'#13#10#13#10);
+    Request('GET / HTTP/1.1'#13#10'Host: localhost'#13#10#13#10 +
+            'GET / HTTP/1.1'#13#10'Host: localhost'#13#10#13#10);
+    Request('POST / HTTP/1.1'#13#10'Host: localhost'#13#10 +
+      'Content-Length: 10'#13#10#13#10); // reply before the client sends a body
+    CheckEqual(srv.MainCalls, 0, 'callback requests bypass the main handler');
+  finally
+    srv.Free;
+  end;
 end;
 
 procedure TNetworkProtocols.DoHttpAsyncResponses(Sender: TObject);
