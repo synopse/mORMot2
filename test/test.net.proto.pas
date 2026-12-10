@@ -58,6 +58,7 @@ uses
   {$endif USEWININET}
   {$ifdef USE_OPENSSL}
   mormot.lib.openssl11,
+  mormot.net.acme,
   {$endif USE_OPENSSL}
   {$ifdef SCHANNEL_VERIFY}
   mormot.lib.sspi,
@@ -231,6 +232,9 @@ type
     /// regressions #743 and #750: early async replies and failed sends
     procedure DoHttpAsyncResponses(Sender: TObject);
     procedure DoHttpAsyncPort(Sender: TObject);
+    {$ifdef USE_OPENSSL}
+    procedure DoAcmeHttpPort(Sender: TObject);
+    {$endif USE_OPENSSL}
     /// ending a streamed response must not block the producer thread
     procedure DoHttpAsyncChunkedClose(Sender: TObject);
     {$ifdef USE_OPENSSL}
@@ -802,6 +806,9 @@ begin
   Run(DoHttpAsyncShutdown,     self, 'HttpAsyncShutdown',     true, false);
   Run(DoHttpAsyncResponses,    self, 'HttpAsyncResponses',    true, false);
   Run(DoHttpAsyncPort,         self, 'HttpAsyncPort',         true, false);
+  {$ifdef USE_OPENSSL}
+  Run(DoAcmeHttpPort,           self, 'AcmeHttpPort',          true, false);
+  {$endif USE_OPENSSL}
   Run(DoHttpAsyncChunkedClose, self, 'HttpAsyncChunkedClose', true, false);
   Run(DoHttpKeepAliveOptions,  self, 'HttpKeepAliveOptions',  true, false);
   {$ifdef USE_OPENSSL}
@@ -1902,6 +1909,116 @@ begin
   end;
 end;
 
+{$ifdef USE_OPENSSL}
+type
+  TAcmeHttpTestClient = class(TAcmeLetsEncryptClient)
+  public
+    constructor CreateFixture;
+  end;
+
+  TAcmeHttpTestServer = class(TAcmeLetsEncryptServer);
+
+constructor TAcmeHttpTestClient.CreateFixture;
+begin
+  // Only MatchAny() and GetChallenge() are used. No account or CA is contacted.
+  AddRawUtf8(fSubject, 'example.org');
+  SetLength(fChallenges, 1);
+  fChallenges[0].Token := 'test-token';
+  fChallenges[0].Key := 'test-key-authorization';
+end;
+
+procedure TNetworkProtocols.DoAcmeHttpPort(Sender: TObject);
+var
+  srv: THttpAsyncPortTestServer;
+  acme: TAcmeHttpTestServer;
+  port: RawUtf8;
+  mode: integer;
+
+  procedure Request(const Method, Target, Host: RawUtf8; Status: integer;
+    const Location: RawUtf8 = ''; const Body: RawUtf8 = ''; BodyLen: integer = 0);
+  var
+    c: TNetSocket;
+    req, part: RawByteString;
+    response: RawUtf8;
+    res: TNetResult;
+    pos: PtrInt;
+  begin
+    if not Check(NewTcpClientSocket('127.0.0.1', port, 2000, c) = nrOk) then
+      exit;
+    try
+      req := Method + ' ' + Target + ' HTTP/1.1'#13#10'Host: ' + Host + #13#10#13#10;
+      if not Check(c.SendAll(pointer(req), length(req)) = nrOk) then
+        exit;
+      repeat
+        res := c.RecvWait(2000, part);
+        if res = nrOk then
+          Append(response, part);
+      until res <> nrOk;
+      Check(res = nrClosed, 'HTTP-01 closes after replying');
+      Check(StartWithExact(response, 'HTTP/1.0 ' + UInt32ToUtf8(Status) + ' '));
+      Check(PosEx('Content-Length: ' + UInt32ToUtf8(BodyLen) + #13#10, response) > 0);
+      if Location <> '' then
+        Check(PosEx('Location: ' + Location + #13#10, response) > 0)
+      else
+        Check(PosEx('Location: ', response) = 0);
+      pos := PosEx(#13#10#13#10, response);
+      if Check(pos > 0) then
+        CheckEqual(copy(response, pos + 4, MaxInt), Body);
+    finally
+      c.Close;
+    end;
+  end;
+
+begin
+  for mode := 0 to 1 do
+  begin
+    srv := nil;
+    acme := nil;
+    try
+      if mode = 0 then
+      begin
+        acme := TAcmeHttpTestServer.Create(TSynLog, TempDir, '', '', '',
+          nil, -1, '127.0.0.1:0');
+        acme.HttpServer.WaitStarted;
+        port := acme.HttpServer.Sock.Port;
+      end
+      else
+      begin
+        srv := THttpAsyncPortTestServer.Create('127.0.0.1:0', nil, nil, 'acme',
+          2, 30000, [hsoEnableTls], TSynLog);
+        acme := TAcmeHttpTestServer.CreateAsync(srv, TempDir, '0');
+        Check(acme.HttpServer = nil, 'ACME shares the async server');
+        CheckEqual(THttpAsyncPortTestListener(srv.fHttp10Listener).fListener.Server,
+          '127.0.0.1', 'ACME inherits the HTTPS bind address');
+        port := srv.CallbackPort;
+      end;
+      acme.RenewBeforeEndDays := 0;
+      ObjArrayAdd(acme.fClient, TAcmeHttpTestClient.CreateFixture);
+      Request('GET', '/packages?test=1', 'example.org:8080', HTTP_MOVEDPERMANENTLY,
+        'https://example.org/packages?test=1');
+      Request('GET', ACME_CHALLENGE_PATH + 'test-token', 'example.org', HTTP_NOTFOUND);
+      acme.fClientsRenewing := true;
+      Request('GET', ACME_CHALLENGE_PATH + 'test-token', 'EXAMPLE.ORG:8080',
+        HTTP_SUCCESS, '', 'test-key-authorization', 22);
+      Request('HEAD', ACME_CHALLENGE_PATH + 'test-token', 'example.org',
+        HTTP_SUCCESS, '', '', 22);
+      Request('GET', ACME_CHALLENGE_PATH + 'unknown', 'example.org', HTTP_NOTFOUND);
+      Request('GET', ACME_CHALLENGE_PATH + 'test-token', 'other.example', HTTP_NOTFOUND);
+      Check(acme.Redirect('example.org', 'https://repo.example.org/'));
+      Request('POST', '/packages', 'example.org', HTTP_PERMANENTREDIRECT,
+        'https://repo.example.org/');
+    finally
+      if acme <> nil then
+        acme.fClientsRenewing := false;
+      if srv <> nil then
+        srv.Free // also owns and frees the ACME instance
+      else
+        acme.Free;
+    end;
+  end;
+end;
+{$endif USE_OPENSSL}
+
 procedure TNetworkProtocols.DoHttpAsyncResponses(Sender: TObject);
 var
   srv: THttpAsyncServer;
@@ -1988,10 +2105,7 @@ begin
     // lock. The previous 40ms single attempt lost it without any HTTP reply.
     ctx.Reset;
     ctx.ResetPeer := false;
-    if fOwner.MultiThread then
-      ctx.DelayMS := 100
-    else
-      ctx.DelayMS := 150;
+    ctx.DelayMS := 75; // still holds the read lock beyond the former 40ms retry
     ReadOk('/early', 'early');
     if not JoinWorker('#743') then
       exit;
@@ -13789,8 +13903,8 @@ var
         exit;
       CheckEqual(c.Http.HeaderGetValue('SEC-WEBSOCKET-ACCEPT'),
         's3pPLMBiTxaQ9kYGzzhZRbK+xOo=');
-      SetLength(reply, length(SERVER_FRAME));
-      c.SockRecv(pointer(reply), length(reply));
+      // GetHeader may already have read the first frame into SockIn.
+      reply := c.SockInRead(length(SERVER_FRAME));
       CheckEqualHex(reply, '81026869', 'frame following response headers');
       c.SndLow(CLIENT_FRAME);
       request := '';
@@ -14246,8 +14360,8 @@ begin
     CheckOrigin(false);
     if not fOwner.MultiThread then
     begin
-      // timeout tests are sensitive to background scheduling
-      proxy.Server.ServerKeepAliveTimeOut := 2000;
+      // one idle tick per stalled exchange, on the sequential test runner
+      proxy.Server.ServerKeepAliveTimeOut := 1000;
       try
         CheckOrigin(true);
         CheckOrigin(true, 'GET', '', -1, true); // no second final status

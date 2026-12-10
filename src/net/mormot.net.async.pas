@@ -1439,10 +1439,11 @@ type
   protected
     fHttpServer: THttpAsyncServer;
     fListener: TCrtSocket;
+    fOnIdle: TOnPollSocketsIdle;
     procedure DoExecute; override;
   public
     constructor Create(aHttpServer: THttpAsyncServer; const aPort: RawUtf8;
-      aLog: TSynLogClass); reintroduce;
+      aLog: TSynLogClass; const aOnIdle: TOnPollSocketsIdle = nil); reintroduce;
     destructor Destroy; override;
   end;
 
@@ -1504,6 +1505,7 @@ type
     fSelectCredential: TOnNetTlsSelectCredential;
     fHttp10Listener: THttpAsyncPortListener;
     fOnHttp10Request: TOnHttpAsyncSimpleRequest;
+    fHttp10Owner: TObject;
     fHttpDateNowUtc: THttpDateNowUtc;            // set by IdleEverySecond
     function GetHttpQueueLength: cardinal; override;
     procedure SetHttpQueueLength(aValue: cardinal); override;
@@ -1535,8 +1537,12 @@ type
     // async connection pool, parse headers into THttpRequestContext, then
     // send the returned HTTP/1.0 response and close the connection
     // - the listener starts immediately; call before publishing the server
+    // - OnIdle runs on the accept thread, at most once per second
+    // - after a successful call, aOwner is freed by this server after all
+    // listener and HTTP workers have stopped
     procedure AddHttpPort(const Port: RawUtf8;
-      const OnRequest: TOnHttpAsyncSimpleRequest);
+      const OnRequest: TOnHttpAsyncSimpleRequest;
+      const OnIdle: TOnPollSocketsIdle = nil; aOwner: TObject = nil);
     /// send an asynchronous response to the client, e.g. after slow DB process
     // - may be called before Request() returned HTTP_ASYNCRESPONSE (once
     // Ctxt.AsyncHandle was retrieved): will wait for it, but raise an
@@ -8793,10 +8799,11 @@ end;
 { THttpAsyncPortListener }
 
 constructor THttpAsyncPortListener.Create(aHttpServer: THttpAsyncServer;
-  const aPort: RawUtf8; aLog: TSynLogClass);
+  const aPort: RawUtf8; aLog: TSynLogClass; const aOnIdle: TOnPollSocketsIdle);
 begin
   inherited Create({suspended=}true, nil, nil, aLog, 'HTTP callback accept');
   fHttpServer := aHttpServer;
+  fOnIdle := aOnIdle;
   fListener := TCrtSocket.Create(5000);
   fListener.BindPort(aPort, nlTcp, false);
   fListener.Sock.SetLinger(-1);
@@ -8830,15 +8837,25 @@ var
   client: TNetSocket;
   remote: TNetAddr;
   err: integer;
-  start: Int64;
+  start, now, nextidle: Int64;
 begin
   start := 0;
+  nextidle := 0;
   while not Terminated and
         not fHttpServer.fShutdownInProgress do
     try
       if (fListener = nil) or
          not fListener.SockIsDefined then
         break;
+      if Assigned(fOnIdle) then
+      begin
+        now := mormot.core.os.GetTickCount64;
+        if now >= nextidle then
+        begin
+          nextidle := now + 1000;
+          fOnIdle(self, now);
+        end;
+      end;
       ev := fListener.Sock.WaitFor(1000, [neRead, neError]);
       if Terminated then
         break;
@@ -9037,6 +9054,7 @@ begin
   // finalize all thread-pooled connections
   FreeAndNilSafe(fAsync);
   FreeAndNilSafe(fClientSockets);
+  FreeAndNil(fHttp10Owner);
   // release associated context
   if fInterning <> nil then
   begin
@@ -9047,7 +9065,8 @@ begin
 end;
 
 procedure THttpAsyncServer.AddHttpPort(const Port: RawUtf8;
-  const OnRequest: TOnHttpAsyncSimpleRequest);
+  const OnRequest: TOnHttpAsyncSimpleRequest; const OnIdle: TOnPollSocketsIdle;
+  aOwner: TObject);
 var
   listener: THttpAsyncPortListener;
 begin
@@ -9059,8 +9078,9 @@ begin
   fOnHttp10Request := OnRequest;
   try
     // a dedicated accept loop feeds the existing fAsync poller/thread pool
-    listener := THttpAsyncPortListener.Create(self, Port, nil);
+    listener := THttpAsyncPortListener.Create(self, Port, nil, OnIdle);
     fHttp10Listener := listener;
+    fHttp10Owner := aOwner;
   except
     fOnHttp10Request := nil;
     raise;

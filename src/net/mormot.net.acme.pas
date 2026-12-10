@@ -49,7 +49,8 @@ uses
   mormot.net.sock,
   mormot.net.http,
   mormot.net.client, // for TJwsHttpClient
-  mormot.net.server; // for HTTP-01 challenge server
+  mormot.net.server, // for the standalone HTTP-01 challenge server
+  mormot.net.async;
 
 
 { **************** JWS HTTP-client implementation }
@@ -320,6 +321,8 @@ type
     fRenewBeforeEndDays: integer;
     fRenewWaitForSeconds: integer;
     fClientsRenewing: boolean;
+    fRenewThread: TLoggedWorkThread;
+    fRenewThreadSafe: TLightLock;
     fShutdown: boolean;
     fOnChallenge: TOnAcmeChallenge;
     function GetClient(const ServerName: RawUtf8): TAcmeLetsEncryptClient;
@@ -407,6 +410,7 @@ type
     procedure SetCallbackForLoadFromKeyStoreFolder(Enabled: boolean); override;
     // main entry point for all HTTP requests on port 80
     function OnHeaderParsed(Request: THttpServerSocket): THttpServerSocketGetRequestResult;
+    procedure Http01Response(var Http: THttpRequestContext);
     // will check twice a day if any certificate is to be renewed
     procedure OnAcceptIdle(Sender: TObject; Tix64: Int64);
   public
@@ -427,6 +431,16 @@ type
       const aDirectoryUrl, aAlgo: RawUtf8; const aPrivateKeyPassword: SpiUtf8;
       aHttpsServer: THttpServerGeneric = nil;
       aHttpServerThreadCount: integer = -1; const aPort: RawUtf8 = ''); reintroduce;
+    /// serve HTTP-01 and HTTPS redirects on an existing async server's extra port
+    // - configure HTTPS first, then call this constructor and LoadFromKeyStoreFolder
+    // before publishing the server; ACME uses the existing OpenSSL SNI callback
+    // - an empty aPort means port 80 on the same interface as HTTPS
+    // - the HTTPS server owns the returned instance and frees it at shutdown
+    // - HttpServer is nil; HttpsServer refers to the supplied server
+    constructor CreateAsync(aHttpsServer: THttpAsyncServer;
+      const aKeyStoreFolder: TFileName; const aPort: RawUtf8 = '';
+      const aDirectoryUrl: RawUtf8 = ''; const aAlgo: RawUtf8 = '';
+      const aPrivateKeyPassword: SpiUtf8 = '');
     /// finalize the certificates management and the associated HTTP server
     destructor Destroy; override;
     /// customize the https URI to redirect from any request on port 80
@@ -796,9 +810,9 @@ var
   c: ^TAcmeChallenge;
 begin
   result := 0; // return how many pending
-  // The client indicates to the server that it is ready for the challenge
-  // validation by sending an empty body aJson = '{}'.
-  // If aJson = '' then client requests validation state
+  // the client indicates to the server that it is ready for the challenge
+  // validation by sending an empty body aJson = {}
+  // - if aJson = '' then the client requests validation state
   c := pointer(fChallenges);
   for i := 1 to length(fChallenges) do
   begin
@@ -937,9 +951,8 @@ begin
     result := AcmeTextToStatus(v[0].Text);
     if result = asValid then
     begin
-      // The server has issued the certificate and provisioned its
-      // URL to the "certificate" field of the order.
-      // Download the certificate
+      // the server has issued the certificate and provisioned its
+      // URL to the "certificate" field of the order - download the certificate
       aCert := fHttpClient.Post(v[1].ToUtf8, '');
       if IsPem(aCert) then
         fLog.Add.Log(sllDebug, 'CompleteDomainRegistration cert=%',
@@ -1237,7 +1250,10 @@ end;
 
 destructor TAcmeLetsEncrypt.Destroy;
 begin
+  fRenewThreadSafe.Lock;
   fShutdown := true; // set flag to abort any background task
+  fRenewThreadSafe.UnLock;
+  FreeAndNil(fRenewThread); // joins even a worker which has not started yet
   if fClientsRenewing then
     WaitUntilNotRenewing('Destroy');
   FillZero(fPrivateKeyPassword);
@@ -1411,7 +1427,20 @@ end;
 
 procedure TAcmeLetsEncrypt.CheckCertificatesBackground;
 begin
-  TLoggedWorkThread.Create(fLog, 'CheckCertificates', self, CheckCertificates);
+  fRenewThreadSafe.Lock;
+  try
+    if fShutdown then
+      exit;
+    if fRenewThread <> nil then
+      if fRenewThread.Finished then
+        FreeAndNil(fRenewThread)
+      else
+        exit;
+    fRenewThread := TLoggedWorkThread.Create(fLog, 'CheckCertificates',
+      self, CheckCertificates, {suspended=}false, {ManualWaitForAndFree=}true);
+  finally
+    fRenewThreadSafe.UnLock;
+  end;
 end;
 
 function TAcmeLetsEncrypt.GetClient(
@@ -1500,38 +1529,37 @@ end;
 
 { TAcmeLetsEncryptServer }
 
+function AcmeHttpPort(Https: THttpServerGeneric; const Port: RawUtf8): RawUtf8;
+var
+  address: RawUtf8;
+begin
+  result := Port;
+  if result = '' then
+    result := '80';
+  if (Https is THttpServerSocketGeneric) and
+     (PosExChar(':', result) = 0) then
+  begin
+    SplitRight(THttpServerSocketGeneric(Https).SockPort, ':', @address);
+    if address <> '' then
+      result := address + ':' + result;
+  end;
+end;
+
 constructor TAcmeLetsEncryptServer.Create(aLog: TSynLogClass;
   const aKeyStoreFolder: TFileName; const aDirectoryUrl, aAlgo: RawUtf8;
   const aPrivateKeyPassword: SpiUtf8; aHttpsServer: THttpServerGeneric;
   aHttpServerThreadCount: integer; const aPort: RawUtf8);
 var
   opt: THttpServerOptions;
-  i: PtrInt;
-  p, hp: RawUtf8;
+  p: RawUtf8;
   log: ISynLog;
 begin
-  // prepare the needed information for our HTTP server (on port 80 by default)
-  p := aPort;
-  if p = '' then
-    p := '80';
+  fHttpsServer := aHttpsServer;
+  p := AcmeHttpPort(aHttpsServer, aPort);
   opt := [hsoBan40xIP, hsoNoXPoweredHeader];
-  if aHttpsServer <> nil then
-  begin
-    // retrieve some information from the main HTTPS server
-    fHttpsServer := aHttpsServer;
-    // bind to the same interface/IP
-    if fHttpsServer.InheritsFrom(THttpServerSocketGeneric) then
-    begin
-      hp := THttpServerSocketGeneric(fHttpsServer).SockPort;
-      i := PosExChar(':', hp);
-      if (i <> 0) and
-         (PosExChar(':', p) = 0) then
-        p := copy(hp, 1, i) + p; // e.g. 'IP:443' into 'IP:80'
-    end;
-    // enable logging also into an "access80.log" file
-    if hsoEnableLogging in fHttpsServer.Options then
-      include(opt, hsoEnableLogging);
-  end;
+  if (fHttpsServer <> nil) and
+     (hsoEnableLogging in fHttpsServer.Options) then
+    include(opt, hsoEnableLogging); // also write "access80.log"
   // start a basic HTTP server on port 80
   aLog.EnterLocal(log, 'Create: start THttpServer on %', [p], self);
   fHttpServer := THttpServer.Create(p, nil, nil, 'Acme Server',
@@ -1558,6 +1586,24 @@ begin
   // log the current state
   if Assigned(log) then
     log.Log(sllTrace, self);
+end;
+
+constructor TAcmeLetsEncryptServer.CreateAsync(aHttpsServer: THttpAsyncServer;
+  const aKeyStoreFolder: TFileName; const aPort, aDirectoryUrl, aAlgo: RawUtf8;
+  const aPrivateKeyPassword: SpiUtf8);
+begin
+  if (aHttpsServer = nil) or
+     not (hsoEnableTls in aHttpsServer.Options) then
+    EAcmeLetsEncrypt.RaiseU('CreateAsync requires an HTTPS server');
+  if (aHttpsServer.Sock = nil) or
+     Assigned(aHttpsServer.Sock.TLS.OnSelectCredential) or
+     Assigned(aHttpsServer.Sock.TLS.OnAcceptServerName) then
+    EAcmeLetsEncrypt.RaiseU('CreateAsync requires its own TLS credential selection');
+  inherited Create(aHttpsServer.LogClass, aKeyStoreFolder, aDirectoryUrl,
+    aAlgo, aPrivateKeyPassword);
+  fHttpsServer := aHttpsServer;
+  aHttpsServer.AddHttpPort(AcmeHttpPort(aHttpsServer, aPort),
+    Http01Response, OnAcceptIdle, self);
 end;
 
 destructor TAcmeLetsEncryptServer.Destroy;
@@ -1590,74 +1636,71 @@ end;
 
 function TAcmeLetsEncryptServer.OnHeaderParsed(
   Request: THttpServerSocket): THttpServerSocketGetRequestResult;
+begin
+  Http01Response(Request.Http);
+  Request.SndLow(Request.Http.Content);
+  // no regular OnRequest() event or IP ban for an intercepted request
+  result := grIntercepted;
+end;
+
+procedure TAcmeLetsEncryptServer.Http01Response(var Http: THttpRequestContext);
 var
   client: TAcmeLetsEncryptClient;
-  body, redirect: RawUtf8;
+  host, port, body, redirect, headers, server: RawUtf8;
+  status, bodylen: integer;
 begin
-  // (very) quick process of HTTP requests on port 80 into HTTP/1.0 responses
-  // - a single thread is able to serve and scale a lot of incoming connections
   if fShutdown then
-    Request.SockSend('HTTP/1.0 503 Service Unavailable')
-  else if (Request.Http.CommandUri <> '') and
-          (PCardinal(Request.Http.CommandUri)^ =
-             ord('/') + ord('.') shl 8 + ord('w') shl 16 + ord('e') shl 24) then
-    // handle Let's Encrypt - ZeroSSL challenges on /.well-known/* URI
-    if fClientsRenewing and
-       HttpServerChallenge(Request.Http.Host, Request.Http.CommandUri, body) then
-      // return the HTTP-01 challenge content
-      Request.SockSend('HTTP/1.0 200 OK'#13#10 +
-                       BINARY_CONTENT_TYPE_HEADER)
+    status := HTTP_UNAVAILABLE
+  else if not HttpParseHostAuthority(Http.Host, host, port) or
+          (Http.CommandUri = '') or
+          (Http.CommandUri[1] <> '/') then
+    status := HTTP_BADREQUEST
+  else if StartWithExact(Http.CommandUri, '/.well-known/') then
+    if HttpServerChallenge(host, Http.CommandUri, body) then
+    begin
+      status := HTTP_SUCCESS;
+      headers := BINARY_CONTENT_TYPE_HEADER + #13#10;
+    end
     else
-      // no redirection for inactive /.well-known/acme-challenge/<Token> URIs
-      Request.SockSend('HTTP/1.0 404 Not Found')
+      status := HTTP_NOTFOUND // inactive or unknown token
   else
   begin
-    // redirect HTTP to HTTPS using 301 for GET/HEAD, or preserve method with 308
-    if IsGet(Request.Http.CommandMethod) or
-       IsHead(Request.Http.CommandMethod) then
-      Request.SockSend('HTTP/1.0 301 Moved Permanently')
+    if IsGet(Http.CommandMethod) or IsHead(Http.CommandMethod) then
+      status := HTTP_MOVEDPERMANENTLY
     else
-      Request.SockSend('HTTP/1.0 308 Permanent Redirect');
-    if fRedirectHttpsCount <> 0 then // same active custom Redirect()
+      status := HTTP_PERMANENTREDIRECT; // preserve the method
+    if fRedirectHttpsCount <> 0 then
     begin
-      client := GetClientLocked(Request.Http.Host);
+      client := GetClientLocked(host);
       if client <> nil then
-      begin
-        redirect := client.fRedirectHttps; // <> '' if customized
+      try
+        redirect := client.fRedirectHttps;
+      finally
         client.Safe.UnLock;
       end;
     end;
-    if redirect <> '' then
-      // redirect to the customized URI for this host
-      Request.SockSendLine([
-        'Location: ', redirect])
-    else
-      // redirect to the same URI but on HTTPS host
-      Request.SockSendLine([
-        'Location: https://', Request.Http.Host, Request.Http.CommandUri]);
-    // no response body for these redirects
+    if redirect = '' then
+      redirect := 'https://' + host + Http.CommandUri;
+    headers := 'Location: ' + redirect + #13#10;
   end;
-  // finalize the headers and send the response body
-  Request.SockSend([
-    'Server: ', fHttpServer.ServerName, #13#10 +
-    'Content-Length: ', length(body), #13#10 +
-    'Connection: Close'#13#10]);
-  if (body <> '') and
-     IsHead(Request.Http.CommandMethod) then
-    body := ''; // if the ACME server tries a HEAD (unlikely)
-  Request.SockSendFlush(body);
-  // no regular OnRequest() event: we have sent the response
-  result := grIntercepted;
-  // grIntercepted won't trigger any IP ban, just close the connection
-  // HeaderRetrieveAbortDelay=200 will trigger grTimeOut to ban the IP
+  if fHttpServer <> nil then
+    server := fHttpServer.ServerName
+  else
+    server := fHttpsServer.ServerName;
+  bodylen := length(body);
+  if IsHead(Http.CommandMethod) then
+    body := '';
+  Http.Content := FormatUtf8('HTTP/1.0 %'#13#10'%Server: %'#13#10 +
+    'Content-Length: %'#13#10'Connection: close'#13#10#13#10'%',
+    [StatusCodeToShort(status), headers, server, bodylen, body]);
 end;
 
 procedure TAcmeLetsEncryptServer.OnAcceptIdle(Sender: TObject; Tix64: Int64);
 begin
   if fClientsRenewing or
      fShutdown or
-     (fClient = nil) or
      (fRenewBeforeEndDays <= 0) or
+     (fClient = nil) or
      (fHttpsServer = nil) or
      (Tix64 < fNextCheckTix) then
     exit;

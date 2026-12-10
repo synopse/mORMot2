@@ -5573,7 +5573,7 @@ begin
   if (host.CertificateFile = '') or
      not host.SetupTls(tls) then
     EHttpProxyServer.RaiseUtf8('Missing certificate for %', [host.Names[0]]);
-  // Read once. An empty PFX must never select the default Windows store.
+  // read once: an empty PFX must never select the default Windows store
   tls.CertificateBin := StringFromFile(host.CertificateFile);
   if tls.CertificateBin = '' then
     EHttpProxyServer.RaiseUtf8('Empty or unreadable certificate for %', [host.Names[0]]);
