@@ -6,7 +6,7 @@ unit mormot.tools.jop;
 {
   *****************************************************************************
 
-   JSON, XML, YAML, CSV, Markdown and Text Processing
+   JSON, XML, YAML, TOML, CSV, Markdown and Text Processing
     - Formats, Options, Errors and Statistics
     - In-memory and Writer Processing Functions
     - File and Batch Processing
@@ -42,6 +42,8 @@ type
   // sections or pipe tables; the .md extension selects jfMd
   // - jfXml follows the native @attribute/#text/repeated-element mapping;
   // supply a single root field and valid XML names for document output
+  // - jfToml reads and writes TOML 1.1 tables: its output needs a root object
+  // with no null within arrays, and keeps dates and times as strings
   TJopFormat = (
     jfAuto,
     jfJson,
@@ -54,7 +56,8 @@ type
     jfText,
     jfMd,
     jfMdPipe,
-    jfXml);
+    jfXml,
+    jfToml);
 
   /// optional processing features, with no validation enabled by default
   // - input is opaque 8-bit text: jofValidateUtf8 explicitly checks its UTF-8
@@ -66,7 +69,7 @@ type
   // - jofNoExpand bypasses preprocessing, including defines and includes
   // - jofNoComments omits JSON comments, keeping the selected output layout
   // - jofNoNamespaces disables external namespaces, preserving local defines
-  // - jofPreprocessInput expands XML/YAML/CSV source text before parsing
+  // - jofPreprocessInput expands XML/YAML/CSV/TOML source text before parsing
   // - jofDebugComments requires preprocessing and a comment-capable output
   // - jofAllowMissingIncludes skips includes not found by FileExists(); a file
   // found but empty, BOM-only or unreadable is still an include error
@@ -134,7 +137,8 @@ type
     jeNoFiles,
     jeCollision,
     jeException,
-    jeInvalidXml);
+    jeInvalidXml,
+    jeInvalidToml);
 
   /// accumulating counters, initialized to zero before the first call
   // - FilesSucceeded/Failed count documents for in-memory calls
@@ -166,17 +170,17 @@ const
     [jfJson, jfJsonC, jfJson5, jfHjson, jfMorml];
 
   JOP_INPUT_FORMATS =
-    JOP_JSON_FORMATS + [jfYaml, jfCsv, jfText, jfXml];
+    JOP_JSON_FORMATS + [jfYaml, jfCsv, jfText, jfXml, jfToml];
 
   JOP_OUTPUT_FORMATS =
     JOP_INPUT_FORMATS + [jfMd, jfMdPipe];
 
   JOP_FORMAT_NAMES: array[TJopFormat] of RawUtf8 = (
     'auto', 'json', 'jsonc', 'json5', 'hjson', 'morml', 'yaml', 'csv',
-    'text', 'md', 'md-pipe', 'xml');
+    'text', 'md', 'md-pipe', 'xml', 'toml');
   JOP_FORMAT_EXTENSIONS: array[TJopFormat] of TFileName = (
     '', '.json', '.jsonc', '.json5', '.hjson', '.morml', '.yaml', '.csv',
-    '.txt', '.md', '.md', '.xml');
+    '.txt', '.md', '.md', '.xml', '.toml');
   JOP_ERROR: array[TJopError] of RawUtf8 = (
     '',                                                // jeSuccess
     'Invalid processing options',                      // jeInvalidOptions
@@ -198,7 +202,8 @@ const
     'No matching input files',                         // jeNoFiles
     'Input/output collision or duplicate destination', // jeCollision
     'Unexpected processing exception',                 // jeException
-    'Invalid XML');                                    // jeInvalidXml
+    'Invalid XML',                                     // jeInvalidXml
+    'Invalid TOML');                                   // jeInvalidToml
 
 /// initialize processing parameters, without allocating default strings
 function JopOptions(InputFormat: TJopFormat = jfAuto;
@@ -387,7 +392,8 @@ begin
   Format := jfAuto;
   case SameExt(FileName,
     ['json', 'jsonc', 'json5', 'hjson', 'morml', 'yaml', 'yml', // 1..6
-     'csv', 'txt', 'jop', 'ini', 'cnf', 'md', 'markdown', 'xml'], true) of
+     'csv', 'txt', 'jop', 'ini', 'cnf', 'md', 'markdown', 'xml',
+     'toml'], true) of
     0:
       Format := jfJson;
     1:
@@ -408,6 +414,8 @@ begin
       Format := jfMd;
     14: 
       Format := jfXml;
+    15:
+      Format := jfToml;
   end;
   result := Format <> jfAuto;
 end;
@@ -438,7 +446,7 @@ begin
   if jofDebugComments in Options.Flags then
     if not (Options.OutputFormat in [jfJsonC, jfJson5, jfHjson, jfText]) or
        (Options.Flags * [jofNoExpand, jofNoComments] <> []) or
-       (Options.InputFormat in [jfXml, jfYaml, jfCsv]) then
+       (Options.InputFormat in [jfXml, jfYaml, jfCsv, jfToml]) then
       exit;
   if Options.CsvDelimiter = #0 then
     Options.CsvDelimiter := ',';
@@ -503,6 +511,8 @@ begin
     result := jeInvalidYaml
   else if E.InheritsFrom(EXmlException) then
     result := jeInvalidXml
+  else if E.InheritsFrom(ETomlException) then
+    result := jeInvalidToml
   else if E.InheritsFrom(EPreprocException) then
     result := jePreprocess
   else if E.InheritsFrom(EStreamError) then
@@ -753,7 +763,7 @@ begin
         result := jeSuccess;
       exit;
     end;
-    if (opt.InputFormat in [jfXml, jfYaml, jfCsv]) and
+    if (opt.InputFormat in [jfXml, jfYaml, jfCsv, jfToml]) and
        (jofPreprocessInput in opt.Flags) and
        not (jofNoExpand in opt.Flags) then
     begin
@@ -768,13 +778,19 @@ begin
     if comments then
       stage := jsonC;
     case opt.InputFormat of
-      jfXml:
+      jfXml,
+      jfToml:
         begin
-          result := jeInvalidXml;
-          if len = 0 then
-            exit;
-          XmlToVariant(Source, doc);
-          // Keep the native tree for XML/YAML/table output. Only JSON output
+          if opt.InputFormat = jfToml then
+            TomlToVariant(Source, TDocVariantData(doc)) // void TOML is {}
+          else
+          begin
+            result := jeInvalidXml;
+            if len = 0 then
+              exit;
+            XmlToVariant(Source, doc);
+          end;
+          // Keep the native tree for any non-JSON output. Only JSON output
           // or explicit JSON validation needs a serialized staging buffer.
           if (opt.OutputFormat in JOP_JSON_FORMATS) or
              (jofValidateJson in opt.Flags) then
@@ -832,7 +848,7 @@ begin
       result := jeSuccess;
       exit;
     end;
-    if opt.InputFormat <> jfXml then
+    if not (opt.InputFormat in [jfXml, jfToml]) then
     begin
       case opt.OutputFormat of
         jfXml:
@@ -868,6 +884,12 @@ begin
       jfYaml:
         begin
           text := VariantToYaml(doc);
+          W.AddNoJsonEscape(pointer(text), length(text));
+          result := jeSuccess;
+        end;
+      jfToml:
+        begin
+          text := VariantToToml(doc);
           W.AddNoJsonEscape(pointer(text), length(text));
           result := jeSuccess;
         end;

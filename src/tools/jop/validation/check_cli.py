@@ -1,5 +1,5 @@
 from pathlib import Path
-import subprocess, json, sys
+import subprocess, json, sys, tomllib
 import xml.etree.ElementTree as ET
 base=Path(__file__).resolve().parent
 exe=Path(sys.argv[1]) if len(sys.argv)>1 else base/'bin/jop'
@@ -17,7 +17,7 @@ def dep(o):
     if isinstance(o,list): return 1+max([dep(v) for v in o] or [0])
     return 0
 help_text=run(['--help'])
-assert 'Exit codes' in help_text and 'xml' in help_text
+assert 'Exit codes' in help_text and 'xml' in help_text and 'toml' in help_text
 run([])
 assert '0 scalar' in run(['generate','--help'])
 for depth in (0,1,3,64):
@@ -103,8 +103,25 @@ assert not (work/'xml-batch-json'/'ignored.json').exists()
 run(['batch','xml-batch-json','xml-batch-out','--to','xml','--recursive'])
 assert ET.parse(work/'xml-batch-out'/'a.xml').getroot().text=='007'
 assert ET.parse(work/'xml-batch-out'/'nested'/'b.xml').getroot().text=='true'
+# TOML writes [tables] and [[arrays of tables]], and reads dates as strings.
+config={'title': 'TOML', 'owner': {'name': 'Alice'}, 'servers': [
+    {'ip': '10.0.0.1', 'port': 8080}, {'ip': '10.0.0.2', 'port': 8081}]}
+(work/'config.json').write_text(json.dumps(config))
+run(['convert','config.json','config.TOML'])
+toml_text=(work/'config.TOML').read_text()
+assert '[[servers]]' in toml_text and tomllib.loads(toml_text)==config
+run(['convert','config.TOML','config-restored.json','--compact'])
+assert json.loads((work/'config-restored.json').read_text())==config
+(work/'dates.toml').write_text('dob = 1979-05-27T07:32:00-08:00\n')
+run(['convert','dates.toml','dates.json','--compact'])
+assert json.loads((work/'dates.json').read_text())=={'dob':'1979-05-27T07:32:00-08:00'}
+(work/'toml-broken.toml').write_text('a = 1\na = 2\n')
+assert 'Invalid TOML' in run(['convert','toml-broken.toml','keep.json'],2)
+assert (work/'keep.json').read_text()=='unchanged'
+run(['convert','table.json','table.toml'],2) # an array root has no TOML form
+assert not (work/'table.toml').exists()
 run(['generate','buffered.json','--items',2000,'--depth',6,'--seed',1234])
 assert len(json.loads((work/'buffered.json').read_text()))==2000
 run(['compare','buffered.json','buffered.json'])
 (base/'cli-results.json').write_text(json.dumps(checks,indent=2)+'\n')
-print(f'{len(checks)} command checks passed; valid deterministic JSON at depths 0/1/3/64, stream buffer rollover, native XML/Markdown formats, XML batch/preprocessing and error destination preservation')
+print(f'{len(checks)} command checks passed; valid deterministic JSON at depths 0/1/3/64, stream buffer rollover, native XML/TOML/Markdown formats, XML batch/preprocessing and error destination preservation')

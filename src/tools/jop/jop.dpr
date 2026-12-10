@@ -1,7 +1,7 @@
 program jop;
 
 {
-  JSON, XML and Text Processing Command Line Tool
+  JSON, XML, TOML and Text Processing Command Line Tool
 
   This file is a part of the Open Source Synopse mORMot framework 2,
   licensed under a MPL/GPL/LGPL three license - see LICENSE.md
@@ -46,7 +46,7 @@ const
     '  jop generate output.json [--depth 3 --items 10 --seed 42]' + CRLF +
     '  jop compare left.json right.json5' + CRLF + CRLF +
     'Use <command> --help for its parameters. Put filenames before switches.' + CRLF +
-    'Formats: json, jsonc, json5, hjson, morml, yaml, csv, xml, text.' + CRLF +
+    'Formats: json, jsonc, json5, hjson, morml, yaml, csv, xml, toml, text.' + CRLF +
     'Output also accepts md/md-csv (fenced CSV) and md-pipe (pipe tables).' + CRLF +
     'XML uses native @attribute/#text mapping; supply one valid root element.' + CRLF +
     'Compare uses native compact JSON text, without validation or expansion;' + CRLF +
@@ -71,7 +71,7 @@ const
     'bypass preprocessing, including defines and includes',
     'omit JSON comments',
     'disable external preprocessor namespaces',
-    'preprocess YAML/CSV/XML source text before parsing',
+    'preprocess YAML/CSV/XML/TOML source text before parsing',
     'add preprocessing diagnostics to comment-capable output',
     'allow absolute paths in include/insert directives',
     'ignore missing includes',
