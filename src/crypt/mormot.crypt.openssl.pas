@@ -4100,11 +4100,16 @@ begin
     SCrypt := @OpenSslSCrypt;
   {$endif ASMSSE2}
   // Argon2id is available since OpenSSL 3.2
-  kdf := EVP_KDF_fetch(nil, 'ARGON2ID', nil);
-  if kdf <> nil then
+  if OpenSslVersion >= OPENSSL32_VERNUM then
   begin
-    EVP_KDF_free(kdf);
-    Argon2id := @OpenSslArgon2id;
+    kdf := EVP_KDF_fetch(nil, 'ARGON2ID', nil);
+    if kdf <> nil then
+    begin
+      EVP_KDF_free(kdf);
+      Argon2id := @OpenSslArgon2id;
+    end
+    else
+      ERR_clear_error; // expected if absent from the selected provider
   end;
   // we can use OpenSSL for StuffExeCertificate() stuffed certificate generation
   CreateDummyCertificate := _CreateDummyCertificate;

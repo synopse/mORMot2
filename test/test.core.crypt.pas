@@ -214,21 +214,29 @@ begin
       'p', 'p', 2, 1, 1);
   One('482c858e229055e62f41e0ec819a5ee18bdb87251a534f75acd95ac5e50aa15f',
       'password', 'salt', 2, 10, 10);
-  One('88bd5edb52d1dd00188772ad36171290224e74829525b18d7323a57f91963c37',
-      'password', 'salt', 16, 100, 100);
+  if not fOwner.MultiThread then
+    One('88bd5edb52d1dd00188772ad36171290224e74829525b18d7323a57f91963c37',
+        'password', 'salt', 16, 100, 100);
   One('77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442f' +
       'cd0069ded0948f8326a753a0fc81f17e8d3e0fb2e0d3628cf35e20c38d18906',
       '', '', 16, 1, 1);
-  One('fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b3731622' +
-      'eaf30d92e22a3886ff109279d9830dac727afb94a83ee6d8360cbdfa2cc0640',
-      'password', 'NaCl', 1024, 8, 16);
-  One('7023bdcb3afd7348461c06cd81fd38ebfda8fbba904f8e3ea9b543f6545da1f2d' +
-      '5432955613f0fcf62d49705242a9af9e61e85dc0d651e40dfcf017b45575887',
-      'pleaseletmein', 'SodiumChloride', 16384, 8, 1);
-  One('c3f182ee2dec846e70a6942fb529985a3a09765ef04c612923b17f18555a37076' +
-      'deb2b9830d69de5492651e4506ae5776d96d40f67aaee37e1777b8ad5c3111432' +
-      'bb3b6f7e1264401879e641ae', 'this is a long '#0' password',
-      'and this is a long '#0' salt', 16384, 8, 1);
+  One('01186c2f3440478da1237bbffed7f58d11413e5769a951ea51ccf02a31a9aafc9' +
+      '53c5420c3432abaee783eb30f549eae6c78223560c90ba3bfb12795cb34e3d6c4' +
+      'e179884f3f7bcd1fed4db69944f5ba', 'this is a long '#0' password',
+      'and this is a long '#0' salt', 16, 1, 1);
+  if not fOwner.MultiThread then
+  begin
+    One('fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b3731622' +
+        'eaf30d92e22a3886ff109279d9830dac727afb94a83ee6d8360cbdfa2cc0640',
+        'password', 'NaCl', 1024, 8, 16);
+    One('7023bdcb3afd7348461c06cd81fd38ebfda8fbba904f8e3ea9b543f6545da1f2d' +
+        '5432955613f0fcf62d49705242a9af9e61e85dc0d651e40dfcf017b45575887',
+        'pleaseletmein', 'SodiumChloride', 16384, 8, 1);
+    One('c3f182ee2dec846e70a6942fb529985a3a09765ef04c612923b17f18555a37076' +
+        'deb2b9830d69de5492651e4506ae5776d96d40f67aaee37e1777b8ad5c3111432' +
+        'bb3b6f7e1264401879e641ae', 'this is a long '#0' password',
+        'and this is a long '#0' salt', 16384, 8, 1);
+  end;
   NotifyTestSpeed('%', [name], 0, 0, @timer, fOwner.MultiThread);
 end;
 
@@ -247,8 +255,9 @@ begin
     exit;
   timer.Start;
   // reference values from phc-winner-argon2 and argon2-cffi
-  One('09316115d5cf24ed5a15a31a3ba326e5cf32edc24702987c02b6566f61913cf7',
-      'password', 'somesalt', 65536, 2, 1);
+  if not fOwner.MultiThread then // costly 64MB reference vector
+    One('09316115d5cf24ed5a15a31a3ba326e5cf32edc24702987c02b6566f61913cf7',
+        'password', 'somesalt', 65536, 2, 1);
   One('6d093c501fd5999645e0ea3bf620d7b8be7fd2db59c20d9fff9539da2bf57037',
       'password', 'somesalt', 256, 2, 2);
   One('f25048ec48311a804ea9edd74e08c30765aa0f8d47c2a5b5a6097243cdf2e5ce',
@@ -2431,10 +2440,13 @@ begin
     '$2b$09$XZLvl7rMB3EvM0c1.JHivuIDPJWeNJPTVrpjZIEVRYYB/mF6cYgJK') = mcfBCrypt);
   Check(ModularCryptVerify('\$ch)s4WXp',
     '$2b$10$aIjpMOLK5qiS9zjhcHR5TOU7v2NFDmcsBmSFDt5EHOgp/jeTF3O/q') = mcfBCrypt);
-  Check(ModularCryptVerify('RYoj\_>2P7',
-    '$2b$12$esIAHiQAJNNBrsr5V13l7.RFWWJI2BZFtQlkFyiWXjou05GyuREZa') = mcfBCrypt);
-  Check(ModularCryptVerify('password',
-    '$2b$12$GhvMmNVjRW29ulnudl.LbuAnUtN/LRfe1JsBm1Xu6LE3059z5Tr8m') = mcfBCrypt);
+  if not fOwner.MultiThread then
+  begin
+    Check(ModularCryptVerify('RYoj\_>2P7',
+      '$2b$12$esIAHiQAJNNBrsr5V13l7.RFWWJI2BZFtQlkFyiWXjou05GyuREZa') = mcfBCrypt);
+    Check(ModularCryptVerify('password',
+      '$2b$12$GhvMmNVjRW29ulnudl.LbuAnUtN/LRfe1JsBm1Xu6LE3059z5Tr8m') = mcfBCrypt);
+  end;
   Check(ModularCryptVerify('a',
     '$2b$04$5DCebwootqWMCp59ISrMJ.l4WvgHIVg17ZawDIrDM2IjlE64GDNQS') = mcfBCrypt);
   Check(ModularCryptVerify('aa',
@@ -2478,8 +2490,11 @@ begin
   u[10] := 'b';
   Check(ModularCryptVerify(u, exp) = mcfInvalid, 'passwd');
   exp := '$bcrypt-sha256$v=2,t=2b,r=12$n79VH.0Q2TMWmt3Oqt9uku$Kq4Noyk3094Y2QlB8NdRT8SvGiI4ft2';
-  Check(ModularCryptVerify('password', exp) = mcfBCryptSha256);
-  Check(ModularCryptVerify('pAssword', exp) = mcfInvalid);
+  if not fOwner.MultiThread then
+  begin
+    Check(ModularCryptVerify('password', exp) = mcfBCryptSha256);
+    Check(ModularCryptVerify('pAssword', exp) = mcfInvalid);
+  end;
   // cross-platform validate SCRAM-MCF with fixed reference content
   pw := ScramPersistedKey(exp, 'user');
   CheckEqual(pw, '#bcrypt-sha256$v=2,t=2b,r=12$n79VH.0Q2TMWmt3Oqt9uku$knkUgRsX' +
@@ -2554,16 +2569,54 @@ begin
   Check(ModularCryptIdentify('$argon2id$v=19$m=4194304,t=1,p=1$c29tZXNhbHQ$') = mcfInvalid);
   Check(ModularCryptIdentify('$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ!$') = mcfInvalid);
   Check(ModularCryptIdentify('$argon2i$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$') = mcfUnknown);
+  Check(ModularCryptIdentify('$argon2id$v=19$m=65536x,t=2,p=1$c29tZXNhbHQ$') = mcfInvalid);
+  Check(ModularCryptIdentify('$argon2id$v=19$m=4294967808,t=2,p=1$c29tZXNhbHQ$') = mcfInvalid);
+  Check(ModularCryptIdentify('$argon2id$v=19$m=18446744073709552128,t=2,p=1$c29tZXNhbHQ$') = mcfInvalid);
+  Check(ModularCryptIdentify('$argon2id$v=19$m=0512,t=2,p=1$c29tZXNhbHQ$') = mcfInvalid);
+  Check(ModularCryptIdentify('$argon2id$v=19$m=512,t=2,p=1$c29tZXNhbHQ') = mcfInvalid);
+  Check(ModularCryptIdentify('$argon2id$v=19$m=512,t=2,p=1$$') = mcfInvalid);
+  Check(ModularCryptIdentify('$argon2id$v=19$m=512,t=2,p=1$c29tZXNhbHR$') = mcfInvalid);
+  exp := '$argon2id$v=19$m=512,t=2,p=1$c29tZXNhbHQ$' +
+         'z3nq4teX3PB0jgaLS8dyuNTYtZ0nxxxYALPXD0TXuFo';
   if Assigned(Argon2id) then
   begin
     Check(ModularCryptVerify('password', exp) = mcfArgon2id);
     Check(ModularCryptVerify('pAssword', exp) = mcfInvalid);
     Check(ModularCryptVerify('password', exp, [],
-      Argon2idRounds(65536, 2, 1)) = mcfArgon2id);
+      Argon2idRounds(512, 2, 1)) = mcfArgon2id);
     Check(ModularCryptVerify('password', exp, [],
-      Argon2idRounds(65535, 31, 31)) = mcfInvalid, 'maxrounds');
+      Argon2idRounds(511, 31, 31)) = mcfInvalid, 'maxrounds');
+    Check(ModularCryptVerify('password', exp + #0'junk') = mcfInvalid);
+    Check(ModularCryptVerify('password', exp + '=') = mcfInvalid);
+    Check(ModularCryptIdentify(exp, @nfo) = mcfArgon2id);
+    CheckEqual(ModularCryptHashChallenge(nfo, 'password'), exp);
+    sc := TScramClient.Create(saSha256, {mcfsupport=}true);
+    try
+      CheckEqual(sc.ComputeFirstMessage('user', mech, 'clientnonce'),
+        'n,,n=user,r=clientnonce,f=y');
+      CheckEqual(sc.ComputeFinalMessage('r=clientnonce-server,f=' +
+        BinToBase64(nfo), 'password'),
+        'c=biws,r=clientnonce-server,p=swYKuGguOy8wwVgsRMUwp1gf6MtQVmfGwwB9QU7/Oz8=');
+      Check(sc.CheckFinalResponse('v=Y/rB8vCGT+h14QxEmBgz4JrhkqGNhmWdVihv4RzS5K8='));
+      sc.ComputeFirstMessage('user', mech, 'clientnonce');
+      CheckEqual(sc.ComputeFinalMessage('r=clientnonce-server,f=' +
+        BinToBase64('$argon2id$v=19$m=512,t=7,p=1$c29tZXNhbHQ$'), 'password'),
+        '', 'SCRAM iteration limit');
+    finally
+      sc.Free;
+    end;
+    CheckEqual(ModularCryptHashChallenge(
+      '$argon2id$v=19$m=262145,t=1,p=1$c29tZXNhbHQ$', 'password'), '', 'memory limit');
+    CheckEqual(ModularCryptHashChallenge(
+      '$argon2id$v=19$m=512,t=7,p=1$c29tZXNhbHQ$', 'password'), '', 'iteration limit');
+    CheckEqual(Argon2idHash('password', '', 512, 32, 1), '', 'MCF t=32');
+    CheckEqual(Argon2idHash('password', '', 512, 2, 32), '', 'MCF p=32');
+    CheckEqual(Argon2idHash('password', '', 512, 2, 1, nil, 15), '', 'short checksum');
+    CheckEqual(Argon2idHash('password', '', 512, 2, 1, nil, 65), '', 'long checksum');
     exp := '$argon2id$v=19$m=512,t=2,p=2$aI2R0hpDyLm3ltLa+1/rvQ$9Os2YW9D8qC/M9e0T0Sjjg';
     Check(ModularCryptVerify('password', exp) = mcfArgon2id, '16 bytes');
+    CheckEqual(ScramPersistedKey(exp, 'user'), '', 'SCRAM requires 32 bytes');
+    CheckEqual(ModularCryptHash(exp, 'password'), '', 'MCF requires 32 bytes');
     CheckEqual(Argon2idHash('password', 'aI2R0hpDyLm3ltLa+1/rvQ', 512, 2, 2,
       nil, 16), exp);
     SetLength(exp, length(exp) - 1);
@@ -2572,18 +2625,24 @@ begin
       'BvC6V6GBOvEZSlfVsQlVOIIHKhcUzBWRQpm1yfcyLLk'; // from passlib
     Check(ModularCryptVerify('password', exp) = mcfArgon2id, 'passlib');
     CheckEqual(ModularCryptHash(
-      '$argon2id$v=19$m=65536,t=3,p=4$aI2R0hpDyLm3ltLa+1/rvQ$', 'password'),
-      '$argon2id$v=19$m=65536,t=3,p=4$aI2R0hpDyLm3ltLa+1/rvQ$' +
-      'TDzt25RFmB353b+Mhn54hy4C41IuUbKDo2+WO1Pznck'); // from argon2-cffi
+      '$argon2id$v=19$m=512,t=3,p=4$aI2R0hpDyLm3ltLa+1/rvQ$', 'password'),
+      '$argon2id$v=19$m=512,t=3,p=4$aI2R0hpDyLm3ltLa+1/rvQ$' +
+      'wN6FqtDOKZ0EDetBkQen01wh/4JZKLHahsqcZkv/9z0'); // argon2-cffi
   end
   else
   begin
     CheckEqual(ModularCryptHash(mcfArgon2id, 'password'), '', 'no OpenSSL 3.2');
     Check(ModularCryptVerify('password', exp) = mcfInvalid, 'no OpenSSL 3.2');
   end;
-  for n := 1 to 200 do // OpenSSL 3.2+ may not be available on the client side
-    Check(ModularCryptIdentify(ModularCryptFakeInfo(UInt32ToUtf8(n))) in
-      [succ(mcfMd5Crypt) .. mcfSCrypt], 'fake');
+  Check(ModularCryptIdentify(ModularCryptFakeInfo('argon2', mcfArgon2id)) =
+    mcfArgon2id, 'explicit fake without local KDF requirement');
+  for n := 1 to 200 do
+  begin
+    mcf2 := ModularCryptIdentify(ModularCryptFakeInfo(UInt32ToUtf8(n)));
+    Check(mcf2 in [succ(mcfMd5Crypt) .. mcfArgon2id], 'fake');
+    if not Assigned(Argon2id) then
+      Check(mcf2 <> mcfArgon2id, 'no local Argon2id');
+  end;
   // validate "Modular Crypt" formats
   for mcf := mcfMd5Crypt to high(mcf) do
   begin
@@ -2669,21 +2728,20 @@ begin
       CheckEqual(ModularCryptFakeInfo(pw, mcf), u, 'consistent fake');
     end;
   end;
-  for mcf := mcfMd5Crypt to high(mcf) do
-  begin
-    if (mcf = mcfArgon2id) and
-       not Assigned(Argon2id) then
-      continue; // OpenSSL 3.2+ is required
-    timer.Start; // output password hash with default values
-    u := ModularCryptHash(mcf, 'password');
-    if not fOwner.MultiThread then
+  if not fOwner.MultiThread then
+    for mcf := mcfMd5Crypt to high(mcf) do
+    begin
+      if (mcf = mcfArgon2id) and
+         not Assigned(Argon2id) then
+        continue; // OpenSSL 3.2+ is required
+      timer.Start; // benchmark password hash with production default values
+      u := ModularCryptHash(mcf, 'password');
       NotifyProgress([TrimLeftLowerCaseShort(ToText(mcf)), '=', timer.Stop]);
-    Check(ModularCryptIdentify(u, @nfo) = mcf);
-    Check(nfo <> '');
-    Check(StartWithExact(u, nfo));
-    Check(ModularCryptIdentify(nfo) = mcf);
-    //ConsoleWrite([CRLF,'ModularCryptHash(''',nfo,''',''password'')=''',u,''');']);
-  end;
+      Check(ModularCryptIdentify(u, @nfo) = mcf);
+      Check(nfo <> '');
+      Check(StartWithExact(u, nfo));
+      Check(ModularCryptIdentify(nfo) = mcf);
+    end;
   // regular SCRAM client validation against RFC reference vectors
   sc := TScramClient.Create(saSha1);
   try

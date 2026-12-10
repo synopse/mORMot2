@@ -1050,9 +1050,10 @@ type
       aHashRound: integer = 20000); overload;
     /// set the PasswordHashHexa field using "Modular Crypt" SCRAM-like hash
     // - with its default parameters, and a random salt also stored in this field
-    // - in practice: use mcfBCryptSha256 or mcfSCrypt for login from a mORMot
-    // 2.4 client executable for the safest pattern, including mutual authentication;
-    // you may still consider PasswordPlain/Sha256 or PasswordDigest
+    // - in practice: use mcfBCryptSha256, mcfSCrypt or mcfArgon2id for login
+    // from a mORMot 2.4 client executable, including mutual authentication;
+    // Argon2id requires a compatible KDF on the client and a 32-byte checksum
+    // - you may still consider PasswordPlain/Sha256 or PasswordDigest
     // from a Web or JavaScript client, or for mORMot 1 client compatibility
     // - the server will send back the actual format (algo and params) expected
     // for each user during its login handshake, so you could just login with
@@ -1065,6 +1066,7 @@ type
     // or if the database can't store the 43 additional chars in this field)
     // - warning: the LogonName field should have already been set for
     // aMutualAuth=true since it is used to specialize the MCF hash for this user
+    // - raises ERestException on KDF failure, leaving the old password unchanged
     procedure SetPassword(const aPasswordPlain: RawUtf8;
       aModularCrypt: TModularCryptFormat; aMutualAuth: boolean = true); overload;
     /// set the PasswordHashHexa field as DIGEST-HA0 from plain password content
@@ -3785,16 +3787,22 @@ end;
 
 procedure TAuthUser.SetPassword(const aPasswordPlain: RawUtf8;
   aModularCrypt: TModularCryptFormat; aMutualAuth: boolean);
+var
+  hash: RawUtf8; // don't overwrite fPasswordHashHexa on wrong input
 begin
   if (self = nil) or
      not (aModularCrypt in mcfValid) then
     exit;
   if aMutualAuth then
     // SCRAM-like mutual authentication - stored as irreversible '#....' pattern
-    fPasswordHashHexa := ScramPersistedKey(aModularCrypt, aPasswordPlain, LogonName)
+    hash := ScramPersistedKey(aModularCrypt, aPasswordPlain, LogonName)
   else
     // regular "Modular Crypt" storage - stored as sensitive standard '$...'
-    fPasswordHashHexa := ModularCryptHash(aModularCrypt, aPasswordPlain);
+    hash := ModularCryptHash(aModularCrypt, aPasswordPlain);
+  if hash = '' then
+    ERestException.RaiseUtf8('%.SetPassword: % KDF failed or is unavailable',
+      [self, ToText(aModularCrypt)^]);
+  fPasswordHashHexa := hash;
 end;
 
 procedure TAuthUser.SetPasswordDigest(const aPasswordPlain, aRealm: RawUtf8;

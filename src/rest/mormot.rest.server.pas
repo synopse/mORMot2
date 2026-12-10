@@ -1856,6 +1856,8 @@ type
     fServiceReleaseTimeoutMicrosec: integer;
     fOnNotifyCallback: TOnRestServerClientCallback;
     fAuthenticationBearerHeader: PAesSignature;
+    fAuthFakeMcf: TModularCryptFormat;
+    fAuthFakeMcfMutualAuth: boolean;
     procedure SetNoAjaxJson(const Value: boolean);
     function GetNoAjaxJson: boolean;
       {$ifdef HASINLINE}inline;{$endif}
@@ -2449,6 +2451,17 @@ type
     // - e.g. if HTTP_SUCCESS with no body should be translated into HTTP_NOCONTENT
     property Options: TRestServerOptions
       read fOptions write SetOptions;
+    /// fake MCF algorithm for rsoNoUnknownUserResponse - set at startup
+    // - mcfInvalid/mcfUnknown (default) selects a pseudo-random MCF format
+    // - for homogeneous accounts, specify their actual MCF algorithm instead
+    // - explicit mcfArgon2id works even with no local Argon2id KDF (SCRAM keys)
+    property AuthFakeMcf: TModularCryptFormat
+      read fAuthFakeMcf write fAuthFakeMcf;
+    /// use a '#' rather than '$' fake MCF prefix for SCRAM-like accounts
+    // - set along with AuthFakeMcf to match your stored credentials
+    // - mixed algorithms/parameters or prefixes can still disclose user existence
+    property AuthFakeMcfMutualAuth: boolean
+      read fAuthFakeMcfMutualAuth write fAuthFakeMcfMutualAuth;
     /// set to true if the server will handle per-user authentication and
     // access right management
     // - i.e. if the associated TOrmModel contains TAuthUser and
@@ -7323,7 +7336,12 @@ begin
         usr.Free;
       end
     else if rsoNoUnknownUserResponse in fOptions then
-      modular := ModularCryptFakeInfo(UserName); // avoid client fuzzing
+    begin
+      modular := ModularCryptFakeInfo(UserName, fAuthFakeMcf); // avoid client fuzzing
+      if fAuthFakeMcfMutualAuth and
+         (modular <> '') then
+        modular[1] := '#';
+    end;
     if modular <> '' then
       Join(['{"result":"', nonce, '","mcf":"', modular, '"}'], response);
   end;

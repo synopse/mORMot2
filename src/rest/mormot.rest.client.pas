@@ -1459,7 +1459,14 @@ begin
       exit;
     // hash the password, with proper "Modular Crypt" support
     if values[1].Text <> nil then // this user got a mcf specific format
-      mcfhash := ModularCryptHash(values[1].ToUtf8, User.PasswordHashHexa);
+    begin
+      mcfhash := ModularCryptHashChallenge(values[1].ToUtf8, User.PasswordHashHexa);
+      if mcfhash = '' then
+      begin
+        User.PasswordHashHexa := '';
+        exit; // do not downgrade a rejected or unsupported MCF challenge
+      end;
+    end;
     if mcfhash <> '' then
       if values[1].Text^ = '$' then
         // no mutual auth - regular mORMot 1 hashing

@@ -829,7 +829,7 @@ type
   // - mcfArgon2id is the Argon2id memory-hard hashing algorithm, following the
   // passlib.hash.argon2 format, and implemented only by mormot.crypt.openssl.pas
   // with OpenSSL 3.2 or later via global Argon2id()
-  // - in practice: use safest mcfBCryptSha256 or mcfSCrypt if possible
+  // - in practice: use mcfBCryptSha256, mcfSCrypt or mcfArgon2id if possible
   TModularCryptFormat = (
     mcfInvalid,
     mcfUnknown,
@@ -877,6 +877,11 @@ var
   // own purpose, since they are published with the MCF prefix text itself
   MCF_ROUNDS: array[mcfMd5Crypt .. mcfPbkdf2Sha3] of cardinal = (
     1000, 535000, 535000, 600000, 310000, 210000, 200000);
+  /// independent Argon2id limits for an untrusted MCF authentication challenge
+  // - set at startup, according to the actual client memory and CPU budget
+  // - do not restrict trusted local Argon2idHash/ModularCryptVerify calls
+  MCF_ARGON2_MAX_MEMORY: cardinal = 256 shl 10; // KiB
+  MCF_ARGON2_MAX_ITERATIONS: cardinal = 6;
 
 type
   /// JSON-serializable object as used by TSynSigner.Pbkdf2() overloaded methods
@@ -1238,8 +1243,15 @@ function ModularCryptHash(format: TModularCryptFormat; const password: RawUtf8;
 // !ModularCryptHash('$1$gV5s/FALJ/0x8nyo$', 'password') = '$1$gV5s/FALJ/0x8nyo$6yO.DIuu/ZF/eJaK5oHu90'
 // - the format can e.g. be send back to the client to make the proper modular
 // crypt hashing on its side, and send back the hash (or nonced proof) to the server
+// - for Argon2id, challenge reconstruction requires a 32-byte checksum
 function ModularCryptHash(const format, password: RawUtf8;
   decodedFormat: PModularCryptFormat = nil): RawUtf8; overload;
+
+/// compute a hash from an untrusted server MCF authentication challenge
+// - applies MCF_ARGON2_MAX_MEMORY/MCF_ARGON2_MAX_ITERATIONS for Argon2id
+// - returns '' on malformed, unsupported or too expensive Argon2id challenges
+// - other MCF algorithms keep their existing limits
+function ModularCryptHashChallenge(const format, password: RawUtf8): RawUtf8;
 
 /// identify if a given hash matches any "Modular Crypt" format
 // - e.g. returns true and mcfMd5Crypt for '$1${salt}${checksum}' or
@@ -1257,6 +1269,7 @@ function ModularCryptIdentify(const hash: RawUtf8;
 // from forged hash values with artificially high number of rounds
 // - for mcfArgon2id, maxrounds is compared with Argon2idRounds(), whose high
 // bits are the memory size, e.g. Argon2idRounds(65536, 31, 31) limits to 64MB
+// - this packed comparison is not an independent limit on iterations
 function ModularCryptVerify(const password, hash: RawUtf8;
   allowed: TModularCryptFormats = []; maxrounds: cardinal = 0): TModularCryptFormat;
 
@@ -1273,6 +1286,9 @@ function ModularCryptParse(var P: PUtf8Char; var rounds: cardinal;
 // the client being able to guess by fuzzing that this UserName is unknown
 // - use SystemEntropy.Startup as SHA-256 seed for consistent results between
 // calls, but eventually reset when the process is restarted
+// - when no format is supplied, may include Argon2id if locally available
+// - explicitly choose the server's actual format for homogeneous credentials,
+// even if their SCRAM keys were generated on another host
 function ModularCryptFakeInfo(const id: RawUtf8;
   format: TModularCryptFormat = mcfUnknown): RawUtf8;
 
@@ -1326,8 +1342,9 @@ procedure Argon2idRoundsDecode(Rounds: cardinal;
 // p=4, as recommended by RFC 9106 #4 and used by argon2-cffi - which consume
 // 64MB of RAM and take around 110ms on a Ryzen AI MAX+ 395 x86_64 and 850ms
 // on a RK3566 Cortex-A55 aarch64 with OpenSSL 3.5
-// - HashLen is the binary checksum size - 32 bytes by default, as argon2-cffi
-// and passlib
+// - HashLen is the binary checksum size (16..64 bytes) - 32 by default, as
+// argon2-cffi and passlib, and required for MCF challenge-response authentication
+// - MCF parameters must fit Argon2idRounds; a salt must decode to 8..1024 bytes
 // - will call the global Argon2id() function, i.e. OpenSSL 3.2+ from
 // mormot.crypt.openssl.pas, or a custom Api - and return '' if none is set
 function Argon2idHash(const Password: RawUtf8; const Salt: RawUtf8 = '';
@@ -1380,6 +1397,7 @@ type
 
 /// compute the SCRAM challenge to be stored on DB for a given "Modular Crypt" hash
 // - expects a true KDF/MCF Hash in '$MCF prefix$hash' format as input
+// - Argon2id requires a 32-byte checksum to be reconstructible by the client
 // - the result is bound to the User logon, so that it can't be reassigned to
 // a more sensitive user on a compromised database ("key swap" attack)
 // - returns '#MCF prefix' + base64uri(StoredKey + ServerKey) as output
@@ -3854,11 +3872,67 @@ end;
 
 { Extended "Modular Crypt" support }
 
+function Argon2idMcfPrefix(var P: PUtf8Char; const Prefix: RawUtf8): boolean;
+var
+  i: PtrInt;
+begin
+  result := false;
+  if P = nil then
+    exit;
+  for i := 1 to length(Prefix) do
+  begin
+    if P^ <> Prefix[i] then
+      exit;
+    inc(P);
+  end;
+  result := true;
+end;
+
+function Argon2idMcfNumber(var P: PUtf8Char; Sep: AnsiChar;
+  MaxValue: cardinal): cardinal;
+begin
+  result := 0;
+  if (P = nil) or
+     not (P^ in ['1'..'9']) then
+    exit; // require canonical, non-zero decimal numbers
+  repeat
+    // the MCF maxima are small enough that this multiplication cannot overflow
+    result := result * 10 + ord(P^) - ord('0');
+    if result > MaxValue then
+    begin
+      result := 0;
+      exit;
+    end;
+    inc(P);
+  until not (P^ in ['0'..'9']);
+  if P^ = Sep then
+    inc(P)
+  else
+    result := 0;
+end;
+
+function Argon2idMcfBase64Len(P: PUtf8Char; Len, MinLen, MaxLen: PtrInt): PtrInt;
+var
+  bin, encoded: RawByteString;
+begin
+  result := 0;
+  if (P = nil) or
+     (Len < (MinLen * 4 + 2) div 3) or
+     (Len > (MaxLen * 4 + 2) div 3) or
+     not Base64uriToBin(P, Len, bin, @ConvertBase64ToBin) or
+     (length(bin) < MinLen) or
+     (length(bin) > MaxLen) then
+    exit;
+  encoded := BinToBase64uri(bin, @ConvertToBase64);
+  if (length(encoded) = Len) and
+     CompareMem(pointer(encoded), P, Len) then
+    result := length(bin); // canonical, unpadded standard base64 only
+end;
+
 function ModularCryptParse(var P: PUtf8Char; var rounds: cardinal;
   var salt: RawUtf8): TModularCryptFormat;
 var
-  sLogN, sR, sP: cardinal;
-  aM, aT, aP: PtrUInt;
+  sLogN, sR, sP, aM, aT, aP: cardinal;
 begin
   result := mcfInvalid;
   if (P = nil) or
@@ -3957,28 +4031,25 @@ begin
     mcfArgon2id:
       begin // '$argon2id$v=19$m=<m>,t=<t>,p=<p>$salt$<checksum>'
         result := mcfInvalid;
-        if not IdemPChar(P, 'V=19$M=') then // only current version 0x13
+        if (salt <> 'argon2id') or
+           not Argon2idMcfPrefix(P, 'v=19$m=') then
           exit;
-        inc(P, 7);
-        aM := GetNextItemCardinal(P, ',');   // M in [8*P..4194303]
-        if not IdemPChar(P, 'T=') then
+        aM := Argon2idMcfNumber(P, ',', 4194303);
+        if (aM = 0) or
+           not Argon2idMcfPrefix(P, 't=') then
           exit;
-        inc(P, 2);
-        aT := GetNextItemCardinal(P, ',');   // T in [1..31]
-        if not IdemPChar(P, 'P=') then
-          exit;
-        inc(P, 2);
-        aP := GetNextItemCardinal(P, '$');   // P in [1..31]
+        aT := Argon2idMcfNumber(P, ',', 31);
         if (aT = 0) or
-           (aT > 31) or
-           (aP = 0) or
-           (aP > 31) or
-           (aM < aP * 8) or
-           (aM > 4194303) then
+           not Argon2idMcfPrefix(P, 'p=') then
+          exit;
+        aP := Argon2idMcfNumber(P, '$', 31);
+        if (aP = 0) or
+           (aM < aP * 8) then
           exit;
         rounds := Argon2idRounds(aM, aT, aP);
         GetNextItem(P, '$', salt);
-        if not Base64uriValid(pointer(salt), @ConvertBase64ToBin) then
+        if (P = nil) or
+           (Argon2idMcfBase64Len(pointer(salt), length(salt), 8, 1024) = 0) then
           exit;
         result := mcfArgon2id;
         exit; // standard base64 charset, as $scrypt$
@@ -4045,12 +4116,13 @@ var
   end;
 end;
 
-function ModularCryptHash(const format, password: RawUtf8;
-  decodedFormat: PModularCryptFormat): RawUtf8;
+function ModularCryptHashFromFormat(const format, password: RawUtf8;
+  decodedFormat: PModularCryptFormat; untrusted: boolean): RawUtf8;
 var
   mcf: TModularCryptFormat;
-  P: PUtf8char;
-  rounds: cardinal;
+  P: PUtf8Char;
+  rounds, mem, iter, lanes: cardinal;
+  len: PtrInt;
   salt: RawUtf8;
 begin
   FastAssignNew(result);
@@ -4058,14 +4130,39 @@ begin
   mcf := ModularCryptParse(P, rounds, salt);
   if decodedFormat <> nil then
     decodedFormat^ := mcf;
-  if mcf in mcfValid then
-    result := ModularCryptHash(mcf, password, rounds, 0, salt);
+  if not (mcf in mcfValid) then
+    exit;
+  if mcf = mcfArgon2id then
+  begin
+    len := length(format) - (PtrUInt(P) - PtrUInt(pointer(format)));
+    if (len <> 0) and
+       (Argon2idMcfBase64Len(P, len, 32, 32) = 0) then
+      exit; // only the default checksum size can be reconstructed
+    Argon2idRoundsDecode(rounds, mem, iter, lanes);
+    if untrusted and
+       ((mem > MCF_ARGON2_MAX_MEMORY) or
+        (iter > MCF_ARGON2_MAX_ITERATIONS)) then
+      exit; // separate memory and CPU limits, not the packed rounds comparison
+  end;
+  result := ModularCryptHash(mcf, password, rounds, 0, salt);
+end;
+
+function ModularCryptHash(const format, password: RawUtf8;
+  decodedFormat: PModularCryptFormat): RawUtf8;
+begin
+  result := ModularCryptHashFromFormat(format, password, decodedFormat, false);
+end;
+
+function ModularCryptHashChallenge(const format, password: RawUtf8): RawUtf8;
+begin
+  result := ModularCryptHashFromFormat(format, password, nil, true);
 end;
 
 function ModularCryptVerify(const password, hash: RawUtf8;
   allowed: TModularCryptFormats; maxrounds: cardinal): TModularCryptFormat;
 var
   rounds, pos, logN, R, P: cardinal;
+  len, hashlen: PtrInt;
   salt, h: RawUtf8;
   checksum: PUtf8Char;
   signer: TSynSigner;
@@ -4087,6 +4184,19 @@ begin
     result := mcfInvalid;
     exit;
   end;
+  if (checksum = nil) or
+     (PtrUInt(checksum) < PtrUInt(pointer(hash))) or
+     (PtrUInt(checksum) >= PtrUInt(pointer(hash)) + PtrUInt(length(hash))) then
+  begin
+    result := mcfInvalid;
+    exit;
+  end;
+  len := length(hash) - (PtrUInt(checksum) - PtrUInt(pointer(hash)));
+  if StrLen(checksum) <> len then
+  begin
+    result := mcfInvalid;
+    exit; // embedded #0 is not a valid checksum
+  end;
   pos := 0;
   case result of
     mcfMd5Crypt .. mcfSha512Crypt:
@@ -4094,7 +4204,8 @@ begin
     mcfPbkdf2Sha1 .. mcfPbkdf2Sha3:
       h := signer.Pbkdf2ModularCrypt(result, password, rounds, 0, salt, @pos);
     mcfBCrypt .. mcfBCryptSha256:
-      if (rounds in [4 .. 31]) and
+      if Assigned(BCrypt) and
+         (rounds in [4 .. 31]) and
          (length(salt) = 22) then
         h := BCrypt(password, salt, rounds, @pos, result = mcfBCryptSha256)
       else
@@ -4104,11 +4215,16 @@ begin
         SCryptRoundsDecode(rounds, logN, R, P);
         h := SCryptHash(password, salt, logN, R, P, @pos);
       end;
-    mcfArgon2id: // checksum may be of any size, not only our default 32 bytes
+    mcfArgon2id:
       begin
+        hashlen := Argon2idMcfBase64Len(checksum, len, 16, 64);
+        if hashlen = 0 then
+        begin
+          result := mcfInvalid;
+          exit; // reject invalid encoding/size before the expensive KDF
+        end;
         Argon2idRoundsDecode(rounds, logN, R, P);
-        h := Argon2idHash(password, salt, logN, R, P, @pos,
-          (StrLen(checksum) * 3) shr 2);
+        h := Argon2idHash(password, salt, logN, R, P, @pos, hashlen);
       end;
   else
     begin
@@ -4117,8 +4233,10 @@ begin
     end;
   end;
   if (pos = 0) or
-     (mormot.core.base.StrComp(checksum, PUtf8Char(pointer({%H-}h)) + pos - 1) <> 0) then
-    result := mcfInvalid;
+     (pos > length(h)) or
+     (len <> length(h) - pos + 1) or
+     not IsEqual(checksum^, PUtf8Char(pointer({%H-}h))[pos - 1], len) then
+    result := mcfInvalid; // constant-time comparison of equal-length checksums
 end;
 
 function ModularCryptFakeInfo(const id: RawUtf8; format: TModularCryptFormat): RawUtf8;
@@ -4127,16 +4245,21 @@ var
   enc: PChar64;
   sha: TSha256;
   salt: TShort23 absolute sha;
-const
-  // = 9 - mcfArgon2id is excluded since OpenSSL 3.2+ may not be available
-  RANGE = cardinal(mcfSCrypt) - cardinal(mcfMd5Crypt);
+  last: TModularCryptFormat;
 begin
   sha.Init;
   sha.Update(@SystemEntropy.Startup, SizeOf(SystemEntropy.Startup));
   sha.Update(id);
   sha.Final(h.b, {noinit=}true);
   if format <= mcfMd5Crypt then // compute consistent format if none supplied
-    format := TModularCryptFormat(h.b[0] mod RANGE + byte(succ(mcfMd5Crypt)));
+  begin
+    if Assigned(Argon2id) then
+      last := mcfArgon2id
+    else
+      last := mcfSCrypt;
+    format := TModularCryptFormat(h.b[0] mod
+      (ord(last) - ord(mcfMd5Crypt)) + ord(succ(mcfMd5Crypt)));
+  end;
   Join(['$', MCF_IDENT[format], '$'], result);
   enc := @HASH64_CHARS;
   if format in [mcfSCrypt, mcfArgon2id] then
@@ -4277,13 +4400,23 @@ begin
   if not Assigned(Api) then
     Api := @Argon2id; // from mormot.crypt.openssl
   if not Assigned(Api) or
-     (HashLen < 4) then
+     (HashLen < 16) or
+     (HashLen > 64) or
+     (Iterations = 0) or
+     (Iterations > 31) or
+     (Parallel = 0) or
+     (Parallel > 31) or
+     (MemoryKB < Parallel * 8) or
+     (MemoryKB > 4194303) then
+    exit;
+  if (Salt <> '') and
+     (Argon2idMcfBase64Len(pointer(Salt), length(Salt), 8, 1024) = 0) then
     exit;
   if not TAesPrng.Main.RandomSalt(saltbin, saltb64, ARGON2_SALTLEN, Salt,
            @ConvertToBase64, @ConvertBase64ToBin) then
     exit; // expects standard base64 but without trailing '='
   hash := Api(Password, saltbin, MemoryKB, Iterations, Parallel, HashLen);
-  if hash = '' then
+  if PtrUInt(length(hash)) <> HashLen then
     exit;
   Make(['$argon2id$v=19$m=', MemoryKB, ',t=', Iterations, ',p=', Parallel, '$',
         saltb64, '$'], result);
@@ -4299,12 +4432,21 @@ function ScramPersistedKey(const Hash, User: RawUtf8): RawUtf8;
 var
   clientkey: THash256;
   stored: THash512Rec; // Lo=StoredKey, Hi=ServerKey
+  mcf: TModularCryptFormat;
 begin
   FastAssignNew(result); // error
   if (Hash = '') or
-     (Hash[1] <> '$') or // should be a true KDF/MCF result
-     not (ModularCryptIdentify(Hash, @result) in mcfValid) then
+     (Hash[1] <> '$') then // should be a true KDF/MCF result
     exit;
+  mcf := ModularCryptIdentify(Hash, @result);
+  if not (mcf in mcfValid) or
+     ((mcf = mcfArgon2id) and
+      (Argon2idMcfBase64Len(PUtf8Char(pointer(Hash)) + length(result),
+         length(Hash) - length(result), 32, 32) = 0)) then
+  begin
+    FastAssignNew(result);
+    exit; // a client cannot reconstruct a non-default Argon2id checksum
+  end;
   HmacSha256U(pointer(Hash), length(Hash), [User, 'Client Key'], clientkey, '|');
   Sha256Digest(stored.Lo, clientkey); // store H(clientkey) for ScramClientProof
   HmacSha256U(pointer(Hash), length(Hash), [User, 'Server Key'], stored.Hi, '|');
@@ -4458,9 +4600,9 @@ begin
   begin
     if fAlgo = saSha1 then
       exit; // this weak algo is rejected by the draft RFC
-    mcf := ModularCryptHash(Base64ToBin(mcf), Password); // ignore i=..,s=..
+    mcf := ModularCryptHashChallenge(Base64ToBin(mcf), Password); // ignore i=..,s=..
     if mcf = '' then
-      exit; // unsupported Modular Crypt algorithm or invalid prefix
+      exit; // unsupported, invalid or too expensive Modular Crypt challenge
   end
   else if not resp.GetAsRawUtf8('s', s) or
           not Base64ToBin(pointer({%H-}s), length({%H-}s), salt) or

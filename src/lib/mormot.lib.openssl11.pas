@@ -316,6 +316,8 @@ const
   OPENSSL3_VERNUM = $30000000;
   /// the minimal 32-bit OpenSslVersion value for Open SSL 3.1.0
   OPENSSL31_VERNUM = $30100000;
+  /// the minimal 32-bit OpenSslVersion value for Open SSL 3.2.0
+  OPENSSL32_VERNUM = $30200000;
   /// the minimal 32-bit OpenSslVersion value for Open SSL 3.5.0
   OPENSSL35_VERNUM = $30500000;
   /// the minimal 32-bit OpenSslVersion value for Open SSL 4.0.0
@@ -11814,6 +11816,7 @@ begin
   FastAssignNew(result);
   // validate parameters - see RFC 9106 #3.1
   if (DestLen < 4) or
+     (DestLen > PtrUInt(MaxInt)) or
      (length(Salt) < 8) or
      (T = 0) or
      (P = 0) or
@@ -11821,9 +11824,15 @@ begin
      (M < P * 8) or
      (M > 1 shl 20) then // consume up to 1GB of RAM
     exit;
+  if not OpenSslIsAvailable or
+     (OpenSslVersion < OPENSSL32_VERNUM) then
+    exit; // avoid touching absent symbols or polluting the error queue
   kdf := EVP_KDF_fetch(nil, 'ARGON2ID', nil);
   if kdf = nil then
-    exit; // OpenSSL 3.2+ is required
+  begin
+    ERR_clear_error; // Argon2id may be absent from the selected provider
+    exit;
+  end;
   ctx := EVP_KDF_CTX_new(kdf);
   EVP_KDF_free(kdf); // ctx owns its own reference
   if ctx <> nil then
