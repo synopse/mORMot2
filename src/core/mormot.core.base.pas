@@ -184,7 +184,7 @@ type
   /// compatibility definition with FPC and newer Delphi
   PUInt64 = ^UInt64;
 
-/// cross-platform intrinsic since Delphi XE2 - just return [ebp + 4]
+/// cross-platform intrinsic since Delphi XE2 - fallback to one level
 function ReturnAddress: pointer;
 {$endif ISDELPHIXE2}
 
@@ -6577,7 +6577,7 @@ begin
 end;
 
 function GetCardinalValue(P: PByte; var value: PtrUInt; max10, maxdigit: PtrUInt;
-  const tolerant: boolean): boolean; {$ifdef HASINLINE}inline;{$endif}
+  const tolerant: boolean): boolean; {$ifdef FPC}inline;{$endif} // Delphi XE# issues
 var
   c, v: PtrUInt;
 begin

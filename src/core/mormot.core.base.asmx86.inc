@@ -2872,12 +2872,24 @@ end;
 
 {$ifndef ISDELPHIXE2}
 function ReturnAddress: pointer;
-// note: mormot.defines.inc made {$W-} so won't overwrite ebp here
+// assumes {$W-} so no stack frame is generated here
 asm
-        // Delphi Win32 generates "push ebp; mov ebp, esp" stack frame prefix
-        // so [ebp + 0] = ebp backup value and [ebp + 4] = caller return address
-        mov     eax, dword ptr [ebp + 4] // mimics the Delphi XE2+ intrinsic
+        mov     eax, [esp]       // safe fallback: direct return address
+        test    ebp, 3           // expect DWORD alignment
+        jnz     @done
+        cmp     ebp, esp         // frame should be above current stack
+        jbe     @done
+        mov     edx, fs:[4]      // TIB.StackBase
+        sub     edx, 8
+        cmp     ebp, edx
+        ja      @done
+        mov     edx, [ebp + 4]   // expected caller return address
+        test    edx, edx
+        jz      @done
+        mov     eax, edx
+@done:
 end;
+// we tried RtlCaptureStackBackTrace() but it returned the very same value
 {$endif ISDELPHIXE2}
 
 {$endif WIN32DELPHI}
