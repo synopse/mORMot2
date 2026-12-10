@@ -488,7 +488,8 @@ input stream reader or JOP-specific Windows/POSIX replacement implementation.
 
 The native reader returns an empty string for empty/BOM-only input and for a
 read failure. `JopProcessFile` reports `jeRead` for that result and leaves an
-existing destination intact. A missing source is reported as `jeNoSource`.
+existing destination intact, except for a readable zero-byte TOML file, which
+represents an empty object. A missing source is reported as `jeNoSource`.
 Empty in-memory text is still supported; empty includes are now errors.
 
 Existing output survives conversion failures, including `jeMultipleTables`,

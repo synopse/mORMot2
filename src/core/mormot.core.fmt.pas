@@ -1353,6 +1353,7 @@ type
     fCurrentContent, fSectionName: RawUtf8;
     fFileName: TFileName;
     fLoadedAsIni: boolean;
+    fFileLoadFailed: boolean; // do not overwrite a file which failed to load
     fSettingsOptions: TSynJsonFileSettingsOptions;
     fIniOptions: TIniFeatures;
     fCurrentHash: cardinal;
@@ -1389,6 +1390,8 @@ type
     /// read existing settings from a JSON or INI or YAML or TOML file
     // - will guess the format for the .json .ini .yaml .toml file extension, or
     // fallback to LoadFromText() to recognize JSON variants and INI format
+    // - failed loading of an existing non-empty file disables SaveIfNeeded()
+    // until the next LoadFromFile(); missing/empty files remain writable
     function LoadFromFile(const aFileName: TFileName;
       const aSectionName: RawUtf8 = 'Main'): boolean; virtual;
     /// just a wrapper around ExtractFilePath(FileName);
@@ -1399,6 +1402,9 @@ type
     // - standalone comments and unknown keys are kept in simple INI sections
     // - will use the YAML format if it was used at loading, or fsoWriteYaml is set
     // - will use TOML if it was used at loading, or if fsoWriteToml is set
+    // - writing format options should be mutually exclusive; loading TOML
+    // selects TOML over previous INI/YAML/Hjson output options
+    // - will not overwrite a file which failed to load
     // - return TRUE if file has been modified, FALSE if was not needed or failed
     function SaveIfNeeded: boolean; virtual;
     /// optional persistence file name, as set by LoadFromFile()
@@ -9436,7 +9442,8 @@ begin
   result := JsonSettingsToObject(TomlToJson(aToml), self); // '' on error
   if not result then
     exit;
-  include(fSettingsOptions, fsoWriteToml); // save back as TOML
+  fSettingsOptions := fSettingsOptions -
+    [fsoWriteIni, fsoWriteYaml, fsoWriteHjson] + [fsoWriteToml];
   result := AfterLoad(aToml);
 end;
 
@@ -9467,9 +9474,10 @@ var
   text: RawUtf8;
   ext: integer;
 begin
-  fCurrentContent := ''; // ignore file neither valid JSON nor INI/YAML
+  fCurrentContent := '';
   fCurrentHash := 0;
   fFileName := aFileName;
+  fFileLoadFailed := true; // also protect against read/parser/AfterLoad exceptions
   ext := SameExt(aFileName,
     ['yaml', 'yml', 'ini', 'json', 'jsonc', 'json5', 'hjson', 'toml'], true);
   if ext = 2 then
@@ -9478,23 +9486,42 @@ begin
     include(fSettingsOptions, fsoWriteIni);
   end
   else if ext = 7 then
-    include(fSettingsOptions, fsoWriteToml); // also for a new file, as INI
+    fSettingsOptions := fSettingsOptions -
+      [fsoWriteIni, fsoWriteYaml, fsoWriteHjson] + [fsoWriteToml];
   text := RawUtf8FromFile(aFileName); // may detect BOM
   if text = '' then
-    result := false
-  else
-    case ext of
-      0, 1:
-        result := LoadFromYamlText(text);
-      2:
-        result := LoadFromIniText(text, aSectionName);
-      3 .. 6:
-        result := LoadFromJsonText(text); // JsonSettingsToObject supports those
-      7:
-        result := LoadFromTomlText(text);
-    else
-      result := LoadFromText(text, aSectionName); // detect JSON or INI
+  begin
+    result := false;
+    // The native reader returns '' on both empty input and read failure.
+    if FileSize(aFileName) > 0 then
+      exit; // do not overwrite non-empty unreadable/BOM-only content
+    if not FileExists(aFileName) then
+    begin
+      fFileLoadFailed := false; // allow creating a missing file
+      exit;
     end;
+    if not FileIsReadable(aFileName) then
+      exit;
+    if ext <> 7 then
+    begin
+      fFileLoadFailed := false; // keep the existing empty-file behavior
+      exit;
+    end;
+    // a readable zero-byte TOML file is a valid object: parse and validate it
+  end;
+  case ext of
+    0, 1:
+      result := LoadFromYamlText(text);
+    2:
+      result := LoadFromIniText(text, aSectionName);
+    3 .. 6:
+      result := LoadFromJsonText(text); // JsonSettingsToObject supports those
+    7:
+      result := LoadFromTomlText(text);
+  else
+    result := LoadFromText(text, aSectionName); // detect JSON or INI
+  end;
+  fFileLoadFailed := not result;
 end;
 
 function TSynJsonFileSettings.FolderName: TFileName;
@@ -9533,6 +9560,7 @@ begin
   result := false;
   if (self = nil) or
      (fFileName = '') or
+     fFileLoadFailed or
      (fsoDisableSaveIfNeeded in fSettingsOptions) then
     exit;
   opt := SETTINGS_WRITEOPTIONS;

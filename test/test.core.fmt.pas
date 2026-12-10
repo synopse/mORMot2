@@ -646,6 +646,12 @@ begin
   Expect('d = 1979-05-27'#10'A = 1'#10'a = 2.5',
     '{"d":"1979-05-27","A":1,"a":2.5}', o);
   Expect('', '{}', o); // a void TOML document is a void table
+  Expect('', '', JopOptions(jfToml, jfToml));
+  Expect('', '', JopOptions(jfToml, jfToml, [jofValidateJson]));
+  Expect('', JsonToYaml('{}'), JopOptions(jfToml, jfYaml));
+  Expect('{}', '', JopOptions(jfJson, jfToml));
+  Expect('a = inf'#10'b = nan'#10, 'a = inf'#10'b = nan'#10,
+    JopOptions(jfToml, jfToml));
   o.Flags := [jofCompact, jofValidateJson];
   Expect(TOMLDOC, JSONDOC, o);
   // [tables] and [[arrays of tables]] are written back from any input
@@ -709,6 +715,26 @@ begin
   Check(FileFromString('a = ', source));
   Check(JopProcessFile(source, dest, o) = jeInvalidToml);
   CheckEqual(RawUtf8FromFile(dest), JSONDOC, 'existing output survives');
+  // the native writer represents {} by a zero-byte TOML file
+  Check(FileFromString('{}', dest));
+  Check(JopProcessFile(dest, source, o) = jeSuccess);
+  Check(FileExists(source));
+  CheckEqual(FileSize(source), 0);
+  FillCharFast(stats, SizeOf(stats), 0);
+  Check(JopProcessFile(source, dest, o, @stats) = jeSuccess);
+  CheckEqual(RawUtf8FromFile(dest), '{}');
+  CheckEqual(stats.FilesSucceeded, 1);
+  CheckEqual(stats.InputBytes, 0);
+  CheckEqual(stats.OutputBytes, 2);
+  // retain the conservative file API policy for BOM-only input
+  Check(FileFromString(TestJopBytes('efbbbf'), source));
+  Check(JopProcessFile(source, dest, o) = jeRead);
+  CheckEqual(RawUtf8FromFile(dest), '{}');
+  // an output-side TOML error must also preserve the existing destination
+  Check(FileFromString('{"a":[null]}', dest));
+  Check(FileFromString(TOMLDOC, source));
+  Check(JopProcessFile(dest, source, o) = jeInvalidToml);
+  CheckEqual(RawUtf8FromFile(source), TOMLDOC);
 end;
 
 procedure TTestCoreJop.Csv;

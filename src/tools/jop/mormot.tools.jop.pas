@@ -827,8 +827,9 @@ begin
       end;
     end;
     result := jeInvalidJson;
-    if len = 0 then
-      exit;
+    if (len = 0) and
+       (opt.InputFormat <> jfToml) then
+      exit; // empty TOML already supplied a valid native object
     if (jofValidateJson in opt.Flags) and
        not JopCheckJson(p, len, comments) then
       exit;
@@ -1142,8 +1143,11 @@ begin
       result := failure;
       data := RawUtf8FromFile(src);
       inputBytes := length(data);
-      if data = '' then
-        exit; // the native helper returns empty on no input or read failure
+      if (data = '') and
+         ((opt.InputFormat <> jfToml) or
+          (FileSize(src) <> 0) or
+          not FileIsReadable(src)) then
+        exit; // only a readable zero-byte TOML file is a valid empty input
       context := dst;
       failure := jeWrite;
       result := failure;

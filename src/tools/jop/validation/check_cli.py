@@ -1,3 +1,4 @@
+# Requires Python 3.11+ for the standard-library TOML parser.
 from pathlib import Path
 import subprocess, json, sys, tomllib
 import xml.etree.ElementTree as ET
@@ -120,6 +121,19 @@ assert 'Invalid TOML' in run(['convert','toml-broken.toml','keep.json'],2)
 assert (work/'keep.json').read_text()=='unchanged'
 run(['convert','table.json','table.toml'],2) # an array root has no TOML form
 assert not (work/'table.toml').exists()
+(work/'empty-object.json').write_text('{}')
+run(['convert','empty-object.json','empty-object.toml'])
+assert (work/'empty-object.toml').read_bytes()==b''
+run(['convert','empty-object.toml','empty-restored.json','--compact'])
+assert json.loads((work/'empty-restored.json').read_text())=={}
+run(['convert','empty-object.toml','empty-copy.toml'])
+assert (work/'empty-copy.toml').read_bytes()==b''
+(work/'toml-batch-in'/'nested').mkdir(parents=True,exist_ok=True)
+(work/'toml-batch-in'/'a.toml').write_text('a = 1\n')
+(work/'toml-batch-in'/'nested'/'b.toml').write_bytes(b'')
+run(['batch','toml-batch-in','toml-batch-out','--recursive','--compact'])
+assert json.loads((work/'toml-batch-out'/'a.json').read_text())=={'a':1}
+assert json.loads((work/'toml-batch-out'/'nested'/'b.json').read_text())=={}
 run(['generate','buffered.json','--items',2000,'--depth',6,'--seed',1234])
 assert len(json.loads((work/'buffered.json').read_text()))==2000
 run(['compare','buffered.json','buffered.json'])

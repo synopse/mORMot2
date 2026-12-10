@@ -247,6 +247,8 @@ type
     procedure _XML;
     /// regression tests for the mormot.core.fmt YAML parser
     procedure _YAML;
+    /// regression tests for mormot.core.fmt settings file
+    procedure SettingsFiles;
     /// regression tests for the mormot.core.fmt TOML parser and writer
     procedure _TOML;
     /// regression tests for the mormot.core.fmt relational table exporters
@@ -11193,6 +11195,129 @@ begin
   finally
     a.Free;
   end;
+end;
+
+type
+  TSettingsFileTest = class(TSynJsonFileSettings)
+  protected
+    fPort: integer;
+    fName: RawUtf8;
+    fRejectLoad: boolean;
+    function AfterLoad(const aText: RawUtf8): boolean; override;
+  published
+    property Port: integer
+      read fPort write fPort;
+    property Name: RawUtf8
+      read fName write fName;
+  end;
+
+function TSettingsFileTest.AfterLoad(const aText: RawUtf8): boolean;
+begin
+  if fRejectLoad then
+    result := false
+  else
+    result := inherited AfterLoad(aText);
+end;
+
+procedure TTestCoreProcess.SettingsFiles;
+const
+  BADJSON = '{"Port":8080,"Name":"edited by hand}';
+  GOODJSON = '{"Port":8080,"Name":"edited by hand"}';
+  BADYAML = 'Port: 8080'#10'Name: [edited by hand';
+  GOODYAML = 'Port: 8080'#10'Name: edited by hand'#10;
+
+  procedure CheckFile(const Ext: TFileName; const Invalid, Valid: RawUtf8);
+  var
+    a: TSettingsFileTest;
+    fn: TFileName;
+  begin
+    fn := WorkDir + 'test-settings-load.' + Ext;
+    a := TSettingsFileTest.Create;
+    try
+      a.Port := 80;
+      if Ext = 'toml' then
+        a.SettingsOptions := [fsoWriteIni, fsoWriteYaml, fsoWriteHjson];
+      Check(FileFromString(Invalid, fn));
+      Check(not a.LoadFromFile(fn));
+      if Ext = 'toml' then
+        Check(a.SettingsOptions = [fsoWriteToml], 'explicit TOML format');
+      Check(not (fsoDisableSaveIfNeeded in a.SettingsOptions));
+      a.Port := 81;
+      Check(not a.SaveIfNeeded);
+      Check(not a.SaveIfNeeded);
+      CheckEqual(StringFromFile(fn), Invalid, 'keep invalid file');
+      // an application-level validation failure must protect the file too
+      Check(FileFromString(Valid, fn));
+      a.fRejectLoad := true;
+      Check(not a.LoadFromFile(fn));
+      Check(not a.SaveIfNeeded);
+      CheckEqual(StringFromFile(fn), Valid, 'keep rejected file');
+      // a successful reload re-enables saving
+      a.fRejectLoad := false;
+      Check(a.LoadFromFile(fn));
+      CheckEqual(a.Port, 8080);
+      a.Port := 8081;
+      Check(a.SaveIfNeeded);
+      Check(a.LoadFromFile(fn));
+      CheckEqual(a.Port, 8081);
+      // a subsequent missing file also re-enables saving
+      Check(FileFromString(Invalid, fn));
+      Check(not a.LoadFromFile(fn));
+      DeleteFile(fn);
+      Check(not a.LoadFromFile(fn));
+      a.Port := 80;
+      Check(a.SaveIfNeeded);
+      Check(a.LoadFromFile(fn));
+      CheckEqual(a.Port, 80);
+      // an existing empty file must remain writable
+      Check(FileFromString(Invalid, fn));
+      Check(not a.LoadFromFile(fn));
+      Check(FileFromString('', fn));
+      if Ext = 'toml' then
+      begin
+        a.fRejectLoad := true;
+        Check(not a.LoadFromFile(fn));
+        Check(not a.SaveIfNeeded, 'empty TOML rejected by AfterLoad');
+        CheckEqual(FileSize(fn), 0);
+        a.fRejectLoad := false;
+      end;
+      Check(a.LoadFromFile(fn) = (Ext = 'toml'));
+      a.Port := 82;
+      Check(a.SaveIfNeeded);
+      Check(a.LoadFromFile(fn));
+      CheckEqual(a.Port, 82);
+      if Ext = 'toml' then
+      begin
+        a.SettingsOptions := [fsoWriteIni, fsoWriteYaml, fsoWriteHjson];
+        Check(a.LoadFromTomlText('Port = 83'));
+        Check(a.SettingsOptions = [fsoWriteToml]);
+        Check(a.SaveIfNeeded);
+        Check(TomlToJson(RawUtf8FromFile(fn)) <> '');
+      end;
+      // BOM-only non-empty file: do not mistake it for a missing file
+      Check(FileFromString(#$ef#$bb#$bf, fn));
+      Check(not a.LoadFromFile(fn));
+      Check(not a.SaveIfNeeded);
+      CheckEqual(StringFromFile(fn), #$ef#$bb#$bf);
+    finally
+      a.Free;
+      DeleteFile(fn);
+    end;
+  end;
+
+begin
+  // loading must not overwrite the original file
+  CheckFile('json', BADJSON, GOODJSON);
+  CheckFile('jsonc', BADJSON, GOODJSON);
+  CheckFile('json5', BADJSON, GOODJSON);
+  CheckFile('hjson', BADJSON, GOODJSON);
+  CheckFile('yaml', BADYAML, GOODYAML);
+  CheckFile('yml', BADYAML, GOODYAML);
+  CheckFile('toml', 'Port = 8080'#10'Name = "edited by hand',
+    'Port = 8080'#10'Name = "edited by hand"'#10);
+  CheckFile('ini', '[Main'#10'Port=8080',
+    '[Main]'#10'Port=8080'#10'Name=edited by hand'#10);
+  CheckFile('cfg', BADJSON, GOODJSON); // fallback format detection
 end;
 
 // convert a TOML date/time into its toml-test normalized text and type name
