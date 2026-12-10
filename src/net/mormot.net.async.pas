@@ -88,13 +88,14 @@ type
   // - fRelayUnlock route unlock through relay wake handling until recycle
   // - fRelayWriting marks that destination fWr holds this relay slot
   // - fRelayActive dispatches readiness to the attached paired-work owner
+  // - fRelayDial identifies the outbound relay dial connection class
+  // - fRelayAttached owns protocol output, independently of unlock bookkeeping
   // - fHttpExchange selects HTTP-aware paired work instead of raw TCP relay
   // - fHttpReadOnce preserves one-shot read interest after an HTTP exchange
-  // - fRelayAttached owns protocol output, independently of unlock bookkeeping
   // - fHttpReadArmed owns one ordinary HTTP read notification after an exchange
   // - fHttpResumeRead records consumed readiness deferred by lock contention
   // - fHttpResumeOnUnlock and fHttpResumeQueued publish buffered input work
-  // - fRelayDial identifies the outbound relay dial connection class
+  // - fHttp10Port is set for TOnHttpAsyncSimpleRequest (ACME port 80) callbacks
   // - all flags share an aligned cardinal; keep the number of items <= 32
   TPollAsyncConnectionFlag = (
     fWasActive,
@@ -116,15 +117,16 @@ type
     fRelayWriting,
     fRelayActive,
     fRelayDial,
+    fRelayAttached,
     fHttpExchange,
     fHttpReadOnce,
     fHttpProbe,
     fHttpParsing,
-    fRelayAttached,
     fHttpReadArmed,
     fHttpResumeRead,
     fHttpResumeOnUnlock,
-    fHttpResumeQueued);
+    fHttpResumeQueued,
+    fHttp10Port);
   TPollAsyncConnectionFlags = set of TPollAsyncConnectionFlag;
   PPollAsyncConnectionFlags = ^TPollAsyncConnectionFlags;
 
@@ -334,7 +336,6 @@ type
     fWrite: TPollWriteSockets; // separated fWrite
     {$endif USE_WINIOCP}
     fProcessingRead, fProcessingWrite: integer;
-    fSendBufferSize: integer; // retrieved at first connection Start()
     fReadCount: Int64;
     fWriteCount: Int64;
     fReadBytes: Int64;
@@ -342,6 +343,7 @@ type
     fDebugLog: TSynLogClass;
     fOptions: TPollAsyncSocketsOptions;
     fTerminated: boolean;
+    fSendBufferSize: integer; // retrieved at first connection Start()
     fReadWaitMs: integer;
     fReadMaxBytes: integer;
     fOnStart: TOnPollAsyncFunc;
@@ -829,13 +831,6 @@ type
     fSockets: TAsyncConnectionsSockets;
     fThreads: TAsyncConnectionsThreads;
     fConnectionLock: TRWLock;  // write lock/block only on connection add/remove
-    fRelayWorkSafe: TLightLock;
-    fRelayWorkHead, fRelayWorkTail: TAsyncConnectionRelay;
-    fRelayWorkClosed: boolean;
-    // finite HTTP continuation queue: handles, not borrowed connection pointers
-    // - guarded by fRelayWorkSafe; allocated only after a finite exchange
-    fHttpResumeQueue: TConnectionAsyncHandleDynArray;
-    fHttpResumeIndex, fHttpResumeCount: integer;
     fConnectionCount: integer; // only subscribed - not just after accept()
     fConnectionHigh: integer;
     fWakeupSafe: TLightLock;   // protect ThreadPollingWakeupLocked
@@ -848,6 +843,13 @@ type
     fLastOperationReleaseMemorySeconds: cardinal;
     fKeepConnectionInstanceMS: cardinal;
     fLastOperationMS: Int64; // = GetTickCount64 as set by ProcessIdleTix()
+    fRelayWorkSafe: TLightLock;
+    fRelayWorkClosed: boolean;
+    fRelayWorkHead, fRelayWorkTail: TAsyncConnectionRelay;
+    // finite HTTP continuation queue: handles, not borrowed connection pointers
+    // - guarded by fRelayWorkSafe; allocated only after a finite exchange
+    fHttpResumeQueue: TConnectionAsyncHandleDynArray;
+    fHttpResumeIndex, fHttpResumeCount: integer;
     {$ifdef USE_WINIOCP}
     // in IOCP mode, Execute does wieSend (and wieAccept for TAsyncServer)
     fIocpAccept: TWinIocp; // wieAccept in their own IOCP queue
@@ -1093,10 +1095,15 @@ type
     fExecuteAcceptOnly: boolean; // W in other thread (POSIX THttpAsyncServer)
     fExecuteMessage: RawUtf8;
     fSockPort: RawUtf8;
+    fBanned: THttpAcceptBan;  // for hsoBan40xIP or BlackList
     fRelayUpstream: TNetAddr; // immutable after construction
-    fBanned: THttpAcceptBan; // for hsoBan40xIP or BlackList
     procedure OnFirstReadDoTls(Sender: TPollAsyncConnection);
     procedure SetExecuteState(State: THttpServerExecuteState); virtual;
+    /// apply common admission checks and dispatch an accepted socket
+    // - consumes client (sets it to nil), whether accepted or rejected
+    function ProcessAcceptedConnection(var client: TNetSocket;
+      const remote: TNetAddr; aHttp10Port: boolean;
+      var aStart: Int64): boolean; virtual;
     procedure DoExecute; override;
   public
     /// run the TCP server, listening on a supplied IP port
@@ -1211,6 +1218,7 @@ type
   THttpAsyncServer = class;
   THttpAsyncConnections = class;
   THttpAsyncServerConnection = class;
+  THttpAsyncPortListener = class;
   THttpAsyncExchange = class;
 
   /// abstract HTTP server or client connection to our non-blocking THttpAsyncServer
@@ -1310,6 +1318,12 @@ type
   // - the callback must be non-blocking; ForwardedFor is initially empty
   TOnHttpResolveRemoteIP = procedure(Connection: THttpAsyncServerConnection;
     const Headers: RawUtf8; var RemoteIP, ForwardedFor: RawUtf8) of object;
+
+  /// callback for a short plain-HTTP request handled from parsed headers
+  // - set the whole HTTP/1.0 response (command, header and body) in Http.Content
+  // - the connection is closed after send
+  // - the callback runs synchronously and must not wait for another service
+  TOnHttpAsyncSimpleRequest = procedure(var Http: THttpRequestContext) of object;
 
   /// handle one HTTP server connection to our non-blocking THttpAsyncServer
   THttpAsyncServerConnection = class(THttpAsyncConnection)
@@ -1420,6 +1434,18 @@ type
       read fBanned;
   end;
 
+  /// extra plain-HTTP accept loop feeding the owning THttpAsyncServer pool
+  THttpAsyncPortListener = class(TLoggedThread)
+  protected
+    fHttpServer: THttpAsyncServer;
+    fListener: TCrtSocket;
+    procedure DoExecute; override;
+  public
+    constructor Create(aHttpServer: THttpAsyncServer; const aPort: RawUtf8;
+      aLog: TSynLogClass); reintroduce;
+    destructor Destroy; override;
+  end;
+
   /// implement HTTP async client requests
   // - reusing the threads pool and sockets polling of an associated
   // TAsyncConnections instance (typically a THttpAsyncServer)
@@ -1476,6 +1502,8 @@ type
     fOnEarlyRequest: TOnHttpServerRequest;       // only installed by a streaming consumer
     fOnResolveRemoteIP: TOnHttpResolveRemoteIP;
     fSelectCredential: TOnNetTlsSelectCredential;
+    fHttp10Listener: THttpAsyncPortListener;
+    fOnHttp10Request: TOnHttpAsyncSimpleRequest;
     fHttpDateNowUtc: THttpDateNowUtc;            // set by IdleEverySecond
     function GetHttpQueueLength: cardinal; override;
     procedure SetHttpQueueLength(aValue: cardinal); override;
@@ -1502,6 +1530,13 @@ type
       aLog: TSynLogClass = nil); override;
     /// finalize the HTTP Server
     destructor Destroy; override;
+    /// add one plain HTTP port for short callback responses (e.g. ACME/redirects)
+    // - call (once) just after Create; accepted requests use this server's existing
+    // async connection pool, parse headers into THttpRequestContext, then
+    // send the returned HTTP/1.0 response and close the connection
+    // - the listener starts immediately; call before publishing the server
+    procedure AddHttpPort(const Port: RawUtf8;
+      const OnRequest: TOnHttpAsyncSimpleRequest);
     /// send an asynchronous response to the client, e.g. after slow DB process
     // - may be called before Request() returned HTTP_ASYNCRESPONSE (once
     // Ctxt.AsyncHandle was retrieved): will wait for it, but raise an
@@ -3837,17 +3872,15 @@ end;
 function TAsyncConnectionsSockets.Write(connection: TPollAsyncConnection;
   data: pointer; datalen: integer; timeout: integer): boolean;
 begin
-  if (acoVerboseLog in fOwner.Options) and
-     not (acoNoLogWrite in fOwner.Options) then
-   fOwner.fLogClass.Add.LogEscape(sllTrace, 'Write', [], data, datalen, connection);
+  if fOwner.Options * [acoVerboseLog, acoNoLogWrite] = [acoVerboseLog] then
+    fOwner.fLogClass.Add.LogEscape(sllTrace, 'Write', [], data, datalen, connection);
   result := inherited Write(connection, data, datalen, timeout);
 end;
 
 function TAsyncConnectionsSockets.WriteNoClose(connection: TPollAsyncConnection;
   data: pointer; datalen: integer; timeout: integer): boolean;
 begin
-  if (acoVerboseLog in fOwner.Options) and
-     not (acoNoLogWrite in fOwner.Options) then
+  if fOwner.options * [acoVerboseLog, acoNoLogWrite] = [acoVerboseLog] then
     fOwner.fLogClass.Add.LogEscape(sllTrace, 'Write', [], data, datalen, connection);
   result := WriteCore(connection, data, datalen, timeout, false);
 end;
@@ -6002,6 +6035,9 @@ end;
 
 procedure TAsyncServer.OnFirstReadDoTls(Sender: TPollAsyncConnection);
 begin
+  // the added HTTP port shares this poller but is always plain TCP
+  if Sender.HasFlag(fHttp10Port) then
+    exit;
   // limit the number of concurrent TLS handshakes
   if InterlockedIncrement(fTlsHandshakeCount) > fTlsHandshakeLimit then
   begin
@@ -6061,6 +6097,71 @@ end;
   // was reported to be more stable/scaling by some experts, but not our tests
 {$endif USE_WINIOCP}
 
+function TAsyncServer.ProcessAcceptedConnection(var client: TNetSocket;
+  const remote: TNetAddr; aHttp10Port: boolean; var aStart: Int64): boolean;
+var
+  connection: TAsyncConnection;
+  len: integer; // should be integer
+  res: TNetResult;
+begin
+  result := false; // = continue to next accept() in TAsyncServer.DoExecute
+  // ensure we could accept this IP address
+  if fBanned.IsBanned(remote) then
+  begin
+    if acoVerboseLog in fOptions then
+      DoLog(sllTrace, 'Execute: ban=%', [remote.IP4Short], self);
+    len := ord(HTTP_BANIP_RESPONSE[0]);
+    client.Send(@HTTP_BANIP_RESPONSE[1], len);
+    client.ShutdownAndClose({rdwr=}false);
+    client := nil;
+    exit;
+  end;
+  // same queue and connection caps for all HTTP ports
+  if ((aHttp10Port or
+       (acoEnableTls in fOptions)) and
+      (fConnectionCount >= fMaxConnections)) or
+     {$ifdef USE_WINIOCP}
+     (fSockets.fIocpRecvSend.Count > fMaxConnections) then
+     {$else}
+     (fSockets.fRead.Count > fMaxConnections) or
+     (fSockets.fRead.Pending > fMaxPending) then
+     {$endif USE_WINIOCP}
+  begin
+    client.ShutdownAndClose({rdwr=}false);
+    client := nil;
+    DoLog(sllDebug, 'Execute: Accept() failed as too many connections', [], self);
+    SleepStep(aStart);
+    exit;
+  end;
+  inc(fAccepted);
+  aStart := 0; // reset sleep pace if no error
+  if fRelayUpstream.Family = nfUnknown then
+  begin
+    // actually create a new TAsyncConnection instance
+    if not ConnectionCreate(client, remote, connection) then
+    begin
+      client.ShutdownAndClose({rdwr=}false);
+      client := nil;
+      exit;
+    end;
+    client := nil; // ConnectionCreate transferred ownership
+    if aHttp10Port then
+      connection.SetFlag(fHttp10Port);
+    result := fSockets.Start(connection);
+    if not result and
+       (connection <> nil) then
+      ConnectionAbortAndNil(connection);
+  end
+  else
+    try
+      res := DialTcpRelay(client, fRelayUpstream);
+      if res <> nrOk then
+        DoLog(sllDebug, 'Execute: relay dial failed as %', [_NR[res]], self);
+    except
+      client.Close; // still owned here if dial rejected it before transfer
+    end;
+end;
+
 procedure TAsyncServer.DoExecute;
 var
   {$ifdef USE_WINIOCP}
@@ -6075,18 +6176,16 @@ var
   {$endif IOCP_ACCEPT_PREALLOCATE_SOCKETS}
   {$else}
   // in select/poll/epoll mode, this thread may do accept or accept+write
-  async: boolean;
   err: integer;
+  async: boolean;
   {$endif USE_WINIOCP}
   res: TNetResult;
-  notif: TPollSocketResult;
-  client: TNetSocket;
-  connection: TAsyncConnection;
-  start: Int64;
-  bytes: cardinal;
-  len: integer; // should be integer
-  sin: TNetAddr;
   relay: boolean;
+  bytes: cardinal;
+  notif: TPollSocketResult;
+  start: Int64;
+  client: TNetSocket;
+  sin: TNetAddr;
 begin
   relay := fRelayUpstream.Family <> nfUnknown;
   {$ifdef USE_WINIOCP}
@@ -6261,35 +6360,6 @@ begin
           DoLog(sllCustom1, 'Execute: Accept(%) retry', [fServer.Port], self);}
         if res = nrRetry then // timeout
           continue;
-        if res = nrOk then
-          // check if the remote IP is banned
-          if fBanned.IsBanned(sin) then // IP filtering from blacklist
-          begin
-            if acoVerboseLog in fOptions then
-              DoLog(sllTrace, 'Execute: ban=%', [CardinalToHexShort(sin.IP4)], self);
-            len := ord(HTTP_BANIP_RESPONSE[0]);
-            client.Send(@HTTP_BANIP_RESPONSE[1], len); // 418 I'm a teapot
-            client.ShutdownAndClose({rdwr=}false);    // reject before TLS setup
-            continue;
-          end
-          // ensure we don't have too many connections on this server instance
-          else if ((relay or
-                   (acoEnableTls in fOptions)) and
-                  (fConnectionCount >= fMaxConnections)) or
-                  {$ifdef USE_WINIOCP}
-                  (fSockets.fIocpRecvSend.Count > fMaxConnections) then
-                  {$else}
-                  (fSockets.fRead.Count > fMaxConnections) or
-                  (fSockets.fRead.Pending > fMaxPending) then
-                  // map THttpAsyncServer.HttpQueueLength property value (compare
-                  // Pending, not PendingCount which includes consumed events)
-                  {$endif USE_WINIOCP}
-          begin
-            client.ShutdownAndClose({rdwr=}false); // e.g. for load balancing
-            if Terminated then
-              break;
-            res := nrTooManyConnections;
-          end;
         // handle any socket error in fServer.Sock.Accept()
         if res <> nrOK then
         begin
@@ -6301,40 +6371,16 @@ begin
           SleepStep(start);
           continue;
         end;
-        // if we reached here, we have accepted a connection -> process
-        inc(fAccepted);
-        start := 0; // reset sleep pace if no error
-        if relay then
-        begin
-          try
-            res := DialTcpRelay(client, fRelayUpstream);
-            if res <> nrOk then
-              DoLog(sllDebug, 'Execute: relay dial failed as %', [_NR[res]], self);
-          finally
-            client.Close; // still owned here if dial rejected it before transfer
-          end;
+        if not ProcessAcceptedConnection(client, sin, false, start) then
           continue;
-        end;
-        if ConnectionCreate(client, sin, connection) then
+        {$ifndef USE_WINIOCP}
+        if (not async) and
+           not fExecuteAcceptOnly then
         begin
-          // no log here, because already done in ConnectionNew and Start()
-          // may do connection.Free in atpReadPending background -> log before
-          if fSockets.Start(connection) then
-          begin
-            {$ifndef USE_WINIOCP}
-            if (not async) and
-               not fExecuteAcceptOnly then
-            begin
-              fServer.Sock.MakeAsync; // share thread with Writes
-              async := true;
-            end;
-            {$endif USE_WINIOCP}
-          end
-          else if connection <> nil then // connection=nil for custom list
-            ConnectionAbortAndNil(connection);
-        end
-        else
-          client.ShutdownAndClose({rdwr=}false);
+          fServer.Sock.MakeAsync; // share thread with Writes
+          async := true;
+        end;
+        {$endif USE_WINIOCP}
       end
       else
         // this was a pseWrite (wieSend) notification -> try send pending data
@@ -6488,10 +6534,9 @@ begin
     result := soClose; // no further HTTP response expected on this socket
     exit;
   end;
-  if (acoVerboseLog in fOwner.Options) and
-     not (acoNoLogRead in fOwner.Options) then
-   fOwner.fLogClass.Add.LogEscape(sllTrace,
-     'OnRead %', [HTTP_STATE[fHttp.State]], fRd.Buffer, fRd.Len, self);
+  if fOwner.options * [acoVerboseLog, acoNoLogRead] = [acoVerboseLog] then
+    fOwner.fLogClass.Add.LogEscape(sllTrace,
+      'OnRead %', [HTTP_STATE[fHttp.State]], fRd.Buffer, fRd.Len, self);
   result := soContinue;
   st.P := fRd.Buffer;
   st.Len := fRd.Len;
@@ -7174,8 +7219,7 @@ var
   st: TProcessParseLine;
   previous: THttpRequestState;
 begin
-  if (acoVerboseLog in fOwner.Options) and
-     not (acoNoLogRead in fOwner.Options) then
+  if fOwner.options * [acoVerboseLog, acoNoLogRead] = [acoVerboseLog] then
     fOwner.fLogClass.Add.LogEscape(sllTrace,
       'OnRead %', [HTTP_STATE[fHttp.State]], fRd.Buffer, fRd.Len, self);
   result := soClose;
@@ -7310,6 +7354,8 @@ var
   hrp: THttpRequestProcessBody;
 begin
   result := soClose; // on error, shutdown and clear the connection
+  if HasFlag(fHttp10Port) then
+    exit; // single HTTP/1.0 callback response: always close after write
   if fOwner.fSockets = nil then
     fHttp.State := hrsErrorMisuse;
   if fHttp.State in [hrsGetBodyChunkedHexFirst .. hrsSendChunkedEnd] then
@@ -7563,14 +7609,23 @@ begin
   result := fServer.fOnEarlyRequest(fRequest);
 end;
 
+function HttpParseHostAuthorityFailed(const host, expected: RawUtf8): boolean;
+var
+  name, port: RawUtf8; // sub-function with local variables
+begin
+  // SNI is immutable for this connection: compare every request, including
+  // pipelined and kept-alive requests, before any route or body is processed
+  result := not (HttpParseHostAuthority(host, name, port) and
+                 IdemPropNameU(name, expected));
+end;
+
 function THttpAsyncServerConnection.DoHeaders: TPollAsyncSocketOnReadWrite;
 var
   status: integer;
   len: integer; // warning: len should be defined as integer, not PtrInt
   p: PByte;
-  name, port: RawUtf8;
 begin
-  // finalize the headers
+  // finalize and validate the headers
   result := soClose;
   if nfHeadersParsed in fHttp.HeaderFlags then
     exit;
@@ -7580,11 +7635,8 @@ begin
       result := DoReject(HTTP_BADREQUEST);
     exit;
   end;
-  // SNI is immutable for this connection: compare every request, including
-  // pipelined and kept-alive requests, before any route or body is processed
   if fTlsHostIndex <> 0 then
-    if not HttpParseHostAuthority(fHttp.Host, name, port) or
-       not IdemPropNameU(name, fTlsServerName) then
+    if HttpParseHostAuthorityFailed(fHttp.Host, fTlsServerName) then
     begin
       fKeepAliveMaxSec := 0;
       result := DoReject(HTTP_MISDIRECTED_REQUEST, 'Connection: close'#13#10);
@@ -7605,6 +7657,23 @@ begin
   end;
   fHttp.ParseHeaderFinalize;
   fConnectionID := fHandle; // ID is local socket handle by default
+  if HasFlagFast(fHttp10Port) and
+     Assigned(fServer.fOnHttp10Request) then
+  begin
+    // answer after parsing headers, without a request object or body read
+    fServer.IncStat(grHeaderReceived);
+    FastAssignNew(fHttp.Content);
+    fServer.fOnHttp10Request(fHttp); // set response in fHttp.Content
+    if fHttp.Content = '' then
+      fHttp.Content := 'HTTP/1.0 404 Not Found'#13#10'Connection: close'#13#10 +
+                       'Content-Length: 0'#13#10#13#10;
+    fHttp.State := hrsWaitAsyncProcessing; // disable further reads
+    SetFlag(fHttpReadOnce);                // pause reads from now on
+    if fOwner.fSockets.WriteNoClose(self,
+         pointer(fHttp.Content), length(fHttp.Content), 1000) then
+      result := soContinue;  // eventually close after next AfterWrire
+    exit;
+  end;
   // never inherit a resolved address from a previous keep-alive request
   if pointer(fRemoteIP) <> pointer(fOriginalRemoteIP) then
     fRemoteIP := fOriginalRemoteIP;
@@ -8717,6 +8786,93 @@ begin
 end;
 
 
+{ THttpAsyncPortListener }
+
+constructor THttpAsyncPortListener.Create(aHttpServer: THttpAsyncServer;
+  const aPort: RawUtf8; aLog: TSynLogClass);
+begin
+  inherited Create({suspended=}true, nil, nil, aLog, 'HTTP callback accept');
+  fHttpServer := aHttpServer;
+  fListener := TCrtSocket.Create(5000);
+  fListener.BindPort(aPort, nlTcp, false);
+  fListener.Sock.SetLinger(-1);
+  if fListener.Sock.MakeAsync <> nrOk then
+    EHttpAsyncConnections.RaiseUtf8('%.Create: listener non-blocking failed', [self]);
+  Start; // accepted connections are dispatched to the existing fAsync pool
+end;
+
+destructor THttpAsyncPortListener.Destroy;
+var
+  touchandgo: TNetSocket; // paranoid ensure Accept() is released
+begin
+  Terminate;
+  if fListener <> nil then
+  begin
+    touchandgo := fListener.ReleaseSocket;
+    if Assigned(touchandgo) then
+      touchandgo.ShutdownAndClose(false);  // release DoExecute
+    fListener.Close;
+    if not Suspended then
+      WaitFor;
+    FreeAndNil(fListener);
+  end;
+  inherited Destroy;
+end;
+
+procedure THttpAsyncPortListener.DoExecute;
+var
+  ev: TNetEvents;
+  res: TNetResult;
+  client: TNetSocket;
+  remote: TNetAddr;
+  err: integer;
+  start: Int64;
+begin
+  start := 0;
+  while not Terminated and
+        not fHttpServer.fShutdownInProgress do
+    try
+      if (fListener = nil) or
+         not fListener.SockIsDefined then
+        break;
+      ev := fListener.Sock.WaitFor(1000, [neRead, neError]);
+      if Terminated then
+        break;
+      if not (neRead in ev) then
+        continue;
+      client := nil;
+      res := fListener.Sock.Accept(client, remote, {async=}true, @err);
+      if res = nrRetry then
+        continue;
+      if res <> nrOk then
+      begin
+        fHttpServer.fAsync.DoLog(sllDebug, 'HTTP callback accept failed as % %',
+          [_NR[res], SystemErrorShort(err)], self);
+        SleepStep(start);
+        continue;
+      end;
+      start := 0;
+      try
+        fHttpServer.fAsync.ProcessAcceptedConnection(
+          client, remote, {fHttp10Port=}true, start);
+      finally
+        if client <> nil then
+          client.ShutdownAndClose({rdwr=}false);
+      end;
+    except
+      on E: Exception do
+      begin
+        if Terminated or
+           fHttpServer.fShutdownInProgress then
+          break;
+        fHttpServer.fAsync.DoLog(sllWarning,
+          'HTTP callback accept raised %', [E], self);
+        SleepStep(start);
+      end;
+    end;
+end;
+
+
 { THttpAsyncConnections }
 
 constructor THttpAsyncConnections.Create(const aPort: RawUtf8;
@@ -8864,6 +9020,7 @@ destructor THttpAsyncServer.Destroy;
 begin
   // no more incoming request
   Shutdown;
+  FreeAndNil(fHttp10Listener);
   // abort pending async processes
   if fAsync <> nil then
     fAsync.Shutdown;
@@ -8883,6 +9040,27 @@ begin
     fInterning := nil;
   end;
   FreeAndNil(fExecuteEvent);
+end;
+
+procedure THttpAsyncServer.AddHttpPort(const Port: RawUtf8;
+  const OnRequest: TOnHttpAsyncSimpleRequest);
+var
+  listener: THttpAsyncPortListener;
+begin
+  if fHttp10Listener <> nil then
+    EHttpAsyncConnections.RaiseUtf8('%.AddHttpPort: already added', [self]);
+  if (Port = '') or
+     not Assigned(OnRequest) then
+    EHttpAsyncConnections.RaiseUtf8('%.AddHttpPort: invalid port or callback', [self]);
+  fOnHttp10Request := OnRequest;
+  try
+    // a dedicated accept loop feeds the existing fAsync poller/thread pool
+    listener := THttpAsyncPortListener.Create(self, Port, nil);
+    fHttp10Listener := listener;
+  except
+    fOnHttp10Request := nil;
+    raise;
+  end;
 end;
 
 procedure THttpAsyncServer.AsyncResponse(Handle: TConnectionAsyncHandle;

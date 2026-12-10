@@ -226,7 +226,7 @@ function IsIdempotent(const method: RawUtf8): boolean;
 /// validate a HTTP Host authority, returning the host and optional explicit port
 // - IPv6 literals retain brackets; no DNS lookup, userinfo or implicit port
 function HttpParseHostAuthority(const Authority: RawUtf8;
-  out Host, Port: RawUtf8): boolean;
+  var Host, Port: RawUtf8): boolean;
 
 /// could be used e.g. in OnBeforeBody() callback to allow a GET /favicon.ico
 function IsUrlFavIcon(P: PUtf8Char): boolean;
@@ -3354,7 +3354,7 @@ begin
 end;
 
 function HttpParseHostAuthority(const Authority: RawUtf8;
-  out Host, Port: RawUtf8): boolean;
+  var Host, Port: RawUtf8): boolean;
 var
   i, n, last: PtrInt;
   p: cardinal;
