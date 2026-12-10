@@ -523,26 +523,30 @@ CSV values. `JopThroughput` computes decimal MB/s from these processing bytes. F
 partial bytes; their output count is zero and the caller must discard the
 unfinished output.
 
-## Building, applying and testing
+## Building and testing
 
-Apply `jop-processing.patch` to the pinned trunk commit. The patch contains the
-new main unit, `jop.dpr`, `jop.lpi`, README and `TTestJop`, shared preprocessor
-writer/settings hooks, reusable CSV import and the focused parser corrections
-needed by the regression suite. The trunk's relational exporters are unchanged.
-This full patch is for a clean baseline; do not apply it over an older JOP patch.
+JOP is part of mORMot 2; no additional patch is needed.
 
 - **Lazarus:** open `src/tools/jop/jop.lpi` with the framework's `mormot2`
   package available.
 - **Delphi:** open `src/tools/jop/jop.dpr` in a configured mORMot environment.
-  It follows the framework includes, console setup and Windows manifest
-  conventions, with no missing project-specific resource dependency.
 - **FPC:** build the same DPR using the framework unit/include paths and usual
-  platform support libraries. The bundle includes the exact Linux build script.
+  platform support libraries, or use the Linux build script below.
 
-Delphi and Lazarus IDE execution are prepared but were not verified here; see
-the validation record for the compiler and platform actually used.
+The `TTestCoreJop` regression tests in `test/test.core.fmt.pas` are already
+registered in `mormot2tests`. Build and run the test suite as usual.
 
-Add `src/tools/jop` and `test` to the unit search path, then register
-`TTestJop` with `AddCase(TTestJop)`. The bundle includes a small `.pas` regression
-runner, CLI build/check scripts, source digests and validation logs. See `VALIDATION.md` for exact commands, results
-and the limits of verification.
+The CLI validation script requires Python 3.11 or later (for `tomllib`).
+From the repository root, build and test JOP on Linux with:
+
+```sh
+bash src/tools/jop/validation/build_cli.sh "$PWD"
+python3 src/tools/jop/validation/check_cli.py "$PWD/build/jop/bin/jop"
+```
+
+The build script accepts an optional output directory as its second argument,
+uses `FPC` to select the compiler, and accepts `JOP_STATIC_DIR` and `JOP_GCC_DIR`
+for additional library search paths. Pass the absolute path of an existing JOP
+executable to `check_cli.py` to test a build from another compiler or IDE.
+The script creates test files in `validation/cases/` and writes the command
+results to `validation/cli-results.json`. These are generated local artifacts.
