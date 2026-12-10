@@ -5940,9 +5940,7 @@ procedure TAsyncServer.Shutdown;
 var
   i: PtrInt;
   ev: TNetEvents;
-  nl: TNetLayer;
   touchandgo: TNetSocket; // paranoid ensure Accept() is released
-  host, port: RawUtf8;
 begin
   if fFlag2 <> 0 then // fFlag1 used by TAsyncConnections.Shutdown
     exit;             // use this counter to avoid duplicated calls
@@ -5960,16 +5958,8 @@ begin
       end;
   if fServer.SockIsDefined then
   begin
-    host := fServer.Server;    // will also work for nlUnix
-    nl := fServer.SocketLayer; // should match the kind of server socket
-    if nl <> nlUnix then
-    begin
-      if host = '0.0.0.0' then
-        host := IP4local;
-      port := fServer.Port;
-    end;
-    DoLog(sllDebug, 'Shutdown %:% accept release request', [host, port], self);
-    if NewSocket(host, port{%H-}, nl, false, 10, 0, 0, 0, touchandgo) = nrOk then
+    touchandgo := fServer.ReleaseSocket; // unlock Accept() in DoExecute
+    if Assigned(touchandgo) then
     begin
       if fSocketsEpoll then
       begin
@@ -5982,7 +5972,7 @@ begin
       end;
       touchandgo.ShutdownAndClose(false);  // release the AW thread
     end;
-    fServer.Close;    // shutdown the socket to unlock Accept() in Execute
+    fServer.Close;    // shutdown the socket after epoll is notified
   end;
   inherited Shutdown; // eventually release all associated threads and sockets
 end;

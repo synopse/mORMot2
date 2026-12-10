@@ -1664,7 +1664,7 @@ begin
     exit;
   end;
   {$endif OSPOSIX}
-  sock := fSockAddr.NewSocket(nlUdp);
+  sock := fSockAddr.NewSocket(nlUdp); // fSock.ReleaseSocket is not for UDP
   if sock = nil then
     fLogClass.Add.Log(sllTrace,
       'TerminateAndWaitFinished: error creating final socket', self)
@@ -4100,11 +4100,8 @@ begin
      (Sock <> nil) then
   begin
     l.Log(sllTrace, 'Destroy: final connection', self);
-    if Sock.SocketLayer <> nlUnix then
-      Sock.Close; // shutdown TCP/UDP socket to unlock Accept() in Execute
-    if NewSocket(Sock.Server, Sock.Port, Sock.SocketLayer, {dobind=}false,
-         10, 10, 10, {retry=}0, dummy) = nrOK then
-      // Windows TCP/UDP socket may not release Accept() until something happen
+    dummy := Sock.ReleaseSocket;
+    if Assigned(dummy) then
       dummy.ShutdownAndClose({rdwr=}false);
     if Sock.SockIsDefined then
       Sock.Close; // nlUnix expects shutdown after accept() returned

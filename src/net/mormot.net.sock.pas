@@ -2444,6 +2444,10 @@ type
     // input buffering feature on this connection any more (e.g. after having
     // parsed the HTTP header, then rely on direct socket comunication)
     procedure CloseSockIn;
+    /// after Bind, make NewSocket() to release any Accept() on this server
+    // - if not nil, caller should eventually make result.ShutdownAndClose(false)
+    // - only for nlTcp and nlUnix: nlUdp requires an explicit SendTo()
+    function ReleaseSocket: TNetSocket;
     /// close and shutdown the connection
     // - called from Destroy, but is reintrant so could be called earlier
     procedure Close; virtual;
@@ -8314,6 +8318,27 @@ begin
      (fWasBind in fFlags) then // a client must not delete the server's file
     fpunlink(pointer(fServer)); // 'unix:/path/to/myapp.socket' -> delete file
   {$endif OSPOSIX}
+end;
+
+function TCrtSocket.ReleaseSocket: TNetSocket;
+var
+  h, p: RawUtf8;
+begin
+  result := nil;
+  if not SockIsDefined or
+     (fSocketLayer = nlUdp) or // UDP needs an explicit SendTo()
+     not (fWasBind in fFlags) then
+    exit;
+  h := fServer; // will also work for nlUnix
+  if fSocketLayer <> nlUnix then
+  begin
+    if h = '0.0.0.0' then
+      h := IP4local; // enough to access the blocking Accept()
+    p := fPort;
+  end;
+  if Assigned(OnLog) then
+    OnLog(sllDebug, 'Shutdown %:% accept release request', [h, p], self);
+  NewSocket(h, p{%H-}, fSocketLayer, false, 10, 0, 0, 0, result);
 end;
 
 procedure TCrtSocket.Abort;
