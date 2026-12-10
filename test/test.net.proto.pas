@@ -13059,6 +13059,197 @@ var
     result.WaitStarted;
   end;
 
+  procedure CheckPeerAddressCache;
+  var
+    addr: TNetAddr;
+    conn: THttpAsyncServerConnection;
+    ip6: TNetIP6;
+    peer: TIpAddr;
+  begin
+    addr.Clear;
+    Check(addr.SetIP4Port(cLocalhost32, 12345) = nrOk);
+    conn := THttpAsyncServerConnection.Create(nil, addr);
+    try
+      peer := conn.Peer;
+      Check(peer.Family = nfIP4);
+      CheckEqual(conn.PeerIP, '127.0.0.1');
+      CheckEqual(peer.Ip4, cLocalhost32);
+      FillChar(ip6, SizeOf(ip6), 0);
+      PByteArray(@ip6)^[15] := 1;
+      Check(addr.SetIP6Port(ip6, 12345) = nrOk);
+      conn.Recycle(addr);
+      peer := conn.Peer;
+      Check(peer.Family = nfIP6);
+      CheckEqual(conn.PeerIP, '::1');
+      Check(IsEqual(peer.Ip6.b, ip6.b), 'cached IPv6 peer bytes');
+      Check(addr.SetIP4Port(ToIP4('192.0.2.1'), 12345) = nrOk);
+      conn.Recycle(addr);
+      peer := conn.Peer;
+      Check(peer.Family = nfIP4);
+      CheckEqual(conn.PeerIP, '192.0.2.1');
+      CheckEqual(peer.Ip4, ToIP4('192.0.2.1'));
+    finally
+      conn.Free;
+    end;
+  end;
+
+  procedure CheckTrustedProxyChains;
+  const
+    LOOPBACK = '127.0.0.1';
+    XFF = 'X-Forwarded-For: ';
+    POLICY = '{"X-Test-Remote":"$remote_addr","X-Test-Peer":"$realip_remote_addr"}';
+  var
+    cfg: THttpProxyServerSettings;
+    srv: THttpProxyServer;
+    c: THttpClientSocket;
+    sock: THttpSocket;
+    reply: RawUtf8;
+    trust: TRawUtf8DynArray;
+    target: RawUtf8;
+    failed: boolean;
+
+    procedure Expect(const Path, Headers, Ip, Chain: RawUtf8);
+    begin
+      CheckEqual(c.Get(Path, 5000, Headers), HTTP_SUCCESS);
+      CheckEqual(c.HeaderGetValue('X-ORIGIN-X-REAL-IP'), Ip);
+      CheckEqual(c.HeaderGetValue('X-ORIGIN-X-FORWARDED-FOR'), Chain);
+      CheckEqual(c.HeaderGetValue('X-TEST-REMOTE'), Ip);
+      CheckEqual(c.HeaderGetValue('X-TEST-PEER'), LOOPBACK);
+      CheckEqual(c.HeaderGetValue('X-ORIGIN-X-FORWARDED-PROTO'), 'http');
+      CheckEqual(c.HeaderGetValue('X-LEAKED-IDENTITY'), '');
+    end;
+
+    function Open: boolean;
+    begin
+      srv := THttpProxyServer.Create(cfg);
+      srv.Start;
+      c := THttpClientSocket.Open(LOOPBACK, srv.Server.Async.Server.Port);
+      result := Check(c <> nil);
+    end;
+
+  begin
+    cfg := THttpProxyServerSettings.Create;
+    srv := nil;
+    c := nil;
+    try
+      cfg.Server.Port := LOOPBACK + ':0';
+      cfg.Server.ThreadCount := 2;
+      target := 'http://127.0.0.1:' + env.Second.Async.Server.Port + '/base';
+      with cfg.AddAsyncProxy(target, '/buffered') do
+      begin
+        AllowedIPs := LOOPBACK;
+        ResponseHeaders := _Json(POLICY);
+      end;
+      with cfg.AddAsyncProxy(target, '/stream') do
+      begin
+        StreamFixedLength := true;
+        AllowedIPs := LOOPBACK;
+        ResponseHeaders := _Json(POLICY);
+      end;
+      cfg.AddAsyncProxy(target, '/denied').AllowedIPs := '198.51.100.42';
+      with cfg.AddAsyncProxy(target, '/tls-auth') do
+      begin
+        StreamFixedLength := true;
+        Authentication := _Json('{"mode":"basic","realm":"tls",' +
+          '"users":{"reader":"secret"}}');
+      end;
+      SetLength(trust, 3);
+      trust[0] := LOOPBACK + '/32';
+      trust[1] := '10.10.0.0/24';
+      trust[2] := '2001:db8:feed::/48';
+      cfg.Server.TrustedProxies := trust;
+      if not Open then
+        exit;
+      // The untrusted prefix must not be used, even behind two trusted hops.
+      Expect('/buffered/get', XFF + '192.0.2.1, 198.51.100.42, 10.10.0.10',
+        '198.51.100.42', '198.51.100.42, 10.10.0.10, ' + LOOPBACK);
+      Expect('/stream/get', XFF + '192.0.2.1, 2001:db8:abcd::1, ' +
+        '2001:db8:feed::5, 10.10.0.10'#13#10'X-Forwarded-Proto: https',
+        '2001:db8:abcd::1', '2001:db8:abcd::1, 2001:db8:feed::5, 10.10.0.10, ' + LOOPBACK);
+      // No inherited chain on the same connection, across both dispatch paths.
+      Expect('/buffered/get', '', LOOPBACK, LOOPBACK);
+      Expect('/stream/get', XFF + 'bad, 10.10.0.10', LOOPBACK, LOOPBACK);
+      Expect('/buffered/get', XFF + '198.51.100.42,', LOOPBACK, LOOPBACK);
+      Expect('/stream/get', XFF + '198.51.100.42'#13#10 + XFF + '10.10.0.10',
+        LOOPBACK, LOOPBACK);
+      Expect('/buffered/get', 'X_Forwarded_For: 198.51.100.42', LOOPBACK, LOOPBACK);
+      CheckEqual(srv.Server.Async.Accepted, 1, 'trusted chain keep-alive');
+      // A hop-by-hop nomination must not be used as forwarding metadata.
+      sock := THttpSocket.Open(LOOPBACK, srv.Server.Async.Server.Port, nlTcp, 5000);
+      if Check(sock <> nil) then
+      try
+        sock.CreateSockIn;
+        sock.SndLow('GET /stream/get HTTP/1.1'#13#10'Host: localhost'#13#10 +
+          XFF + '198.51.100.42'#13#10'Connection: X-Forwarded-For'#13#10#13#10);
+        sock.SockRecvLn(reply);
+        if Check(PosEx(' 200 ', reply) > 0) and Check(sock.GetHeader(true)) then
+        begin
+          CheckEqual(sock.Http.HeaderGetValue('X-ORIGIN-X-FORWARDED-FOR'), LOOPBACK);
+          sock.GetBody;
+        end;
+      finally
+        sock.Free;
+      end;
+      CheckEqual(c.Get('/denied/get', 5000, XFF + '198.51.100.42'), HTTP_FORBIDDEN,
+        'AllowedIPs still checks TCP peer');
+      CheckEqual(c.Get('/tls-auth/get', 5000, XFF + '198.51.100.42'#13#10 +
+        'X-Forwarded-Proto: https'#13#10'Authorization: Basic cmVhZGVyOnNlY3JldA=='),
+        HTTP_FORBIDDEN, 'forwarded scheme cannot authorize cleartext Basic');
+      FreeAndNil(c);
+      FreeAndNil(srv);
+      // Trust only a different network, not the actual loopback peer.
+      SetLength(trust, 1);
+      trust[0] := '10.10.0.0/24';
+      cfg.Server.TrustedProxies := trust;
+      if not Open then
+        exit;
+      srv.Server.RemoteIPHeader := 'X-Real-IP'; // native resolver must take precedence
+      Expect('/stream/get', XFF + '198.51.100.42, 10.10.0.10'#13#10 +
+        'X-Real-IP: 198.51.100.42', LOOPBACK, LOOPBACK);
+      FreeAndNil(c);
+      FreeAndNil(srv);
+      // Invalid CIDR or a trust-all network is rejected before listening.
+      trust[0] := '10.10.0.0/33';
+      cfg.Server.TrustedProxies := trust;
+      srv := THttpProxyServer.Create(cfg);
+      failed := false;
+      try
+        srv.Start;
+      except
+        on E: EHttpProxyServer do
+          failed := true;
+      end;
+      Check(failed, 'invalid trusted proxy CIDR');
+      Check(srv.Server = nil, 'no listener on invalid trusted proxy config');
+      FreeAndNil(srv);
+      trust[0] := '::/0';
+      cfg.Server.TrustedProxies := trust;
+      srv := THttpProxyServer.Create(cfg);
+      failed := false;
+      try
+        srv.Start;
+      except
+        on E: EHttpProxyServer do
+          failed := true;
+      end;
+      Check(failed, 'trust-all CIDR rejected');
+      Check(srv.Server = nil, 'no listener on trust-all config');
+      FreeAndNil(srv);
+      // Keep the old explicit single-header mode, without cross-request leakage.
+      cfg.Server.TrustedProxies := nil;
+      if not Open then
+        exit;
+      srv.Server.RemoteIPHeader := 'X-Real-IP';
+      Expect('/buffered/get', 'X-Real-IP: 198.51.100.42', '198.51.100.42', '198.51.100.42');
+      Expect('/stream/get', '', LOOPBACK, LOOPBACK);
+      CheckEqual(srv.Server.Async.Accepted, 1, 'legacy RemoteIPHeader keep-alive');
+    finally
+      c.Free;
+      srv.Free;
+      cfg.Free;
+    end;
+  end;
+
   procedure CheckForwardHeaders(const Path, Host, Prefix: RawUtf8);
   var
     c: THttpSocket;
@@ -13822,6 +14013,8 @@ begin
     CheckHeaderPolicies('/policy-buffered');
     CheckHeaderPolicies('/policy-stream');
     CheckRequestLimits;
+    CheckPeerAddressCache;
+    CheckTrustedProxyChains;
     CheckForwardHeaders('/buffered/get', 'public.example:8443', '/buffered');
     CheckForwardHeaders('/mounted/get', 'public.example:8443', '/mounted');
     CheckForwardHeaders('/api/get', '127.0.0.1:' + env.Second.Async.Server.Port, '/api');

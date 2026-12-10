@@ -2779,7 +2779,7 @@ begin
   fClient := aClient;
   fServerAddress := TrimU(aServerAddress);
   if fServerAddress = '' then
-    fServerAddress := '127.0.0.1';
+    fServerAddress := IP4local;
   fServerPort := aServerPort;
   inherited Create; // fSafe.Init;
 end;

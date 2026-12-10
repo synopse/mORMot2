@@ -633,7 +633,8 @@ type
       {$ifdef HASINLINE}inline;{$endif}
     function NextConnectionID: integer; // 31-bit internal sequence
     procedure ParseRemoteIPConnID(const Headers: RawUtf8;
-      var RemoteIP: RawUtf8; var RemoteConnID: THttpServerConnectionID);
+      var RemoteIP: RawUtf8; var RemoteConnID: THttpServerConnectionID;
+      ResolveIP: boolean = true);
       {$ifdef HASINLINE}inline;{$endif}
     procedure AppendHttpDate(var Dest: TRawByteStringBuffer); virtual;
     function StatusCodeToText(Code: cardinal): PRawUtf8; virtual; // e.g. i18n
@@ -2950,14 +2951,16 @@ begin
 end;
 
 procedure THttpServerGeneric.ParseRemoteIPConnID(const Headers: RawUtf8;
-  var RemoteIP: RawUtf8; var RemoteConnID: THttpServerConnectionID);
+  var RemoteIP: RawUtf8; var RemoteConnID: THttpServerConnectionID;
+  ResolveIP: boolean);
 var
   P: PUtf8Char;
 begin
   if self = nil then // = nil e.g. from TRtspOverHttpServer
     exit;
   // real Internet IP (replace RemoteIP='127.0.0.1' from a proxy)
-  if fRemoteIPHeaderUpper <> '' then
+  if ResolveIP and
+     (fRemoteIPHeaderUpper <> '') then
     FindNameValue(Headers, pointer(fRemoteIPHeaderUpper),
       RemoteIP, {keepnotfound=}true, {Sep=}':');
   // real proxy connection ID

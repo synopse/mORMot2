@@ -1298,6 +1298,13 @@ type
     acrBackpressure, // not queued: retry later (busy or output queue full)
     acrInvalid);     // invalid pointer or length
 
+  /// optional request-time remote address resolution, from the actual peer
+  // - called with the cached TCP peer and original headers before dispatch
+  // - RemoteIP starts with the original connection address (legacy local convention)
+  // - the callback must be non-blocking; ForwardedFor is initially empty
+  TOnHttpResolveRemoteIP = procedure(Connection: THttpAsyncServerConnection;
+    const Headers: RawUtf8; var RemoteIP, ForwardedFor: RawUtf8) of object;
+
   /// handle one HTTP server connection to our non-blocking THttpAsyncServer
   THttpAsyncServerConnection = class(THttpAsyncConnection)
   protected
@@ -1306,12 +1313,17 @@ type
     fRequestFlags: THttpServerRequestFlags;
     fPipelineState: set of (pEnabled, pWrite);
     fRespStatus: cardinal;
-    fRequest: THttpServerRequest; // recycled between calls
+    fRequest: THttpServerRequest;   // recycled between calls
     fConnectionOpaque: THttpServerConnectionOpaque; // two PtrUInt tags
     fConnectionID: THttpServerConnectionID; // may be <> fHandle behind nginx
     fAfterResponseStart: Int64;
     fAuthRejectSec: cardinal;
-    fAuthUser: RawUtf8; // transient copy during Recycle()
+    fAuthUser: RawUtf8;             // transient copy during Recycle()
+    fOriginalRemoteIP: RawUtf8;     // initial RemoteIP with legacy local convention
+    fResolvedForwardedFor: RawUtf8; // optional verified per-request chain
+    fPeer: TIpAddr;                 // immutable until Recycle()
+    procedure SavePeerAddress(const aRemoteIP: TNetAddr);
+    function GetPeerIP: RawUtf8;
     procedure AfterCreate; override;
     procedure BeforeDestroy; override;
     procedure HttpInit;
@@ -1346,9 +1358,22 @@ type
   public
     /// verified TLS client leaf certificate in DER, or empty
     function VerifiedClientCertificate: RawByteString;
+    /// binary address returned by accept(), never modified by HTTP headers
+    property Peer: TIpAddr
+      read fPeer;
+    /// original numeric TCP peer text, including ::1, or empty for non-IP
+    // - reuses the saved connection string without reformatting the address
+    property PeerIP: RawUtf8
+      read GetPeerIP;
+    /// verified forwarding chain supplied by OnResolveRemoteIP for this request
+    property ResolvedForwardedFor: RawUtf8
+      read fResolvedForwardedFor;
     /// access the parsed headers during the opt-in early request callback
     property Http: THttpRequestContext
       read fHttp;
+    /// initialize this instance from the peer address returned by accept()
+    constructor Create(aOwner: TAsyncConnections;
+      const aRemoteIP: TNetAddr); override;
     /// reuse this instance for a new incoming connection
     procedure Recycle(const aRemoteIP: TNetAddr); override;
     /// access to the internal two PtrUInt tags of this connection
@@ -1443,6 +1468,7 @@ type
     fExecuteEvent: TSynEvent;
     fClientSockets: THttpAsyncClientConnections; // allocated when needed
     fOnEarlyRequest: TOnHttpServerRequest;       // only installed by a streaming consumer
+    fOnResolveRemoteIP: TOnHttpResolveRemoteIP;
     fHttpDateNowUtc: THttpDateNowUtc;            // set by IdleEverySecond
     function GetHttpQueueLength: cardinal; override;
     procedure SetHttpQueueLength(aValue: cardinal); override;
@@ -1513,6 +1539,11 @@ type
     // values reject the request; this callback must never wait for the backend
     property OnEarlyRequest: TOnHttpServerRequest
       read fOnEarlyRequest write fOnEarlyRequest;
+    /// optional peer-aware client address resolution before request callbacks
+    // - set before serving, together with hsoHeadersUnfiltered
+    // - takes precedence over the legacy RemoteIPHeader setting
+    property OnResolveRemoteIP: TOnHttpResolveRemoteIP
+      read fOnResolveRemoteIP write fOnResolveRemoteIP;
     /// the class used for each THttpServerRequest instances
     property RequestClass: THttpServerRequestClass
       read fRequestClass write fRequestClass;
@@ -5922,7 +5953,7 @@ begin
     if nl <> nlUnix then
     begin
       if host = '0.0.0.0' then
-        host := '127.0.0.1';
+        host := IP4local;
       port := fServer.Port;
     end;
     DoLog(sllDebug, 'Shutdown %:% accept release request', [host, port], self);
@@ -6837,6 +6868,7 @@ procedure THttpAsyncServerConnection.HttpInit;
 begin
   if fRequest <> nil then
     fRequest.ClearVerifiedAuthentication;
+  fResolvedForwardedFor := '';
   fHttp.ResetZero; // ready to process a new HTTP request
   fHttp.Host := ''; // request authority must never survive keep-alive reuse
   fHttp.State := hrsGetCommand; // just like fHttp.Reset: not hrsNoStateMachine
@@ -6851,6 +6883,52 @@ begin
   fHeadersSec := 0;
   fBytesRecv := 0; // reset stats
   fBytesSend := 0;
+end;
+
+constructor THttpAsyncServerConnection.Create(aOwner: TAsyncConnections;
+  const aRemoteIP: TNetAddr);
+begin
+  inherited Create(aOwner, aRemoteIP);
+  SavePeerAddress(aRemoteIP);
+end;
+
+procedure THttpAsyncServerConnection.SavePeerAddress(const aRemoteIP: TNetAddr);
+begin
+  // accept()/AcceptEx() already supplied the address: reuse the text
+  // formatted by inherited Create()/Recycle(), with no additional syscall
+  fOriginalRemoteIP := fRemoteIP;
+  FillChar(fPeer, SizeOf(fPeer), 0);
+  fPeer.Family := aRemoteIP.Family;
+  case fPeer.Family of
+    nfIP4:
+      fPeer.Ip4 := fRemoteIP4;
+    nfIP6:
+      if not aRemoteIP.IP6(fPeer.Ip6) then
+        fPeer.Family := nfUnknown;
+  end;
+end;
+
+function THttpAsyncServerConnection.GetPeerIP: RawUtf8;
+begin
+  result := fOriginalRemoteIP;
+  case fPeer.Family of
+    nfIP4:
+      if result = '' then
+        if fPeer.Ip4 = cLocalhost32 then
+          result := IP4local
+        else
+          result := '0.0.0.0';
+    nfIP6:
+      // IP6Text() aliases ::1 to IPv4 loopback, and :: to empty
+      if (result = '') or
+         (pointer(result) = pointer(IP4local)) then
+        if IpAddrIsLoopback(fPeer) then
+          result := '::1'
+        else
+          result := '::';
+  else
+    result := '';
+  end;
 end;
 
 procedure THttpAsyncServerConnection.AfterCreate;
@@ -6871,8 +6949,10 @@ end;
 procedure THttpAsyncServerConnection.Recycle(const aRemoteIP: TNetAddr);
 begin
   inherited Recycle(aRemoteIP);
+  SavePeerAddress(aRemoteIP); // the instance now belongs to a different socket
   if fRequest <> nil then
     fRequest.ClearVerifiedAuthentication;
+  fResolvedForwardedFor := '';
   fHttp.Reset;
   if fServer <> nil then
   begin
@@ -7500,7 +7580,14 @@ begin
   end;
   fHttp.ParseHeaderFinalize;
   fConnectionID := fHandle; // ID is local socket handle by default
-  fServer.ParseRemoteIPConnID(fHttp.Headers, fRemoteIP, fConnectionID);
+  // never inherit a resolved address from a previous keep-alive request
+  if pointer(fRemoteIP) <> pointer(fOriginalRemoteIP) then
+    fRemoteIP := fOriginalRemoteIP;
+  fServer.ParseRemoteIPConnID(fHttp.Headers, fRemoteIP, fConnectionID,
+    {ResolveIP=}not Assigned(fServer.fOnResolveRemoteIP));
+  if Assigned(fServer.fOnResolveRemoteIP) then
+    fServer.fOnResolveRemoteIP(self, fHttp.Headers, fRemoteIP,
+      fResolvedForwardedFor);
   // immediate reject of clearly invalid requests
   status := DecodeHeaders; // may handle hfConnectionUpgrade when overriden
   if status <> HTTP_SUCCESS then

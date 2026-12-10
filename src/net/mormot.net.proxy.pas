@@ -870,7 +870,7 @@ type
 
   /// edit filtered upstream headers with access to the frontend request
   // - Ctxt.Connection is a THttpAsyncServerConnection: use its
-  // VerifiedClientCertificate and Socket.GetPeer for trusted identity
+  // VerifiedClientCertificate and PeerIP for trusted identity
   // - called synchronously, before connecting; Ctxt must not be retained
   // - Ctxt input strings may be shared by the response policy: use normal
   // managed string assignments, never mutate shared buffers via raw pointers
@@ -1152,6 +1152,7 @@ type
     fServerName: RawUtf8;
     fLog: THttpLoggerSettings;
     fFaviconFile: TFileName;
+    fTrustedProxies: TRawUtf8DynArray;
   public
     /// initialize the default settings
     constructor Create; override;
@@ -1199,6 +1200,11 @@ type
     // - to overwrite the default value set by the framework e.g. 'mORMot2 (Linux)'
     property ServerName: RawUtf8
       read fServerName write fServerName;
+    /// trusted ingress IPv4/IPv6 addresses or CIDRs, empty by default
+    // - resolve X-Forwarded-For from the actual peer, right to left
+    // - does not alter TCP peer ACLs, TLS identity or original Host routing
+    property TrustedProxies: TRawUtf8DynArray
+      read fTrustedProxies write fTrustedProxies;
   end;
 
   /// hold one or several remote content source(s) process for THttpProxyServer
@@ -1388,7 +1394,7 @@ type
     fAllowedIP6Loopback: boolean;
     fProxyStreaming: boolean;
     fAlgos: THashAlgos; // may be in [hfMD5, hfSha1, hfSha256] range
-    fAllowedIP4: array of TIp4SubNet;
+    fAllowedIP4: TIp4SubNetDynArray;
     fRemoteUri: TUri;
     fFastCgi: TFastCgiAsyncConnections; // for hpsFastCgi
     fFastCgiRoot, fFastCgiPrefix: RawUtf8;
@@ -1475,6 +1481,11 @@ type
     fCgiReservedBytes: Int64;
     fCgiStopping: boolean;
     fCgiSafe: TOSLightLock; // guards registration, counts, budget and shutdown
+    fTrustedNetworks: TIpSubNets; // immutable while serving
+    procedure CompileTrustedProxies;
+    function IsTrustedProxy(const Ip: TIpAddr): boolean;
+    procedure ResolveRemoteIP(Connection: THttpAsyncServerConnection;
+      const Headers: RawUtf8; var RemoteIP, ForwardedFor: RawUtf8);
     procedure CgiReap(Stop: boolean);
     procedure BackgroundFinished(Sender: TObject);
     function SetupTls(var tls: TNetTlsContext): boolean; virtual;
@@ -2389,7 +2400,6 @@ var
   item: ^TProxyHeaderCapture;
   dest: ^TProxyHeaderValue;
   i, q, n: PtrInt;
-  addr: TNetAddr;
 begin
   // fresh managed record: the compiler knows the exact number of distinct
   // values; no template traversal or incremental allocation on the hot path
@@ -2406,7 +2416,7 @@ begin
         begin
           dest^.Ref := Ctxt.RemoteIP;
           if dest^.Ref = '' then
-            dest^.Ref := '127.0.0.1';
+            dest^.Ref := IP4local;
         end;
       phvRemoteIP,
       phvHost:
@@ -2415,9 +2425,8 @@ begin
           front := THttpAsyncServerConnection(Ctxt.Connection);
           if item^.Kind = phvHost then
             dest^.Ref := front.Http.Host
-          else if (front.Socket.GetPeer(addr) = nrOk) and
-                  (addr.Family in [nfIP4, nfIP6]) then
-            addr.IP(dest^.Ref, {localvoid=}false);
+          else
+            dest^.Ref := front.PeerIP;
         end;
       phvScheme:
         if hsrSecured in Ctxt.ConnectionFlags then
@@ -2978,18 +2987,17 @@ begin
   result := Filter(Source, Headers, Flags);
 end;
 
-// use the async parser's metadata, not client-supplied forwarding headers:
-// RemoteIPHeader, if configured by the application, is the existing trust
-// decision for the resolved client address
+// use the resolved async metadata, never the incoming forwarding headers:
+// an opt-in verified chain is computed before either request dispatch path
 function ProxyForwardHeaders(Ctxt: THttpServerRequest;
   var Headers, Host: RawUtf8): boolean;
 var
   one: THttpProxyUrl;
   front: THttpAsyncServerConnection;
-  ip, scheme: RawUtf8;
-  authority: TUri;
   i: PtrInt;
   port: cardinal;
+  ip, chain, scheme: RawUtf8;
+  authority: TUri;
 begin
   result := false;
   one := Ctxt.RouteOpaque;
@@ -2999,13 +3007,16 @@ begin
   front := THttpAsyncServerConnection(Ctxt.Connection);
   ip := Ctxt.RemoteIP;
   if ip = '' then // see RemoteIPLocalHostAsVoidInServers
-    ip := '127.0.0.1';
+    ip := IP4local;
+  chain := front.ResolvedForwardedFor;
+  if chain = '' then
+    chain := ip;
   if hsrSecured in Ctxt.ConnectionFlags then
     scheme := 'https'
   else
     scheme := 'http';
   AppendLine(Headers, ['X-Real-IP: ', ip, #13#10 +
-                       'X-Forwarded-For: ', ip, #13#10 +
+                       'X-Forwarded-For: ', chain, #13#10 +
                        'X-Forwarded-Proto: ', scheme]);
   Host := front.Http.Host;
   if Host <> '' then
@@ -3915,26 +3926,24 @@ end;
 function THttpProxyUrl.IsAllowedPeer(Ctxt: THttpServerRequest): boolean;
 var
   i: PtrInt;
-  ip: TNetIP4;
-  addr: TNetAddr;
+  peer: ^TIpAddr;
 begin
   result := false;
-  if (Ctxt.Connection <> nil) and
-     (THttpAsyncServerConnection(Ctxt.Connection).Socket.GetPeer(addr) = nrOk) then
-    case addr.Family of
-      nfIP4:
+  if not (Ctxt.Connection is THttpAsyncServerConnection) then
+    exit;
+  peer := @THttpAsyncServerConnection(Ctxt.Connection).Peer;
+  case peer^.Family of
+    nfIP4:
+      for i := 0 to length(fAllowedIP4) - 1 do
+        if fAllowedIP4[i].Match(peer^.Ip4) then
         begin
-          ip := addr.IP4;
-          for i := 0 to length(fAllowedIP4) - 1 do
-            if fAllowedIP4[i].Match(ip) then
-            begin
-              result := true;
-              exit;
-            end;
+          result := true;
+          exit;
         end;
-      nfIP6:
-        result := fAllowedIP6Loopback and (addr.IP(false) = IP4local);
-    end;
+    nfIP6:
+      result := fAllowedIP6Loopback and
+                IpAddrIsLoopback(peer^);
+  end;
 end;
 
 function THttpProxyUrl.Authorize(Ctxt: THttpServerRequest): cardinal;
@@ -5235,6 +5244,156 @@ end;
 
 { THttpProxyServer }
 
+type
+  TProxyForwardHop = record
+    Text: RawUtf8;
+    Ip: TIpAddr;
+  end;
+  PProxyForwardHop = ^TProxyForwardHop;
+  TProxyForwardHops = array of TProxyForwardHop;
+
+// validate the whole list before committing any resolved address: a duplicate
+// field or hop-by-hop nomination is intentionally treated as no usable chain
+function ParseProxyForwardedFor(const Headers: RawUtf8;
+  out Hops: TProxyForwardHops): boolean;
+const
+  MAX_HOPS = 32;
+  MAX_CHAIN_BYTES = 2048;
+  XFF = 'X-FORWARDED-FOR:';
+  CONN = 'CONNECTION:';
+var
+  connection: TCgiConnectionHeaders;
+  value: RawUtf8;
+  i, e, n, p, q, first, last, count: PtrInt;
+  seen: boolean;
+begin
+  result := false;
+  Hops := nil;
+  seen := false;
+  i := 1;
+  connection.Init;
+  try
+    while i <= length(Headers) do
+    begin
+      e := PosEx(#10, Headers, i);
+      if e = 0 then
+        e := length(Headers) + 1;
+      n := e - i;
+      if (n > 0) and (Headers[e - 1] = #13) then
+        dec(n);
+      if (n >= length(XFF)) and
+         IdemPChar(@Headers[i], XFF) then
+      begin
+        if seen or
+           (n - length(XFF) > MAX_CHAIN_BYTES) then
+          exit;
+        value := copy(Headers, i + length(XFF), n - length(XFF));
+        seen := true;
+      end
+      else if (n > length(CONN)) and
+              IdemPChar(@Headers[i], CONN) then
+        if not connection.Parse(@Headers[i + length(CONN)], n - length(CONN)) then
+          exit;
+      i := e + 1;
+    end;
+    if not seen then
+      exit;
+    if connection.Headers.Size <> 0 then
+    begin
+      PAnsiChar(connection.Headers.Prepare(1))^ := #0;
+      if IdemPCharSep(XFF, connection.Headers.Buffer, #10) >= 0 then
+        exit;
+    end;
+  finally
+    connection.Done;
+  end;
+  p := 1;
+  count := 0;
+  repeat
+    q := p;
+    while (q <= length(value)) and
+          (value[q] <> ',') do
+      inc(q);
+    first := p;
+    last := q - 1;
+    while (first <= last) and
+          (value[first] in [' ', #9]) do
+      inc(first);
+    while (last >= first) and
+          (value[last] in [' ', #9]) do
+      dec(last);
+    if (first > last) or
+       (count = MAX_HOPS) then
+      exit;
+    SetLength(Hops, count + 1);
+    Hops[count].Text := copy(value, first, last - first + 1);
+    if not IpAddrFromText(Hops[count].Text, Hops[count].Ip, {strict=}true) then
+      exit;
+    inc(count);
+    if q > length(value) then
+      break;
+    p := q + 1;
+  until false;
+  result := true;
+end;
+
+procedure THttpProxyServer.CompileTrustedProxies;
+var
+  i: PtrInt;
+begin
+  SetLength(fTrustedNetworks, length(fSettings.Server.TrustedProxies));
+  for i := 0 to high(fTrustedNetworks) do
+    if not IpSubNetFromText(fSettings.Server.TrustedProxies[i], fTrustedNetworks[i]) or
+       (fTrustedNetworks[i].Prefix = 0) then // never trust the whole Internet
+      EHttpProxyServer.RaiseUtf8('Invalid TrustedProxies entry "%"',
+        [fSettings.Server.TrustedProxies[i]]);
+end;
+
+function THttpProxyServer.IsTrustedProxy(const Ip: TIpAddr): boolean;
+var
+  i: PtrInt;
+  p: PIpSubNet;
+begin
+  result := true;
+  p := pointer(fTrustedNetworks);
+  for i := 1 to length(fTrustedNetworks) do
+    if IpSubNetMatch(p^, Ip) then
+      exit
+    else
+      inc(p);
+  result := false;
+end;
+
+procedure THttpProxyServer.ResolveRemoteIP(Connection: THttpAsyncServerConnection;
+  const Headers: RawUtf8; var RemoteIP, ForwardedFor: RawUtf8);
+var
+  peer: PIpAddr;
+  hops: TProxyForwardHops;
+  i: PtrInt;
+begin
+  // RemoteIP is initially the original address; Unix peers are never trusted
+  ForwardedFor := '';
+  peer := @Connection.Peer;
+  if not (peer.Family in [nfIP4, nfIP6]) then
+    exit;
+  RemoteIP := Connection.PeerIP;
+  ForwardedFor := RemoteIP;
+  if not IsTrustedProxy(peer^) or
+     not ParseProxyForwardedFor(Headers, hops) then
+    exit;
+  // each trusted hop may assert only its immediate predecessor: discard the
+  // entire prefix to the left of the first untrusted hop
+  for i := high(hops) downto 0 do
+  begin
+    RemoteIP := hops[i].Text;
+    ForwardedFor := RemoteIP + ', ' + ForwardedFor;
+    if not IsTrustedProxy(hops[i].Ip) then
+      break;
+  end;
+end;
+
+
+
 constructor THttpProxyServer.Create(aSettings: THttpProxyServerSettings);
 begin
   inherited Create; // call TSynAutoCreateFields
@@ -5290,6 +5449,7 @@ begin
     include(fFlags, fHasLog);
   if fServer <> nil then
     EHttpProxyServer.RaiseUtf8('Duplicated %.Start', [self]);
+  CompileTrustedProxies; // validate before opening the listener
   fCgiStopping := false;
   if fSettings.CgiMaxProcesses <= 0 then
     fSettings.CgiMaxProcesses := 64;
@@ -5313,6 +5473,8 @@ begin
     include(hso, hsoRejectBotUserAgent);
   if psoBan40xIP in fSettings.Server.Options then
     include(hso, hsoBan40xIP);
+  if fTrustedNetworks <> nil then
+    include(hso, hsoHeadersUnfiltered);
   // async proxy routes need the original end-to-end request headers
   fFlags := fFlags - [fLocationRouting, fVirtualHosts];
   early := false;
@@ -5367,6 +5529,8 @@ begin
     include(hso, hsoEnableTls);
   // launch the HTTP(S) server
   SetServer(hso); // virtual method to initialize and set fServer instance
+  if fTrustedNetworks <> nil then
+    fServer.OnResolveRemoteIP := ResolveRemoteIP;
   if responsepolicies then
     fServer.OnPrepareResponseHeaders := PrepareResponseHeaders;
   if early or
