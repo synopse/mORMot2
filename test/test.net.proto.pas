@@ -12495,7 +12495,7 @@ var
     client, origin, front, back, same, udp, unconnected, refused: TNetSocket;
     addr: TNetAddr;
     payload, received, buffered: RawByteString;
-    deadline: Int64;
+    deadline, acceptStart: Int64;
     status: TNetResult;
 
     function Connect(var outer, inner: TNetSocket): boolean;
@@ -12613,7 +12613,29 @@ var
         SleepHiRes(1);
       CheckEqual(server.ConnectionCount, 0, 'relay endpoints retired');
       if flow = rfListener then
-        CheckEqual(server.Accepted, 1, 'one accepted relay client')
+      begin
+        CheckEqual(server.Accepted, 1, 'one accepted relay client');
+        // An unconnected TCP socket makes the dial return before taking ownership.
+        if not Check(addr.SetFrom('127.0.0.1', '0', nlTcp) = nrOk) then
+          exit;
+        unconnected := addr.NewSocket(nlTcp);
+        if not Check(unconnected <> nil) or
+           not Check(addr.SocketBind(unconnected) = nrOk) then
+          exit;
+        same := unconnected;
+        acceptStart := 0;
+        Check(not TAsyncRelayTestServer(server).ProcessAcceptedConnection(
+          unconnected, addr, false, acceptStart), 'relay dial rejected');
+        Check(unconnected = nil, 'rejected relay dial consumes socket');
+        Check(same.GetName(addr) <> nrOk, 'rejected relay dial closes socket');
+        server.MaxConnections := 0;
+        if Check(NewTcpClientSocket('127.0.0.1', server.Server.Port, 5000,
+             front) = nrOk, 'connect at relay connection limit') then
+        begin
+          Check(front.RecvWait(1000, received) = nrClosed, 'relay limit closes client');
+          CheckEqual(server.Accepted, 2, 'relay limit rejects before dialing');
+        end;
+      end
       else if flow = rfDialed then
       begin
         // Reserve a local port without listening, so no other test can take it.

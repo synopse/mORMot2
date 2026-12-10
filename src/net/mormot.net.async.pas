@@ -6116,8 +6116,9 @@ begin
     client := nil;
     exit;
   end;
-  // same queue and connection caps for all HTTP ports
+  // check tracked connections before admitting secondary HTTP, TLS and relay sockets
   if ((aHttp10Port or
+       (fRelayUpstream.Family <> nfUnknown) or
        (acoEnableTls in fOptions)) and
       (fConnectionCount >= fMaxConnections)) or
      {$ifdef USE_WINIOCP}
@@ -6157,8 +6158,9 @@ begin
       res := DialTcpRelay(client, fRelayUpstream);
       if res <> nrOk then
         DoLog(sllDebug, 'Execute: relay dial failed as %', [_NR[res]], self);
-    except
+    finally
       client.Close; // still owned here if dial rejected it before transfer
+      client := nil;
     end;
 end;
 
