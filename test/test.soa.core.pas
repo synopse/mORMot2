@@ -1934,10 +1934,17 @@ var
     const classname: RawUtf8 = ''; const publicmsg: RawUtf8 = '');
   var
     call: TRestUriParams;
+    bak: boolean;
   begin
     call.Init(url, meth, JSON_CONTENT_TYPE_HEADER, body);
     call.RestAccessRights := @FULL_ACCESS_RIGHTS;
-    srv.Uri(call);
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+    try
+      srv.Uri(call);
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+    end;
     CheckEqual(call.OutStatus, status, url);
     if classname <> '' then
     begin

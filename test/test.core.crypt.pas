@@ -1526,6 +1526,7 @@ var
   tok, big, priv, pub: RawUtf8;
   a: TSignAlgo;
   caa: TCryptAsymAlgo;
+  bak: boolean;
   {$ifdef USE_OPENSSL}
   priv2, pub2, hp: RawUtf8;
   sig: RawByteString;
@@ -1570,16 +1571,22 @@ begin
     j.Verify(tok, jwt);
     Check(jwt.result = jwtValid, 'payload > 4KB');
     CheckEqual(length(jwt.reg[jrcSubject]), 5000);
-    i := 6000;
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
     try
-      repeat
-        tok := j.Compute([], '', RawUtf8OfChar('s', i));
-        big := tok; // the longest token which Compute() did return
-        inc(i);
-      until i = JWT_MAXSIZE;
-    except
-      on E: Exception do
-        Check(E.InheritsFrom(EJwtException), 'oversize');
+      i := 6000;
+      try
+        repeat
+          tok := j.Compute([], '', RawUtf8OfChar('s', i));
+          big := tok; // the longest token which Compute() did return
+          inc(i);
+        until i = JWT_MAXSIZE;
+      except
+        on E: Exception do
+          Check(E.InheritsFrom(EJwtException), 'oversize');
+      end;
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
     end;
     Check(i < JWT_MAXSIZE, 'compute');
     Check(length(big) <= JWT_MAXSIZE);
@@ -1672,21 +1679,27 @@ begin
   begin
     mormot.crypt.factory.Asym(CAA_JWT[caaMlDsa44]).GeneratePem(pub, priv, '');
     TJwtEddsaOsl.GenerateKeys(priv2, pub2);
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
     try
-      j := TJwtCrypt.Create(caaEdDSA, pub, [jrcIssuer], [], 60);
-      Check(false, 'ML-DSA as EdDSA');
-      j.Free;
-    except
-      on E: Exception do
-        Check(E.InheritsFrom(EJwtException));
-    end;
-    try
-      j := TJwtCrypt.Create(caaMlDsa44, pub2, [jrcIssuer], [], 60);
-      Check(false, 'EdDSA as ML-DSA');
-      j.Free;
-    except
-      on E: Exception do
-        Check(E.InheritsFrom(EJwtException));
+      try
+        j := TJwtCrypt.Create(caaEdDSA, pub, [jrcIssuer], [], 60);
+        Check(false, 'ML-DSA as EdDSA');
+        j.Free;
+      except
+        on E: Exception do
+          Check(E.InheritsFrom(EJwtException));
+      end;
+      try
+        j := TJwtCrypt.Create(caaMlDsa44, pub2, [jrcIssuer], [], 60);
+        Check(false, 'EdDSA as ML-DSA');
+        j.Free;
+      except
+        on E: Exception do
+          Check(E.InheritsFrom(EJwtException));
+      end;
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
     end;
     j := TJwtEddsaOsl.Create(priv2, pub2, '', '', [jrcIssuer], [], 60);
     try
@@ -1708,12 +1721,18 @@ begin
     try
       j.Verify(tok, jwt);
       Check(jwt.result = jwtInvalidSignature, 'forged');
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
       try
-        tok := j.Compute([], 'myself');
-        Check(false, 'ML-DSA key in TJwtEddsaOsl');
-      except
-        on E: Exception do
-          Check(E.InheritsFrom(EJwtException));
+        try
+          tok := j.Compute([], 'myself');
+          Check(false, 'ML-DSA key in TJwtEddsaOsl');
+        except
+          on E: Exception do
+            Check(E.InheritsFrom(EJwtException));
+        end;
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
       end;
     finally
       j.Free;
@@ -4646,6 +4665,7 @@ var
   data, sig, der, csr: RawByteString;
   priv: RawUtf8;
   internal: boolean;
+  bak: boolean;
 
   {$ifdef USE_OPENSSL}
   procedure CheckRestrictedPss;
@@ -4781,7 +4801,13 @@ begin
     csr := crt.CreateSelfSignedCsr('csr.test', '', priv, [cuDigitalSignature]);
     Check(csr <> '', 'mixed csr');
     wrong := Issuer.CertAlgo.New;
-    Check(wrong.GenerateFromCsr(csr, Issuer) = nil, 'mixed wrong csr');
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+    try
+      Check(wrong.GenerateFromCsr(csr, Issuer) = nil, 'mixed wrong csr');
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+    end;
     Check(wrong.IsVoid);
     loaded := crt.GenerateFromCsr(csr, Issuer);
     if not CheckFailed(loaded <> nil, 'mixed signed csr') then

@@ -11068,16 +11068,18 @@ begin
   doc.Clear;
   Check(doc.InitJson(json, JSON_TOML));
   ExpectRaise(variant(doc), 'too much nesting');
+  {$ifdef HASQWORD}
   // a TOML integer is a signed 64-bit value
   doc.Clear;
   doc.Init(JSON_TOML, dvObject);
   q := High(Int64);
   doc.AddValue('q', q);
-  Check(TVarData(doc.Values[0]).VType = varWord64);
+  CheckEqual(TVarData(doc.Values[0]).VType, varWord64, 'VType');
   CheckEqual(VariantToToml(variant(doc)), 'q = 9223372036854775807'#10);
   inc(q);
   doc.AddValue('r', q);
   ExpectRaise(variant(doc), 'integer does not fit in signed 64-bit');
+  {$endif HASQWORD}
   // a TOML float always has a fraction or an exponent
   doc.Clear;
   doc.Init(JSON_TOML, dvObject);
@@ -11231,6 +11233,20 @@ const
     a: TSettingsFileTest;
     fn: TFileName;
     bom: RawUtf8;
+
+    procedure RejectLoad;
+    var
+      bak: boolean;
+    begin
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        Check(not a.LoadFromFile(fn));
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+      end;
+    end;
+
   begin
     fn := WorkDir + 'test-settings-load.' + Ext;
     a := TSettingsFileTest.Create;
@@ -11239,20 +11255,20 @@ const
       if Ext = 'ini' then
       begin
         Check(FileFromString('[Other]'#10'Name=keep', fn));
-        Check(not a.LoadFromFile(fn)); // no [Main] yet
+        RejectLoad; // no [Main] yet
         Check(a.SaveIfNeeded, 'add missing INI section');
         CheckEqual(FindIniEntry(RawUtf8FromFile(fn), 'Other', 'Name'), 'keep');
         Check(a.LoadFromFile(fn));
         CheckEqual(a.Port, 80);
         Check(FileFromString('[Other]'#10'Name=keep'#10'[Main'#10'Port=81', fn));
-        Check(not a.LoadFromFile(fn));
+        RejectLoad;
         Check(not a.SaveIfNeeded, 'malformed INI header');
         CheckEqual(StringFromFile(fn), '[Other]'#10'Name=keep'#10'[Main'#10'Port=81');
       end;
       if Ext = 'toml' then
         a.SettingsOptions := [fsoWriteIni, fsoWriteYaml, fsoWriteHjson];
       Check(FileFromString(Invalid, fn));
-      Check(not a.LoadFromFile(fn));
+      RejectLoad;
       if Ext = 'toml' then
         Check(a.SettingsOptions = [fsoWriteToml], 'explicit TOML format');
       Check(not (fsoDisableSaveIfNeeded in a.SettingsOptions));
@@ -11263,7 +11279,7 @@ const
       // an application-level validation failure must protect the file too
       Check(FileFromString(Valid, fn));
       a.fRejectLoad := true;
-      Check(not a.LoadFromFile(fn));
+      RejectLoad;
       Check(not a.SaveIfNeeded);
       CheckEqual(StringFromFile(fn), Valid, 'keep rejected file');
       // a successful reload re-enables saving
@@ -11276,21 +11292,21 @@ const
       CheckEqual(a.Port, 8081);
       // a subsequent missing file also re-enables saving
       Check(FileFromString(Invalid, fn));
-      Check(not a.LoadFromFile(fn));
+      RejectLoad;
       DeleteFile(fn);
-      Check(not a.LoadFromFile(fn));
+      RejectLoad;
       a.Port := 80;
       Check(a.SaveIfNeeded);
       Check(a.LoadFromFile(fn));
       CheckEqual(a.Port, 80);
       // an existing empty file must remain writable
       Check(FileFromString(Invalid, fn));
-      Check(not a.LoadFromFile(fn));
+      RejectLoad;
       Check(FileFromString('', fn));
       if Ext = 'toml' then
       begin
         a.fRejectLoad := true;
-        Check(not a.LoadFromFile(fn));
+        RejectLoad;
         Check(not a.SaveIfNeeded, 'empty TOML rejected by AfterLoad');
         CheckEqual(FileSize(fn), 0);
         a.fRejectLoad := false;
@@ -11311,7 +11327,7 @@ const
       // BOM-only non-empty file: do not mistake it for a missing file
       bom := RawBytes([$ef, $bb, $bf]);
       Check(FileFromString(bom, fn));
-      Check(not a.LoadFromFile(fn));
+      RejectLoad;
       Check(not a.SaveIfNeeded);
       CheckEqual(StringFromFile(fn), bom);
     finally
@@ -11535,10 +11551,17 @@ var
   i: PtrInt;
   doc, doc2, expected: TDocVariantData;
   valid, invalid: integer;
+  bak: boolean;
 begin
   // direct link, since github.com/toml-lang/toml-test/archive is a 302
-  zipdata := DownloadFile('https://codeload.github.com/toml-lang/toml-test/' +
-    'zip/' + TOMLTEST, 'toml-test-96fd088.zip');
+  bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+  TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+  try
+    zipdata := DownloadFile('https://codeload.github.com/toml-lang/toml-test/' +
+      'zip/' + TOMLTEST, 'toml-test-96fd088.zip');
+  finally
+    TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+  end;
   if zipdata = '' then
     exit; // no Internet access: the above tests should be enough
   valid := 0;
@@ -16627,6 +16650,7 @@ var
   i, n: PtrInt;
   dest: TRawByteStringStream;
   w: TBzip2Writer;
+  bak: boolean;
 
   // decode all content with Read(Chunk), from memory or from a TTrickleStream
   function Decode(const Bz: RawByteString; Chunk: integer;
@@ -16748,22 +16772,28 @@ begin
   Check(Decode(bz9 + bz1, 1 shl 20) = pattern + pattern, 'bz9bz1');
   Check(Decode(bz1 + bz9, 65536, 7) = pattern + pattern, 'bz1bz9');
   // invalid or trailing input
-  Check(Rejected('', ''), 'void');
-  Check(Rejected(hello + 'x', 'hello'), 'garbage');
-  Check(Rejected(hello + #0, 'hello'), 'padding');
-  s := hello;
-  s[4] := '0';
-  Check(Rejected(s, 'hello'), 'BZh0');
-  s := bz9;
-  s[4] := '1'; // a 250000 bytes block is too big for 'BZh1'
-  Check(Rejected(s, pattern), 'BZh1');
-  Check(Rejected(bz9 + s, pattern + pattern), 'BZh9BZh1');
-  s := hello;
-  s[length(s) - 1] := AnsiChar(ord(s[length(s) - 1]) xor 1); // stream CRC
-  Check(Rejected(s, 'hello'), 'stream crc');
-  Corrupt(hello, 'hello', 1);
-  Corrupt(bzruns, runs, 11);
-  Corrupt(bz1, pattern, 37);
+  bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+  TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+  try
+    Check(Rejected('', ''), 'void');
+    Check(Rejected(hello + 'x', 'hello'), 'garbage');
+    Check(Rejected(hello + #0, 'hello'), 'padding');
+    s := hello;
+    s[4] := '0';
+    Check(Rejected(s, 'hello'), 'BZh0');
+    s := bz9;
+    s[4] := '1'; // a 250000 bytes block is too big for 'BZh1'
+    Check(Rejected(s, pattern), 'BZh1');
+    Check(Rejected(bz9 + s, pattern + pattern), 'BZh9BZh1');
+    s := hello;
+    s[length(s) - 1] := AnsiChar(ord(s[length(s) - 1]) xor 1); // stream CRC
+    Check(Rejected(s, 'hello'), 'stream crc');
+    Corrupt(hello, 'hello', 1);
+    Corrupt(bzruns, runs, 11);
+    Corrupt(bz1, pattern, 37);
+  finally
+    TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+  end;
   // TAlgoBzip2 frames, as compressed by libbz2, are decoded in pure pascal
   CheckEqual(AlgoBzip2.AlgoID, COMPRESS_BZIP2);
   Check(AlgoBzip2.AlgoName = 'bzip2');
@@ -16771,11 +16801,17 @@ begin
   Check(AlgoBzip2.Decompress(s) = runs, 'frame');
   Check(AlgoBzip2.Decompress(s, aclNoCrcFast) = runs, 'nocrc');
   Check(AlgoBzip2.Decompress(s, aclSafeSlow) = runs, 'safe');
-  s := Frame(runs + 'x', bzruns);
-  Check(AlgoBzip2.Decompress(s) = '', 'longer');
-  Check(AlgoBzip2.Decompress(s, aclNoCrcFast) = '', 'longer nocrc');
-  s := Frame(runs, bzruns + 'x');
-  Check(AlgoBzip2.Decompress(s, aclNoCrcFast) = '', 'trailing nocrc');
+  bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+  TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+  try
+    s := Frame(runs + 'x', bzruns);
+    Check(AlgoBzip2.Decompress(s) = '', 'longer');
+    Check(AlgoBzip2.Decompress(s, aclNoCrcFast) = '', 'longer nocrc');
+    s := Frame(runs, bzruns + 'x');
+    Check(AlgoBzip2.Decompress(s, aclNoCrcFast) = '', 'trailing nocrc');
+  finally
+    TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+  end;
   // compression via libbz2, which is an optional dependency
   CheckEqual(SizeOf(TBzStream), {$ifdef CPU64} 80 {$else} 48 {$endif});
   if Bzip2IsAvailable then
@@ -16796,12 +16832,18 @@ begin
         CheckUtf8(length(dest.DataString) < 1000, 'size=%',
           [length(dest.DataString)]);
         Check(Decode(dest.DataString, 1 shl 20) = runs, 'writer');
+        bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+        TSynLog.Family.ExceptionIgnoreCurrentThread := true;
         try
-          w.Write(pointer(runs)^, 1);
-          Check(false, 'write after finish');
-        except
-          on EAlgoCompress do
-            ;
+          try
+            w.Write(pointer(runs)^, 1);
+            Check(false, 'write after finish');
+          except
+            on EAlgoCompress do
+              ;
+          end;
+        finally
+          TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
         end;
       finally
         w.Free;
@@ -16830,12 +16872,18 @@ begin
     Check(s[5] = COMPRESS_STORED, 'no libbz2');
     Check(AlgoBzip2.Decompress(s) = runs, 'no libbz2');
     w := nil;
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
     try
-      w := TBzip2Writer.Create(nil);
-      Check(false, 'no libbz2 writer');
-    except
-      on EAlgoCompress do
-        Check(w = nil);
+      try
+        w := TBzip2Writer.Create(nil);
+        Check(false, 'no libbz2 writer');
+      except
+        on EAlgoCompress do
+          Check(w = nil);
+      end;
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
     end;
   end;
 end;

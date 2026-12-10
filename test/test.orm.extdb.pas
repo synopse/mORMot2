@@ -950,6 +950,7 @@ var
   i, n: integer;
   ids: array[0..3] of TID;
   res: TIDDynArray;
+  bak: boolean;
 
   procedure TestReconnect;
   const
@@ -1001,7 +1002,13 @@ begin
         Server := TRestServerDB.Create(Model, SQLITE_MEMORY_DATABASE_NAME);
         try
           Server.CreateMissingTables;
-          Http := TRestHttpServer.Create(HTTP_DEFAULTPORT, Server);
+          bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+          TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+          try
+            Http := TRestHttpServer.Create(HTTP_DEFAULTPORT, Server);
+          finally
+            TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+          end;
           Client := TRestHttpClient.Create('localhost', HTTP_DEFAULTPORT,
             TOrmModel.Create(Model));
           Client.Model.Owner := Client;

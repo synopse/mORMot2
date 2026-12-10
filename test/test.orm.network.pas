@@ -187,6 +187,8 @@ const
    HTTP_DEFAULT_MODE, useHttpAsync); // = HTTPS_DEFAULT_MODE
 
 procedure TTestClientServerAccess._TRestHttpServer;
+var
+  bak: boolean;
 begin
   Model := TOrmModel.Create([TOrmPeople], 'root');
   Check(Model <> nil);
@@ -195,9 +197,15 @@ begin
     DataBase := TRestServerDB.Create(Model, WorkDir + 'test.db3');
     DataBase.DB.Synchronous := smOff;
     DataBase.DB.LockingMode := lmExclusive;
-    Server := TRestHttpServer.Create(HTTP_DEFAULTPORT, [DataBase], '+',
-      useHttp[fHttps], 16, HTTPS_SECURITY_SELFSIGNED[true, fHttps], '', '',
-      []);
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+    try
+      Server := TRestHttpServer.Create(HTTP_DEFAULTPORT, [DataBase], '+',
+        useHttp[fHttps], 16, HTTPS_SECURITY_SELFSIGNED[true, fHttps], '', '',
+        []);
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+    end;
       //[rsoLogVerbose]);
     AddConsole('using % %', [Server.HttpServer, Server.HttpServer.APIVersion]);
     Database.NoAjaxJson := true; // expect not expanded JSON from now on
@@ -547,6 +555,7 @@ var
   end;
   i: integer;
   Rec: TOrmPeople;
+  bak: boolean;
 begin
   Rec := TOrmPeople.CreateAndFillPrepare(Database.Orm, CLIENTTEST_WHERECLAUSE);
   try
@@ -566,9 +575,15 @@ begin
         DataBase.Server.CreateMissingTables;
       end;
     // launch one HTTP server for all TRestServerDB instances
-    Server := TRestHttpServer.Create(HTTP_DEFAULTPORT, [Instance[0].Database,
-      Instance[1].Database, Instance[2].Database], '+', useHttp[false], 4,
-      secNone, '', '', [rsoLogVerbose]);
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+    try
+      Server := TRestHttpServer.Create(HTTP_DEFAULTPORT, [Instance[0].Database,
+        Instance[1].Database, Instance[2].Database], '+', useHttp[false], 4,
+        secNone, '', '', [rsoLogVerbose]);
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+    end;
     // initialize the clients
     for i := 0 to high(Instance) do
       with Instance[i] do

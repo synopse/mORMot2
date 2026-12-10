@@ -4623,7 +4623,8 @@ var
   sec: TPipeSecurity;
   rd, wr: THandle;
 begin
-  CheckStdinContent;
+  if not (wsWine in WindowsSpecs) then // findstr limination
+    CheckStdinContent;
   // basic execution with stdout and exit code - no shell on Windows
   p := TExternalProcess.Create;
   try

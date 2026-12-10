@@ -933,8 +933,8 @@ type
     // - for instance, EConvertError may be added to the list, as such:
     // ! TSqlLog.Family.ExceptionIgnore.Add(EConvertError);
     // - you may also trigger ESynLogSilent exceptions for silent process
-    // - see also ExceptionIgnoreCurrentThread property, if you want a per-thread
-    // filtering of all exceptions
+    // - but favor the ExceptionIgnoreCurrentThread property, since a per-thread
+    // filtering of exceptions may be more approriate e.g. for --multithread
     property ExceptionIgnore: TSynList
       read fExceptionIgnore;
     /// allow to (temporarly) ignore exceptions in the current thread

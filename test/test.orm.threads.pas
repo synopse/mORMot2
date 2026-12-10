@@ -517,6 +517,7 @@ procedure TTestMultiThreadProcess.Test(aClass: TRestClass;
 var
   n, i, j, id, several: integer;
   allFinished: boolean;
+  bak: boolean;
   th1, th2: TTestMultiThreadProcessThread;
   longstandingclient: TRest;
   msg: RawUtf8;
@@ -562,8 +563,14 @@ begin
     begin
       log.Log(sllTrace, 'Test: start TRestHttpServer', self);
       WebSocketLog := TSynLog;
-      fHttpServer := TRestHttpServer.Create(aPort, [fDataBase], '+', aHttp,
-        {threads=}8, secNone, '', '', HTTPSERVER_DEFAULT_OPTIONS + [rsoLogVerbose] );
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        fHttpServer := TRestHttpServer.Create(aPort, [fDataBase], '+', aHttp,
+          {threads=}8, secNone, '', '', HTTPSERVER_DEFAULT_OPTIONS + [rsoLogVerbose] );
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+      end;
       if aHttp in HTTP_BIDIR then
         fHttpServer.WebSocketsEnable(fDatabase, WS_KEY, WS_JSON, WS_BIN)^.SetFullLog;
       if aHttp in HTTP_SOCKET_MODES then // http.sys may have not /* registered

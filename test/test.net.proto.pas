@@ -149,6 +149,7 @@ type
     procedure DoSocketIOAck(const Message: TSocketIOMessage);
     procedure DoSocketIOAcknowledge(const Params: array of const);
     procedure Setup; override;
+    procedure CleanUp; override;
     procedure TunnelExecute(Sender: TObject);
     procedure TunnelDeferredExecute(Sender: TObject);
     function TunnelBackgroundDeferred(l: TTunnelLocal; s: TTunnelSession;
@@ -723,6 +724,21 @@ begin
   // use a temporary file, not WorkDir: some other background tests do scan that
   // folder (e.g. the TFTP server root), and would see this one appear
   TempDir := EnsureDirectoryExists(MakeString([Executable.ProgramFilePath, 'temp']));
+  // only these expected errors originate in server-owned worker threads:
+  // register before scheduling the tests, remove after all workers are joined
+  TSynLog.Family.ExceptionIgnore.Add(EHttpSocket);
+  {$ifdef USE_OPENSSL}
+  TSynLog.Family.ExceptionIgnore.Add(EOpenSslNetTls);
+  {$endif USE_OPENSSL}
+end;
+
+procedure TNetworkProtocols.CleanUp;
+begin
+  {$ifdef USE_OPENSSL}
+  TSynLog.Family.ExceptionIgnore.Remove(EOpenSslNetTls);
+  {$endif USE_OPENSSL}
+  TSynLog.Family.ExceptionIgnore.Remove(EHttpSocket);
+  inherited CleanUp;
 end;
 
 procedure TNetworkProtocols.DoTFTPShutdown;
@@ -846,15 +862,22 @@ function TWebSocketProcessMem.Parse(const Input: RawByteString;
 var
   f: TWebProcessInFrame;
   frame: TWebSocketFrame;
+  bak: boolean;
 begin
   fInput := Input;
   fInputPos := 0;
   f.Init(self, @frame);
+  bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+  TSynLog.Family.ExceptionIgnoreCurrentThread := true;
   try
-    result := f.Step(nil);
-  except
-    on EWebSockets do
-      result := pfsError;
+    try
+      result := f.Step(nil);
+    except
+      on EWebSockets do
+        result := pfsError;
+    end;
+  finally
+    TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
   end;
   PayloadLen := length(frame.payload);
 end;
@@ -3994,13 +4017,21 @@ begin
 end;
 
 function DhcpSetupError(server: TDhcpProcess; settings: TDhcpServerSettings): string;
+var
+  bak: boolean;
 begin
   result := '';
+  bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+  TSynLog.Family.ExceptionIgnoreCurrentThread := true;
   try
-    server.Setup(settings);
-  except
-    on E: Exception do
-      result := E.ClassName + ': ' + E.Message;
+    try
+      server.Setup(settings);
+    except
+      on E: Exception do
+        result := E.ClassName + ': ' + E.Message;
+    end;
+  finally
+    TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
   end;
 end;
 
@@ -8159,6 +8190,7 @@ var
   dest: TRawByteStringBuffer;
   ms: TRawByteStringStream;
   req: THttpServerRequest;
+  bak: boolean;
 
   procedure CheckFileStatus(const Headers: RawUtf8; Status: integer);
   var
@@ -8942,12 +8974,18 @@ begin
   try
     mvcsession.CookieName := '__Host-sid';
     CheckEqual(mvcsession.CookieName, '__Host-sid');
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
     try
-      mvcsession.CookieName := 'name'#0'other';
-      Check(false, 'invalid MVC cookie name accepted');
-    except
-      on EMvcException do
-        Check(true);
+      try
+        mvcsession.CookieName := 'name'#0'other';
+        Check(false, 'invalid MVC cookie name accepted');
+      except
+        on EMvcException do
+          Check(true);
+      end;
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
     end;
     CheckEqual(mvcsession.CookieName, '__Host-sid');
   finally
@@ -8961,12 +8999,18 @@ begin
     CheckEqual(cookiectx.OutSetCookie, '__Host-sid=abc');
     cookiectx.OutCookie['legacy/root'] := 'abc';
     CheckEqual(cookiectx.OutSetCookie, 'legacy_root=abc');
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
     try
-      cookiectx.OutCookie['name; Secure'] := 'abc';
-      Check(false, 'invalid REST cookie name accepted');
-    except
-      on ERestException do
-        Check(true);
+      try
+        cookiectx.OutCookie['name; Secure'] := 'abc';
+        Check(false, 'invalid REST cookie name accepted');
+      except
+        on ERestException do
+          Check(true);
+      end;
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
     end;
     CheckEqual(cookiectx.OutSetCookie, 'legacy_root=abc');
   finally
@@ -13134,6 +13178,7 @@ var
     trust: TRawUtf8DynArray;
     target: RawUtf8;
     failed: boolean;
+    bak: boolean;
 
     procedure Expect(const Path, Headers, Ip, Chain: RawUtf8);
     begin
@@ -13256,11 +13301,17 @@ var
       cfg.Server.TrustedProxies := trust;
       srv := THttpProxyServer.Create(cfg);
       failed := false;
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
       try
-        srv.Start;
-      except
-        on E: EHttpProxyServer do
-          failed := true;
+        try
+          srv.Start;
+        except
+          on E: EHttpProxyServer do
+            failed := true;
+        end;
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
       end;
       Check(failed, 'invalid trusted proxy CIDR');
       Check(srv.Server = nil, 'no listener on invalid trusted proxy config');
@@ -13269,11 +13320,17 @@ var
       cfg.Server.TrustedProxies := trust;
       srv := THttpProxyServer.Create(cfg);
       failed := false;
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
       try
-        srv.Start;
-      except
-        on E: EHttpProxyServer do
-          failed := true;
+        try
+          srv.Start;
+        except
+          on E: EHttpProxyServer do
+            failed := true;
+        end;
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
       end;
       Check(failed, 'trust-all CIDR rejected');
       Check(srv.Server = nil, 'no listener on trust-all config');
@@ -15826,6 +15883,7 @@ var
     cred1, cred2: TFileName;
     i, calls: integer;
     failed: boolean;
+    bak: boolean;
 
     function Add(const Path, Authentication: RawUtf8): THttpProxyUrlSettings;
     begin
@@ -15866,11 +15924,17 @@ var
     for i := low(BAD_CONFIG) to high(BAD_CONFIG) do
     begin
       failed := false;
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
       try
-        HttpAuthCompile(_Json(BAD_CONFIG[i]), bindings);
-      except
-        on E: EDigest do
-          failed := true;
+        try
+          HttpAuthCompile(_Json(BAD_CONFIG[i]), bindings);
+        except
+          on E: EDigest do
+            failed := true;
+        end;
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
       end;
       Check(failed, 'invalid route authentication configuration');
       Check(bindings = nil, 'no partial provider list');
@@ -16036,6 +16100,7 @@ var
     name: TFileName;
     json: RawUtf8;
     j: integer;
+    bak: boolean;
   begin
     name := TempDir + 'proxy-routes.json';
     parsed := nil;
@@ -16090,32 +16155,50 @@ var
       end;
       Check(FileFromString('[{"path":"/rollback","source":"' + ORIGIN +
         '"},{"path":"/invalid","unknown-setting":1}]', name));
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
       try
-        parsed.AddFromFile(name);
-        Check(false, 'invalid route should raise');
-      except
-        on E: EHttpProxyServer do
-          Check(PosEx('entry 2', StringToUtf8(E.Message)) > 0, 'file entry context');
+        try
+          parsed.AddFromFile(name);
+          Check(false, 'invalid route should raise');
+        except
+          on E: EHttpProxyServer do
+            Check(PosEx('entry 2', StringToUtf8(E.Message)) > 0, 'file entry context');
+        end;
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
       end;
       CheckEqual(length(parsed.Url), 3, 'rollback only routes from failed file');
       Check(parsed.Url[0] = route, 'keep previously loaded route');
       Check(FileFromString('{"path":"/invalid","source":"' + ORIGIN +
         '","methods":["gett"]}', name));
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
       try
-        parsed.AddFromFile(name);
-        Check(false, 'unknown method should raise');
-      except
-        on E: EHttpProxyServer do
-          Check(PosEx('gett', StringToUtf8(E.Message)) > 0);
+        try
+          parsed.AddFromFile(name);
+          Check(false, 'unknown method should raise');
+        except
+          on E: EHttpProxyServer do
+            Check(PosEx('gett', StringToUtf8(E.Message)) > 0);
+        end;
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
       end;
       Check(FileFromString('{"path":"/invalid","source":"' + ORIGIN +
         '","options":["no-folder-index"]}', name));
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
       try
-        parsed.AddFromFile(name);
-        Check(false, 'unknown option should raise');
-      except
-        on E: EHttpProxyServer do
-          Check(PosEx('no-folder-index', StringToUtf8(E.Message)) > 0);
+        try
+          parsed.AddFromFile(name);
+          Check(false, 'unknown option should raise');
+        except
+          on E: EHttpProxyServer do
+            Check(PosEx('no-folder-index', StringToUtf8(E.Message)) > 0);
+        end;
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
       end;
       CheckEqual(length(parsed.Url), 3, 'bad sets never create routes');
       if KebabCase then
@@ -16149,12 +16232,18 @@ var
         begin
           Check(FileFromString('{"path":"/invalid","source":"' + ORIGIN +
             '","reverse-proxy":true,"request-headers":' + BAD_POLICY[j] + '}', name));
+          bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+          TSynLog.Family.ExceptionIgnoreCurrentThread := true;
           try
-            parsed.AddFromFile(name);
-            Check(false, 'invalid header policy should raise');
-          except
-            on E: EHttpProxyServer do
-              Check(PosEx('entry 1', StringToUtf8(E.Message)) > 0);
+            try
+              parsed.AddFromFile(name);
+              Check(false, 'invalid header policy should raise');
+            except
+              on E: EHttpProxyServer do
+                Check(PosEx('entry 1', StringToUtf8(E.Message)) > 0);
+            end;
+          finally
+            TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
           end;
           CheckEqual(length(parsed.Url), 4, 'invalid header policy leaves routes unchanged');
         end;
@@ -16162,22 +16251,34 @@ var
           'source: "' + ORIGIN + '"'#10'}'#10'{'#10 +
           'path: "/invalid"'#10'source: "' + ORIGIN + '"'#10 +
           'options: ["no-folder-index"]'#10'}'#10']', name));
+        bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+        TSynLog.Family.ExceptionIgnoreCurrentThread := true;
         try
-          parsed.AddFromFile(name);
-          Check(false, 'invalid HJson route should raise');
-        except
-          on E: EHttpProxyServer do
-            Check(PosEx('entry 2', StringToUtf8(E.Message)) > 0);
+          try
+            parsed.AddFromFile(name);
+            Check(false, 'invalid HJson route should raise');
+          except
+            on E: EHttpProxyServer do
+              Check(PosEx('entry 2', StringToUtf8(E.Message)) > 0);
+          end;
+        finally
+          TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
         end;
         CheckEqual(length(parsed.Url), 4, 'HJson route rollback');
         // A failed normalization must not load a valid-looking partial prefix.
         Check(FileFromString('{path: /invalid'#10'source: ' + ORIGIN + #10'}]', name));
+        bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+        TSynLog.Family.ExceptionIgnoreCurrentThread := true;
         try
-          parsed.AddFromFile(name);
-          Check(false, 'malformed HJson suffix should raise');
-        except
-          on E: EHttpProxyServer do
-            CheckEqual(length(parsed.Url), 4, 'no partial normalized route');
+          try
+            parsed.AddFromFile(name);
+            Check(false, 'malformed HJson suffix should raise');
+          except
+            on E: EHttpProxyServer do
+              CheckEqual(length(parsed.Url), 4, 'no partial normalized route');
+          end;
+        finally
+          TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
         end;
       end;
       if KebabCase then
@@ -16199,12 +16300,18 @@ var
             4: json := '{"path":"/invalid","redirect":"/a","response-headers":{"Location":"/b"}}';
           end;
           Check(FileFromString(json, name));
+          bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+          TSynLog.Family.ExceptionIgnoreCurrentThread := true;
           try
-            parsed.AddFromFile(name);
-            Check(false, 'invalid return route should raise');
-          except
-            on E: EHttpProxyServer do
-              Check(PosEx('entry 1', StringToUtf8(E.Message)) > 0);
+            try
+              parsed.AddFromFile(name);
+              Check(false, 'invalid return route should raise');
+            except
+              on E: EHttpProxyServer do
+                Check(PosEx('entry 1', StringToUtf8(E.Message)) > 0);
+            end;
+          finally
+            TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
           end;
           CheckEqual(length(parsed.Url), 5, 'invalid return route rollback');
         end;
