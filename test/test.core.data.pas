@@ -9429,6 +9429,10 @@ begin
   value := DeepObjectEncode(@rec, TypeInfo(TSubAB), 'fields[');
   CheckEqual(value, '');
   CheckEqual(UrlEncodeFull('', [], ['=fields', value], OPENAPI_URLENCODER), '');
+  CheckEqual(HeadersEncode([]), '');
+  CheckEqual(HeadersEncode(['a']), '');
+  CheckEqual(HeadersEncode(['a', '1', 'b']), '');
+  CheckEqual(HeadersEncode(['Cookie: id=', '42']), 'Cookie: id=42'#13#10);
   CheckEqual(HeadersEncode(['a', '1', 'b', 2]), 'a: 1'#13#10'b: 2'#13#10);
   CheckEqual(HeadersEncode(['a', '', 'b', '2', 'c', '3']), 'b: 2'#13#10'c: 3'#13#10);
   CheckEqual(HeadersEncode(['a', '1', '', '2', 'c', '3']), 'a: 1'#13#10'c: 3'#13#10);

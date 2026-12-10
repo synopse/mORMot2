@@ -2693,7 +2693,7 @@ begin
       (Header[L] = #10) and
       (Header[L - 1] = #13)) then
     exit;
-  SetLength(Header, L + 2);
+  SetLength(Header, L + 2); // heap manager is likely to keep in-place
   PWord(PAnsiChar(pointer(Header)) + L)^ := EOLW;
 end;
 
