@@ -1714,11 +1714,11 @@ type
     procedure AppendTo(var Dvo: TDocVariantData; Options: TLdapResultOptions;
       const ObjectAttributeField: RawUtf8; Dom: PSid = nil);
     /// export all results as a TDocVariant object variant
-    function GetVariant(Options: TLdapResultOptions = [];
+    function GetVariant(const Options: TLdapResultOptions = [];
       const ObjectAttributeField: RawUtf8 = '*'): variant;
     /// export all results as a JSON object
     // - use a transient TDocVariant for the conversion
-    function GetJson(Options: TLdapResultOptions = [];
+    function GetJson(const Options: TLdapResultOptions = [];
       const ObjectAttributeField: RawUtf8 = '*';
       Format: TTextWriterJsonFormat = jsonCompact): RawUtf8;
     /// export all results as LDIF text, as specified by RFC 2849
@@ -5739,7 +5739,7 @@ begin
   end;
 end;
 
-function TLdapResultList.GetVariant(Options: TLdapResultOptions;
+function TLdapResultList.GetVariant(const Options: TLdapResultOptions;
   const ObjectAttributeField: RawUtf8): variant;
 begin
   VarClear(result);
@@ -5747,12 +5747,13 @@ begin
   AppendTo(TDocVariantData(result), Options, ObjectAttributeField);
 end;
 
-function TLdapResultList.GetJson(Options: TLdapResultOptions;
+function TLdapResultList.GetJson(const Options: TLdapResultOptions;
   const ObjectAttributeField: RawUtf8; Format: TTextWriterJsonFormat): RawUtf8;
 var
-  v: variant;
+  v: TDocVariantData; // explicit inlined GetVariant() to circumvent Delphi 2010 bug
 begin
-  v := GetVariant(Options, ObjectAttributeField);
+  v.Init(mFast, dvObject);
+  AppendTo(v, Options, ObjectAttributeField);
   DocVariantType.ToJson(@v, result, '', '', Format);
 end;
 
