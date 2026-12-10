@@ -1391,7 +1391,8 @@ type
     // - will guess the format for the .json .ini .yaml .toml file extension, or
     // fallback to LoadFromText() to recognize JSON variants and INI format
     // - failed loading of an existing non-empty file disables SaveIfNeeded()
-    // until the next LoadFromFile(); missing/empty files remain writable
+    // until the next LoadFromFile(); missing/empty files remain writable,
+    // as does a readable INI file with other sections but no requested section
     function LoadFromFile(const aFileName: TFileName;
       const aSectionName: RawUtf8 = 'Main'): boolean; virtual;
     /// just a wrapper around ExtractFilePath(FileName);
@@ -6269,16 +6270,20 @@ var
   vt: cardinal;
 begin
   result := v;
-  repeat
+  while result <> nil do
+  begin
     vt := result^.VType;
     if vt <> varVariantByRef then
-      break;
+    begin
+      if vt <= varNull then
+        result := nil
+      else if vt = DocVariantVType then
+        if PDocVariantData(result)^.Kind = dvUndefined then
+          result := nil;
+      exit;
+    end;
     result := result^.VPointer;
-  until false;
-  if (vt <= varNull) or
-     ((vt = DocVariantVType) and
-      (PDocVariantData(result)^.Kind = dvUndefined)) then
-    result := nil;
+  end;
 end;
 
 // true if v, as returned by TomlValue(), is to be written as [table] or
@@ -6302,8 +6307,13 @@ begin
     exit;
   item := pointer(PDocVariantData(v)^.Values);
   repeat
-    if not _Safe(item^, dv) or
-       not dv^.IsObject then
+    v := TomlValue(pointer(item));
+    if v = nil then
+      exit; // AddValue will reject a null array item
+    if cardinal(v^.VType) <> DocVariantVType then
+      exit;
+    dv := pointer(v);
+    if not dv^.IsObject then
       exit;
     inc(item);
     dec(n);
@@ -9468,6 +9478,38 @@ begin
 end;
 {$endif PUREMORMOT2}
 
+// IniToObject returns false both for a missing section and for a failed load:
+// only allow the former when the file contains recognizable section headers
+function IniMissingSection(const Text, SectionName: RawUtf8): boolean;
+var
+  p: PUtf8Char;
+  up: TByteToAnsiChar;
+  line: RawUtf8;
+begin
+  result := false;
+  if (Text = '') or
+     (SectionName = '') then
+    exit;
+  p := pointer(Text);
+  PWord(UpperCopy255(@up, SectionName))^ := ord(']');
+  if FindSectionFirstLine(p, @up) then
+    exit; // present section, possibly rejected by AfterLoad
+  p := pointer(Text);
+  while p <> nil do
+  begin
+    line := GetNextLine(p, p);
+    if (line = '') or
+       (line[1] <> '[') then
+      continue;
+    if PosExChar(']', line) <= 2 then
+    begin
+      result := false;
+      exit; // malformed section header
+    end;
+    result := true;
+  end;
+end;
+
 function TSynJsonFileSettings.LoadFromFile(const aFileName: TFileName;
   const aSectionName: RawUtf8): boolean;
 var
@@ -9522,6 +9564,11 @@ begin
     result := LoadFromText(text, aSectionName); // detect JSON or INI
   end;
   fFileLoadFailed := not result;
+  if fFileLoadFailed and
+     ((ext = 2) or
+      ((ext < 0) and (fsoReadIni in fSettingsOptions))) then
+    if IniMissingSection(text, aSectionName) then
+      fFileLoadFailed := false; // SaveIfNeeded merges the missing INI section
 end;
 
 function TSynJsonFileSettings.FolderName: TFileName;

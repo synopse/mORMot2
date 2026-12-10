@@ -11236,6 +11236,19 @@ const
     a := TSettingsFileTest.Create;
     try
       a.Port := 80;
+      if Ext = 'ini' then
+      begin
+        Check(FileFromString('[Other]'#10'Name=keep', fn));
+        Check(not a.LoadFromFile(fn)); // no [Main] yet
+        Check(a.SaveIfNeeded, 'add missing INI section');
+        CheckEqual(FindIniEntry(RawUtf8FromFile(fn), 'Other', 'Name'), 'keep');
+        Check(a.LoadFromFile(fn));
+        CheckEqual(a.Port, 80);
+        Check(FileFromString('[Other]'#10'Name=keep'#10'[Main'#10'Port=81', fn));
+        Check(not a.LoadFromFile(fn));
+        Check(not a.SaveIfNeeded, 'malformed INI header');
+        CheckEqual(StringFromFile(fn), '[Other]'#10'Name=keep'#10'[Main'#10'Port=81');
+      end;
       if Ext = 'toml' then
         a.SettingsOptions := [fsoWriteIni, fsoWriteYaml, fsoWriteHjson];
       Check(FileFromString(Invalid, fn));

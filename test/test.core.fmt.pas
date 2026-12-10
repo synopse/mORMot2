@@ -213,12 +213,13 @@ end;
 procedure TTestCoreJop.Reject(const Source: RawUtf8; const Options: TJopOptions;
   Expected: TJopError);
 var
-  output: RawUtf8;
+  output, info: RawUtf8;
   error: TJopError;
 begin
   output := 'old output';
-  error := TestJopProcess(Source, Options, output);
-  CheckEqual(ord(error), ord(Expected), JOP_ERROR[error]);
+  error := TestJopProcess(Source, Options, output, nil, @info);
+  CheckUtf8(error = Expected, '% <> %: % (%)',
+    [ord(error), ord(Expected), JOP_ERROR[error], info]);
   CheckEqual(output, '', 'failure clears the string result');
 end;
 
@@ -700,6 +701,8 @@ begin
   // what TOML can not store is an error, not a silently altered document
   Reject('[1,2]', JopOptions(jfJson, jfToml), jeInvalidToml);
   Reject('{"a":[null]}', JopOptions(jfJson, jfToml), jeInvalidToml);
+  Reject('{"a":[{"b":1},null]}', JopOptions(jfJson, jfToml), jeInvalidToml);
+  Reject('{"a":[[null]]}', JopOptions(jfJson, jfToml), jeInvalidToml);
   // file extensions select TOML input and output
   source := FileName('config.toml');
   dest := FileName('config.json');
@@ -733,7 +736,8 @@ begin
   // an output-side TOML error must also preserve the existing destination
   Check(FileFromString('{"a":[null]}', dest));
   Check(FileFromString(TOMLDOC, source));
-  Check(JopProcessFile(dest, source, o) = jeInvalidToml);
+  ok := JopProcessFile(dest, source, o, nil, @info) = jeInvalidToml;
+  CheckUtf8(ok, info);
   CheckEqual(RawUtf8FromFile(source), TOMLDOC);
 end;
 
