@@ -7552,9 +7552,8 @@ end;
 function THttpAsyncServerConnection.DoHeaders: TPollAsyncSocketOnReadWrite;
 var
   status: integer;
-  p: PByte;
   len: integer; // warning: len should be defined as integer, not PtrInt
-  headers: RawUtf8;
+  p: PByte;
 begin
   // finalize the headers
   result := soClose;
@@ -7637,15 +7636,15 @@ begin
           status := HTTP_SERVERERROR;
           fRequest.OutCustomHeaders := '';
         end;
-        headers := fRequest.OutCustomHeaders;
         if (status <> HTTP_SERVERERROR) and
            (fRequest.AuthenticationOpaque <> nil) and
            (fHttp.ResponseHeaders <> '') then
-          AppendLine(headers, [fHttp.ResponseHeaders]);
-        AppendHeaderCRLF(headers);
+          fRequest.SetOutCustomHeader([fHttp.ResponseHeaders]);
+        fHttp.ResponseHeaders := fRequest.OutCustomHeaders;
+        AppendHeaderCRLF(fHttp.ResponseHeaders);
         if (status = HTTP_UNAUTHORIZED) and
-           (headers <> '') and
-           IdemPChar(pointer(headers), WWW_AUTHENTICATE) and
+           (fHttp.ResponseHeaders <> '') and
+           IdemPChar(pointer(fHttp.ResponseHeaders), WWW_AUTHENTICATE) and
            (fHttp.State in [hrsGetBodyChunkedHexFirst, hrsGetBodyContentLengthFirst]) and
            not (hfConnectionClose in fHttp.HeaderFlags) and
            not (hfExpect100 in fHttp.HeaderFlags) and
@@ -7654,7 +7653,7 @@ begin
            (fHttp.ContentLength <= HTTP_AUTH_DRAIN_MAX) then
         begin
           // same bounded drain as a listener-wide authentication challenge
-          fHttp.BearerToken := headers;
+          fHttp.BearerToken := fHttp.ResponseHeaders;
           fHttp.ContentStream := TFakeWriterStream.Create;
           include(fHttp.ResponseFlags, rfContentStreamNeedFree);
           include(fHttp.Options, hroDiscardBody);
@@ -7664,7 +7663,7 @@ begin
             fHttp.ContentMaxSize := HTTP_AUTH_DRAIN_MAX;
           exit;
         end;
-        result := DoReject(status, headers);
+        result := DoReject(status, fHttp.ResponseHeaders);
       end
       else if not HasFlagFast(fHttpExchange) then
         result := soClose; // callback must have installed a real owner
