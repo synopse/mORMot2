@@ -7214,7 +7214,7 @@ var
     procedure Match(const Text: RawUtf8; Expected: boolean);
     begin
       if Check(IpAddrFromText(Text, a, {strict=}true)) then
-        Check(IpSubNetMatch(net, a) = Expected, Text);
+        CheckUtf8(IpSubNetMatch(net, a) = Expected, Text);
     end;
 
   begin

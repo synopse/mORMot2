@@ -6975,7 +6975,7 @@ begin
   // see http://bsonspec.org/#/specification
   o := _Json('{"hello": "world"}');
   bsonDat := Bson(TDocVariantData(o));
-  Check(bsonDat = #$16#0#0#0#2'hello'#0#6#0#0#0'world'#0#0);
+  Check(bsonDat = mormot.core.text.HexToBin('160000000268656C6C6F0006000000776F726C640000'));
   b := pointer(bsonDat);
   Check(BsonParseLength(b, $16) = length(bsonDat));
   Check(elem.FromNext(b));
@@ -11230,6 +11230,7 @@ const
   var
     a: TSettingsFileTest;
     fn: TFileName;
+    bom: RawUtf8;
   begin
     fn := WorkDir + 'test-settings-load.' + Ext;
     a := TSettingsFileTest.Create;
@@ -11295,10 +11296,11 @@ const
         Check(TomlToJson(RawUtf8FromFile(fn)) <> '');
       end;
       // BOM-only non-empty file: do not mistake it for a missing file
-      Check(FileFromString(#$ef#$bb#$bf, fn));
+      bom := RawBytes([$ef, $bb, $bf]);
+      Check(FileFromString(bom, fn));
       Check(not a.LoadFromFile(fn));
       Check(not a.SaveIfNeeded);
-      CheckEqual(StringFromFile(fn), #$ef#$bb#$bf);
+      CheckEqual(StringFromFile(fn), bom);
     finally
       a.Free;
       DeleteFile(fn);
@@ -11880,7 +11882,7 @@ end;
 procedure TTestCoreProcess.XmlSaxBoundaries;
 var
   p: TXmlParser;
-  deep, u, v, s: RawUtf8;
+  deep, bom, u, v, s: RawUtf8;
   i, n: PtrInt;
   maxcp: RawUtf8;
   buf: array[0..7] of AnsiChar;
@@ -12147,11 +12149,14 @@ begin
   NoTerm(' ', 'single blank');
   // 3 bytes is the exact length at which Init() checks for a leading UTF-8
   // BOM, and it must not read a 4th byte to do so
+  bom := RawBytes([$ef, $bb, $bf]);
   NoTerm('   ', '3 blanks');
-  NoTerm(#$ef#$bb#$bf, 'BOM only');
-  NoTerm(#$ef#$bb#$bf'<a/>', 'BOM then element');
-  NoTerm(#$ef#$bb, '2 bytes of a BOM');
-  NoTerm(#$ef, '1 byte of a BOM');
+  NoTerm(bom, 'BOM only');
+  NoTerm(Join([bom, '<a/>']), 'BOM then element');
+  SetLength(bom, 2);
+  NoTerm(bom, '2 bytes of a BOM');
+  SetLength(bom, 1);
+  NoTerm(bom, '1 byte of a BOM');
   NoTerm('<a/>'#13#10, 'crlf');
   NoTerm('<a></a><![CDATA[x]]>', 'cdata');
   NoTerm('<a/><!-- c -->', 'comment');
@@ -12602,17 +12607,6 @@ begin
         Active := -1;
       end;
   end;
-end;
-
-function RawBytes(const Bytes: array of byte): RawUtf8;
-var
-  i: PtrInt;
-  p: PByteArray;
-begin
-  // avoid Delphi re-encoding non-ASCII character literals as UTF-8
-  p := FastSetString(result, length(Bytes));
-  for i := 0 to high(Bytes) do
-    p[i] := Bytes[i];
 end;
 
 procedure TTestCoreProcess._Tables;

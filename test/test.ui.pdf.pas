@@ -689,7 +689,7 @@ begin
     exit;
   for i := 1 to length(tit) do
     tit[i] := AnsiChar(ord(tit[i]) xor ord(sub[i]) xor ord(KNOWN[i]));
-  Check(tit = #$fe#$ff#$04#$16#$04#$17, 'BOM and UTF-16BE encrypted together');
+  Check(tit = mormot.core.text.HexToBin('FEFF04160417'), 'BOM and UTF-16BE encrypted together');
 end;
 {$else}
 begin

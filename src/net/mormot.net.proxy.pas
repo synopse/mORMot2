@@ -4739,10 +4739,8 @@ var
 
   procedure ResolveFile(var fn: TFileName);
   begin
-    if (fn <> '') and
-       (ExtractFileDrive(fn) = '') and
-       not (fn[1] in ['/', '\']) then
-      fn := ExtractFilePath(FileName) + fn;
+    if not IsExpandedPath(fn) then
+      fn := ExtractPath(FileName) + fn;
   end;
 
 begin

@@ -1409,8 +1409,10 @@ begin
       exit;
     if (listener.MakeAsync <> nrOk) or
        (listener.Accept(rd, peer, true) <> nrOk) or
-       (wr.GetName(addr) <> nrOk) or (peer.Port <> addr.Port) or
-       not peer.IPEqual(addr) or (wr.MakeAsync <> nrOk) then
+       (wr.GetName(addr) <> nrOk) or
+       (peer.Port <> addr.Port) or
+       not peer.IPEqual(addr) or
+       (wr.MakeAsync <> nrOk) then
       exit;
     wr.SetNoDelay(true);
     result := true;
@@ -1434,7 +1436,8 @@ begin
   fMaxSockets := FD_SETSIZE; // 512 in our unit!
   SetLength(fTagSocket, FD_SETSIZE);
   SetLength(fTagTag, FD_SETSIZE);
-  if (aOwner <> nil) and (aOwner.fWakeRead <> nil) then
+  if (aOwner <> nil) and
+     (aOwner.fWakeRead <> nil) then
     Subscribe(aOwner.fWakeRead, [pseRead], 0); // reserve one slot in each group
 end;
 
@@ -1581,7 +1584,8 @@ begin
     else
   *)
     begin
-      if (fOwner <> nil) and (sock = fOwner.fWakeRead) then
+      if (fOwner <> nil) and
+         (sock = fOwner.fWakeRead) then
       begin
         fOwner.DrainWake;
         result := true;
@@ -2861,7 +2865,8 @@ begin
   chain := nil;
   res := QueryContextAttributesW(Ctxt, SECPKG_ATTR_REMOTE_CERT_CONTEXT, @peer);
   if (res = SEC_E_NO_CREDENTIALS) or
-     ((res = SEC_E_OK) and (peer = nil)) then
+     ((res = SEC_E_OK) and
+      (peer = nil)) then
   begin
     if Context.ClientCertificateAuthentication then
       AcceptError('Missing required client certificate', Context);
@@ -3524,8 +3529,8 @@ procedure TSChannelNetTls.AfterAccept(Socket: TNetSocket;
   const BoundContext: TNetTlsContext; LastError, CipherName: PRawUtf8);
 var
   ctx: TObject;
-  bound: INetTls;
   clientauth: boolean;
+  bound: INetTls;
 begin
   ResetState(Socket);
   fAccept := true;
@@ -3537,8 +3542,8 @@ begin
     if Assigned(BoundContext.OnSelectCredential) then
     begin
       ReadClientHello; // RecvRaw waits for socket readiness using this deadline
-      bound := BoundContext.OnSelectCredential(fTlsServerName,
-        @fAcceptContext, fTlsHostIndex);
+      fTlsHostIndex := BoundContext.OnSelectCredential(
+        fTlsServerName, @fAcceptContext, bound);
       if (bound = nil) or
          (fTlsHostIndex <= 0) then
         raise ESChannel.Create('Unrecognized TLS server name');
