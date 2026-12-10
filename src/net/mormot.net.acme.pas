@@ -304,8 +304,18 @@ type
     constructor Create(aOwner: TAcmeLetsEncrypt; const aDomainFile: TFileName); reintroduce;
     /// finalize the information of this domain certificate
     destructor Destroy; override;
+    /// path of the deployed certificate chain
+    property CertificateFile: TFileName
+      read fSignedCert;
+    /// path of the deployed private key
+    property PrivateKeyFile: TFileName
+      read fPrivKey;
   end;
   TAcmeLetsEncryptClientObjArray = array of TAcmeLetsEncryptClient;
+
+  /// publish the validated certificate and key after both files are installed
+  // - called during renewal, outside of the client's lock
+  TOnAcmeCertificateRenewed = procedure(Client: TAcmeLetsEncryptClient) of object;
 
   /// handle one or several Let's Encrypt - ZeroSSL domains certificates
   // - with automated generation and renewal
@@ -325,6 +335,7 @@ type
     fRenewThreadSafe: TLightLock;
     fShutdown: boolean;
     fOnChallenge: TOnAcmeChallenge;
+    fOnCertificateRenewed: TOnAcmeCertificateRenewed;
     function GetClient(const ServerName: RawUtf8): TAcmeLetsEncryptClient;
     function GetClientLocked(const ServerName: RawUtf8): TAcmeLetsEncryptClient;
     procedure WaitUntilNotRenewing(const Context: ShortString);
@@ -437,10 +448,13 @@ type
     // - an empty aPort means port 80 on the same interface as HTTPS
     // - the HTTPS server owns the returned instance and frees it at shutdown
     // - HttpServer is nil; HttpsServer refers to the supplied server
+    // - aOnRenewed publishes certificates through an existing TLS selector;
+    // in this mode ACME leaves both SNI callbacks under the caller's control
     constructor CreateAsync(aHttpsServer: THttpAsyncServer;
       const aKeyStoreFolder: TFileName; const aPort: RawUtf8 = '';
       const aDirectoryUrl: RawUtf8 = ''; const aAlgo: RawUtf8 = '';
-      const aPrivateKeyPassword: SpiUtf8 = '');
+      const aPrivateKeyPassword: SpiUtf8 = '';
+      const aOnRenewed: TOnAcmeCertificateRenewed = nil);
     /// finalize the certificates management and the associated HTTP server
     destructor Destroy; override;
     /// customize the https URI to redirect from any request on port 80
@@ -1103,19 +1117,15 @@ begin
     fEabKid    := eab^.U['kid'];
     fEabMacKey := eab^.U['mac_key'];
   end;
-  // load acme.pem local key (used to sign the JWK queries, not for TLS itself)
+  // the account key signs JWK requests and is independent of the deployed TLS pair
   local := Cert(fOwner.fAlgo);
   if local = nil then
     EAcmeLetsEncrypt.RaiseUtf8('%.Create: unsupported %', [self, fOwner.fAlgo]);
-  if not FileExists(fSignedCert) or
-     not FileExists(fPrivKey) or
-     not local.LoadFromFile(fReferenceCert, cccCertWithPrivateKey) then
+  if not local.LoadFromFile(fReferenceCert, cccCertWithPrivateKey) then
   begin
-    fOwner.fLog.Add.Log(sllDebug, 'Create(%): invalid % -> recreate all',
+    fOwner.fLog.Add.Log(sllDebug, 'Create(%): regenerate ACME account key %',
       [aDomainFile, fReferenceCert], self);
     DeleteFile(fReferenceCert);
-    DeleteFile(fSignedCert);
-    DeleteFile(fPrivKey);
     local.Generate([cuDigitalSignature], sub[0], nil, 3650);
     local.SaveToFile(fReferenceCert, cccCertWithPrivateKey); // no password needed
   end;
@@ -1399,8 +1409,13 @@ begin
             if RenameFile(tmpCert, c.fSignedCert) and
                RenameFile(tmpKey, c.fPrivKey) then
             begin
-              // GetServerContext should now use this new context
-              c.ReplaceContext(ctx);
+              if Assigned(fOnCertificateRenewed) then
+              begin
+                ctx.Free; // the caller prepares and publishes its own credential
+                fOnCertificateRenewed(c);
+              end
+              else
+                c.ReplaceContext(ctx); // GetServerContext uses the new context
               res := asValid;
             end
             else
@@ -1413,7 +1428,12 @@ begin
             end;
         end;
       except
-        res := asInvalid;
+        on E: Exception do
+        begin
+          res := asInvalid;
+          if Assigned(log) then
+            log.Log(sllWarning, 'CheckCertificates(%): %', [needed[i], E], self);
+        end;
       end;
       c.fRenewing := false;
       if Assigned(log) then
@@ -1590,17 +1610,19 @@ end;
 
 constructor TAcmeLetsEncryptServer.CreateAsync(aHttpsServer: THttpAsyncServer;
   const aKeyStoreFolder: TFileName; const aPort, aDirectoryUrl, aAlgo: RawUtf8;
-  const aPrivateKeyPassword: SpiUtf8);
+  const aPrivateKeyPassword: SpiUtf8; const aOnRenewed: TOnAcmeCertificateRenewed);
 begin
   if (aHttpsServer = nil) or
-     not (hsoEnableTls in aHttpsServer.Options) then
+     not (hsoEnableTls in aHttpsServer.Options) or
+     (aHttpsServer.Sock = nil) then
     EAcmeLetsEncrypt.RaiseU('CreateAsync requires an HTTPS server');
-  if (aHttpsServer.Sock = nil) or
-     Assigned(aHttpsServer.Sock.TLS.OnSelectCredential) or
-     Assigned(aHttpsServer.Sock.TLS.OnAcceptServerName) then
+  if not Assigned(aOnRenewed) and
+     (Assigned(aHttpsServer.Sock.TLS.OnSelectCredential) or
+      Assigned(aHttpsServer.Sock.TLS.OnAcceptServerName)) then
     EAcmeLetsEncrypt.RaiseU('CreateAsync requires its own TLS credential selection');
   inherited Create(aHttpsServer.LogClass, aKeyStoreFolder, aDirectoryUrl,
     aAlgo, aPrivateKeyPassword);
+  fOnCertificateRenewed := aOnRenewed;
   fHttpsServer := aHttpsServer;
   aHttpsServer.AddHttpPort(AcmeHttpPort(aHttpsServer, aPort),
     Http01Response, OnAcceptIdle, self);
@@ -1710,7 +1732,8 @@ end;
 
 procedure TAcmeLetsEncryptServer.SetCallbackForLoadFromKeyStoreFolder(Enabled: boolean);
 begin
-  if fHttpsServer <> nil then
+  if (fHttpsServer <> nil) and
+     not Assigned(fOnCertificateRenewed) then
     if Enabled then
       fHttpsServer.SetTlsServerNameCallback(OnNetTlsAcceptServerName)
     else

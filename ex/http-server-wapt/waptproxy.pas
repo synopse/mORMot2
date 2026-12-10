@@ -10,6 +10,10 @@ uses
   mormot.core.base,
   mormot.core.os,
   mormot.core.search,
+  mormot.core.json,
+  {$ifdef USE_OPENSSL}
+  mormot.net.acme,
+  {$endif USE_OPENSSL}
   mormot.net.http,
   mormot.net.server,
   mormot.net.proxy;
@@ -34,17 +38,44 @@ type
     property AllowRange: boolean read fAllowRange write fAllowRange;
   end;
 
+  TWaptAcmeSettings = class(TSynPersistent)
+  protected
+    fKeyStoreFolder: TFileName;
+    fHttpPort, fDirectoryUrl, fKeyAlgo: RawUtf8;
+    fPrivateKeyPassword: SpiUtf8;
+    fRenewBeforeEndDays, fRenewWaitForSeconds: integer;
+  public
+    constructor Create; override;
+  published
+    property KeyStoreFolder: TFileName read fKeyStoreFolder write fKeyStoreFolder;
+    property HttpPort: RawUtf8 read fHttpPort write fHttpPort;
+    property DirectoryUrl: RawUtf8 read fDirectoryUrl write fDirectoryUrl;
+    property KeyAlgo: RawUtf8 read fKeyAlgo write fKeyAlgo;
+    property PrivateKeyPassword: SpiUtf8 read fPrivateKeyPassword write fPrivateKeyPassword;
+    property RenewBeforeEndDays: integer read fRenewBeforeEndDays write fRenewBeforeEndDays;
+    property RenewWaitForSeconds: integer read fRenewWaitForSeconds write fRenewWaitForSeconds;
+  end;
+
   TWaptProxySettings = class(THttpProxyServerSettings)
   protected
+    fAcme: TWaptAcmeSettings;
     function LoadUrlSettings(One: THttpProxyUrlSettings;
       const Json: RawUtf8): boolean; override;
   public
     constructor Create; override;
+    procedure LoadVirtualHosts(const FileName: TFileName); reintroduce;
+  published
+    property Acme: TWaptAcmeSettings read fAcme;
   end;
 
   TWaptProxyServer = class(THttpProxyServer)
   protected
     procedure SetServer(var Options: THttpServerOptions); override;
+    procedure AfterServerStarted; override;
+    {$ifdef USE_OPENSSL}
+    function AcmeHostIndex(Client: TAcmeLetsEncryptClient): integer;
+    procedure AcmeCertificateRenewed(Client: TAcmeLetsEncryptClient);
+    {$endif USE_OPENSSL}
   end;
 
 implementation
@@ -174,10 +205,31 @@ begin
   OnAuthorize := AuthorizeRequest;
 end;
 
+constructor TWaptAcmeSettings.Create;
+begin
+  inherited Create;
+  fRenewBeforeEndDays := 30;
+  fRenewWaitForSeconds := 30;
+end;
+
 constructor TWaptProxySettings.Create;
 begin
   fUrlSettingsClass := TWaptRouteSettings;
   inherited Create;
+end;
+
+procedure TWaptProxySettings.LoadVirtualHosts(const FileName: TFileName);
+var
+  config: TFileName;
+begin
+  config := ExpandFileName(FileName);
+  inherited LoadVirtualHosts(config);
+  if fAcme.KeyStoreFolder <> '' then
+  begin
+    if not IsExpandedPath(fAcme.KeyStoreFolder) then
+      fAcme.KeyStoreFolder := ExtractPath(config) + fAcme.KeyStoreFolder;
+    fAcme.KeyStoreFolder := ExpandFileName(fAcme.KeyStoreFolder);
+  end;
 end;
 
 function TWaptProxySettings.LoadUrlSettings(One: THttpProxyUrlSettings;
@@ -193,6 +245,87 @@ begin
   inherited SetServer(Options);
   // Archive routes use a 60-second inactivity window, including Socket.IO.
   Server.ServerKeepAliveTimeOut := 60000;
+end;
+
+{$ifdef USE_OPENSSL}
+function TWaptProxyServer.AcmeHostIndex(Client: TAcmeLetsEncryptClient): integer;
+var
+  i, j: integer;
+  host: THttpProxyVirtualHost;
+  samecert, samekey: boolean;
+begin
+  result := -1;
+  for i := 0 to high(Settings.Hosts) do
+  begin
+    host := Settings.Hosts[i];
+    samecert := AnsiCompareFileName(ExpandFileName(host.CertificateFile),
+      Client.CertificateFile) = 0;
+    samekey := AnsiCompareFileName(ExpandFileName(host.PrivateKeyFile),
+      Client.PrivateKeyFile) = 0;
+    if not (samecert or samekey) then
+      continue;
+    if not (samecert and samekey) or (result >= 0) then
+      EHttpProxyServer.RaiseUtf8('ACME certificate and key must belong to one WAPT host: %',
+        [Client.CertificateFile]);
+    result := i;
+  end;
+  if result < 0 then
+    EHttpProxyServer.RaiseUtf8('ACME certificate and key do not match any WAPT host: %',
+      [Client.CertificateFile]);
+  host := Settings.Hosts[result];
+  if length(host.Names) <> length(Client.Subject) then
+    EHttpProxyServer.RaiseUtf8('ACME subjects must match the host names for %',
+      [Client.CertificateFile]);
+  for j := 0 to high(host.Names) do
+    if not Client.MatchAny(host.Names[j]) then
+      EHttpProxyServer.RaiseUtf8('ACME subjects must match the host names for %',
+        [Client.CertificateFile]);
+end;
+
+procedure TWaptProxyServer.AcmeCertificateRenewed(Client: TAcmeLetsEncryptClient);
+begin
+  // ReloadHostCertificate builds a full new credential with the same client CA
+  // settings. The HTTPS server joins this renewal worker before Stop clears it.
+  ReloadHostCertificate(AcmeHostIndex(Client));
+end;
+{$endif USE_OPENSSL}
+
+procedure TWaptProxyServer.AfterServerStarted;
+var
+  config: TWaptAcmeSettings;
+  {$ifdef USE_OPENSSL}
+  acme: TAcmeLetsEncryptServer;
+  i, host: integer;
+  {$endif USE_OPENSSL}
+begin
+  inherited AfterServerStarted;
+  config := TWaptProxySettings(Settings).Acme;
+  if config.KeyStoreFolder = '' then
+    exit;
+  {$ifdef USE_OPENSSL}
+  if @NewNetTls <> @NewOpenSslNetTls then
+    EHttpProxyServer.RaiseU('WAPT ACME requires OpenSSL TLS');
+  if config.RenewWaitForSeconds <= 0 then
+    EHttpProxyServer.RaiseU('ACME renew-wait-for-seconds must be positive');
+  acme := TAcmeLetsEncryptServer.CreateAsync(Server, config.KeyStoreFolder,
+    config.HttpPort, config.DirectoryUrl, config.KeyAlgo,
+    config.PrivateKeyPassword, AcmeCertificateRenewed);
+  acme.RenewBeforeEndDays := 0;
+  acme.RenewWaitForSeconds := config.RenewWaitForSeconds;
+  acme.LoadFromKeyStoreFolder;
+  if acme.Client = nil then
+    EHttpProxyServer.RaiseU('No ACME domain definitions were loaded');
+  for i := 0 to high(acme.Client) do
+  begin
+    host := AcmeHostIndex(acme.Client[i]);
+    if Settings.Hosts[host].PrivateKeyPassword <> config.PrivateKeyPassword then
+      EHttpProxyServer.RaiseUtf8('ACME and WAPT private key passwords differ for %',
+        [acme.Client[i].PrivateKeyFile]);
+  end;
+  acme.RenewBeforeEndDays := config.RenewBeforeEndDays;
+  {$else}
+  EHttpProxyServer.RaiseU('WAPT ACME requires OpenSSL TLS');
+  {$endif USE_OPENSSL}
 end;
 
 initialization

@@ -1,16 +1,19 @@
 """Wire-level WAPT virtual host regression (Python 3.8+, OpenSSL CLI).
 
-Run: python3 test_virtual_hosts.py /path/to/waptserver [--schannel] [--tls13]
+Run: python3 test_virtual_hosts.py /path/to/waptserver [--schannel | --acme] [--tls13]
 On Windows run again with --schannel; --tls13 needs OS/provider TLS 1.3.
 """
 import argparse
 import http.client
 import json
 from pathlib import Path
+from queue import Empty, Queue
+from shutil import copyfile
 import socket
 import ssl
 import subprocess
 import tempfile
+from threading import Thread
 import time
 
 
@@ -163,28 +166,75 @@ class FragmentedTls:
         assert int(reply.split(b" ")[1]) == status, reply
 
 
-def run(executable, schannel=False, tls13=False):
+def enable_acme(root, config, http_port):
+    settings = json.loads(config.read_text())
+    store = root / "acme"
+    store.mkdir()
+    host = settings["hosts"][-1]  # the host with mandatory client certificates
+    for field, suffix in (("certificate-file", ".crt.pem"),
+                          ("private-key-file", ".key.pem")):
+        name = "strict" + suffix
+        copyfile(root / host[field], store / name)
+        host[field] = "acme/" + name
+    (store / "strict.json").write_text(json.dumps({
+        "contact": "mailto:admin@example.org", "subjects": host["names"],
+    }))
+    settings["acme"] = {"key-store-folder": "acme", "http-port": str(http_port),
+                        "renew-before-end-days": 0}
+    config.write_text(json.dumps(settings))
+    return store
+
+
+def check_acme(store, http_port):
+    assert (store / "strict.acme.pem").is_file()
+    assert (store / "strict.crt.pem").read_bytes() == (store.parent / "strict.pem").read_bytes()
+    assert (store / "strict.key.pem").read_bytes() == (store.parent / "strict-key.pem").read_bytes()
+    for method, path, status, location in (
+            ("GET", "/probe?q=1", 301, "https://strict.example.org/probe?q=1"),
+            ("POST", "/probe", 308, "https://strict.example.org/probe"),
+            ("GET", "/.well-known/acme-challenge/inactive", 404, None)):
+        conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=5)
+        try:
+            conn.request(method, path, headers={"Host": f"strict.example.org:{http_port}"})
+            response = conn.getresponse()
+            assert response.status == status, (method, path, response.status)
+            assert response.getheader("Location") == location
+            assert response.read() == b""
+        finally:
+            conn.close()
+
+
+def run(executable, schannel=False, tls13=False, acme=False):
     with tempfile.TemporaryDirectory() as working:
         root = Path(working)
-        with socket.socket() as reserve:
+        with socket.socket() as reserve, socket.socket() as http_reserve:
             reserve.bind(("127.0.0.1", 0))
             address = reserve.getsockname()
+            if acme:
+                http_reserve.bind(("127.0.0.1", 0))
+                http_port = http_reserve.getsockname()[1]
         config, trust, certs = prepare(root, address[1], schannel, tls13)
-        # Running from a different directory also tests relative TLS/route paths.
+        if acme:
+            store = enable_acme(root, config, http_port)
+        # Running from a different directory also tests relative configuration paths.
         elsewhere = root / "cwd"
         elsewhere.mkdir()
         command = [executable, str(config)] + (["--schannel"] if schannel else [])
-        process = subprocess.Popen(command, cwd=elsewhere, stdin=subprocess.PIPE)
+        process = subprocess.Popen(command, cwd=elsewhere, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, text=True)
         try:
-            until = time.monotonic() + 10
-            while True:
-                try:
-                    with socket.create_connection(address, timeout=3):
-                        break
-                except ConnectionRefusedError:
-                    if process.poll() is not None or time.monotonic() > until:
-                        raise
-                    time.sleep(0.05)
+            ready = Queue()
+            reader = Thread(target=lambda: ready.put(process.stdout.readline()), daemon=True)
+            reader.start()
+            try:
+                banner = ready.get(timeout=10)
+            except Empty:
+                process.kill()
+                reader.join()
+                raise AssertionError("timed out waiting for WAPT startup")
+            assert banner.startswith("WAPT HTTPS frontend listening on "), banner
+            if acme:
+                check_acme(store, http_port)
 
             def connect(name, context=trust, session=None):
                 sock = socket.create_connection(address, timeout=5)
@@ -250,17 +300,20 @@ def run(executable, schannel=False, tls13=False):
                     tls.check_request(name, status)
         finally:
             try:
-                process.communicate(b"\n", timeout=10)
+                process.communicate("\n", timeout=10)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
                 raise
+        assert process.returncode == 0, process.returncode
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable")
-    parser.add_argument("--schannel", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--schannel", action="store_true")
+    mode.add_argument("--acme", action="store_true")
     parser.add_argument("--tls13", action="store_true")
     args = parser.parse_args()
-    run(str(Path(args.executable).resolve()), args.schannel, args.tls13)
+    run(str(Path(args.executable).resolve()), args.schannel, args.tls13, args.acme)

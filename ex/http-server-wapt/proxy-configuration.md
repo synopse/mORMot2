@@ -26,6 +26,7 @@ starting configuration.
   - [Cache objects](#cache-objects)
   - [Route options flags](#route-options-flags)
   - [CGI and FastCGI](#cgi-and-fastcgi)
+  - [ACME HTTP-01 and HTTPS redirects](#acme-http-01-and-https-redirects)
   - [Listener settings and limitations](#listener-settings-and-limitations)
 
 ## Tutorial
@@ -835,6 +836,68 @@ only by trusted users, separate from documents and upload directories.
 Do not expose a writable repository as a CGI source. The native server-wide
 CGI limits also apply (64 concurrent processes and 262144 KiB of reserved
 CGI buffer capacity by default); this sample does not expose them in the route file.
+
+### ACME HTTP-01 and HTTPS redirects
+
+Add an optional top-level `acme` block beside `server` and `hosts`.
+It uses OpenSSL TLS and is unavailable with `--schannel`.
+
+```hjson
+acme: {
+  key-store-folder: acme-store
+  http-port: "80"
+  # Omit directory-url for Let's Encrypt staging.
+  # directory-url: "https://acme-v02.api.letsencrypt.org/directory"
+  renew-before-end-days: 30
+}
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `key-store-folder` | Empty | Enables ACME and the plain HTTP listener when set. Relative paths resolve from the listener configuration file. The WAPT process must be able to read and write this directory. |
+| `http-port` | `"80"` | Local port or `"IP:port"` bind address for HTTP-01 and redirects. A bare port inherits the HTTPS bind interface. The CA must be able to reach public TCP port 80 for every managed name, even when forwarding it to a different local port. |
+| `directory-url` | Let's Encrypt staging | ACME directory URL. Use staging to validate the setup before specifying a production directory. Staging certificates use a test CA. |
+| `key-algo` | `x509-es256` | mORMot certificate algorithm used by the ACME client. |
+| `private-key-password` | Empty | Optional password for issued server keys. Set the same password on each managed host. Restrict access to configuration and key files. |
+| `renew-before-end-days` | `30` | Check for certificates that expire within this window at startup and roughly twice a day. Set to `0` to disable automatic renewal while keeping the HTTP listener and redirects. |
+| `renew-wait-for-seconds` | `30` | Positive ACME wait budget per certificate. |
+
+Put one JSON domain definition per managed WAPT host in the keystore.
+For example, save this as `acme-store/repo.example.org.json`:
+
+```json
+{
+  "contact": "mailto:admin@example.org",
+  "subjects": ["repo.example.org"]
+}
+```
+
+The `subjects` must match that host's entire `names` array. Use the same
+base filename for the PEM certificate and key in the host block:
+
+```hjson
+{
+  names: ["repo.example.org"]
+  certificate-file: acme-store/repo.example.org.crt.pem
+  private-key-file: acme-store/repo.example.org.key.pem
+  routes-file: public-routes.example.hjson
+}
+```
+
+Install an initial valid certificate/key pair at those paths before
+starting WAPT. For first issuance, a short-lived bootstrap certificate
+that expires within the renewal window is enough to start the listener.
+ACME creates a separate `.acme.pem` account key when needed. Providers
+that require External Account Binding accept the existing `eab` object
+with `algo`, `kid` and `mac_key` in the domain JSON. Hosts without a
+domain JSON keep using their configured certificates.
+
+On the plain HTTP listener, active challenge tokens are served directly
+and inactive tokens return `404`. Other requests redirect to the same
+host, path and query on the standard HTTPS port, with `301` for GET/HEAD
+and `308` for other methods. The HTTP listener does not forward WAPT
+requests. After renewal, new HTTPS connections use the new certificate
+with the same SNI host and client CA policy.
 
 ### Listener settings and limitations
 

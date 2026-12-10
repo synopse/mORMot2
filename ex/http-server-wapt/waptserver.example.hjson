@@ -3,6 +3,11 @@
     port: "127.0.0.1:8443"
     thread-count: 4
   }
+  # Optional ACME and HTTP redirects. See proxy-configuration.md first.
+  # acme: {
+  #   key-store-folder: acme-store
+  #   http-port: "80"
+  # }
   hosts: [
     {
       names: ["localhost"]
