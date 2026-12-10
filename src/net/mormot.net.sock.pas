@@ -8087,7 +8087,11 @@ begin
   // on other OS inheritance is undefined, so call OpenBind to set all fd options
   OpenBind('', '', {bind=}false, {tls=}false, fSocketLayer, aClientSock);
   // assign the ACCEPTed aClientSock to this TCrtSocket instance
-  Linger := 5; // should remain open for 5 seconds after a closesocket() call
+  {$ifdef OSWINDOWS}
+  fSock.SetLinger(-1); // graceful background close, don't block
+  {$else}
+  fSock.SetLinger(5);  // the historical value - feedback is welcome
+  {$endif OSWINDOWS}
   {$endif OSLINUX}
   if aClientAddr <> nil then
     aClientAddr^.IP(fRemoteIP, RemoteIPLocalHostAsVoidInServers);

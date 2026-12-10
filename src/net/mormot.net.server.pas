@@ -4215,6 +4215,7 @@ begin
       fSock.OnLog := nil;
     if not fSock.SockIsDefined then // paranoid check
       EHttpServer.RaiseUtf8('%.DoExecute: %.Bind failed', [self, fSock]);
+    fSock.Sock.SetLinger(-1);
     fExecuteState := esRunning;
     // main ACCEPT loop
     {$ifdef OSWINDOWS}
