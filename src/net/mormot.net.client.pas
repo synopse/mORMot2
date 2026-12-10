@@ -2323,6 +2323,11 @@ function FindCustomEnum(const CustomText: array of RawUtf8;
 /// convert a record using RTTI into URI-encoded mormot.net.openapi "deepObject"
 function DeepObjectEncode(Value: pointer; Info: PRttiInfo; const Prefix: RawUtf8): RawUtf8;
 
+/// convert name/value pairs into 'Name: Value'#13#10 HTTP headers
+// - as used by IJsonClient.Request() for its HeaderNameValueParams
+// - any pair with a void name or value is skipped
+function HeadersEncode(const NameValuePairs: array of const): RawUtf8;
+
 
 { ************** Cached HTTP Connection to a Remote Server }
 
@@ -7853,6 +7858,7 @@ begin
     VarRecToUtf8(p, name);
     inc(p);
     VarRecToUtf8(p, value);
+    inc(p);
     if (name = '') or
        (value = '') then
       continue;
@@ -7862,7 +7868,6 @@ begin
       tmp.AddDirect(':', ' ');
     tmp.Add(value); // OpenAPI "simple" style is just a CSV
     tmp.AddDirect(#13, #10); // use CR+LF in HTTP headers
-    inc(p);
   end;
   if tmp.Size <> 0 then
     tmp.Done(OutHeaders);
