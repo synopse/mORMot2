@@ -1929,6 +1929,7 @@ type
     function Parse(P: PUtf8Char; Len: PtrInt): boolean;
     procedure Remove(var H: TSynTempAdder);
   end;
+  PCgiConnectionHeaders = ^TCgiConnectionHeaders;
 
 procedure TCgiConnectionHeaders.Init;
 begin
@@ -1943,7 +1944,9 @@ begin
 end;
 
 // parse a bounded, comma-separated list from an already validated field value
-function TCgiConnectionHeaders.Parse(P: PUtf8Char; Len: PtrInt): boolean;
+// - nil State only validates and rejects an X-Forwarded-For nomination
+function ParseConnectionHeader(P: PUtf8Char; Len: PtrInt;
+  State: PCgiConnectionHeaders): boolean;
 var
   item, test, dest: PUtf8Char;
   n: PtrInt;
@@ -1979,19 +1982,33 @@ begin
        IdemPropNameUSameLenNotNull(test, item, n) then
       case n of
         5:
-         Close := true;
+          if State <> nil then
+            State^.Close := true;
         7:
-         Upgrade := true;
+          if State <> nil then
+            State^.Upgrade := true;
       else
         exit; // those are never connection options: reject
       end;
+    if State = nil then
+    begin
+      if (n = 15) and
+         IdemPChar(item, 'X-FORWARDED-FOR') then
+        exit;
+      continue; // resolution needs no scratch list of nominated names
+    end;
     // store the uppercase name with its colon and a non-token separator
-    dest := Headers.Add(n + 2);
+    dest := State^.Headers.Add(n + 2);
     UpperCopyBuffer(pointer(dest), pointer(item), n);
     dest[n] := ':'; // always at least two chars as expected by IdemPCharSep()
     dest[n + 1] := #10;
   end;
   result := true;
+end;
+
+function TCgiConnectionHeaders.Parse(P: PUtf8Char; Len: PtrInt): boolean;
+begin
+  result := ParseConnectionHeader(P, Len, @self);
 end;
 
 // all lines in H were validated and end in CRLF: compact in place only if needed
@@ -5244,96 +5261,110 @@ end;
 
 { THttpProxyServer }
 
-type
-  TProxyForwardHop = record
-    Text: RawUtf8;
-    Ip: TIpAddr;
-  end;
-  PProxyForwardHop = ^TProxyForwardHop;
-  TProxyForwardHops = array of TProxyForwardHop;
-
-// validate the whole list before committing any resolved address: a duplicate
-// field or hop-by-hop nomination is intentionally treated as no usable chain
-function ParseProxyForwardedFor(const Headers: RawUtf8;
-  out Hops: TProxyForwardHops): boolean;
+// resolve directly from the header buffer, without allocating any hop list
+// - RemoteIP and ForwardedFor initially hold the actual trusted TCP peer
+// - validate the entire field before changing either output, including any
+// discarded prefix, duplicate field or hop-by-hop nomination
+function ParseProxyForwardedFor(Proxy: THttpProxyServer;
+  const Headers: RawUtf8; var RemoteIP, ForwardedFor: RawUtf8): boolean;
 const
   MAX_HOPS = 32;
   MAX_CHAIN_BYTES = 2048;
   XFF = 'X-FORWARDED-FOR:';
   CONN = 'CONNECTION:';
 var
-  connection: TCgiConnectionHeaders;
-  value: RawUtf8;
-  i, e, n, p, q, first, last, count: PtrInt;
-  seen: boolean;
+  p, q, limit, value, valueend, first, last, resolved, dest: PUtf8Char;
+  n, count, resolvedlen, chainlen, peerlen: PtrInt;
+  ip: TIpAddr;
+  trusted: boolean;
 begin
   result := false;
-  Hops := nil;
-  seen := false;
-  i := 1;
-  connection.Init;
-  try
-    while i <= length(Headers) do
+  value := nil;
+  valueend := nil;
+  p := pointer(Headers);
+  limit := p + length(Headers);
+  while p < limit do
+  begin
+    q := PosChar(p, limit - p, #10);
+    if q = nil then
+      q := limit;
+    n := q - p;
+    if (n > 0) and
+       (p[n - 1] = #13) then
+      dec(n);
+    if (n >= length(XFF)) and
+       IdemPChar(p, XFF) then
     begin
-      e := PosEx(#10, Headers, i);
-      if e = 0 then
-        e := length(Headers) + 1;
-      n := e - i;
-      if (n > 0) and (Headers[e - 1] = #13) then
-        dec(n);
-      if (n >= length(XFF)) and
-         IdemPChar(@Headers[i], XFF) then
-      begin
-        if seen or
-           (n - length(XFF) > MAX_CHAIN_BYTES) then
-          exit;
-        value := copy(Headers, i + length(XFF), n - length(XFF));
-        seen := true;
-      end
-      else if (n > length(CONN)) and
-              IdemPChar(@Headers[i], CONN) then
-        if not connection.Parse(@Headers[i + length(CONN)], n - length(CONN)) then
-          exit;
-      i := e + 1;
-    end;
-    if not seen then
-      exit;
-    if connection.Headers.Size <> 0 then
-    begin
-      PAnsiChar(connection.Headers.Prepare(1))^ := #0;
-      if IdemPCharSep(XFF, connection.Headers.Buffer, #10) >= 0 then
+      if (value <> nil) or
+         (n - length(XFF) > MAX_CHAIN_BYTES) then
         exit;
-    end;
-  finally
-    connection.Done;
-  end;
-  p := 1;
-  count := 0;
-  repeat
-    q := p;
-    while (q <= length(value)) and
-          (value[q] <> ',') do
-      inc(q);
-    first := p;
-    last := q - 1;
-    while (first <= last) and
-          (value[first] in [' ', #9]) do
-      inc(first);
-    while (last >= first) and
-          (value[last] in [' ', #9]) do
-      dec(last);
-    if (first > last) or
-       (count = MAX_HOPS) then
-      exit;
-    SetLength(Hops, count + 1);
-    Hops[count].Text := copy(value, first, last - first + 1);
-    if not IpAddrFromText(Hops[count].Text, Hops[count].Ip, {strict=}true) then
-      exit;
-    inc(count);
-    if q > length(value) then
+      value := p + length(XFF);
+      valueend := p + n;
+    end
+    else if (n > length(CONN)) and
+            IdemPChar(p, CONN) then
+      if not ParseConnectionHeader(p + length(CONN), n - length(CONN), nil) then
+        exit;
+    if q = limit then
       break;
     p := q + 1;
+  end;
+  if value = nil then
+    exit;
+  // traverse from the trusted peer towards the client, retaining only the
+  // suffix up to and including the first untrusted address; continue checking
+  // syntax and bounds to the left, but no more subnet lookups are needed
+  p := valueend;
+  count := 0;
+  chainlen := 0;
+  resolved := nil;
+  resolvedlen := 0;
+  trusted := true;
+  repeat
+    q := p;
+    while (q > value) and
+          (q[-1] <> ',') do
+      dec(q);
+    first := q;
+    last := p;
+    while (first < last) and
+          (first^ in [' ', #9]) do
+      inc(first);
+    while (last > first) and
+          (last[-1] in [' ', #9]) do
+      dec(last);
+    n := last - first;
+    if (count = MAX_HOPS) or
+       not IpAddrFromBuffer(first, n, ip) then
+      exit;
+    inc(count);
+    if trusted then
+    begin
+      resolved := first;
+      resolvedlen := n;
+      inc(chainlen, n + 2); // normalized comma+space after each retained hop
+      trusted := Proxy.IsTrustedProxy(ip);
+    end;
+    if q = value then
+      break;
+    p := q - 1;
   until false;
+  // the retained suffix is now entirely validated: copy it once, normalizing
+  // optional whitespace, then append the original peer - no IP reparsing
+  peerlen := length(RemoteIP);
+  dest := FastSetString(ForwardedFor, chainlen + peerlen);
+  p := resolved;
+  n := valueend - p;
+  repeat
+    count := GetNextItemBufferLen(p, n, ',', first, {TrimValue=}true);
+    MoveFast(first^, dest^, count);
+    inc(dest, count);
+    dest[0] := ',';
+    dest[1] := ' ';
+    inc(dest, 2);
+  until p = nil;
+  MoveFast(pointer(RemoteIP)^, dest^, peerlen);
+  FastSetString(RemoteIP, resolved, resolvedlen);
   result := true;
 end;
 
@@ -5368,8 +5399,6 @@ procedure THttpProxyServer.ResolveRemoteIP(Connection: THttpAsyncServerConnectio
   const Headers: RawUtf8; var RemoteIP, ForwardedFor: RawUtf8);
 var
   peer: PIpAddr;
-  hops: TProxyForwardHops;
-  i: PtrInt;
 begin
   // RemoteIP is initially the original address; Unix peers are never trusted
   ForwardedFor := '';
@@ -5378,18 +5407,8 @@ begin
     exit;
   RemoteIP := Connection.PeerIP;
   ForwardedFor := RemoteIP;
-  if not IsTrustedProxy(peer^) or
-     not ParseProxyForwardedFor(Headers, hops) then
-    exit;
-  // each trusted hop may assert only its immediate predecessor: discard the
-  // entire prefix to the left of the first untrusted hop
-  for i := high(hops) downto 0 do
-  begin
-    RemoteIP := hops[i].Text;
-    ForwardedFor := RemoteIP + ', ' + ForwardedFor;
-    if not IsTrustedProxy(hops[i].Ip) then
-      break;
-  end;
+  if IsTrustedProxy(peer^) then
+    ParseProxyForwardedFor(self, Headers, RemoteIP, ForwardedFor);
 end;
 
 

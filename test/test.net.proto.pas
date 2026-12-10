@@ -7246,6 +7246,22 @@ var
     Invalid('::1'#0'junk');
     Invalid('::ffff:192.0.02.1');
     Invalid('2001:::1');
+    // parse bounded slices of a larger header buffer, not temporary strings
+    Check(IpAddrFromBuffer('192.0.2.1, 10.0.0.1', 9, a));
+    Check(a.Family = nfIP4);
+    CheckEqual(a.Ip4, ToIP4('192.0.2.1'));
+    Check(IpAddrFromBuffer('::ffff:192.0.2.1, next', 16, a));
+    Check(a.Family = nfIP6);
+    Check(ToIP6('::ffff:192.0.2.1', ip6));
+    Check(IsEqual(a.Ip6.b, ip6.b));
+    Check(IpAddrFromBuffer('::1, next', 3, a));
+    Check(IpAddrIsLoopback(a));
+    Check(not IpAddrFromBuffer('192.0.2.1, next', 10, a));
+    Check(a.Family = nfUnknown);
+    Check(not IpAddrFromBuffer('::1'#0'junk', 8, a));
+    Check(a.Family = nfUnknown);
+    Check(not IpAddrFromBuffer(nil, 9, a));
+    Check(a.Family = nfUnknown);
     Check(IpSubNetFromText('192.0.2.129/25', net));
     CheckEqual(net.Prefix, 25);
     Match('192.0.2.128', true);
@@ -13166,6 +13182,21 @@ var
       Expect('/stream/get', XFF + '192.0.2.1, 2001:db8:abcd::1, ' +
         '2001:db8:feed::5, 10.10.0.10'#13#10'X-Forwarded-Proto: https',
         '2001:db8:abcd::1', '2001:db8:abcd::1, 2001:db8:feed::5, 10.10.0.10, ' + LOOPBACK);
+      // Keep the original IP spelling, but normalize comma/space separators.
+      Expect('/stream/get', XFF + #9'192.0.2.1 , 198.51.100.42'#9',' +
+        #9'2001:DB8:FEED::5  ,10.10.0.10'#9,
+        '198.51.100.42', '198.51.100.42, 2001:DB8:FEED::5, 10.10.0.10, ' + LOOPBACK);
+      // All hops trusted: retain the leftmost address and the complete suffix.
+      Expect('/buffered/get', XFF + '10.10.0.1,2001:db8:feed::5',
+        '10.10.0.1', '10.10.0.1, 2001:db8:feed::5, ' + LOOPBACK);
+      Expect('/stream/get', XFF + CsvOfValue('10.10.0.1', 32, ','),
+        '10.10.0.1', CsvOfValue('10.10.0.1', 32, ', ') + ', ' + LOOPBACK);
+      Expect('/buffered/get', XFF + CsvOfValue('10.10.0.1', 33, ','),
+        LOOPBACK, LOOPBACK);
+      // Even discarded hops must be syntactically valid, with no empty entries.
+      Expect('/stream/get', XFF + 'bad, 198.51.100.42, 10.10.0.10', LOOPBACK, LOOPBACK);
+      Expect('/buffered/get', XFF + ',198.51.100.42,10.10.0.10', LOOPBACK, LOOPBACK);
+      Expect('/stream/get', XFF + '198.51.100.42,,10.10.0.10', LOOPBACK, LOOPBACK);
       // No inherited chain on the same connection, across both dispatch paths.
       Expect('/buffered/get', '', LOOPBACK, LOOPBACK);
       Expect('/stream/get', XFF + 'bad, 10.10.0.10', LOOPBACK, LOOPBACK);
@@ -13180,7 +13211,8 @@ var
       try
         sock.CreateSockIn;
         sock.SndLow('GET /stream/get HTTP/1.1'#13#10'Host: localhost'#13#10 +
-          XFF + '198.51.100.42'#13#10'Connection: X-Forwarded-For'#13#10#13#10);
+          'Connection: keep-alive'#13#10 + XFF + '198.51.100.42'#13#10 +
+          'Connection: x-custom, x-FoRwArDeD-fOr'#13#10#13#10);
         sock.SockRecvLn(reply);
         if Check(PosEx(' 200 ', reply) > 0) and Check(sock.GetHeader(true)) then
         begin

@@ -2149,6 +2149,10 @@ function IP4SubNetMatch(const bin: RawByteString; const ip4: RawUtf8): boolean; 
 function IpAddrFromText(const Text: RawUtf8; var Ip: TIpAddr;
   Strict: boolean = false): boolean;
 
+/// decode exactly Len bytes of a strict numeric IP literal, without allocating
+// - the source need not be zero terminated; on failure, Ip.Family is nfUnknown
+function IpAddrFromBuffer(P: PUtf8Char; Len: PtrInt; var Ip: TIpAddr): boolean;
+
 /// check an IPv4 loopback (127/8) or the IPv6 loopback (::1)
 function IpAddrIsLoopback(const Ip: TIpAddr): boolean;
 
@@ -6914,42 +6918,33 @@ begin
   result := true;
 end;
 
-function IpAddrFromText(const Text: RawUtf8; var Ip: TIpAddr;
-  Strict: boolean): boolean;
+function IpAddrFromBuffer(P: PUtf8Char; Len: PtrInt; var Ip: TIpAddr): boolean;
 var
-  i, len, colon: PtrInt;
+  i, colon: PtrInt;
   dotted: boolean;
   ip4: TNetIP4;
+  tmp: array[0 .. 45] of AnsiChar;
 begin
   Ip.Family := nfUnknown;
   result := false;
-  if not Strict then
-  begin
-    if NetIsIP4(pointer(Text), @Ip.Ip4) then
-      Ip.Family := nfIP4
-    else if ToIP6(Text, Ip.Ip6) then
-      Ip.Family := nfIP6;
-    result := Ip.Family <> nfUnknown;
+  if (P = nil) or
+     (Len <= 0) or
+     (Len > 45) then
     exit;
-  end;
-  len := length(Text);
-  if (len = 0) or
-     (len > 45) then
-    exit;
-  colon := PosExChar(':', Text);
-  if colon = 0 then
+  if PosChar(P, Len, ':') = nil then
   begin
-    if not StrictIP4(pointer(Text), len, Ip.Ip4) then
+    if not StrictIP4(P, Len, Ip.Ip4) then
       exit;
     Ip.Family := nfIP4;
   end
   else
   begin
+    colon := 0;
     dotted := false;
-    for i := 1 to len do
-      case Text[i] of
+    for i := 0 to Len - 1 do
+      case P[i] of
         ':':
-          colon := i;
+          colon := i + 1;
         '.':
           dotted := true;
         '0' .. '9', 'a' .. 'f', 'A' .. 'F':
@@ -6957,16 +6952,34 @@ begin
       else
         exit;
       end;
-    // enforce the same strict IPv4 syntax for embedded IPv4 addresses,
-    // independently of the platform's inet_pton implementation
+    // enforce strict embedded IPv4 syntax on all platforms
     if dotted and
-       not StrictIP4(PUtf8Char(pointer(Text)) + colon, len - colon, ip4) then
+       not StrictIP4(P + colon, Len - colon, ip4) then
       exit;
-    if not ToIP6(Text, Ip.Ip6) then
+    // NetIsIP6() requires zero termination: only IPv6 needs this small copy
+    MoveFast(P^, tmp[0], Len);
+    tmp[Len] := #0;
+    if not NetIsIP6(@tmp[0], @Ip.Ip6) then
       exit;
     Ip.Family := nfIP6;
   end;
   result := true;
+end;
+
+function IpAddrFromText(const Text: RawUtf8; var Ip: TIpAddr;
+  Strict: boolean): boolean;
+begin
+  if Strict then
+    result := IpAddrFromBuffer(pointer(Text), length(Text), Ip)
+  else
+  begin
+    Ip.Family := nfUnknown;
+    if NetIsIP4(pointer(Text), @Ip.Ip4) then
+      Ip.Family := nfIP4
+    else if ToIP6(Text, Ip.Ip6) then
+      Ip.Family := nfIP6;
+    result := Ip.Family <> nfUnknown;
+  end;
 end;
 
 function IpAddrIsLoopback(const Ip: TIpAddr): boolean;
@@ -6985,7 +6998,6 @@ end;
 function IpSubNetFromText(const Text: RawUtf8; var SubNet: TIpSubNet): boolean;
 var
   ip: TIpAddr;
-  address: RawUtf8;
   i, slash, bits, maxbits: PtrInt;
   mask: byte;
 begin
@@ -6993,10 +7005,10 @@ begin
   SubNet.Family := nfUnknown;
   slash := PosExChar('/', Text);
   if slash = 0 then
-    address := Text
+    i := length(Text)
   else
-    address := copy(Text, 1, slash - 1);
-  if not IpAddrFromText(address, ip, {strict=}true) then
+    i := slash - 1;
+  if not IpAddrFromBuffer(pointer(Text), i, ip) then
     exit;
   if ip.Family = nfIP4 then
     maxbits := 32
