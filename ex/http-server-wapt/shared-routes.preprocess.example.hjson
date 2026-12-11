@@ -1,0 +1,15 @@
+# A route fragment, not a complete array. Included by both virtual hosts.
+# WAPT_ORIGIN is intentionally required (there is no default).
+{
+  path: /ping
+  source: $(WAPT_ORIGIN)
+  reverse-proxy: true
+  require-client-certificate: false
+  request-headers: {
+    # This is a runtime proxy variable, not a preprocessor expansion.
+    X-Original-URI: "$request_uri"
+  }
+  response-headers: {
+    Cache-Control: no-store
+  }
+}

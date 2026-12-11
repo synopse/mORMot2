@@ -990,7 +990,7 @@ type
     function WasIf(var P: PUtf8Char): boolean; virtual; abstract;
     /// called with P^=$ to recognize $(ident) into Value/Len
     function Expand(P: PUtf8Char; var Value: PUtf8Char; var Len: PtrInt;
-      KeepMarker: boolean): PUtf8Char; virtual; abstract;
+      KeepMarker: boolean; Required: boolean = true): PUtf8Char; virtual; abstract;
     /// called with P^=$ to recognize and append $(ident) as plain unescaped text
     function ExpandTo(P: PUtf8Char; W: TTextWriter): PUtf8Char; virtual; abstract;
   end;

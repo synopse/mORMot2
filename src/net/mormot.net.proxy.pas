@@ -35,6 +35,7 @@ uses
   mormot.core.log,
   mormot.core.rtti,
   mormot.core.json,
+  mormot.core.fmt,
   mormot.core.variants,
   mormot.core.zip,
   mormot.crypt.core,
@@ -1250,6 +1251,10 @@ type
     fUrl: THttpProxyUrlSettingsObjArray;
     fUrlSettingsClass: THttpProxyUrlSettingsClass;
     fCgiMaxProcesses, fCgiMaxBufferedKB: integer;
+    fConfigPreprocess: boolean;
+    fConfigPreproc: TPreprocSettings;
+    // common input path for both the main configuration and route files
+    function LoadConfigFile(const FileName: TFileName): RawUtf8; virtual;
     // return a new non-nil URL settings instance, owned once added
     function CreateUrlSettings: THttpProxyUrlSettings; virtual;
     // decode one strict JSON object into a newly created route
@@ -1259,6 +1264,10 @@ type
   public
     /// initialize the default settings
     constructor Create; override;
+    /// opt in to strict JSON/Hjson preprocessing for all configuration files
+    // - call before LoadVirtualHosts/AddFromFile; each file gets an independent
+    // context rooted at its directory, seeded with the same literal definitions
+    procedure EnableConfigPreprocessing(const Defines: TRawUtf8DynArray);
     /// main parsing method of all settings from a host-oriented file
     procedure LoadVirtualHosts(const FileName: TFileName); virtual;
     /// append and own a given THttpProxyUrlSettings definition at runtime
@@ -4792,6 +4801,24 @@ begin
     fUrlSettingsClass := THttpProxyUrlSettings;
 end;
 
+procedure THttpProxyServerSettings.EnableConfigPreprocessing(
+  const Defines: TRawUtf8DynArray);
+begin
+  fConfigPreproc.Flags := [jppStrictInclude, jppStrictVariables,
+    jppValidateUtf8, jppJsonImplicitObject, jppNoComments];
+  fConfigPreproc.Defines := copy(Defines, 0, length(Defines));
+  fConfigPreprocess := true;
+end;
+
+function THttpProxyServerSettings.LoadConfigFile(
+  const FileName: TFileName): RawUtf8;
+begin
+  if fConfigPreprocess then
+    result := JsonPreprocessFromFile(FileName, fConfigPreproc)
+  else
+    result := JsonNormalizeFromFile(FileName);
+end;
+
 procedure THttpProxyServerSettings.LoadVirtualHosts(const FileName: TFileName);
 var
   i, j, first: integer;
@@ -4810,7 +4837,7 @@ begin
      (fHosts <> nil) then
     EHttpProxyServer.RaiseU('LoadVirtualHosts requires empty settings');
   settings := self; // ObjectLoadJson takes a var parameter, not Self
-  json := JsonNormalizeFromFile(FileName);
+  json := LoadConfigFile(FileName);
   if (json = '') or
      (GotoNextNotSpace(pointer(json))^ <> '{') or
      not IsValidJson(json, {strict=}true) or
@@ -5023,7 +5050,7 @@ var
   end;
 
 begin
-  json := JsonNormalizeFromFile(FileName); // support also e.g. JSONC or HJSON
+  json := LoadConfigFile(FileName); // support also e.g. JSONC or HJSON
   p := pointer(json);
   if p <> nil then
     p := GotoNextNotSpace(p);

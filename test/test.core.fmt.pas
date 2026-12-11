@@ -61,6 +61,8 @@ type
     procedure Validation;
     /// include policy, insert behavior, empty failures, depth and counters
     procedure Includes;
+    /// strict file preprocessing, variable defaults and independent contexts
+    procedure PreprocessConfig;
     /// caller ownership, appending, large output and accumulating counters
     procedure Writers;
     /// BOM-aware loading, replacement, failure preservation and dry runs
@@ -1138,6 +1140,79 @@ begin
   Reject('{'#10'$$'#10'include broken.json'#10'$$'#10'}', o, jePreprocess);
   Reject('{'#10'$$'#10'insert broken.json'#10'$$'#10'}', o, jePreprocess);
   Reject('$$'#10'insert trailing.json'#10'$$'#10, o, jePreprocess);
+end;
+
+procedure TTestCoreJop.PreprocessConfig;
+var
+  settings: TPreprocSettings;
+  actual: RawUtf8;
+
+  procedure ExpectFile(const Source, Expected: RawUtf8);
+  begin
+    WriteFile('config.hjson', Source);
+    CheckEqual(JsonPreprocessFromFile(FileName('config.hjson'), settings), Expected);
+  end;
+
+  procedure RejectFile(const Source, Expected: RawUtf8);
+  var
+    failed: boolean;
+  begin
+    WriteFile('config.hjson', Source);
+    failed := false;
+    try
+      actual := JsonPreprocessFromFile(FileName('config.hjson'), settings);
+    except
+      on E: EPreprocException do
+      begin
+        failed := true;
+        Check(Pos(string(Expected), E.Message) <> 0, E.Message);
+        Check(Pos('config.hjson', E.Message) <> 0, E.Message);
+      end;
+    end;
+    Check(failed, 'strict configuration should fail');
+  end;
+
+begin
+  FillCharFast(settings, SizeOf(settings), 0);
+  settings.Flags := [jppStrictInclude, jppStrictVariables, jppValidateUtf8,
+    jppJsonImplicitObject];
+  SetLength(settings.Defines, 6);
+  settings.Defines[0] := 'name=first';
+  settings.Defines[1] := 'name=last';
+  settings.Defines[2] := 'empty=';
+  settings.Defines[3] := 'port=8443';
+  settings.Defines[4] := 'path=C:\temp\"quoted"';
+  settings.Defines[5] := 'literal=$(missing)';
+  ExpectFile('name: $(name)'#10'port: $(port)', '{"name":"last","port":8443}');
+  ExpectFile('{v:$(empty|fallback)}', '{"v":""}');
+  ExpectFile('{v:$(path)}', '{"v":"C:\\temp\\\"quoted\""}');
+  ExpectFile('{v:$(literal)}', '{"v":"$(missing)"}');
+  ExpectFile('{v:$(missing|fallback)}', '{"v":"fallback"}');
+  ExpectFile('{v:$(name|$(missing))}', '{"v":"last"}');
+  ExpectFile('{v:$(missing|$(name))}', '{"v":"last"}');
+  ExpectFile('{v:$(missing|$(also|fallback))}', '{"v":"fallback"}');
+  ExpectFile('{v:$"hi $(name)",literal:"$(missing)"}',
+    '{"v":"hi last","literal":"$(missing)"}');
+  ExpectFile('[$ifdef missing$ $(missing) $else$ 1 $endif$]', '[1]');
+  ExpectFile('$$'#10'name=source'#10'$$'#10'{v:$(name)}', '{"v":"source"}');
+  ExpectFile('{v:$(name)}', '{"v":"last"}'); // independent file context
+  RejectFile('{v:$(missing)}', 'Missing variable missing');
+  RejectFile('{v:$"hi $(missing)"}', 'Missing variable missing');
+  RejectFile('{v:$(missing|$(also))}', 'Missing variable missing');
+  RejectFile('$$'#10'v=$(missing)'#10'$$'#10'{v:$(v)}', 'Missing variable missing');
+  RejectFile('{v:$(missing}', 'Invalid preprocessed JSON');
+  WriteFile('fragment.hjson', 'v:$(name)');
+  ExpectFile('{'#10'$$'#10'include fragment.hjson'#10'$$'#10'}', '{"v":"last"}');
+  RejectFile('{'#10'$$'#10'include missing.hjson'#10'$$'#10'}', 'file not found');
+  RejectFile('{'#10'$$'#10'include $(missing)'#10'$$'#10'}', 'Missing variable missing');
+  RejectFile('{}'#0'{}', 'zero byte');
+  RejectFile('{v:"' + TestJopBytes('e9') + '"}', 'UTF-8');
+  ExpectFile(TestJopBytes('efbbbf') + '{v:$(name)}', '{"v":"last"}');
+  exclude(settings.Flags, jppStrictVariables);
+  ExpectFile('{v:$(missing)}', '{"v":null}');
+  ExpectFile('{v:$"hi $(missing)"}', '{"v":"hi "}');
+  ExpectFile('{v:$(missing|$(also))}', '{"v":null}');
+  RejectFile('{v:$(missing}', 'Invalid preprocessed JSON');
 end;
 
 procedure TTestCoreJop.Writers;

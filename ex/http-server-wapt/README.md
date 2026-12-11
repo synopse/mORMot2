@@ -39,6 +39,26 @@ subjects are cached by the TLS provider, not parsed by the sample per request.
 waptserver <waptserver.hjson> [--schannel]
 ```
 
+## Optional configuration preprocessing
+
+Preprocessing is disabled by default. To share route fragments and supply
+nonsecret deployment values, use the bundled
+[preprocessed configuration](waptserver.preprocess.example.hjson) and its
+[application routes](wapt-routes.preprocess.example.hjson),
+[public routes](public-routes.preprocess.example.hjson) and
+[shared fragment](shared-routes.preprocess.example.hjson). Provide the
+certificate and key files named in the main configuration first.
+
+```sh
+waptserver --check --preprocess --define WAPT_ORIGIN=http://127.0.0.1:8080 waptserver.preprocess.example.hjson
+waptserver --preprocess --define WAPT_ORIGIN=http://127.0.0.1:8080 waptserver.preprocess.example.hjson
+```
+
+Use the same options for `--check`, `--run` (Linux) or `--install` (Windows).
+See [preprocessing syntax and paths](proxy-configuration.md#configuration-preprocessing)
+for includes, defaults, environment variables, and quoting. Never put secrets
+in `--define` arguments.
+
 ## Run as a service
 
 Validate the configuration before starting the listener.
@@ -60,7 +80,15 @@ user and group. Install the executable and main config at the paths in
 the unit, create the service account, and grant it access to the configured
 keys, repositories, log directories and ACME store. Adjust the unit paths
 to match your deployment. Copy the unit to
-`/etc/systemd/system/waptserver.service`, then enable it.
+`/etc/systemd/system/waptserver.service`, then enable it. If using
+preprocessing, set the same flags and definitions in **both** `ExecStartPre`
+and `ExecStart` (and the same service environment for `$(env:NAME)` lookups).
+For example, the following are replacement lines in the `[Service]` section:
+
+```ini
+ExecStartPre=/usr/local/bin/waptserver --check --preprocess --define WAPT_ORIGIN=http://127.0.0.1:8080 /etc/waptserver/waptserver.hjson
+ExecStart=/usr/local/bin/waptserver --run --preprocess --define WAPT_ORIGIN=http://127.0.0.1:8080 /etc/waptserver/waptserver.hjson
+```
 
 ```sh
 sudo systemctl daemon-reload
@@ -76,7 +104,12 @@ sc.exe stop waptserver
 .\waptserver.exe --uninstall
 ```
 
-Omit `--schannel` to use the default provider selection. The Windows
+Omit `--schannel` to use the default provider selection. To install with
+preprocessing, append `--preprocess --define WAPT_ORIGIN=http://127.0.0.1:8080`
+to the `--install` command. These options are persisted in the SCM service
+command line; use nonsecret values only. The service account must have the
+required environment variables when using `$(env:NAME)`; its environment
+can differ from the installing user's environment. The Windows
 service uses the main configuration's directory as its working
 directory. For a manual `--check`, run from that same directory to
 resolve relative paths the same way. On Linux, relative paths use the
@@ -97,7 +130,12 @@ python3 test_virtual_hosts.py ./waptserver --tls13
 python3 test_virtual_hosts.py ./waptserver --acme
 python3 test_virtual_hosts.py ./waptserver --acme-pending
 python3 test_acme_first_issuance.py ./waptserver
+python3 test_preprocess.py ./waptserver
 ```
+
+The preprocessing regression checks strict offline validation and starts a
+TLS listener using shared route fragments and repeated CLI definitions. On
+Windows, also run `test_preprocess.py ./waptserver.exe --schannel`.
 
 On Windows use `./waptserver.exe`, and run the virtual-host tests with
 `--schannel` and, on supported Windows versions, `--schannel --tls13`.

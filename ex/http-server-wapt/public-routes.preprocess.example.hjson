@@ -1,0 +1,14 @@
+# A public repository host also exposes the shared application health check.
+[
+  $$
+  include shared-routes.preprocess.example.hjson
+  $$
+  {
+    path: "/static/*"
+    strip-prefix: /static
+    source: $(REPOSITORY_ROOT|./wapt-static)
+    methods: [get, head]
+    require-client-certificate: false
+    options: [no-folder-html-index]
+  }
+]

@@ -25,12 +25,15 @@ type
   TWaptDaemon = class(TSynDaemon)
   protected
     fConfig: TFileName;
-    fSchannel, fServiceMode: boolean;
+    fSchannel, fServiceMode, fPreprocess: boolean;
+    fDefines: TRawUtf8DynArray;
     fProxySettings: TWaptProxySettings;
     fProxy: TWaptProxyServer;
     procedure Prepare;
   public
-    constructor Create(const Config: TFileName; Schannel, ServiceMode: boolean); reintroduce;
+    constructor Create(const Config: TFileName;
+      Schannel, ServiceMode, Preprocess: boolean;
+      const Defines: TRawUtf8DynArray); reintroduce;
     procedure CheckConfig;
     procedure Start; override;
     procedure Stop; override;
@@ -63,7 +66,8 @@ begin
   end;
 end;
 
-constructor TWaptDaemon.Create(const Config: TFileName; Schannel, ServiceMode: boolean);
+constructor TWaptDaemon.Create(const Config: TFileName;
+  Schannel, ServiceMode, Preprocess: boolean; const Defines: TRawUtf8DynArray);
 var
   service: TSynDaemonSettings;
 begin
@@ -72,6 +76,8 @@ begin
     fConfig := ExpandFileName(fConfig);
   fSchannel := Schannel;
   fServiceMode := ServiceMode;
+  fPreprocess := Preprocess;
+  fDefines := Defines;
   service := TSynDaemonSettings.Create;
   service.Log := []; // runtime-log in the proxy config owns the log policy
   service.ServiceName := 'waptserver';
@@ -85,6 +91,8 @@ begin
     EHttpProxyServer.RaiseU('Cannot select the WAPT configuration directory');
   SelectTlsProvider(fSchannel);
   fProxySettings := TWaptProxySettings.Create;
+  if fPreprocess then
+    fProxySettings.EnableConfigPreprocessing(fDefines);
   fProxySettings.LoadVirtualHosts(fConfig);
   fProxy := TWaptProxyServer.Create(fProxySettings);
 end;
@@ -128,23 +136,51 @@ end;
 
 procedure Usage;
 begin
-  writeln('Usage: waptserver <waptserver.hjson> [--schannel]');
-  writeln('       waptserver --check <waptserver.hjson> [--schannel]');
+  writeln('Usage: waptserver <waptserver.hjson> [options]');
+  writeln('       waptserver --check <waptserver.hjson> [options]');
   {$ifdef OSPOSIX}
-  writeln('       waptserver --run <waptserver.hjson>');
+  writeln('       waptserver --run <waptserver.hjson> [options]');
   {$else}
-  writeln('       waptserver --install <waptserver.hjson> [--schannel]');
+  writeln('       waptserver --install <waptserver.hjson> [options]');
   writeln('       waptserver --uninstall');
+  writeln('  --schannel              use Windows native TLS');
   {$endif OSPOSIX}
+  writeln('  --preprocess            enable strict configuration preprocessing');
+  writeln('  --define NAME=value     literal definition (repeatable, nonsecret)');
   Halt(2);
 end;
+
+{$ifdef OSWINDOWS}
+// Quote one Windows command-line argument (including trailing backslashes).
+// The SCM stores the complete command line, not an argv array.
+function QuoteServiceArg(const Arg: string): string;
+var
+  i, n: integer;
+begin
+  result := '"';
+  n := 0;
+  for i := 1 to length(Arg) do
+    if Arg[i] = '\' then
+      inc(n)
+    else
+    begin
+      if Arg[i] = '"' then
+        n := 2 * n + 1;
+      result := result + StringOfChar('\', n) + Arg[i];
+      n := 0;
+    end;
+  result := result + StringOfChar('\', 2 * n) + '"';
+end;
+{$endif OSWINDOWS}
 
 var
   daemon: TWaptDaemon;
   mode: TWaptMode;
   config: TFileName;
+  arg: string;
+  defines: TRawUtf8DynArray;
   index: integer;
-  schannel: boolean;
+  schannel, preprocess: boolean;
 
 begin
   if ParamCount = 0 then
@@ -167,6 +203,7 @@ begin
   else
     index := 1;
   schannel := false;
+  preprocess := false;
   if mode = wmUninstall then
   begin
     if ParamCount <> 1 then
@@ -174,14 +211,36 @@ begin
   end
   else
   begin
-    config := ParamStr(index);
-    schannel := ParamStr(index + 1) = '--schannel';
-    if (config = '') or (copy(config, 1, 2) = '--') or
-       (ParamCount <> index + ord(schannel)) then
+    while index <= ParamCount do
+    begin
+      arg := ParamStr(index);
+      if (arg = '--schannel') and not schannel then
+        schannel := true
+      else if (arg = '--preprocess') and not preprocess then
+        preprocess := true
+      else if arg = '--define' then
+      begin
+        inc(index);
+        if index > ParamCount then
+          Usage;
+        arg := ParamStr(index);
+        if (pos('=', arg) <= 1) or (copy(arg, 1, 2) = '--') then
+          Usage;
+        SetLength(defines, length(defines) + 1);
+        defines[high(defines)] := StringToUtf8(arg);
+      end
+      else if (config = '') and (arg <> '') and (copy(arg, 1, 2) <> '--') then
+        config := arg
+      else
+        Usage;
+      inc(index);
+    end;
+    if (config = '') or ((defines <> nil) and not preprocess) then
       Usage;
     config := ExpandFileName(config);
   end;
-  daemon := TWaptDaemon.Create(config, schannel, mode in [wmService, wmInstall]);
+  daemon := TWaptDaemon.Create(config, schannel, mode in [wmService, wmInstall],
+    preprocess, defines);
   try
     case mode of
       wmCheck:
@@ -202,10 +261,17 @@ begin
           daemon.CheckConfig;
           with daemon.Settings do
           begin
-            ServiceExecutable := '"' + Executable.ProgramFileName +
-              '" --service "' + config + '"';
+            ServiceExecutable := QuoteServiceArg(Executable.ProgramFileName) +
+              ' --service ' + QuoteServiceArg(config);
             if schannel then
               ServiceExecutable := ServiceExecutable + ' --schannel';
+            if preprocess then
+            begin
+              ServiceExecutable := ServiceExecutable + ' --preprocess';
+              for index := 0 to high(defines) do
+                ServiceExecutable := ServiceExecutable + ' --define ' +
+                  QuoteServiceArg(Utf8ToString(defines[index]));
+            end;
           end;
           daemon.Command(cInstall);
         end;

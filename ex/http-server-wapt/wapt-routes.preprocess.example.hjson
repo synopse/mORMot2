@@ -1,0 +1,21 @@
+# Keep the more specific, shared public /ping route before the catch-all.
+[
+  $$
+  include shared-routes.preprocess.example.hjson
+  $$
+  {
+    path: "/socket.io/*"
+    methods: [get, post, options]
+    source: $(WAPT_ORIGIN)
+    reverse-proxy: true
+    forward-ssl-auth: true
+    websocket: true
+  }
+  {
+    path: "/*"
+    methods: [get, head, post, put, delete, patch, options]
+    source: $(WAPT_ORIGIN)
+    reverse-proxy: true
+    forward-ssl-auth: true
+  }
+]

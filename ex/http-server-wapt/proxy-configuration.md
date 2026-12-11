@@ -6,6 +6,7 @@ hosts. Each host has a **route file** that controls which requests reach
 the WAPT application, a local repository, or another handler.
 
 - [1. Start with one host](#1-start-with-one-host)
+- [Configuration preprocessing](#configuration-preprocessing)
 - [2. Add the WAPT application and a public repository](#2-add-the-wapt-application-and-a-public-repository)
 - [3. Control access and forward identity](#3-control-access-and-forward-identity)
 - [4. Issue server certificates with ACME](#4-issue-server-certificates-with-acme)
@@ -92,6 +93,135 @@ omit `private-key-file`. Set `private-key-password` if needed. No OpenSSL DLL
 is required when using SChannel and the native X.509 factory.
 If an older `.acme.pem` account file actually contains PKCS#12, first run
 with the original OpenSSL factory to migrate it to PEM without rekeying.
+
+## Configuration preprocessing
+
+The default loader is unchanged. Add `--preprocess` to enable mORMot's JSON
+preprocessor on the main file and every `routes-file`. Repeat
+`--define NAME=value` to provide literal deployment values. For example:
+
+```sh
+waptserver --check --preprocess --define WAPT_ORIGIN=http://127.0.0.1:8080 waptserver.preprocess.example.hjson
+waptserver --run --preprocess --define WAPT_ORIGIN=http://127.0.0.1:8080 waptserver.preprocess.example.hjson
+```
+
+`--run` is the Linux service/foreground mode. In console mode omit `--run`;
+on Windows use `--install` to register the options for the service.
+`--define` without `--preprocess` is an error. Validation uses the same
+loader as startup and still makes no listener or upstream connection.
+
+### Variables and defaults
+
+Use `$(NAME)` as a complete JSON/HJSON value. To interpolate within a
+string, use the preprocessor's `$"..."` form:
+
+```hjson
+{
+  path: /ping
+  source: $(WAPT_ORIGIN)
+  reverse-proxy: true
+  require-client-certificate: false
+}
+```
+
+For a default, use `$(NAME|default)`, including inside a string:
+
+```hjson
+source: $"$(WAPT_ORIGIN|http://127.0.0.1:8080)/api/"
+```
+
+Unresolved variables without a default are errors, even within interpolated
+strings and include names. An explicit empty definition (`--define NAME=`)
+is a value, not a missing definition. A nested default such as
+`$(NAME|$(OTHER|fallback))` is allowed. Existing `$ifdef`/`$if` conditional
+syntax can test whether a variable is defined; the skipped branch is not
+expanded.
+
+CLI names are case-sensitive and use `[A-Za-z_][A-Za-z0-9_.-]*`. JSON numbers,
+`true`, `false` and `null` keep their JSON types; other values are strings.
+The definition is literal (its contents are not evaluated as preprocessing
+syntax). Quote the entire `NAME=value` shell argument if it contains spaces
+or shell metacharacters. The last repeated definition wins. File-local
+`$$` definition sections may override CLI values, for example:
+
+```hjson
+$$
+WAPT_ORIGIN=http://127.0.0.1:8081
+$$
+{
+  path: /ping
+  source: $(WAPT_ORIGIN)
+  reverse-proxy: true
+  require-client-certificate: false
+}
+```
+
+Use `$(env:NAME)` for an environment lookup and `$(env:NAME|default)` to
+supply a fallback. These and the existing mORMot namespaces remain available.
+Ordinary quoted JSON strings are not expanded. In particular, quote any
+runtime HTTP variables such as `"$request_uri"` or log-format strings;
+do not prefix them with `$"` unless preprocessing is intended.
+
+### Reuse route fragments with includes
+
+An `include` inside a `$$` section parses its contents in place, using the
+current preprocessing context. For an array of routes, include route objects
+as fragments rather than wrapping each fragment in another array:
+
+```hjson
+[
+  $$
+  include shared-routes.preprocess.example.hjson
+  $$
+  {
+    path: "/*"
+    source: $(WAPT_ORIGIN)
+    reverse-proxy: true
+    forward-ssl-auth: true
+  }
+]
+```
+
+The [new example main file](waptserver.preprocess.example.hjson) loads
+[application routes](wapt-routes.preprocess.example.hjson) and
+[public repository routes](public-routes.preprocess.example.hjson), both of
+which include the same [public `/ping` fragment](shared-routes.preprocess.example.hjson).
+The `/ping` route intentionally does not require an agent certificate; the
+application catch-all still requires one. Supply the certificate/key files
+named in the main file and create the public static directory before starting.
+
+Each top-level file has its own preprocessing context and include root:
+
+| File or path | Resolution |
+| --- | --- |
+| `include` in main configuration | Main file's directory |
+| `include` in a `routes-file` | That route file's directory |
+| Nested `include` | Same top-level root, not the nested fragment's directory |
+| `routes-file`, certificates and ACME paths | Unchanged; resolved by the existing loader |
+| Static sources, auth files and log/telemetry folders | Unchanged; see the working-directory rules above |
+
+Every file starts with the same CLI definitions. Source definitions are
+visible to its own includes but do not leak into other route files or hosts.
+Missing, empty, unreadable, malformed or forbidden includes fail validation.
+Absolute include paths and unsafe relative paths (such as `../`) are not
+allowed; the native preprocessor limits nesting to four levels. Treat the
+configuration directory and its fragments as trusted administrator-controlled
+files (path checks are not a filesystem sandbox). UTF-8 is validated after
+BOM decoding. The normalized result must be valid JSON and pass the existing
+proxy settings validation. Implicit HJSON objects are supported as before;
+prefer explicit braces/brackets when inserting fragments into a document.
+
+### Deployment and secrets
+
+Keep CLI definitions nonsecret: they may appear in process listings,
+service units, shell history and the Windows SCM registry. For sensitive
+values use appropriately protected files or environment injection, taking
+care with access to the service process/environment. Preprocessing does not
+make an untrusted configuration safe. The loader does not dump expanded
+configuration documents; errors identify the source file and missing variable
+name or include failure. Validate under the service account/environment and
+pass identical preprocessing options to startup. Restart the service to
+apply changes; live reload is not introduced by this feature.
 
 ## 2. Add the WAPT application and a public repository
 
@@ -712,7 +842,8 @@ process. A CGI saturation limit returns `503`; a timeout returns `504`.
 ## 6. Diagnose a request
 
 Use `waptserver --check <main-file>` to verify the route and TLS configuration
-without binding. See [running as a service](README.md#run-as-a-service)
+without binding. If preprocessing is enabled at startup, pass the same
+`--preprocess` and `--define` arguments to the check. See [running as a service](README.md#run-as-a-service)
 for working-directory and launch instructions.
 
 Start with the exact DNS name and port. Use `curl --resolve` for local

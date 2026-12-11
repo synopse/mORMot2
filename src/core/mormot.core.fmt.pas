@@ -1441,6 +1441,8 @@ type
   // new JsonPreprocessToWriter() API; other entry points retain their defaults
   // - jppNoExpand makes the writer APIs bypass definitions/includes/expansion
   // - jppNoComments strips comments in JsonPreprocessToWriter() output
+  // - jppStrictVariables rejects unresolved required expansions after defaults;
+  // existence tests and unused fallback values are still allowed
   TPreprocFlags = set of (
     jppIncludeAbsolute,
     jppDebugComment,
@@ -1450,7 +1452,8 @@ type
     jppValidateUtf8,
     jppJsonImplicitObject,
     jppNoExpand,
-    jppNoComments);
+    jppNoComments,
+    jppStrictVariables);
 
   /// failure reported by the configurable pre-processor entry points
   EPreprocException = class(ESynException);
@@ -1487,10 +1490,18 @@ type
 // - caller must reject embedded #0 bytes using its known input length
 // - supports scalar roots; use jppJsonImplicitObject for implicit Hjson objects
 // - returns false on parser failure, but does not perform full JSON validation
-// - may raise EPreprocException for bad settings or strict include failures
+// - may raise EPreprocException for bad settings, strict include or variable failures
 // - already written output is not rolled back
 function JsonPreprocessToWriter(P: PUtf8Char; W: TJsonWriter;
   Format: TTextWriterJsonFormat; const Settings: TPreprocSettings): boolean;
+
+/// read and pre-process a JSON/Hjson file into validated compact JSON
+// - when Settings.IncludeRoot is empty, use the absolute source directory
+// - BOM decoding, embedded #0 rejection and strict JSON output validation
+// - raises EPreprocException with the source file name on failure; never
+// returns partial output or includes the expanded document in the error
+function JsonPreprocessFromFile(const FileName: TFileName;
+  const Settings: TPreprocSettings): RawUtf8;
 
 /// pre-process zero-terminated text directly into a caller-owned writer
 // - same settings, ownership and partial-output contract as JsonPreprocessToWriter
@@ -3908,8 +3919,8 @@ begin
     exit;
   // per YAML 1.2 §5.3, anchor/alias/tag indicators are only meaningful
   // at the start of a NODE fragment (which is what CheckUnsupportedScalar
-  // is called with - a key's rest or a dash item's afterDash).
-  // Mid-fragment occurrences are literal text in plain scalars. This avoids
+  // is called with - a key's rest or a dash item's afterDash):
+  // mid-fragment occurrences are literal text in plain scalars; this avoids
   // firing on real-world OpenAPI descriptions: URL query "?a=1&b=2"
   // (27 hits in GitHub REST), markdown "**bold**" (182 hits) and
   // markdown inline images "![img](url)" (215 hits)
@@ -3933,7 +3944,7 @@ begin
       '"',
       '''':
         begin
-          // A quoted YAML scalar must be entirely consumed before JSON output.
+          // a quoted YAML scalar must be entirely consumed before JSON output
           if SkipQuoted(LineIdx, pointer(K)) - PUtf8Char(pointer(K)) <> length(K) then
             ErrorFmt(LineIdx, 'unexpected text after quoted scalar %', [K]);
           if K[1] = '"' then
@@ -4000,7 +4011,7 @@ var
   c: PYamlLine;
   buf: TSynTempAdder;
 begin
-  // skip leading blank lines; stop at the first non-blank line.
+  // skip leading blank lines; stop at the first non-blank line
   c := SkipBlankLines;
   if ExplicitIndent > 0 then
   begin
@@ -4128,7 +4139,7 @@ end;
 
 procedure TYamlToJson.MergeMultilineQuoted(var rest: RawUtf8;
   firstLineIdx: integer);
-// YAML 1.2 §7.5: a " or ' scalar may span multiple physical lines.
+// YAML 1.2 §7.5: a " or ' scalar may span multiple physical lines
 // - double-quoted: a trailing '\' absorbs the line break and leading ws of the
 //   next line (escaped line break); otherwise the line break folds to a space
 // - single-quoted: '' is the only escape; line break folds to a space
@@ -4249,8 +4260,8 @@ begin
     // LineKeyEnd handles both "foo:" and '"foo":' forms
        (YamlLineKeyEnd(c^.Content) >= 0) then
       exit;
-    // otherwise it's plain-scalar text; fold with a single space per §6.5.
-    // once we are continuing a plain scalar, indicator chars at line start
+    // otherwise it's plain-scalar text; fold with a single space per §6.5
+    // - once we are continuing a plain scalar, indicator chars at line start
     // (", ', {, [, |, >) are just literal text - the GitHub REST spec embeds
     // markdown ("[List selected ...](https://...)") and quoted phrases (e.g.
     // "My TEam Name") mid-description
@@ -4317,8 +4328,8 @@ begin
       begin
         // inline flow collection as the value - rewrite Content so ParseValue
         // sees the flow fragment alone, not the full "key: {..}"/"key: [..]"
-        // line (otherwise ParseValue would dispatch back to ParseBlockMap).
-        // Mirrors the same pattern in ParseImplicitMapFromDash
+        // line (otherwise ParseValue would dispatch back to ParseBlockMap):
+        // mirrors the same pattern in ParseImplicitMapFromDash
         c^.Content := rest;
         ParseValue(Indent);
       end
@@ -4372,8 +4383,8 @@ begin
       EmitBlockScalar(afterDash, Indent)
     else if YamlDashLine(pointer(afterDash)) then
     begin
-      // YAML 1.2 compact nested block-seq: "- - X" on one physical line.
-      // The inner "- X" starts a nested seq at (outer Indent + 2); rewrite
+      // YAML 1.2 compact nested block-seq: "- - X" on one physical line:
+      // the inner "- X" starts a nested seq at (outer Indent + 2); rewrite
       // the current line to look like it starts at that indent and recurse
       c^.Content := afterDash;
       c^.Indent := implicitIndent;
@@ -6736,7 +6747,7 @@ begin
   names := nil;
   field.Init;
   try
-    // Retain the header only; every data cell reuses the temporary buffer.
+    // retain the header only; every data cell reuses the temporary buffer
     repeat
       result := ceInvalidQuote;
       ending := CsvReadField(Csv, Separator, field);
@@ -9535,7 +9546,7 @@ begin
   if text = '' then
   begin
     result := false;
-    // The native reader returns '' on both empty input and read failure.
+    // the native reader returns '' on both empty input and read failure
     if FileSize(aFileName) > 0 then
       exit; // do not overwrite non-empty unreadable/BOM-only content
     if not FileExists(aFileName) then
@@ -9707,6 +9718,7 @@ type
     procedure IncludeError(const FileName: TFileName; const Reason: ShortString);
     procedure DoSkip(var P: PUtf8Char);
     function DoFind(Key: pointer; KeyLen: PtrInt; var ValueLen: PtrInt): pointer;
+    procedure MissingVariable(P: PUtf8Char); virtual;
     function DoIf(P: PUtf8Char): PUtf8Char;
     procedure DoEndif(var P: PUtf8Char);
       {$ifdef HASINLINE} inline; {$endif}
@@ -9723,7 +9735,7 @@ type
     function WasIf(var P: PUtf8Char): boolean; override;
     /// called with P^=$ to recognize $(ident) into Value/Len
     function Expand(P: PUtf8Char; var Value: PUtf8Char; var Len: PtrInt;
-      KeepMarker: boolean): PUtf8Char; override;
+      KeepMarker: boolean; Required: boolean = true): PUtf8Char; override;
     /// called with P^=$ to recognize $(ident) and append as plain unescaped text
     function ExpandTo(P: PUtf8Char; W: TTextWriter): PUtf8Char; override;
   end;
@@ -9819,8 +9831,33 @@ begin
     result := GlobalInfoFind(Key, KeyLen, ValueLen); // global macros
 end;
 
-function TPreproc.Expand(P: PUtf8Char; var Value: PUtf8Char; var Len: PtrInt;
-  KeepMarker: boolean): PUtf8Char;
+procedure TPreproc.MissingVariable(P: PUtf8Char);
+var
+  key: PUtf8Char;
+  ending: AnsiChar;
+  name: RawUtf8;
+begin
+  // only called on a strict lookup failure, never on the expansion hot path
+  inc(P); // skip '$'
+  ending := '$';
+  if P^ in ['(', '{'] then
+  begin
+    if P^ = '(' then
+      ending := ')'
+    else
+      ending := '}';
+    inc(P);
+  end;
+  key := P;
+  while (P^ <> ending) and
+        not (P^ in [#0 .. ' ', '|']) do
+    inc(P);
+  FastSetString(name, key, P - key);
+  EPreprocException.RaiseUtf8('Missing variable %', [name]);
+end;
+
+function TPreproc.Expand(P: PUtf8Char; var Value: PUtf8Char;
+  var Len: PtrInt; KeepMarker, Required: boolean): PUtf8Char;
 var
   key: PUtf8Char;
   keylen: PtrInt;
@@ -9852,7 +9889,8 @@ begin
     inc(result);
     if result^ = '$' then // $ident|$default$$ or $(ident|$(def1)|$(def2))}
     begin
-      result := Expand(result, key, keylen, {KeepMarker=}true); // cascaded defaults
+      // use cascaded defaults
+      result := Expand(result, key, keylen, {KeepMarker=}true, {Required=}false);
       if Value = nil then // fallback to the nested $default$
       begin
         Value := key;
@@ -9879,8 +9917,15 @@ begin
   end;
   inc(result); // skip trailing $ } )
 trimmarker:
-  if (Value = nil) or
-     KeepMarker or
+  if Value = nil then
+  begin
+    if Required and
+       (jppStrictVariables in Options) and
+       not (IfLevel in IfSkip) then
+      MissingVariable(P);
+    exit;
+  end;
+  if KeepMarker or
      (TPreprocMarker(Value^) > high(TPreprocMarker)) then
     exit;
   inc(Value); // trim marker
@@ -10175,107 +10220,109 @@ var
   tmp: TSynTempAdder;
 begin
   tmp.Init;
-  tmp.AddDirect(AnsiChar(m)); // type: #0=template #1="string" #2=const/num
-  quote := #0;
-  repeat
-    beg := v;
-    while (v < ve) and
-          (v^ <> '$') do
-    begin
-      if m = pmTemplate then
-        if quote <> #0 then
+  try
+    tmp.AddDirect(AnsiChar(m)); // type: #0=template #1="string" #2=const/num
+    quote := #0;
+    repeat
+      beg := v;
+      while (v < ve) and
+            (v^ <> '$') do
+      begin
+        if m = pmTemplate then
+          if quote <> #0 then
+          begin
+            if v^ = quote then
+              quote := #0
+            else if (v^ = '\') and
+                    (quote = '"') and
+                    (v + 1 < ve) then
+              inc(v); // ignore \" within "string" (not within 'string')
+          end
+          else if v^ in ['"', ''''] then
+            quote := v^
+          else if IsTemplateLineComment(v) then
+            break; // # comment or // comment
+        inc(v);
+      end;
+      tmp.Add(beg, v - beg);
+      if v >= ve then
+        break;
+      if v^ = '$' then
+        if (m = pmTemplate) and
+           WasIf(v) then // $if$ $endif$
+          continue
+        else if (m = pmTemplate) and
+                (quote = #0) and
+                (v[1] = '"') then
+          inc(v) // $".." is an ordinary ".." string within a template
+        else
         begin
-          if v^ = quote then
-            quote := #0
-          else if (v^ = '\') and
-                  (quote = '"') and
-                  (v + 1 < ve) then
-            inc(v); // ignore \" within "string" (not within 'string')
+          // $ident$ ${ident} $env:NAME$ ${env:NAME} ExpandTo() into tmp
+          v := Expand(v, val, vallen, {KeepMarker=}true);
+          if val <> nil then
+          begin
+            vm := TPreprocMarker(val^);
+            if (vallen > 0) and
+               (byte(vm) <= byte(high(vm))) then
+            begin
+              inc(val);
+              dec(vallen);
+            end
+            else
+              vm := pmPlainString;
+            if (vm = pmTemplate) and
+               ((m = pmEscapedString) or
+                (quote <> #0)) then
+              continue; // same as ExpandTo(): no template inside a string
+            if quote = '''' then
+              for l := 0 to vallen - 1 do
+                if (val[l] = '''') or
+                   (val[l] < ' ') then
+                begin
+                  EPreprocException.RaiseU(
+                    'Use double quotes for this template string expansion');
+                end;
+            if ((m = pmEscapedString) or
+                (quote = '"')) and
+               (vm = pmPlainString) then
+              AdderJsonEscape(tmp, val, val + vallen)
+            else
+              tmp.Add(val, vallen);
+          end;
         end
-        else if v^ in ['"', ''''] then
-          quote := v^
-        else if IsTemplateLineComment(v) then
-          break; // # comment or // comment
-      inc(v);
-    end;
-    tmp.Add(beg, v - beg);
-    if v >= ve then
-      break;
-    if v^ = '$' then
-      if (m = pmTemplate) and
-         WasIf(v) then // $if$ $endif$
-        continue
-      else if (m = pmTemplate) and
-              (quote = #0) and
-              (v[1] = '"') then
-        inc(v) // $".." is an ordinary ".." string within a template
       else
       begin
-        // $ident$ ${ident} $env:NAME$ ${env:NAME} ExpandTo() into tmp
-        v := Expand(v, val, vallen, {KeepMarker=}true);
-        if val <> nil then
-        begin
-          vm := TPreprocMarker(val^);
-          if (vallen > 0) and
-             (byte(vm) <= byte(high(vm))) then
-          begin
-            inc(val);
-            dec(vallen);
-          end
-          else
-            vm := pmPlainString;
-          if (vm = pmTemplate) and
-             ((m = pmEscapedString) or
-              (quote <> #0)) then
-            continue; // same as ExpandTo(): no template inside a string
-          if quote = '''' then
-            for l := 0 to vallen - 1 do
-              if (val[l] = '''') or
-                 (val[l] < ' ') then
-              begin
-                tmp.Store.Done;
-                EPreprocException.RaiseU(
-                  'Use double quotes for this template string expansion');
-              end;
-          if ((m = pmEscapedString) or
-              (quote = '"')) and
-             (vm = pmPlainString) then
-            AdderJsonEscape(tmp, val, val + vallen)
-          else
-            tmp.Add(val, vallen);
-        end;
+        // # comment or // comment
+        l := v - beg;
+        while (l <> 0) and
+              (beg[l - 1] = ' ') do
+          dec(l); // trim right
+        dec(tmp.Store.added, v - beg - l);
+        tmp.AddDirect(#10); // preserve separator even just after a substitution
+        v := GotoNextLineSmall(v);
+      end;
+    until v >= ve;
+    Vars.Update(k, tmp.Buffer, kl, tmp.Size);
+    if (jppDebugComment in Options) and
+       Assigned(OnAddDebugComment) then
+    begin
+      comment := tmp.Buffer;
+      if tmp.Size > 100 then
+      begin
+        comment^[0] := #100; // truncate to 100 chars seems enough for a comment
+        AppendShort('... size=', comment^);
+        AppendShortCardinal(tmp.Size, comment^);
       end
-    else
-    begin
-      // # comment or // comment
-      l := v - beg;
-      while (l <> 0) and
-            (beg[l - 1] = ' ') do
-        dec(l); // trim right
-      dec(tmp.Store.added, v - beg - l);
-      tmp.AddDirect(#10); // preserve separator even just after a substitution
-      v := GotoNextLineSmall(v);
+      else
+        comment^[0] := AnsiChar(tmp.Size - 1); // we can append a small value
+      AppendShort(' as $(', comment^);
+      AppendShortBuffer(pointer(k), kl, high(comment^), pointer(comment));
+      AppendShortCharSafe(')', comment^);
+      OnAddDebugComment(comment^);
     end;
-  until v >= ve;
-  Vars.Update(k, tmp.Buffer, kl, tmp.Size);
-  if (jppDebugComment in Options) and
-     Assigned(OnAddDebugComment) then
-  begin
-    comment := tmp.Buffer;
-    if tmp.Size > 100 then
-    begin
-      comment^[0] := #100; // truncate to 100 chars seems enough for a comment
-      AppendShort('... size=', comment^);
-      AppendShortCardinal(tmp.Size, comment^);
-    end
-    else
-      comment^[0] := AnsiChar(tmp.Size - 1); // we can append a small value
-    AppendShort(' as $(', comment^);
-    AppendShortBuffer(pointer(k), kl, high(comment^), pointer(comment));
-    AppendShortCharSafe(')', comment^);
-    OnAddDebugComment(comment^);
+  finally
+    tmp.Store.Done; // free memory - unlikely from heap
   end;
-  tmp.Store.Done; // free memory - unlikely from heap
 end;
 
 function TPreproc.ParseSection(P: PUtf8Char): PUtf8Char;
@@ -10538,7 +10585,7 @@ end;
 
 function PreprocJsonStart(P: PUtf8Char): PUtf8Char;
 begin
-  // Same look-ahead as AddJsonReformat(), before enclosing an implicit object.
+  // same look-ahead as AddJsonReformat(), before enclosing an implicit object
   result := P;
   repeat
     result := GotoNextNotSpace(result);
@@ -10645,6 +10692,41 @@ begin
     W.HumanReadableLevel := level;
     W.CustomOptions := opt;
     preproc.Free;
+  end;
+end;
+
+function JsonPreprocessFromFile(const FileName: TFileName;
+  const Settings: TPreprocSettings): RawUtf8;
+var
+  source: RawUtf8;
+  config: TPreprocSettings;
+  fn: TFileName;
+  temp: TTextWriterStackBuffer;
+  w: TJsonWriter;
+begin
+  fn := ExpandFileName(FileName);
+  config := Settings;
+  if config.IncludeRoot = '' then
+    config.IncludeRoot := ExtractFilePath(fn);
+  try
+    source := RawUtf8FromFile(fn);
+    if source = '' then
+      EPreprocException.RaiseU('Empty or unreadable configuration');
+    if PosChar(pointer(source), length(source), #0) <> nil then
+      EPreprocException.RaiseU('Input contains a zero byte');
+    w := TJsonWriter.CreateOwnedStream(temp);
+    try
+      if not JsonPreprocessToWriter(pointer(source), w, jsonCompact, config) then
+        EPreprocException.RaiseU('Invalid preprocessed JSON');
+      w.SetText(result);
+    finally
+      w.Free;
+    end;
+    if not IsValidJson(result, {strict=}true) then
+      EPreprocException.RaiseU('Invalid preprocessed JSON');
+  except
+    on E: EPreprocException do
+      EPreprocException.RaiseUtf8('%: %', [fn, E.Message]);
   end;
 end;
 
