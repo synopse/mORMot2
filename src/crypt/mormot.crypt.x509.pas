@@ -1921,33 +1921,43 @@ end;
 
 function TXName.FromAsn(const seq: TAsnObject): boolean;
 var
-  posseq: integer;
+  typ: integer;
   xa: TXAttr;
-  one, oid: TAsnBuffer;
-  v: RawByteString;
+  v: RawUtf8;
+  input, root, rdn, entry, oid, value: TAsnBuffer;
 begin
   result := false;
   Clear;
-  fCachedAsn := seq; // store exact binary to reuse for saving or comparison
-  posseq := 1;
-  if AsnNext(posseq, seq) <> ASN1_SEQ then
+  input.Data := pointer(seq);
+  input.Len := length(seq);
+  if (AsnNextDer(input, root) <> ASN1_SEQ) or
+     (input.Len <> 0) then
     exit;
-  while AsnNextBuffer(posseq, seq, one) = ASN1_SETOF do
-    while AsnNextBuffer(one) = ASN1_SEQ do
-      begin
-        if (AsnNextBuffer(one, oid) <> ASN1_OBJID) or
-           (oid.Len = 0) or
-           not (AsnNextBuffer(one, @v) in ASN1_TEXT) then
-          exit;
-        xa := OidToXa(oid.Data, oid.Len);
-        if (xa = xaNone) or
-           not IsValidUtf8Small(v) then
-          // unsupported OID or not true UTF-8 content
-          AddCustomExts(Other, oid, v)
-        else
-          // known attribute
-          AddToCsv(v, Name[xa]);
-      end;
+  while root.Len > 0 do
+  begin
+    if (AsnNextDer(root, rdn) <> ASN1_SETOF) or
+       (rdn.Len = 0) then
+      exit;
+    while rdn.Len > 0 do
+    begin
+      if (AsnNextDer(rdn, entry) <> ASN1_SEQ) or
+         (AsnNextDer(entry, oid) <> ASN1_OBJID) or
+         (oid.Len = 0) then
+        exit;
+      typ := AsnNextDer(entry, value);
+      if not (typ in ASN1_TEXT) or
+         (entry.Len <> 0) then
+        exit;
+      SetAsnText(v, typ, value.Data, value.Len);
+      xa := OidToXa(oid.Data, oid.Len);
+      if (xa = xaNone) or
+         not IsValidUtf8Small(v) then
+        AddCustomExts(Other, oid, v) // unsupported OID or not true UTF-8
+      else
+        AddToCsv(v, Name[xa]);       // known attribute
+    end;
+  end;
+  fCachedAsn := seq; // cache only after successful parsing
   result := true;
 end;
 
@@ -2092,8 +2102,11 @@ begin
           end;
           xa := OidToXa(oid.Data, oid.Len); // known attribute stored as #0..#19
           tmp.AddDirect(AnsiChar(xa));
-          if xa = xaNone then  // xaNone would store #0 + the binary OID
+          if xa = xaNone then  // xaNone would store #0 + BElen + binary OID
+          begin
+            tmp.Add32BigEndian(oid.Len);
             tmp.Add(oid.Data, oid.Len);
+          end;
           inc(tmp.Store.Added, XNameNormalize(
             v.Data, PUtf8Char(v.Data) + v.Len, tmp.Prepare(v.Len + 4)));
         end;
@@ -2116,7 +2129,12 @@ procedure TXName.FromFields(const fields: TCryptCertFields);
 begin // do not use TrimU() because e.g. CN=' ' is accepted e.g. by OpenSSL
   if fields.DistinguishedName <> '' then
   begin
-    FromDNText(fields.DistinguishedName);
+    if not FromDNText(fields.DistinguishedName) then
+    begin
+      Clear; // discard any partially parsed attributes
+      EX509.RaiseUtf8('TXName.FromFields: invalid DistinguishedName=%',
+        [fields.DistinguishedName]);
+    end;
     exit; // exclusive to other single fields
   end;
   Name[xaC]   := fields.Country;
@@ -2129,6 +2147,7 @@ begin // do not use TrimU() because e.g. CN=' ' is accepted e.g. by OpenSSL
   Name[xaSN]  := fields.SurName;
   Name[xaGN]  := fields.GivenName;
   Name[xaSER] := fields.SerialNumber;
+  AfterModified; // invalidate any previously computed caches
 end;
 
 procedure TXName.ToFields(var fields: TCryptCertFields);

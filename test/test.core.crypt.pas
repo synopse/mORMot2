@@ -7774,6 +7774,19 @@ procedure TTestCoreCrypto._X509;
       CheckEqual(XNameAsRfc2253(x.ToBinary), expected);
   end;
 
+  procedure CheckXNameLong;
+  var
+    x, y: TXName;
+    s: RawUtf8;
+  begin
+    x.Init;
+    y.Init;
+    s := 'CN=' + RawUtf8OfChar('a', 300);
+    Check(x.FromDNText(s + 'b'));
+    Check(y.FromDNText(s + 'c'));
+    Check(x.CompareCanonical(y) <> 0);
+  end;
+
   procedure CheckXNameEncoding(const hex: RawUtf8);
   var
     x, y: TXName;
@@ -7919,6 +7932,25 @@ begin
   CheckPkcs8;
   // validate the Ed25519 signature OID
   CheckEdDsaOid;
+  // validate some ASN.1 encoders
+  CheckEqualHex(AsnEncOid('0.0'), '00');
+  CheckEqualHex(AsnEncOid('1.2'), '2A');
+  CheckEqualHex(AsnEncOid('1.2.3'), '2A03');
+  CheckEqualHex(AsnEncOid('1.2.3.0'), '2A0300');
+  CheckEqualHex(AsnEncOid('2.999.3'), '883703');
+  CheckEqualHex(AsnEncOid('2.5.4.3'), '550403');
+  CheckEqualHex(AsnEncOid('1.2.4294967295'), '2A8FFFFFFF7F');
+  CheckEqualHex(AsnEncOid('2.4294967215'), '8FFFFFFF7F');
+  CheckEqual(AsnEncOid(''), '');
+  CheckEqual(AsnEncOid('1'), '');
+  CheckEqual(AsnEncOid('3.1'), '');
+  CheckEqual(AsnEncOid('1.40'), '');
+  CheckEqual(AsnEncOid('1.2.'), '');
+  CheckEqual(AsnEncOid('1..2'), '');
+  CheckEqual(AsnEncOid('1.2-3'), '');
+  CheckEqual(AsnEncOid('1.2.3x'), '');
+  CheckEqual(AsnEncOid('1.2.4294967296'), '');
+  CheckEqual(AsnEncOid('2.4294967216'), '');
   // validate XName 500 normalization and escaping
   Check(TextToXa('') = xaNone);
   for a1 := succ(low(a1)) to high(a1) do
@@ -8074,6 +8106,7 @@ begin
   CheckXNameEncoding('300D310B300906035504031E0200E9');     // BMP
   CheckXNameEncoding('300C310A300806035504031401E9');       // T61
   CheckXNameEncoding('300F310D300B06035504031C04000000E9'); // UCS-4
+  CheckXNameLong;
   // validate with one synopse.info RSA certificate from Let's Encrypt
   {$ifdef OSWINDOWS}
   Check(WinX509Parse(_synopseinfo_pem, nfo)); // validate our SSPI parser

@@ -7258,42 +7258,70 @@ end;
 { **************** Basic ASN.1 Support }
 
 // the longest OID described in the OID repository has 171 chars and 34 arcs
-// the greatest number for an OID arc has 39 digits, but we limit to 32-bit
-// see https://oid-base.com/faq.htm#size-limitations
+// the greatest number for an OID arc has 39 digits (to store 128-bit UUID), but
+// we limit to 32-bit - see https://oid-base.com/faq.htm#size-limitations
 
 procedure AsnEncOidShort(OidText: PUtf8Char; var Dest: ShortString);
 var
   r: PByte;
-  x, y: PtrUInt;
+  x, digit, first: cardinal;
+  len: PtrInt;
   tmp: THash128; // written in reverse order (big endian)
 begin
   Dest[0] := #0;
-  if (OidText = nil) or
-     not (OidText^ in ['0'..'9']) then // typically 0.xx 1.xx 2.xx
+  if OidText = nil then
     exit;
-  // first byte = two first numbers modulo 40
-  x := GetNextUInt32(OidText) * 40;
-  y := 0;
-  while OidText^ in ['0'..'9'] do
-  begin
-    y := GetNextUInt32(OidText); // warning: y=0 is a valid value
-    inc(x, y);
+  // first arc must be 0, 1 or 2
+  if not (OidText^ in ['0'..'2']) or
+     (OidText[1] <> '.') then
+    exit;
+  first := ord(OidText^) - ord('0');
+  inc(OidText, 2);
+  repeat
+    if not (OidText^ in ['0'..'9']) then
+      break;
+    x := 0;
+    repeat
+      digit := ord(OidText^) - ord('0');
+      if (x > 429496729) or
+         ((x = 429496729) and (digit > 5)) then
+      begin
+        Dest[0] := #0; // 32-bit documented overflow
+        exit;
+      end;
+      x := x * 10 + digit;
+      inc(OidText);
+    until not (OidText^ in ['0'..'9']);
+    if Dest[0] = #0 then
+    begin
+      // first subidentifier combines the first two arcs
+      if ((first < 2) and (x > 39)) or
+         (x > cardinal($ffffffff) - first * 40) then
+        break;
+      inc(x, first * 40);
+    end;
+    // encode the subidentifier as base-128 big endian
     r := @tmp[14];
     r^ := x and $7f;
-    x := x shr 7;
-    if x <> 0 then
-      repeat
-        dec(r);
-        r^ := byte(x) or $80;
-        x := x shr 7;
-      until x = 0;
-    AppendShortBuffer(pointer(r), PAnsiChar(@tmp[15]) - pointer(r),
-      high(Dest), @Dest);
-    x := 0;
-  end;
-  if (y = 0) or   // y=0 is not a valid last item
-     (Dest[0] < #3) then
-    Dest[0] := #0; // clearly invalid input
+    repeat
+      x := x shr 7;
+      if x = 0 then
+        break;
+      dec(r);
+      r^ := (x and $7f) or $80;
+    until false;
+    len := PAnsiChar(@tmp[15]) - PAnsiChar(r);
+    if len + ord(Dest[0]) > high(Dest) then
+      break; // prevent silent truncation
+    MoveFast(pointer(r)^, dest[ord(dest[0]) + 1], len);
+    inc(dest[0], len);
+    if OidText^ = #0 then
+      exit
+    else if OidText^ <> '.' then
+      break;
+    inc(OidText);
+  until false;
+  Dest[0] := #0; // invalid
 end;
 
 function AsnEncOid(OidText: PUtf8Char): TAsnObject;
@@ -7314,10 +7342,17 @@ begin
   if Len <= $ffff then
   begin
     dest.B[0] := $82;
+    dest.B[1] := Len shr 8;
     dest.B[2] := Len;
-    Len := Len shr 8;
-    dest.B[1] := Len;
     result := 3;
+  end
+  else if Len <= $ffffff then
+  begin
+    dest.B[0] := $83;
+    dest.B[1] := Len shr 16;
+    dest.B[2] := Len shr 8;
+    dest.B[3] := Len;
+    result := 4;
   end
   else
   begin
@@ -7645,8 +7680,9 @@ begin
   if len and 1 <> 0 then // len in bytes
     exit;
   tmp.Init(p, len);
+  len := len shr 1;
   bswap16array(tmp.buf, len); // in-place LittleEndian conversion
-  Unicode_ToUtf8(tmp.buf, len shr 1, Dest);
+  Unicode_ToUtf8(tmp.buf, len, Dest);
   tmp.Done;
 end;
 
@@ -7672,24 +7708,22 @@ begin
   if len and 3 <> 0 then // len in bytes
     exit;
   n := 0;
-  w := tmp.Init(len); // max size if only UTF-16 surrogate pairs
+  w := tmp.Init(len); // max size with only UTF-16 surrogate pairs
   for i := 0 to (len shr 2) - 1 do
   begin
+    c := bswap32(PCardinalArray(p)[i]);
+    if (c > $10ffff) or
+       ((c >= $d800) and (c <= $dfff)) then
+      c := $fffd // invalid Unicode scalar
+    else if c > $ffff then
     begin
-      c := bswap32(PCardinalArray(p)[i]);
-      if (c > $10ffff) or
-         ((c >= $d800) and (c <= $dfff)) then
-        c := $fffd // invalid Unicode scalar
-      else if c > $ffff then
-      begin
-        dec(c, $10000);
-        w[n] := $d800 or (c shr 10); // encode as surrogate pairs
-        inc(n);
-        c := $dc00 or (c and $3ff);
-      end;
-      w[n] := c;
+      dec(c, $10000);
+      w[n] := $d800 or (c shr 10); // encode as surrogate pairs
       inc(n);
+      c := $dc00 or (c and $3ff);
     end;
+    w[n] := c;
+    inc(n);
   end;
   Unicode_ToUtf8(tmp.buf, n, Dest);
   tmp.Done;
@@ -7761,7 +7795,6 @@ begin // the longest OID described in the standard repository has 171 chars
   if (Bin = nil) or
      (Len <= 0) then
     exit;
-  y := 0;
   while Len > 0 do
   begin
     if Bin^ = $80 then
@@ -7778,12 +7811,13 @@ begin // the longest OID described in the standard repository has 171 chars
       dec(Len);
       if (b and $80) = 0 then
         break;
-      if Len <> 0 then
+      if (x and $fe000000 = 0) and // avoid 32-bit overflow (UUID are 128-bit!)
+         (Len <> 0) then
         continue;
       PCardinal(@Dest)^ := 0; // invalid truncated input
       exit;
     until false;
-    if y = 0 then
+    if Dest[0] = #0 then
     begin
       y := x div 40; // first byte = two first numbers modulo 40
       if y > 2 then
