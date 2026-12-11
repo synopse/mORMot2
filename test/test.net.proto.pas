@@ -10805,13 +10805,18 @@ begin
   end;
   outkept := TRawByteStringStream.Create(outdata);
   try
-    for fam := 0 to 1 do
+    for fam := 0 to 2 do
     begin
       // validate both socket server families with the very same steps
-      if fam = 0 then
-        srv := THttpServer.Create('8895', nil, nil, 'outstream', 2)
-      else
-        srv := THttpAsyncServer.Create('8896', nil, nil, 'outstream', 2);
+      case fam of
+        0:
+          srv := THttpServer.Create('8895', nil, nil, 'outstream', 2);
+        1:
+          srv := THttpAsyncServer.Create('8896', nil, nil, 'outstream', 2);
+      else // and the async server sending its bodies from its thread pool
+        srv := THttpAsyncServer.Create('8914', nil, nil, 'outstream', 2, 30000,
+          [hsoWriteDirect]);
+      end;
       try
         Join(['Host: 127.0.0.1:', srv.SockPort], hosthead);
         srv.OnRequest := DoOutStreamRequest;
