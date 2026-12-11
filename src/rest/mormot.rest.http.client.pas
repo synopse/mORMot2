@@ -117,6 +117,9 @@ type
     fExtendedOptions: THttpRequestExtendedOptions;
     procedure SetCompression(Value: TRestHttpCompressions);
     procedure SetKeepAliveMS(Value: cardinal);
+    procedure SetRequestOptions(Value: THttpClientOptions);
+    function InternalRequestOptions: THttpClientOptions; virtual;
+    function CanRetryOnClientError(const Call: TRestUriParams): boolean; override;
     /// process low-level HTTP/1.1 request
     // - called by InternalUri(), therefore by Uri() public method
     // - returns 200,202,204 if OK, http status error otherwise in result.Lo
@@ -224,6 +227,13 @@ type
     // clients, and hcSynLZ if you expect to have mORMot client(s)
     property Compression: TRestHttpCompressions
       read fCompression write SetCompression;
+    /// optional HTTP request execution policies, retained across reconnections
+    // - [] preserves the legacy automatic transport retries
+    // - the hcoNoRetry* options also restrict REST-level transport retries
+    // - low-level request options are currently implemented by THttpClientSocket
+    // - assigning this property recreates the connection on the next request
+    property RequestOptions: THttpClientOptions
+      read fExtendedOptions.RequestOptions write SetRequestOptions;
   end;
 
   TRestHttpClientGenericClass = class of TRestHttpClientGeneric;
@@ -293,11 +303,13 @@ type
     function InternalIsOpen: boolean; override;
     procedure InternalOpen; override;
     procedure InternalClose; override;
+    function InternalRequestOptions: THttpClientOptions; override;
   published
     /// internal HTTP/1.1 compatible client
     // - exposes ConnectTimeout, SendTimeout and ReceiveTimeout properties
     // - call first IsOpen e.g. to initialize this Socket property before any
     // REST command like ClientSetUser(), e.g. to call Socket.AuthorizeBasic()
+    // - use the REST client RequestOptions property for persistent settings
     property Socket: THttpClientSocket
       read fSocket;
   end;
@@ -770,6 +782,31 @@ begin
   InternalClose; // force re-create connection at next request
 end;
 
+procedure TRestHttpClientGeneric.SetRequestOptions(Value: THttpClientOptions);
+begin
+  fExtendedOptions.RequestOptions := Value;
+  InternalClose; // force re-create connection at next request
+end;
+
+function TRestHttpClientGeneric.InternalRequestOptions: THttpClientOptions;
+begin
+  result := fExtendedOptions.RequestOptions;
+end;
+
+function TRestHttpClientGeneric.CanRetryOnClientError(
+  const Call: TRestUriParams): boolean;
+var
+  opt: THttpClientOptions;
+begin
+  opt := InternalRequestOptions;
+  // HTTP_CLIENTERROR does not tell whether the request was already sent:
+  // leave safe before-send retries to the transport layer
+  result := not (hcoNoRetry in opt) and
+            not (hcoNoRetryAfterSend in opt) and
+            not ((hcoNoRetryNonIdempotent in opt) and
+                 not IsIdempotent(Call.Method));
+end;
+
 function TRestHttpClientGeneric.HostName: RawUtf8;
 begin
   if fServer <> '' then
@@ -790,6 +827,14 @@ end;
 { ************ TRestHttpClientSocket REST Client Class over Sockets }
 
 { TRestHttpClientSocket }
+
+function TRestHttpClientSocket.InternalRequestOptions: THttpClientOptions;
+begin
+  result := inherited InternalRequestOptions;
+  // also honor options set directly on the live Socket for this request
+  if fSocket <> nil then
+    result := result + fSocket.RequestOptions;
+end;
 
 function TRestHttpClientSocket.InternalIsOpen: boolean;
 begin

@@ -635,6 +635,9 @@ type
     /// overridden protected method shall force the connection to be closed,
     // - a next call to IsOpen method shall re-open the connection
     procedure InternalClose; virtual; abstract;
+    /// whether a failed InternalUri() may be automatically replayed
+    // - evaluated before InternalClose, while transport state is available
+    function CanRetryOnClientError(const Call: TRestUriParams): boolean; virtual;
   {$ifndef PUREMORMOT2}
     // backward compatibility redirections to the homonymous IRestOrmClient methods
     // see IRestOrmClient documentation for the proper use information
@@ -2100,10 +2103,16 @@ begin
             fBackgroundThread.OnIdleBackgroundThreadActive;
 end;
 
+function TRestClientUri.CanRetryOnClientError(const Call: TRestUriParams): boolean;
+begin
+  result := true; // preserve legacy behavior for non-HTTP clients
+end;
+
 procedure TRestClientUri.OnBackgroundProcess(
   Sender: TSynBackgroundThreadEvent; ProcessOpaqueParam: pointer);
 var
   Call: ^TRestUriParams absolute ProcessOpaqueParam;
+  retry: boolean;
 begin
   if Call = nil then
     exit;
@@ -2117,12 +2126,18 @@ begin
     if (Call^.OutStatus = HTTP_CLIENTERROR) and // was client-side exception
        not (isClientError in fInternalState) then
     begin
-      InternalLog('OnBackgroundProcess: recreate connection', sllDebug);
+      retry := CanRetryOnClientError(Call^);
       InternalClose;
-      Include(fInternalState, isClientError);
-      if (Sender = nil) or
-         OnIdleBackgroundThreadActive then
-        InternalUri(Call^); // try request again
+      if retry then
+      begin
+        InternalLog('OnBackgroundProcess: recreate connection', sllDebug);
+        Include(fInternalState, isClientError);
+        if (Sender = nil) or
+           OnIdleBackgroundThreadActive then
+          InternalUri(Call^); // try request again
+      end
+      else
+        InternalLog('OnBackgroundProcess: retry suppressed by policy', sllDebug);
     end;
     if Call^.OutStatus <> HTTP_CLIENTERROR then
       Exclude(fInternalState, isClientError);

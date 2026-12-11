@@ -80,6 +80,8 @@ type
     Server: TRestHttpServer;
     Client: TRestClientURI;
     fHttps: boolean;
+    fRetryRequestCount: integer;
+    function DoRetryRequest(Ctxt: THttpServerRequestAbstract): cardinal;
     procedure TestAuth(Ctxt: TRestServerUriContext);
     function TestAuthBeforeBody(var aUrl, aMethod, aInHeaders,
       aInContentType, aRemoteIP, aBearerToken: RawUtf8; aContentLength: Int64;
@@ -163,6 +165,8 @@ type
     procedure DirectInProcessAccess;
     /// validate HTTP/1.1 client-server with multiple TRestServer instances
     procedure HTTPSeveralDBServers;
+    /// regression for #917: transport retry policies through the REST wrapper
+    procedure HttpClientRetryOptions;
   end;
 
 
@@ -170,6 +174,106 @@ type
 implementation
 
 { TTestClientServerAccess }
+
+function TTestClientServerAccess.DoRetryRequest(
+  Ctxt: THttpServerRequestAbstract): cardinal;
+var
+  req: THttpServerRequest;
+  conn: TAsyncConnection;
+begin
+  if Ctxt.Url = '/root/retry' then
+    if InterlockedIncrement(fRetryRequestCount) = 1 then
+    begin
+      // As in TNetworkProtocols.DoHttpRetryRequest: the full request was
+      // dispatched, but EOF is sent before any response headers. No timeout.
+      req := THttpServerRequest(Ctxt);
+      conn := THttpAsyncServer(req.Server).Async.ConnectionFind(req.AsyncHandle);
+      if (conn = nil) or
+         (conn.Socket.ShutdownSend <> nrOk) then
+        result := HTTP_SERVERERROR
+      else
+        result := HTTP_ASYNCRESPONSE;
+      exit;
+    end;
+  Ctxt.OutContent := 'ok';
+  Ctxt.OutContentType := TEXT_CONTENT_TYPE;
+  result := HTTP_SUCCESS;
+end;
+
+procedure TTestClientServerAccess.HttpClientRetryOptions;
+var
+  srv: THttpAsyncServer;
+
+  procedure Run(const method: RawUtf8; options: THttpClientOptions;
+    expectedStatus, expectedCount: integer; direct: boolean);
+  var
+    cli: TRestHttpClientSocket;
+    data, resp: RawUtf8;
+  begin
+    fRetryRequestCount := 0;
+    cli := TRestHttpClientSocket.CreateWithOwnModel(
+      '127.0.0.1', srv.Sock.Port, 'root', false, '', '', 1000, 1000, 1000);
+    try
+      cli.SetServerTimestamp(TimeLogNowUtc); // not a full mORMot REST server
+      if not direct then
+        cli.RequestOptions := options;
+      if CheckFailed(cli.IsOpen, 'open retry client') then
+        exit;
+      if direct then
+        cli.Socket.RequestOptions := options
+      else
+      begin
+        Check(cli.Socket.RequestOptions = options, 'initial options');
+        // Test persistent configuration and safe pre-send retry only once.
+        if (method = 'POST') and
+           (options = [hcoNoRetryNonIdempotent]) then
+        begin
+          cli.KeepAliveMS := cli.KeepAliveMS + 1;
+          if CheckFailed(cli.IsOpen, 'reopen after KeepAliveMS') then
+            exit;
+          Check(cli.Socket.RequestOptions = options, 'persistent options');
+          cli.Compression := [hcDeflate];
+          if CheckFailed(cli.IsOpen, 'reopen after Compression') then
+            exit;
+          Check(cli.Socket.RequestOptions = options, 'persistent compression');
+          cli.Socket.Close;
+          CheckEqual(cli.Uri('root/ok', 'POST'), HTTP_SUCCESS,
+            'safe retry before sending');
+        end;
+      end;
+      data := 'item=42';
+      if method = 'GET' then
+        data := '';
+      CheckEqual(cli.Uri('root/retry', method, @resp, nil, @data),
+        expectedStatus, 'retry status');
+      CheckEqual(fRetryRequestCount, expectedCount, 'server execution count');
+      if expectedStatus = HTTP_SUCCESS then
+        CheckEqual(resp, 'ok', 'successful retry response');
+      CheckEqual(cli.Uri('root/ok', 'GET', @resp), HTTP_SUCCESS,
+        'connection usable after error');
+      CheckEqual(resp, 'ok', 'next response');
+    finally
+      cli.Free;
+    end;
+  end;
+
+begin
+  // One worker registers the connection before dispatching its first request.
+  srv := THttpAsyncServer.Create('127.0.0.1:0', nil, nil, 'restretry', 1);
+  try
+    srv.OnRequest := DoRetryRequest;
+    srv.WaitStarted(10);
+    Run('POST', [], HTTP_SUCCESS, 2, false);
+    Run('POST', [hcoNoRetryNonIdempotent], HTTP_CLIENTERROR, 1, false);
+    Run('PATCH', [hcoNoRetryNonIdempotent], HTTP_CLIENTERROR, 1, false);
+    Run('GET', [hcoNoRetryNonIdempotent], HTTP_SUCCESS, 2, false);
+    Run('GET', [hcoNoRetry], HTTP_CLIENTERROR, 1, false);
+    Run('GET', [hcoNoRetryAfterSend], HTTP_CLIENTERROR, 1, false);
+    Run('POST', [hcoNoRetryNonIdempotent], HTTP_CLIENTERROR, 1, true);
+  finally
+    srv.Free;
+  end;
+end;
 
 class function TTestClientServerAccess.RegisterAddUrl(OnlyDelete: boolean): RawUtf8;
 begin
