@@ -502,6 +502,9 @@ begin
 end;
 
 var
+  // Vista+ API - nil on Windows XP
+  IocpCancelIoEx: function(hFile: THandle;
+    lpOverlapped: POverlapped): BOOL; stdcall;
   // some extended WinSock functions resolved in InitializeUnit below
   acceptex: function(ListenSocket, AcceptSocket: TSocket; pOutBuff: pointer;
     ReceiveDataLen, LocalAddrLen, RemoteAddrLen: DWord; var BytesReceived: DWord;
@@ -1833,7 +1836,7 @@ end;
 
 destructor TWinIocp.Destroy;
 var
-  tix, endtix, bytes: cardinal;
+  tix, endtix, bytes, err: cardinal;
   res: TNetResult;
   sub: PIocpSubscription;
   ov, completionkey: pointer;
@@ -1867,6 +1870,19 @@ begin
     begin
       if not sub^.closed then
       begin
+        // closesocket() alone may not promptly cancel a blocked WSASend/WSARecv
+        // - explicit cancellation is best effort, and not available on XP
+        if (sub^.pending <> 0) and
+           Assigned(IocpCancelIoEx) then
+          if not IocpCancelIoEx(THandle(sub^.socket), nil) then
+          begin
+            err := GetLastError;
+            // a completed I/O may still have its notification queued
+            if (err <> ERROR_NOT_FOUND) and
+               Assigned(fOnLog) then
+              fOnLog(sllWarning, 'Destroy: CancelIoEx(%) failed as %',
+                [pointer(sub^.socket), err], self);
+          end;
         sub^.closed := true; // FinishNext must not close a reused handle
         res := TNetSocket(sub^.socket).Close;
         if Assigned(fOnLog) and
@@ -4183,6 +4199,7 @@ begin
   WSAStartup($0202, WsaDataOnce);
   _fmt('%s.%d', [WsaDataOnce.szDescription, WsaDataOnce.wVersion], SocketAPIVersion);
   // get some low-level extended functions for IOCP
+  IocpCancelIoEx := LibraryResolve(kernelHandle, 'CancelIoEx'); // Vista+
   sock := socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
   acceptex := GetExtensionFunc(sock, WSAID_ACCEPTEX);
   getacceptexsockaddrs := GetExtensionFunc(sock, WSAID_GETACCEPTEXSOCKADDRS);

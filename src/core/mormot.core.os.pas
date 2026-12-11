@@ -2176,6 +2176,7 @@ const
   ERROR_OLD_WIN_VERSION     = Windows.ERROR_OLD_WIN_VERSION;
   ERROR_IO_PENDING          = Windows.ERROR_IO_PENDING;
   ERROR_OPERATION_ABORTED   = Windows.ERROR_OPERATION_ABORTED;
+  ERROR_NOT_FOUND           = 1168; // not defined in FPC
 
   // see http://msdn.microsoft.com/en-us/library/windows/desktop/aa383770
   ERROR_WINHTTP_TIMEOUT                 = 12002;
