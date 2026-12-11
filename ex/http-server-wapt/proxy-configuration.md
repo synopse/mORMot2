@@ -251,9 +251,11 @@ curl -i --cacert server-ca.pem --user reader \
 | `basic-file` | `realm` and `file-name` for a mORMot `.htdigest` credential file. |
 | `digest-memory` | `realm` and inline `users`. |
 | `digest` | `realm` and `file-name` for a mORMot `.htdigest` credential file. |
+| `basic-ldap` | HTTP Basic with a verified TLS bind to LDAP. Link `mormot.net.ldap`. |
+| `basic-kerberos` | HTTP Basic with password verification by Kerberos. Link `mormot.net.ldap`. |
 | `kerberos` | Negotiate with the OS Kerberos provider. See below. |
 
-The Basic and Digest providers share the native credential storage.
+The local Basic and Digest providers share the native credential storage.
 The default `algo` is `sha256`; file hashes must match the configured
 algorithm and realm. `request-exp-sec` defaults to 60 seconds and must
 be positive. `file-password` opens the mORMot encrypted credential-file
@@ -268,6 +270,57 @@ arrays, duplicate schemes, and unknown provider properties are invalid.
 Bad or missing HTTP credentials normally yield `401` with the enabled
 challenges. Basic requires HTTPS unless the **route-level**
 `allow-insecure-basic` is enabled. Keep its default `false` for WAPT.
+
+### Check HTTP Basic passwords against a directory
+
+Add `mormot.net.ldap` to the application's `uses` list and rebuild. The unit
+registers both directory-backed modes when linked. The WAPT sample can use
+either mode after adding the unit to `waptserver.dpr`. Set one of the
+following `authentication` blocks on an HTTPS route.
+
+```hjson
+authentication: {
+  mode: basic-ldap
+  realm: "WAPT downloads"
+  ldap-uri: "ldaps://dc.example.org/example.org"
+  ca-certificates-file: "/etc/wapt/directory-ca.pem"
+  timeout-ms: 5000
+  cache-timeout-sec: 300
+}
+```
+
+- Use `ldaps://` for implicit TLS or `ldap+tls://` for required StartTLS.
+  The proxy verifies the LDAP server's certificate before sending a
+  password. Omit `ca-certificates-file` to use the TLS backend's default
+  trust roots. A relative CA file path is relative to the process working
+  directory.
+- LDAP uses the Basic username as supplied when it includes `@`. For a
+  bare username, it appends the suffix from `ldap-uri`, or the Basic
+  `realm` if the URI has no suffix. In the example, `reader` binds as
+  `reader@example.org`. Set the URI suffix to the directory's UPN suffix
+  when the Basic realm is a display label. No anonymous bind or user
+  search is needed.
+- `timeout-ms` controls the LDAP socket timeout and defaults to 5000.
+
+```hjson
+authentication: {
+  mode: basic-kerberos
+  realm: "WAPT downloads"
+  service-principal: "LDAP/dc.example.org@EXAMPLE.ORG"
+  cache-timeout-sec: 300
+}
+```
+
+- `service-principal` identifies the Kerberos service and realm. The proxy
+  uses the system Kerberos configuration and contacts the KDC to check the
+  Basic password. It acts as a Kerberos client, so an HTTP acceptor keytab
+  is unnecessary. Clients still send HTTP Basic credentials over HTTPS.
+- Both modes cache hashes of successful user/password pairs for
+  `cache-timeout-sec` seconds, which defaults to 300. Password changes and
+  account revocation can take up to that interval to take effect at the
+  proxy. The upstream identity is the username supplied in the Basic
+  header. Each mode occupies the Basic slot, so use at most one Basic
+  provider per route.
 
 ### Use Negotiate/Kerberos on a route
 

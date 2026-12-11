@@ -984,7 +984,7 @@ function ClientSspiAuth(var aSecContext: TSecContext;
 function ClientSspiAuthWithPassword(var aSecContext: TSecContext;
   const aInData: RawByteString; const aUserName: RawUtf8;
   const aPassword: SpiUtf8;  const aSecKerberosSpn: RawUtf8;
-  out aOutData: RawByteString): boolean;
+  out aOutData: RawByteString; aKerberosOnly: boolean = false): boolean;
 
 /// check if a binary request packet from a client is using NTLM
 function ServerSspiDataNtlm(const aInData: RawByteString): boolean;
@@ -2359,21 +2359,25 @@ end;
 function ClientSspiAuthWorker(var aSecContext: TSecContext;
   const aInData: RawByteString; pszTargetName: PWideChar;
   pAuthData: PSecWinntAuthIdentityW;
-  out aOutData: RawByteString): boolean;
+  out aOutData: RawByteString; aKerberosOnly: boolean = false): boolean;
 var
   inDesc, outDesc: TSecBufferDesc;
   ctx: PSecHandle;
   isc, attr: cardinal;
   status: integer;
   bind: TGssBind;
+  pkg: PWideChar;
 begin
   {%H-}inDesc.Init;
   {%H-}outDesc.Init;
   if (aSecContext.CredHandle.dwLower = -1) and
      (aSecContext.CredHandle.dwUpper = -1) then
   begin
+    pkg := pointer(NegotiateName);
+    if aKerberosOnly then
+      pkg := 'Kerberos';
     CheckOK('Client AcquireCredentialsHandleW',
-      AcquireCredentialsHandleW(nil, pointer(NegotiateName), SECPKG_CRED_OUTBOUND,
+      AcquireCredentialsHandleW(nil, pkg, SECPKG_CRED_OUTBOUND,
       nil, pAuthData, nil, nil, @aSecContext.CredHandle, nil));
     ctx := nil;
   end
@@ -2425,18 +2429,19 @@ end;
 function ClientSspiAuthWithPassword(var aSecContext: TSecContext;
   const aInData: RawByteString; const aUserName: RawUtf8;
   const aPassword: SpiUtf8;  const aSecKerberosSpn: RawUtf8;
-  out aOutData: RawByteString): boolean;
+  out aOutData: RawByteString; aKerberosOnly: boolean): boolean;
 var
   i, j: PtrInt;
-  domain, user, password: SynUnicode;
+  domain, user, password, target: SynUnicode;
   ident: TSecWinntAuthIdentityW;
   spn: PWideChar;
   u: RawUtf8;
 begin
   if aSecKerberosSpn <> '' then
-    spn := pointer(SynUnicode(aSecKerberosSpn))
+    target := SynUnicode(aSecKerberosSpn)
   else
-    spn := pointer(ForceSecKerberosSpn);
+    target := ForceSecKerberosSpn;
+  spn := pointer(target);
   i := PosExChar('\', aUserName);
   if i = 0 then
   begin
@@ -2466,7 +2471,8 @@ begin
   ident.Password       := pointer(password);
   ident.PasswordLength := Length(password);
   ident.Flags          := SEC_WINNT_AUTH_IDENTITY_UNICODE;
-  result := ClientSspiAuthWorker(aSecContext, aInData, spn, @ident, aOutData);
+  result := ClientSspiAuthWorker(aSecContext, aInData, spn, @ident, aOutData,
+    aKerberosOnly);
   //FillCharFast(pointer(password)^, length(password) * 2, 0); // anti-forensic
 end;
 

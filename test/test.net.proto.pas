@@ -16070,7 +16070,7 @@ var
   const
     BASIC_AUTH: RawUtf8 = 'Authorization: Basic cmVhZGVyOnNlY3JldA==';
     BAD_AUTH: RawUtf8 = 'Authorization: Basic cmVhZGVyOmJhZA==';
-    BAD_CONFIG: array[0..11] of RawUtf8 = (
+    BAD_CONFIG: array[0..17] of RawUtf8 = (
       '{}', '[]', '[null]', '{"mode":"unknown"}',
       '{"mode":"kerberos","allowed-realms":[""]}',
       '{"mode":"kerberos","service-principal":"invalid"}',
@@ -16079,6 +16079,13 @@ var
       '{"mode":"basic","realm":"r","users":{"u":1}}',
       '{"mode":"basic","realm":"r","users":{"u":"p"},"algo":"bad"}',
       '{"mode":"basic","realm":"r","users":{"u":"p"},"request-exp-sec":0}',
+      '{"mode":"basic-ldap","realm":"r"}',
+      '{"mode":"basic-ldap","realm":"r","ldap-uri":"ldap://ad.example.org"}',
+      '{"mode":"basic-ldap","realm":"r","ldap-uri":"ldaps://u:p@ad.example.org"}',
+      '{"mode":"basic-ldap","realm":"r","ldap-uri":"ldaps://ad.example.org","cache-timeout-sec":0}',
+      '{"mode":"basic-kerberos","realm":"r","service-principal":"invalid"}',
+      '[{"mode":"basic-ldap","realm":"r","ldap-uri":"ldaps://ad.example.org"},' +
+       '{"mode":"basic-kerberos","realm":"r","service-principal":"LDAP/ad.example.org@EXAMPLE.ORG"}]',
       '[{"mode":"basic","realm":"r","users":{"u":"p"}},' +
        '{"mode":"basic","realm":"s","users":{"u":"p"}}]');
   var
@@ -16149,6 +16156,16 @@ var
       end;
       Check(failed, 'invalid route authentication configuration');
       Check(bindings = nil, 'no partial provider list');
+    end;
+    HttpAuthCompile(_Json('{"mode":"basic-ldap","realm":"r",' +
+      '"ldap-uri":"ldap+tls://ad.example.org/example.org","timeout-ms":1000}'), bindings);
+    if Check(length(bindings) = 1) then
+    begin
+      CheckEqual(bindings[0].Scheme, 'Basic');
+      Check(bindings[0].Server.Instance is TBasicAuthServerLdap);
+      Check(PosEx('Basic realm="r"', bindings[0].Runtime.Challenge('Basic', 0)) > 0);
+      req.Token := 'dTo='; // u: with an empty password, no LDAP connection
+      Check(bindings[0].Runtime.Authenticate('Basic', req, user, response) <> asrMatch);
     end;
     // The low-level generic API verifies Digest against the original URI.
     HttpAuthCompile(_Json('{"Mode":"digest-memory","Realm":"r",' +
