@@ -1788,7 +1788,10 @@ begin
           tmp.Add('+');
         xa := OidToXa(oid.Data, oid.Len);
         if xa = xaNone then
-          AsnDecOidAdd(oid.Data, oid.Len, tmp)
+        begin
+          if not AsnDecOidAdd(oid.Data, oid.Len, tmp) then
+            exit; // invalid OID
+        end
         else
           tmp.Add(XA_TEXT[xa]);
         tmp.Add('=');
@@ -1861,7 +1864,8 @@ begin
           if xa <> xaNone then   // known attribute e.g. CN=Toto
             tmp.Add(XA_TEXT[xa])
           else                   // as OID text e.g. 1.2.3.4=Something
-            AsnDecOidAdd(oid.Data, oid.Len, tmp);
+          if not AsnDecOidAdd(oid.Data, oid.Len, tmp) then
+            tmp.AddDirect('?');
           tmp.AddDirect('=');
           XNameRfc4514(tmp, v.Data, PUtf8Char(v.Data) + v.Len);
           multivaluerdn := true;
@@ -2066,54 +2070,80 @@ end;
 
 procedure TXName.ComputeCanonical;
 var
-  pos, typ: integer;
   xa: TXAttr;
-  one, oid, v: TAsnBuffer; // no transient memory allocation
+  pos, typ, count, i: integer;
+  start: PtrInt;
+  rdn, entry, oid, v: TAsnBuffer;
   utf: RawUtf8;
-  tmp: TSynTempAdder;      // 4KB work buffer on stack
+  attrs: TRawByteStringDynArray;
+  tmp: TSynTempAdder;
 begin
   if fCachedAsn = '' then
-    ComputeAsn; // we need some reference (before main fSafe.Lock)
+    ComputeAsn; // before main fSafe.Lock
+  tmp.Init;
   fSafe.Lock;
   try
     if fCachedCanonical <> '' then
       exit;
-    tmp.Init;
     pos := 1;
     if AsnNext(pos, fCachedAsn) = ASN1_SEQ then
-      while AsnNextBuffer(pos, fCachedAsn, one) = ASN1_SETOF do
+      while AsnNextBuffer(pos, fCachedAsn, rdn) = ASN1_SETOF do
       begin
         tmp.AddDirect(#255); // RDN marker
-        while AsnNextBuffer(one) = ASN1_SEQ do
+        count := 0;
+        while AsnNextBuffer(rdn, entry) = ASN1_SEQ do
         begin
-          if (AsnNextBuffer(one, oid) <> ASN1_OBJID) or
+          if (AsnNextBuffer(entry, oid) <> ASN1_OBJID) or
              (oid.Len = 0) then
             continue;
-          typ := AsnNextBuffer(one, v);
-          if not (typ in ASN1_TEXT) then
+          typ := AsnNextBuffer(entry, v);
+          if not (typ in ASN1_TEXT) or
+             (entry.Len <> 0) then
             continue;
           if (typ <> ASN1_UTF8STRING) and
              ((typ in [ASN1_BMPSTRING, ASN1_UNIVERSALSTRING]) or
               not IsAnsiCompatible(v.Data, v.Len)) then
           begin
-            SetAsnText(utf, typ, v.Data, v.Len); // allocate only if needed
+            SetAsnText(utf, typ, v.Data, v.Len); // allocate if needed
             v.Data := pointer(utf);
             v.Len := length(utf);
           end;
-          xa := OidToXa(oid.Data, oid.Len); // known attribute stored as #0..#19
+          // append one normalized attribute
+          start := tmp.Size;
+          xa := OidToXa(oid.Data, oid.Len);
           tmp.AddDirect(AnsiChar(xa));
-          if xa = xaNone then  // xaNone would store #0 + BElen + binary OID
+          if xa = xaNone then
           begin
             tmp.Add32BigEndian(oid.Len);
             tmp.Add(oid.Data, oid.Len);
           end;
           inc(tmp.Store.Added, XNameNormalize(
             v.Data, PUtf8Char(v.Data) + v.Len, tmp.Prepare(v.Len + 4)));
+          // collect multi-valued RDN attributes for sorting
+          if (rdn.Len <> 0) or
+             (count <> 0) then
+          begin
+            if count = length(attrs) then
+              SetLength(attrs, NextGrow(count));
+            FastSetRawByteString(attrs[count],
+              PAnsiChar(tmp.Buffer) + start, tmp.Size - start);
+            inc(count);
+            tmp.Store.Added := start; // rollback the buffer for next attrs[]
+          end;
+        end;
+        // append multi-valued RDN attributes in canonical order
+        if count <> 0 then // no transient attrs[] for a single value
+        begin
+          if count > 1 then
+            QuickSortRawByteString(attrs, count); // full binary sort
+          for i := 0 to count - 1 do
+            tmp.Add(attrs[i]);
         end;
       end;
     tmp.Done(fCachedCanonical, CP_RAWBYTESTRING);
   finally
     fSafe.UnLock;
+    tmp.Store.Done;
   end;
 end;
 

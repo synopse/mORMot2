@@ -2248,7 +2248,7 @@ procedure AsnDecOidBuffer(Bin: PByte; Len: PtrInt; var Dest: RawUtf8);
 procedure AsnDecOidShort(Bin: PByte; Len: PtrInt; var Dest: ShortString);
 
 /// decode an OID ASN.1 value into human-readable text added to a TSynTempAdder
-procedure AsnDecOidAdd(Bin: PByte; Len: PtrInt; var Dest: TSynTempAdder);
+function AsnDecOidAdd(Bin: PByte; Len: PtrInt; var Dest: TSynTempAdder): boolean;
 
 /// decode an OID ASN.1 value into human-readable text as RawUtf8
 function AsnDecOidText(const Buffer: TAsnObject): RawUtf8;
@@ -7834,12 +7834,13 @@ begin // the longest OID described in the standard repository has 171 chars
     Dest[ord(Dest[0]) + 1] := #0; // make ASCIIZ
 end;
 
-procedure AsnDecOidAdd(Bin: PByte; Len: PtrInt; var Dest: TSynTempAdder);
+function AsnDecOidAdd(Bin: PByte; Len: PtrInt; var Dest: TSynTempAdder): boolean;
 var
   tmp: ShortString;
 begin
   AsnDecOidShort(Bin, Len, tmp);
   Dest.Addshort(tmp);
+  result := tmp[0] <> #0;
 end;
 
 procedure AsnDecOidBuffer(Bin: PByte; Len: PtrInt; var Dest: RawUtf8);

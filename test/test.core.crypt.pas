@@ -7774,13 +7774,36 @@ procedure TTestCoreCrypto._X509;
       CheckEqual(XNameAsRfc2253(x.ToBinary), expected);
   end;
 
-  procedure CheckXNameLong;
+  procedure CheckXNameCanonical;
   var
     x, y: TXName;
     s: RawUtf8;
   begin
     x.Init;
     y.Init;
+    // attribute order within an RDN is irrelevant
+    Check(x.FromDNText('CN=Alice+UID=42,O=Example'));
+    Check(y.FromDNText('UID=42+CN=Alice,O=Example'));
+    Check(x.CompareCanonical(y) = 0);
+    // normalization before sorting
+    Check(y.FromDNText('UID=42+CN=ALICE,O=EXAMPLE'));
+    Check(x.CompareCanonical(y) = 0);
+    // repeated OID with different values
+    Check(x.FromDNText('CN=Alice+CN=Bob'));
+    Check(y.FromDNText('CN=Bob+CN=Alice'));
+    Check(x.CompareCanonical(y) = 0);
+    // preserve RDN grouping
+    Check(y.FromDNText('CN=Alice,CN=Bob'));
+    Check(x.CompareCanonical(y) <> 0);
+    // preserve RDN ordering
+    Check(x.FromDNText('CN=Alice,O=Example'));
+    Check(y.FromDNText('O=Example,CN=Alice'));
+    Check(x.CompareCanonical(y) <> 0);
+    // preserve duplicate attributes
+    Check(x.FromDNText('CN=Alice+CN=Alice'));
+    Check(y.FromDNText('CN=Alice'));
+    Check(x.CompareCanonical(y) <> 0);
+    // no limitation to ShortString / 255 bytes
     s := 'CN=' + RawUtf8OfChar('a', 300);
     Check(x.FromDNText(s + 'b'));
     Check(y.FromDNText(s + 'c'));
@@ -8113,7 +8136,7 @@ begin
   CheckXNameEncoding('300D310B300906035504031E0200E9');     // BMP
   CheckXNameEncoding('300C310A300806035504031401E9');       // T61
   CheckXNameEncoding('300F310D300B06035504031C04000000E9'); // UCS-4
-  CheckXNameLong;
+  CheckXNameCanonical;
   // validate with one synopse.info RSA certificate from Let's Encrypt
   {$ifdef OSWINDOWS}
   Check(WinX509Parse(_synopseinfo_pem, nfo)); // validate our SSPI parser
