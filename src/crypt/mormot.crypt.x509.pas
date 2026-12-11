@@ -249,7 +249,9 @@ function XNameAsDN(const Der: TAsnObject): RawUtf8;
 function XNameAsRfc2253(const Der: TAsnObject): RawUtf8;
 
 /// normalize a X.501 name text into lowercase, removing unneeded spaces
-// - d is in fact of PShortString format, with d[0]=length and result=length+1
+// - d^ should have at least send-s+4 bytes available
+// - store a 32-bit big-endian length followed by the normalized UTF-8
+// - returns the total number of bytes written, including the length prefix
 function XNameNormalize(s, send, d: PUtf8Char): PtrInt;
 
 /// append an escaped X.501 name text according to RFC 4514 rules
@@ -1767,6 +1769,7 @@ begin
         if entries_ = length(entries) then
           SetLength(entries, NextGrow(entries_));
         entries[entries_] := entry;
+        inc(entries_);
       end;
       dec(entries_);
       // preserve the multivalued RDN grouping, reversing its entry order too
@@ -1814,12 +1817,12 @@ end;
 
 procedure TXName.ComputeText;
 var
-  pos: integer;
+  pos, typ: integer;
   xa: TXAttr;
   first, multivaluerdn: boolean;
-  one, oid, v: TAsnBuffer; // no transient memory allocation
-  utf: ShortString;        // for ASN1_BMPSTRING conversion from UTF-16 BE
-  tmp: TSynTempAdder;      // 4KB work buffer on stack for the output text
+  one, oid, v: TAsnBuffer;
+  utf: RawUtf8;
+  tmp: TSynTempAdder; // 4KB work buffer on stack for the output text
 begin
   if fCachedAsn = '' then
     ComputeAsn; // we need some reference (before main fSafe.Lock)
@@ -1837,9 +1840,19 @@ begin
         while AsnNextBuffer(one) = ASN1_SEQ do
         begin
           if (AsnNextBuffer(one, oid) <> ASN1_OBJID) or
-             (oid.Len = 0) or
-             not (AsnNextBufferUtf8(one, v, utf) in ASN1_TEXT) then
+             (oid.Len = 0) then
             continue;
+          typ := AsnNextBuffer(one, v);
+          if not (typ in ASN1_TEXT) then
+            continue;
+          if (typ <> ASN1_UTF8STRING) and
+             ((typ in [ASN1_BMPSTRING, ASN1_UNIVERSALSTRING]) or
+              not IsAnsiCompatible(v.Data, v.Len)) then
+          begin
+            SetAsnText(utf, typ, v.Data, v.Len); // allocate only if needed
+            v.Data := pointer(utf);
+            v.Len := length(utf);
+          end;
           if multivaluerdn then
             tmp.AddDirect('+')
           else if not first then
@@ -1940,20 +1953,21 @@ end;
 
 function TXName.FromDNText(const text: RawUtf8): boolean;
 var
-  p: PUTf8Char;
-  n, v: RawUtf8;
+  p, pend, d: PUtf8Char;
+  n, v, work: RawUtf8;
   xa: TXAttr;
-  c, lastsep: AnsiChar;
+  lastsep: AnsiChar;
   tmp, oid, rdn: TAsnObject;
-  s: ShortString;
 begin
   result := false;
   if (text = '') or
-     not IsValidUtf8(text) then
+     not IsValidUtf8NotVoid(text) then
     exit;
   Clear;
   lastsep := #0;
   p := pointer(text);
+  pend := p + length(text);
+  SetLength(work, length(text)); // unescaping never increases the size
   repeat
     // find the attribute type
     GetNextItem(p, '=', n);
@@ -1968,34 +1982,34 @@ begin
     if oid = '' then
       exit;
     // parse the attribute value
-    s[0] := #0;
+    d := pointer(work);
     while not (p^ in [#0, ',', '+']) do
     begin
-      if s[0] = #255 then
-        exit;          // should usually be < 64 bytes
       if p^ = '\' then // unescape as expected by RFC 4514
-        if p[1] in RFC4514_ESC + [' ', '#', '=', ''''] then // more tolerant
+        if p[1] in RFC4514_ESC + [' ', '#', '=', ''''] then
           inc(p)
         else
         begin
-          if not HexToChar(@p[1], @c) then
-            exit;      // \z or \X are not valid
-          inc(p, 3);   // \## hexadecimal
-          AppendShortChar(c, @s);
+          if (p + 2 >= pend) or
+             not HexToChar(@p[1], d) then
+            exit; // invalid or truncated hexadecimal escape
+          inc(p, 3);
+          inc(d);
           continue;
         end;
-      AppendShortChar(p^, @s);
+      d^ := p^;
+      inc(d);
       inc(p);
     end;
-    FastSetString(v, @s[1], ord(s[0]));
-    if not IsValidUtf8Small(v) then
+    FastSetString(v, pointer(work), d);
+    if not IsValidUtf8NotVoid(v) then
       exit;
     // update internal high-level fields just like FromAsn()
     if xa <> xaNone then
       AddToCsv(v, Name[xa])
     else
       AddCustomExts(Other, oid, v);
-    // append the corresponding ASN.1 with proper multi-values RDN '+' support
+    // append the corresponding ASN.1 with multi-valued RDN support
     if lastsep = ',' then
     begin
       AsnAddRdn(tmp, rdn);
@@ -2013,37 +2027,39 @@ begin
 end;
 
 function XNameNormalize(s, send, d: PUtf8Char): PtrInt;
+var
+  p: PUtf8Char;
 begin
   result := 0;
+  p := d + 4; // reserve the length prefix
   if s <> nil then
   begin
     while (s < send) and
           (s^ = ' ') do
       inc(s); // trim left
-    repeat
-      while (s < send) and
+    while s < send do
+    begin
+      while (s + 1 < send) and
             (PWord(s)^ = $2020) do
         inc(s); // trim dual spaces
-      if s >= send then
-        break;
+      p[result] := NormToLowerAnsi7[s^];
       inc(result);
-      d[result] := NormToLowerAnsi7[s^]; // normalize case
       inc(s);
-    until result = 255;
+    end;
     while (result > 0) and
-          (d[result] = ' ') do
+          (p[result - 1] = ' ') do
       dec(result); // trim right
   end;
-  d[0] := AnsiChar(result);
-  inc(result); // return the total length including the initial length byte
+  PCardinal(d)^ := bswap32(result);
+  inc(result, 4); // total length including 32-bit prefix
 end;
 
 procedure TXName.ComputeCanonical;
 var
-  pos: integer;
+  pos, typ: integer;
   xa: TXAttr;
   one, oid, v: TAsnBuffer; // no transient memory allocation
-  utf: ShortString;        // for ASN1_BMPSTRING conversion from UTF-16 BE
+  utf: RawUtf8;
   tmp: TSynTempAdder;      // 4KB work buffer on stack
 begin
   if fCachedAsn = '' then
@@ -2061,15 +2077,25 @@ begin
         while AsnNextBuffer(one) = ASN1_SEQ do
         begin
           if (AsnNextBuffer(one, oid) <> ASN1_OBJID) or
-             (oid.Len = 0) or
-             not (AsnNextBufferUtf8(one, v, utf) in ASN1_TEXT) then
+             (oid.Len = 0) then
             continue;
+          typ := AsnNextBuffer(one, v);
+          if not (typ in ASN1_TEXT) then
+            continue;
+          if (typ <> ASN1_UTF8STRING) and
+             ((typ in [ASN1_BMPSTRING, ASN1_UNIVERSALSTRING]) or
+              not IsAnsiCompatible(v.Data, v.Len)) then
+          begin
+            SetAsnText(utf, typ, v.Data, v.Len); // allocate only if needed
+            v.Data := pointer(utf);
+            v.Len := length(utf);
+          end;
           xa := OidToXa(oid.Data, oid.Len); // known attribute stored as #0..#19
           tmp.AddDirect(AnsiChar(xa));
           if xa = xaNone then  // xaNone would store #0 + the binary OID
             tmp.Add(oid.Data, oid.Len);
-          inc(tmp.Store.Added,
-            XNameNormalize(v.Data, PUtf8Char(v.Data) + v.Len, tmp.Prepare(256)));
+          inc(tmp.Store.Added, XNameNormalize(
+            v.Data, PUtf8Char(v.Data) + v.Len, tmp.Prepare(v.Len + 4)));
         end;
       end;
     tmp.Done(fCachedCanonical, CP_RAWBYTESTRING);

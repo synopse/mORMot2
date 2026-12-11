@@ -7725,11 +7725,17 @@ procedure TTestCoreCrypto._X509;
 
   procedure CheckXNorm(const s, exp: RawUtf8);
   var
-    ss: ShortString;
+    tmp: TSynTempBuffer;
   begin
-    CheckEqual(XNameNormalize(pointer(s), PUtf8Char(pointer(s)) + length(s),
-      @ss), length(exp) + 1);
-    Check(EqualBuf(exp, @ss[1], ord(ss[0])));
+    tmp.Init(length(s) + 4);
+    try
+      CheckEqual(XNameNormalize(pointer(s),
+        PUtf8Char(pointer(s)) + length(s), tmp.buf), length(exp) + 4);
+      CheckEqual(bswap32(PCardinal(tmp.buf)^), length(exp));
+      Check(EqualBuf(exp, PAnsiChar(tmp.buf) + 4, length(exp)));
+    finally
+      tmp.Done;
+    end;
   end;
 
   procedure CheckX4514(const s, exp: RawUtf8);
@@ -7766,6 +7772,19 @@ procedure TTestCoreCrypto._X509;
     x.Init;
     if Check(x.FromDNText(source)) then
       CheckEqual(XNameAsRfc2253(x.ToBinary), expected);
+  end;
+
+  procedure CheckXNameEncoding(const hex: RawUtf8);
+  var
+    x, y: TXName;
+  begin
+    x.Init;
+    y.Init;
+    Check(x.FromAsn(mormot.core.text.HexToBin(hex)));
+    Check(y.FromAsn(mormot.core.text.HexToBin(
+      '300D310B300906035504030C02C3A9')));
+    CheckEqualHex(x.AsDNText, '434E3DC3A9');
+    Check(x.CompareCanonical(y) = 0);
   end;
 
   procedure CheckPkcs8;
@@ -7933,6 +7952,11 @@ begin
   CheckXNorm(' A  B  c ', 'a b c');
   CheckXNorm('  A   b   C  ', 'a b c');
   CheckXNorm(RawUtf8OfChar('Z', 100), RawUtf8OfChar('z', 100));
+  CheckXNorm(RawUtf8OfChar('Z', 255), RawUtf8OfChar('z', 255));
+  CheckXNorm(RawUtf8OfChar('Z', 256), RawUtf8OfChar('z', 256));
+  CheckXNorm(RawUtf8OfChar('Z', 1024), RawUtf8OfChar('z', 1024));
+  CheckXNorm(RawUtf8OfChar(' ', 1024), '');
+  CheckXNorm(RawUtf8OfChar('Z', 300) + ' A ', RawUtf8OfChar('z', 300) + ' a');
   CheckX4514('', '');
   CheckX4514(' ', '\ ');
   CheckX4514('  ', '\ \ ');
@@ -7967,9 +7991,9 @@ begin
   CheckX4514('a'#13'b', 'a\0db');
   CheckX4514('a'#10'b', 'a\0ab');
   CheckRfc2253('C=FR,O=Example\, Inc.,CN=Alice',
-    'CN=Alice,O=Example\, Inc.,C=FR');
+               'CN=Alice,O=Example\, Inc.,C=FR');
   CheckRfc2253('C=FR,O=Example,CN=Alice+UID=42',
-    'UID=42+CN=Alice,O=Example,C=FR');
+               'UID=42+CN=Alice,O=Example,C=FR');
   CheckRfc2253('C=FR,CN=\ \ Alice\ \ ', 'CN=\  Alice \ ,C=FR');
   CheckRfc2253('CN=Line1\0d\0aLine2', 'CN=Line1\0D\0ALine2');
   CheckRfc2253('CN=\#agent\+test', 'CN=\#agent\+test');
@@ -8040,6 +8064,16 @@ begin
   CheckXName('CN=John+UID=');
   CheckXName('1.2.3.4=Employee+CN=Alice,O=Example,C=US');
   CheckXName('CN=\\\\');
+  CheckXName('CN=' + RawUtf8OfChar('a', 255));
+  CheckXName('CN=' + RawUtf8OfChar('a', 256));
+  CheckXName('CN=' + RawUtf8OfChar('a', 1024));
+  CheckXName('CN=' + RawUtf8OfChar('a', 5000));
+  CheckXName('CN=' + RawUtf8OfChar('a', 300) + '\,test');
+  CheckXName('CN=' + RawUtf8OfChar('a', 300) + ',C=FR');
+  CheckXNameEncoding('300D310B300906035504030C02C3A9');     // UTF-8
+  CheckXNameEncoding('300D310B300906035504031E0200E9');     // BMP
+  CheckXNameEncoding('300C310A300806035504031401E9');       // T61
+  CheckXNameEncoding('300F310D300B06035504031C04000000E9'); // UCS-4
   // validate with one synopse.info RSA certificate from Let's Encrypt
   {$ifdef OSWINDOWS}
   Check(WinX509Parse(_synopseinfo_pem, nfo)); // validate our SSPI parser
