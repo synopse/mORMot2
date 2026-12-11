@@ -13020,9 +13020,11 @@ end;
 
 procedure TSynTempBuffer.Done;
 begin
-  if (buf <> @tmp) and
-     (buf <> nil) then
-    FreeMem(buf);
+  if (buf = @tmp) or
+     (buf = nil) then
+    exit;
+  FreeMem(buf);
+  buf := nil; // idempotent
 end;
 
 procedure TSynTempBuffer.Done(EndBuf: pointer; var Dest: RawUtf8);
@@ -13030,9 +13032,11 @@ begin
   if EndBuf = nil then
     EndBuf := buf; // return ''
   FastSetString(Dest, buf, EndBuf);
-  if (buf <> @tmp) and
-     (buf <> nil) then
-    FreeMem(buf);
+  if (buf = @tmp) or
+     (buf = nil) then
+    exit;
+  FreeMem(buf);
+  buf := nil; // idempotent
 end;
 
 

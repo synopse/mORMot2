@@ -7808,6 +7808,19 @@ procedure TTestCoreCrypto._X509;
     Check(x.FromDNText(s + 'b'));
     Check(y.FromDNText(s + 'c'));
     Check(x.CompareCanonical(y) <> 0);
+    // unknown OIDs: binary attributes start with #0
+    Check(x.FromDNText('1.2.3=Alice+1.2.4=Bob'));
+    Check(y.FromDNText('1.2.4=Bob+1.2.3=Alice'));
+    Check(x.CompareCanonical(y) = 0);
+    // reuse attrs[] with decreasing attribute counts
+    Check(x.FromDNText('CN=A+UID=B+OU=C,O=D+L=E,C=FR'));
+    Check(y.FromDNText('OU=C+UID=B+CN=A,L=E+O=D,C=FR'));
+    Check(x.CompareCanonical(y) = 0);
+    // force heap allocation during canonical sorting
+    s := RawUtf8OfChar('a', 5000);
+    Check(x.FromDNText('CN=' + s + '+UID=42'));
+    Check(y.FromDNText('UID=42+CN=' + s));
+    Check(x.CompareCanonical(y) = 0);
   end;
 
   procedure CheckXNameEncoding(const hex: RawUtf8);
