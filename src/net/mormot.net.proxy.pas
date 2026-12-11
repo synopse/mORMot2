@@ -1509,10 +1509,7 @@ type
     fPartials: THttpPartials;
     fHttpServerClass: THttpAsyncServerClass;
     fCredentialLock: TLightLock;
-    fCredentials: array of record
-      Context: TNetTlsContext;
-      Provider: INetTls;
-    end;
+    fCredentials: TNetTlsCredentials;
     fCgi: TCgiProcessDynArray;
     fCgiReservedBytes: Int64;
     fBackgroundCount: integer; // detached workers still referencing this proxy
@@ -1525,6 +1522,12 @@ type
     // load the credential before listening: an override may leave this slot
     // empty until it can publish a credential with ReloadHostCertificate
     procedure LoadHostCertificate(HostIndex: integer); virtual;
+    // build a complete credential from staged files, with the host's mTLS policy
+    procedure PrepareHostCredential(HostIndex: integer;
+      const CertFile, KeyFile: TFileName; out Credential: TNetTlsCredential);
+    // atomically swap the prepared generation; retain previous until unlocked
+    procedure PublishHostCredential(HostIndex: integer;
+      const Credential: TNetTlsCredential);
     procedure CompileTrustedProxies;
     function IsTrustedProxy(const Ip: TIpAddr): boolean;
     procedure ResolveRemoteIP(Connection: THttpAsyncServerConnection;
@@ -5564,39 +5567,58 @@ begin
   inherited Destroy;
 end;
 
-procedure THttpProxyServer.ReloadHostCertificate(HostIndex: integer);
+procedure THttpProxyServer.PrepareHostCredential(HostIndex: integer;
+  const CertFile, KeyFile: TFileName; out Credential: TNetTlsCredential);
 var
   host: THttpProxyVirtualHost;
   tls: TNetTlsContext;
-  next, previous: INetTls;
 begin
   if cardinal(HostIndex) >= cardinal(length(fCredentials)) then
     EHttpProxyServer.RaiseUtf8('Invalid virtual host index %', [HostIndex]);
   host := fSettings.Hosts[HostIndex];
-  if (host.CertificateFile = '') or
+  InitNetTlsContext(tls);
+  if (CertFile = '') or
      not host.SetupTls(tls) then
     EHttpProxyServer.RaiseUtf8('Missing certificate for %', [host.Names[0]]);
   // read once: an empty PFX must never select the default Windows store
-  tls.CertificateBin := StringFromFile(host.CertificateFile);
+  tls.CertificateBin := StringFromFile(CertFile);
   if tls.CertificateBin = '' then
     EHttpProxyServer.RaiseUtf8('Empty or unreadable certificate for %', [host.Names[0]]);
-  if Assigned(NewNetTls) then
-    next := NewNetTls;
-  if next = nil then
-    EHttpProxyServer.RaiseU('TLS provider unavailable');
-  tls.VirtualHostCredential := true;
-  next.AfterBind(nil, tls, host.Names[0]);
-  if tls.AcceptCert = nil then
-    EHttpProxyServer.RaiseUtf8('Missing prepared TLS credential for %', [host.Names[0]]);
+  StringToUtf8(CertFile, tls.CertificateFile);
+  StringToUtf8(KeyFile, tls.PrivateKeyFile);
+  PrepareNetTlsCredential(tls, host.Names[0], Credential);
+end;
+
+procedure THttpProxyServer.PublishHostCredential(HostIndex: integer;
+  const Credential: TNetTlsCredential);
+var
+  previous: INetTls;
+begin
+  if (cardinal(HostIndex) >= cardinal(length(fCredentials))) or
+     (Credential.Provider = nil) or
+     (Credential.Context.AcceptCert = nil) then
+    EHttpProxyServer.RaiseUtf8('Invalid prepared credential for host %', [HostIndex]);
   fCredentialLock.Lock;
   try
     previous := fCredentials[HostIndex].Provider;
-    fCredentials[HostIndex].Context := tls;
-    fCredentials[HostIndex].Provider := next;
+    fCredentials[HostIndex] := Credential;
   finally
     fCredentialLock.UnLock;
   end;
   previous := nil;
+end;
+
+procedure THttpProxyServer.ReloadHostCertificate(HostIndex: integer);
+var
+  host: THttpProxyVirtualHost;
+  credential: TNetTlsCredential;
+begin
+  if cardinal(HostIndex) >= cardinal(length(fCredentials)) then
+    EHttpProxyServer.RaiseUtf8('Invalid virtual host index %', [HostIndex]);
+  host := fSettings.Hosts[HostIndex];
+  PrepareHostCredential(HostIndex, host.CertificateFile, host.PrivateKeyFile,
+    credential);
+  PublishHostCredential(HostIndex, credential);
 end;
 
 procedure THttpProxyServer.LoadHostCertificate(HostIndex: integer);

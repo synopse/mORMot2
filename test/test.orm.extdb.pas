@@ -257,7 +257,7 @@ begin
   Done := true;
 end;
 
-function TSqlDBSQLite3ConnectionNoStatement.NewStatement: TSqlDBStatement;
+function TSqlDBSQLite3ConnectionNoStatement.{%H-}NewStatement: TSqlDBStatement;
 begin
   raise ESynLogSilent.Create('NewStatement failed');
 end;

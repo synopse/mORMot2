@@ -1250,7 +1250,7 @@ type
     // TLS is nil during AfterBind
     OnPrivatePassword: TOnNetTlsGetPassword;
     /// called by INetTls.AfterAccept to set a server/host-specific certificate
-    // - used e.g. by TAcmeLetsEncryptServer to allow SNI per-host certificate
+    // - legacy OpenSSL-specific callback; prefer OnSelectCredential
     // - not implemented on SChannel
     OnAcceptServerName: TOnNetTlsAcceptServerName;
     /// select a prepared credential during the server-side TLS handshake
@@ -1338,6 +1338,24 @@ type
     procedure SocketClosed;
   end;
 
+type
+  /// one prepared server-side TLS credential generation
+  // - retain Provider for as long as Context.AcceptCert is used
+  // - publish the entire record under a lock, never only its native pointer
+  TNetTlsCredential = record
+    Context: TNetTlsContext;
+    Provider: INetTls;
+  end;
+  TNetTlsCredentials = array of TNetTlsCredential;
+
+/// prepare a server credential with the registered TLS provider
+// - no socket is needed: the caller supplies the complete per-host TLS policy
+// - load CertificateFile into CertificateBin first, or supply CertificateRaw
+// - never fall back to the default system certificate store
+// - raises on failure; Credential is not published by this function
+procedure PrepareNetTlsCredential(const Context: TNetTlsContext;
+  const ServerName: RawUtf8; out Credential: TNetTlsCredential);
+
 /// initialize a stack-allocated TNetTlsContext instance
 procedure InitNetTlsContext(var TLS: TNetTlsContext); overload;
 
@@ -1370,8 +1388,8 @@ var
 
   /// set globally to setup TNetTlsContext.OnAcceptServerName SNI callbacks
   // - default false may be lighter, e.g. for a single-host HTTPS server
-  // - is set e.g. by mormot.net.acme.pas initialization section
-  // - not used on SChannel yet
+  // - legacy OpenSSL-specific callback; prefer OnSelectCredential for SNI
+  // - not used on SChannel
   EnableOnNetTlsAcceptServerName: boolean;
 
 {$ifdef OSWINDOWS}
@@ -5217,6 +5235,30 @@ begin
   _toutf8(PrivateKeyFile, TLS.PrivateKeyFile);
   TLS.PrivatePassword := PrivateKeyPassword;
   _toutf8(CACertificatesFile, TLS.CACertificatesFile);
+end;
+
+procedure PrepareNetTlsCredential(const Context: TNetTlsContext;
+  const ServerName: RawUtf8; out Credential: TNetTlsCredential);
+var
+  prepared: TNetTlsCredential;
+begin
+  if (Context.CertificateBin = '') and
+     (Context.CertificateRaw = nil) then
+    raise ENetSock.CreateFmt('Missing TLS certificate for %s', [ServerName]);
+  if Assigned(NewNetTls) then
+    prepared.Provider := NewNetTls;
+  if prepared.Provider = nil then
+    raise ENetSock.CreateFmt('TLS provider unavailable', []);
+  prepared.Context := Context;
+  ResetNetTlsContext(prepared.Context);
+  prepared.Context.AcceptCert := nil;
+  prepared.Context.OnAcceptServerName := nil;
+  prepared.Context.OnSelectCredential := nil;
+  prepared.Context.VirtualHostCredential := true;
+  prepared.Provider.AfterBind(nil, prepared.Context, ServerName);
+  if prepared.Context.AcceptCert = nil then
+    raise ENetSock.CreateFmt('Missing prepared TLS credential for %s', [ServerName]);
+  Credential := prepared;
 end;
 
 procedure ResetNetTlsContext(var TLS: TNetTlsContext);

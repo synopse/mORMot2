@@ -58,8 +58,8 @@ uses
   {$endif USEWININET}
   {$ifdef USE_OPENSSL}
   mormot.lib.openssl11,
-  mormot.net.acme,
   {$endif USE_OPENSSL}
+  mormot.net.acme,
   {$ifdef OSWINDOWS}
   mormot.lib.sspi,
   mormot.crypt.x509,
@@ -235,9 +235,8 @@ type
     /// regressions #743 and #750: early async replies and failed sends
     procedure DoHttpAsyncResponses(Sender: TObject);
     procedure DoHttpAsyncPort(Sender: TObject);
-    {$ifdef USE_OPENSSL}
     procedure DoAcmeHttpPort(Sender: TObject);
-    {$endif USE_OPENSSL}
+    procedure DoAcmeCredential;
     /// ending a streamed response must not block the producer thread
     procedure DoHttpAsyncChunkedClose(Sender: TObject);
     {$ifdef USE_OPENSSL}
@@ -811,9 +810,7 @@ begin
   Run(DoHttpAsyncShutdown,     self, 'HttpAsyncShutdown',     true, false);
   Run(DoHttpAsyncResponses,    self, 'HttpAsyncResponses',    true, false);
   Run(DoHttpAsyncPort,         self, 'HttpAsyncPort',         true, false);
-  {$ifdef USE_OPENSSL}
   Run(DoAcmeHttpPort,           self, 'AcmeHttpPort',          true, false);
-  {$endif USE_OPENSSL}
   Run(DoHttpAsyncChunkedClose, self, 'HttpAsyncChunkedClose', true, false);
   Run(DoHttpKeepAliveOptions,  self, 'HttpKeepAliveOptions',  true, false);
   {$ifdef USE_OPENSSL}
@@ -1914,14 +1911,23 @@ begin
   end;
 end;
 
-{$ifdef USE_OPENSSL}
 type
   TAcmeHttpTestClient = class(TAcmeLetsEncryptClient)
   public
     constructor CreateFixture;
   end;
 
-  TAcmeHttpTestServer = class(TAcmeLetsEncryptServer);
+  TAcmeHttpTestServer = class(TAcmeLetsEncryptServer)
+  public
+    procedure RejectPublish(Client: TAcmeLetsEncryptClient;
+      const Credential: TNetTlsCredential);
+  end;
+
+procedure TAcmeHttpTestServer.RejectPublish(Client: TAcmeLetsEncryptClient;
+  const Credential: TNetTlsCredential);
+begin
+  EAcmeLetsEncrypt.RaiseU('Test publication failure');
+end;
 
 constructor TAcmeHttpTestClient.CreateFixture;
 begin
@@ -2021,8 +2027,208 @@ begin
         acme.Free;
     end;
   end;
+  DoAcmeCredential;
 end;
-{$endif USE_OPENSSL}
+
+procedure TNetworkProtocols.DoAcmeCredential;
+const
+  ALGO = 'x509-es256-int'; // force the native X.509 factory even with OpenSSL loaded
+  PWD = 'acme-native-test';
+var
+  folder, domain, accountFile, certFile, keyFile, tmpCert, tmpKey: TFileName;
+  acme: TAcmeHttpTestServer;
+  srv: THttpAsyncPortTestServer;
+  client: TAcmeHttpTestClient;
+  factory: TCryptCertAlgo;
+  account, leaf1, leaf2: ICryptCert;
+  saved, pem1, pem2, key1, key2: RawByteString;
+  tls: TNetTlsContext;
+  old, current: INetTls;
+  rejected, hasTls: boolean;
+
+  procedure Stage(const Pem, Key: RawByteString);
+  begin
+    Check(FileFromString(Pem, tmpCert));
+    Check(FileFromString(Key, tmpKey));
+  end;
+
+  procedure CheckPeer(const Expected: ICryptCert);
+  var
+    socket: TNetSocket;
+    secure: INetTls;
+    context: TNetTlsContext;
+  begin
+    {$ifdef FPCPOSIX}
+    if IsDebuggerPresent then // SIGPIPE is not debugger friendly
+      exit;
+    {$endif FPCPOSIX}
+    socket := nil;
+    if not Check(NewTcpClientSocket('127.0.0.1', srv.Sock.Port, 5000,
+      socket) = nrOK) then
+      exit;
+    try
+      InitNetTlsContext(context);
+      context.IgnoreCertificateErrors := true;
+      secure := NewNetTls;
+      secure.AfterConnection(socket, context, 'example.org');
+      Check(secure.GetRawCert = Expected.Save(cccCertOnly, '', ccfBinary),
+        'the listener must serve the selected ACME leaf');
+    finally
+      secure := nil;
+      socket.ShutdownAndClose(false);
+    end;
+  end;
+
+begin
+  folder := EnsureDirectoryExists(TempDir + 'acme-native-credential');
+  domain := folder + 'example.org';
+  accountFile := domain + '.acme.pem';
+  certFile := domain + '.crt.pem';
+  keyFile := domain + '.key.pem';
+  tmpCert := certFile + '.tmp';
+  tmpKey := keyFile + '.tmp';
+  DeleteFile(accountFile);
+  DeleteFile(certFile);
+  DeleteFile(keyFile);
+  DeleteFile(tmpCert);
+  DeleteFile(tmpKey);
+  DeleteFile(certFile + '.acme-bak');
+  DeleteFile(keyFile + '.acme-bak');
+  acme := nil;
+  srv := nil;
+  try
+    Check(FileFromString('{"contact":"mailto:test@example.org",' +
+      '"subjects":["example.org"]}', domain + '.json'));
+    hasTls := Assigned(NewNetTls);
+    {$ifdef OSWINDOWS}
+    // SChannel may exist even when native PEM/CNG import is unavailable (Wine)
+    if hasTls and (@NewNetTls = @NewSChannelNetTls) then
+      hasTls := (OSVersion >= wSeven) and
+                not (wsWeakCng in WindowsSpecs);
+    {$endif OSWINDOWS}
+    if hasTls then
+    begin
+      current := NewNetTls;
+      hasTls := current <> nil;
+      current := nil;
+    end;
+    if hasTls then
+    begin
+      srv := THttpAsyncPortTestServer.Create('127.0.0.1:0', nil, nil, 'acme-native',
+        2, 30000, [hsoEnableTls], TSynLog);
+      acme := TAcmeHttpTestServer.CreateAsync(srv, folder, '0', '', ALGO, PWD);
+    end
+    else
+      acme := TAcmeHttpTestServer.Create(TSynLog, folder, '', ALGO, PWD,
+        nil, -1, '127.0.0.1:0');
+    acme.RenewBeforeEndDays := 0; // no CA or external HTTP request
+    acme.LoadFromKeyStoreFolder;
+    CheckEqual(length(acme.Client), 1);
+    factory := CertAlgo(ALGO);
+    if not Check(factory <> nil) then
+      exit;
+    saved := StringFromFile(accountFile);
+    Check(IsPem(saved), 'portable account PEM');
+    account := factory.Load(saved, cccCertWithPrivateKey);
+    if not Check(account <> nil) then
+      exit;
+    Check(account.HasPrivateSecret);
+    acme.LoadFromKeyStoreFolder;
+    Check(StringFromFile(accountFile) = saved, 'account must not be rekeyed');
+    // Corrupt accounts must fail without deleting the original or the domain.
+    Check(FileFromString('corrupt-account', accountFile));
+    rejected := false;
+    try
+      acme.LoadFromKeyStoreFolder;
+    except
+      on E: EAcmeLetsEncrypt do
+        rejected := true;
+    end;
+    Check(rejected, 'an unreadable ACME account was silently replaced');
+    Check(StringFromFile(accountFile) = 'corrupt-account');
+    CheckEqual(length(acme.Client), 1);
+    Check(FileFromString(saved, accountFile));
+    if not hasTls then
+      exit;
+    // First issuance: no credential until validated and published.
+    InitNetTlsContext(tls);
+    CheckEqual(acme.OnSelectCredential('example.org', @tls, current), 0);
+    Check(current = nil);
+    client := TAcmeHttpTestClient(acme.Client[0]);
+    leaf1 := factory.Generate([cuTlsServer], 'example.org');
+    leaf2 := factory.Generate([cuTlsServer], 'example.org');
+    if not Check((leaf1 <> nil) and (leaf2 <> nil)) then
+      exit;
+    pem1 := leaf1.Save(cccCertOnly, '', ccfPem);
+    pem2 := leaf2.Save(cccCertOnly, '', ccfPem);
+    key1 := leaf1.Save(cccPrivateKeyOnly, PWD, ccfPem);
+    key2 := leaf2.Save(cccPrivateKeyOnly, PWD, ccfPem);
+    Stage(pem1, key1);
+    client.InstallCertificate(tmpCert, tmpKey);
+    CheckEqual(acme.OnSelectCredential('example.org', @tls, old), 1);
+    Check(old <> nil);
+    CheckPeer(leaf1);
+    CheckEqual(acme.OnSelectCredential('other.example', @tls, current), 0);
+    Check(current = nil);
+    // A wrong key must fail preparation without changing either deployed file.
+    Stage(pem2, key1);
+    rejected := false;
+    try
+      client.InstallCertificate(tmpCert, tmpKey);
+    except
+      rejected := true;
+    end;
+    Check(rejected, 'ACME accepted a mismatched private key');
+    Check(StringFromFile(certFile) = pem1);
+    Check(StringFromFile(keyFile) = key1);
+    // Fail after BOTH renames, before publishing: exercise the rollback path.
+    Stage(pem2, key2);
+    acme.fOnPublishCredential := acme.RejectPublish;
+    rejected := false;
+    try
+      try
+        client.InstallCertificate(tmpCert, tmpKey);
+      except
+        on E: EAcmeLetsEncrypt do
+          rejected := true;
+      end;
+    finally
+      acme.fOnPublishCredential := nil;
+    end;
+    Check(rejected, 'ACME publication failure was ignored');
+    Check(StringFromFile(certFile) = pem1);
+    Check(StringFromFile(keyFile) = key1);
+    Check(not FileExists(certFile + '.acme-bak'));
+    Check(not FileExists(keyFile + '.acme-bak'));
+    CheckPeer(leaf1);
+    // Successful renewal publishes a new retained generation without restart.
+    Stage(pem2, key2);
+    client.InstallCertificate(tmpCert, tmpKey);
+    CheckEqual(acme.OnSelectCredential('example.org', @tls, current), 1);
+    Check((current <> nil) and (current <> old));
+    CheckPeer(leaf2);
+    Check(StringFromFile(certFile) = pem2);
+    Check(StringFromFile(keyFile) = key2);
+  finally
+    current := nil;
+    old := nil;
+    if srv <> nil then
+      srv.Free // owns acme
+    else
+      acme.Free;
+    DeleteFile(domain + '.json');
+    DeleteFile(accountFile);
+    DeleteFile(certFile);
+    DeleteFile(keyFile);
+    DeleteFile(tmpCert);
+    DeleteFile(tmpKey);
+    DeleteFile(certFile + '.acme-bak');
+    DeleteFile(keyFile + '.acme-bak');
+    FillZero(saved);
+    FillZero(key1);
+    FillZero(key2);
+  end;
+end;
 
 procedure TNetworkProtocols.DoHttpAsyncResponses(Sender: TObject);
 var
@@ -2494,6 +2700,10 @@ begin
   for mode := 0 to 2 do
     for round := 1 to 2 do
     begin
+      {$ifdef USE_WINIOCP}
+      if mode = 1 then
+        continue; // same configuration as mode 0
+      {$endif USE_WINIOCP}
       FillCharFast(client, SizeOf(client), 0);
       shutdownslow := 0;
       shutdownrequests := 0;

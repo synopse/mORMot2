@@ -3488,7 +3488,8 @@ begin
   // now the server socket has been bound, and is ready to accept connections
   if (hsoEnableTls in fOptions) and
      (TLS <> nil) and
-     ((TLS^.CertificateFile <> '') or
+     (Assigned(TLS^.OnSelectCredential) or
+      (TLS^.CertificateFile <> '') or
       (TLS^.CertificateRaw <> nil) or
       (TLS^.CertificateBin <> '')) and
      ((fSock = nil) or
@@ -4601,9 +4602,11 @@ begin
     begin
       if not aServer.fSock.TLS.Enabled then // if not already in WaitStarted()
         aServer.InitializeTlsAfterBind;     // load certificate(s) once
-      if aServer.Sock.TLS.ClientCertificateAuthentication then
+      if Assigned(aServer.Sock.TLS.OnSelectCredential) or
+         aServer.Sock.TLS.ClientCertificateAuthentication or
+         aServer.Sock.TLS.ClientCertificateOptional then
       begin
-        TLS := aServer.Sock.TLS; // full mTLS policy for TaskProcess cstaAccept
+        TLS := aServer.Sock.TLS; // full SNI/mTLS policy for TaskProcess cstaAccept
         ResetNetTlsContext(TLS); // keep AcceptCert but clear shared outputs
       end
       else

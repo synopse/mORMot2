@@ -8809,7 +8809,7 @@ begin
   fListener.Sock.SetLinger(-1);
   if fListener.Sock.MakeAsync <> nrOk then
     EHttpAsyncConnections.RaiseUtf8('%.Create: listener non-blocking failed', [self]);
-  Start; // accepted connections are dispatched to the existing fAsync pool
+  fStartAfterConstruction := true; // eventually start dispatching
 end;
 
 destructor THttpAsyncPortListener.Destroy;
