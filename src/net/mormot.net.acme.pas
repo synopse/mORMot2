@@ -542,7 +542,7 @@ begin
     fLog.Add.Log(sllTrace, '% = % %',
        [fUri, fStatus, KBNoSpace(length(fBody))], self);
   // the server includes a Replay-Nonce header field in every response
-  FindNameValue(fHeaders, 'REPLAY-NONCE:', fNonce);
+  {%H-}FindNameValue(fHeaders, 'REPLAY-NONCE:', fNonce);
   // validate the response
   if not (fStatus in [HTTP_SUCCESS, HTTP_CREATED, HTTP_NOCONTENT]) then
   begin
@@ -640,7 +640,7 @@ var
   i, j: PtrInt;
   typ, val: RawUtf8;
 begin
-  VarClear(result);
+  VarClear(result{%H-});
   TDocVariantData(result).InitFast(length(aSubjects), dvArray);
   for i := 0 to length(aSubjects) - 1 do
   begin
@@ -775,7 +775,7 @@ begin
   // A client creates a new account with the server by sending a POST
   // request to the server's newAccount URL
   req := FormatJson('{"termsOfServiceAgreed":true,"contact":[?]%}',
-      [eab], [fContact]);
+      [{%H-}eab], [fContact]);
   resp := fHttpClient.Post(fNewAccount, req);
   status := JsonDecode(pointer(resp), 'status', nil, {handlejsonobjarr=} true);
   if AcmeTextToStatus(pointer(status)) <> asValid then
@@ -1421,6 +1421,7 @@ begin
     fSafe.WriteUnLock;
   end;
   // renew all needed certifiates
+  res := asInvalid;
   try
     for i := 0 to length(needed) - 1 do
     begin

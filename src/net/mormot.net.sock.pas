@@ -1115,15 +1115,16 @@ type
     // - (Delphi) warning: encoded as UTF-8 not UnicodeString/TFileName
     // - on OpenSSL client or server, calls SSL_CTX_use_certificate_file() API
     // - not used on SChannel client
-    // - on SChannel server, expects a .pfx / PKCS#12 file format including
-    // the certificate and the private key, e.g. generated from
-    // ICryptCert.SaveToFile(FileName, cccCertWithPrivateKey, ', ccfBinary) or
-    // openssl pkcs12 -inkey privkey.pem -in cert.pem -export -out mycert.pfx
+    // - on SChannel server, accepts a .pfx / PKCS#12 file with its private key,
+    // or a leaf-first PEM certificate chain if PrivateKeyFile is supplied
+    // - PEM needs Windows 7+ and a writable current-user CNG key store;
+    // non-root chain certificates are cached in CurrentUser\CA for Schannel
     CertificateFile: RawUtf8;
     /// input: PEM/PFX content of a certificate to be loaded
     // - on OpenSSL client or server, calls SSL_CTX_use_certificate() API
     // - not used on SChannel client
-    // - on SChannel server, expects a .pfx / PKCS#12 binary content
+    // - on SChannel server, accepts PFX binary or a leaf-first PEM chain
+    // with a separate PrivateKeyFile; takes precedence over CertificateFile
     CertificateBin: RawByteString;
     /// input: opaque pointer containing a certificate to be used
     // - on OpenSSL client or server, calls SSL_CTX_use_certificate() API
@@ -1140,13 +1141,14 @@ type
     /// input: PEM file name containing a private key to be loaded
     // - (Delphi) warning: encoded as UTF-8 not UnicodeString/TFileName
     // - on OpenSSL client or server, calls SSL_CTX_use_PrivateKey_file() API
-    // - not used on SChannel
+    // - on SChannel server, selects PEM loading (PKCS#8, RSA PKCS#1, EC SEC1,
+    // or encrypted PKCS#8 PBES2/PBKDF2/AES-CBC); not used on SChannel client
     PrivateKeyFile: RawUtf8;
     /// input: optional password to load the PrivateKey file
     // - see also OnPrivatePassword callback
     // - on OpenSSL client or server, calls
     // SSL_CTX_set_default_passwd_cb_userdata() API
-    // - on SChannel server, is the PFX/PKCS#12 import password
+    // - on SChannel server, is the PFX/PKCS#12 or encrypted PEM key password
     PrivatePassword: RawUtf8;
     /// input: opaque pointer containing a private key to be used
     // - on OpenSSL client or server, calls SSL_CTX_use_PrivateKey() API

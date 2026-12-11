@@ -4449,6 +4449,9 @@ var
   // - this unit defaults to minimal code, but overriden by mormot.core.rtti.pas
   GetEnumNameRtti: function(Info: pointer; Value: integer): PShortString;
 
+/// internal function to be used if mormot.core.text.pas is not available
+procedure UuidToText(const u: TGuid; var result: RawUtf8);
+
 /// direct conversion of a UTF-8 encoded string into a console OEM-encoded string
 // - under Windows, will use GetConsoleOutputCP() codepage, following CP_OEM
 // - under Linux, will expect the console to be defined with UTF-8 encoding
@@ -6951,7 +6954,7 @@ begin
   result := ShortToUuid(tmp, uuid); // may call mormot.core.text
 end;
 
-procedure UuidToText(const u: TGuid; var result: RawUtf8); // internal call
+procedure UuidToText(const u: TGuid; var result: RawUtf8);
 var
   tmp: ShortString;
 begin

@@ -60,8 +60,11 @@ uses
   mormot.lib.openssl11,
   mormot.net.acme,
   {$endif USE_OPENSSL}
-  {$ifdef SCHANNEL_VERIFY}
+  {$ifdef OSWINDOWS}
   mormot.lib.sspi,
+  mormot.crypt.x509,
+  {$endif OSWINDOWS}
+  {$ifdef SCHANNEL_VERIFY}
   mormot.crypt.openssl,
   mormot.crypt.win,
   {$endif SCHANNEL_VERIFY}
@@ -302,6 +305,8 @@ type
     procedure WinIocpWorker(Sender: TObject);
     procedure WinIocpLog(Level: TSynLogLevel; const Format: RawUtf8;
       const Args: array of const; Instance: TObject = nil);
+    /// native PEM/CNG credential loading, rejection and owned-key cleanup
+    procedure _SChannelPem;
     {$endif OSWINDOWS}
     // some DHCP tests
     procedure DoDHCPSetupStaticMac;
@@ -350,11 +355,11 @@ type
     /// virtual host selection, HTTP keep-alive and credential generation lifetime
     procedure _VirtualHosts;
     {$endif USE_OPENSSL}
-    {$ifdef SCHANNEL_VERIFY}
-    /// validate SChannel mTLS HTTPS server using a plain OpenSSL client
+    {$ifdef OSWINDOWS}
+    /// validate native PEM loading and, with OpenSSL, SChannel mTLS HTTPS
     // - override the main NewNetTls so can't be run in the background
     procedure _SChannel;
-    {$endif SCHANNEL_VERIFY}
+    {$endif OSWINDOWS}
   end;
 
 
@@ -18481,14 +18486,14 @@ type
   TSChannelTestFlags = set of (
    stfExpected, stfCallbacks, stfRejectEach, stfDisableTls13, stfOneWayTls,
    stfOpenSslServer, stfEachInvalid, stfHugeContent, stfKeyUpdate,
-   stfSchannelClient);
+   stfSchannelClient, stfPemServer, stfPemEncrypted);
 
   TRunCase = class
   public
     Test: TSynTestCase;
     Port: RawUtf8;
     Trust: TSChannelTestTrust;
-    Server, Authority, Client: ICryptCert;
+    Server, Authority, Client, Intermediate: ICryptCert;
     Flags: TSChannelTestFlags;
     fEachCount: integer;
     fEachUseful: integer;
@@ -18588,6 +18593,8 @@ var
   len, pos: integer;
   updated: boolean;
   ssl: PSSL;
+  chain: PX509DynArray;
+  found: boolean;
   net: TNetResult;
   log: ISynLog;
 begin
@@ -18637,6 +18644,20 @@ begin
       secure := NewOpenSslNetTls;
     end;
     secure.AfterConnection(socket, tls, 'localhost');
+    if Intermediate <> nil then
+    begin
+      // Inspect the actual TLS Certificate message: the OpenSSL client did
+      // not install the issuing CA or intermediate in its own trust store.
+      ssl := secure.GetRawTls;
+      if ssl = nil then
+        raise ESynException.Create('missing OpenSSL client context');
+      chain := ssl^.PeerCertificates; // borrowed certificates
+      found := false;
+      for pos := 0 to high(chain) do
+        if chain[pos]^.ToBinary = Intermediate.Save(cccCertOnly, '', ccfBinary) then
+          found := true;
+      Test.Check(found, 'PEM intermediate missing from TLS peer chain');
+    end;
     if stfHugeContent in Flags then
       request := Make([
         'POST /huge HTTP/1.1'#13#10 +
@@ -18780,7 +18801,7 @@ begin
   keyfile := '';
   raw := nil;
   InitNetTlsContext(tls);
-  if not (stfOpenSslServer in Flags) then
+  if not (stfOpenSslServer in Flags) and not (stfPemServer in Flags) then
   begin
     tls.CertificateBin := Server.Save(
       cccCertWithPrivateKey, '3des=mtls-test', ccfBinary);
@@ -18789,9 +18810,13 @@ begin
   else
   begin
     tls.CertificateBin := Server.Save(cccCertOnly, '', ccfPem);
-    keyfile := MakeString([Test.WorkDir, 'openssl-mtls-server-', Port, '.pem']);
+    if Intermediate <> nil then
+      tls.CertificateBin := tls.CertificateBin + Intermediate.Save(cccCertOnly, '', ccfPem);
+    keyfile := MakeString([Test.WorkDir, 'pem-mtls-server-', Port, '.pem']);
+    if stfPemEncrypted in Flags then
+      tls.PrivatePassword := 'mtls-test';
     Test.Check(FileFromString(
-      Server.Save(cccPrivateKeyOnly, '', ccfPem), keyfile));
+      Server.Save(cccPrivateKeyOnly, tls.PrivatePassword, ccfPem), keyfile));
     tls.PrivateKeyFile := StringToUtf8(keyfile);
   end;
   tls.ClientCertificateAuthentication := not (stfOneWayTls in Flags);
@@ -18899,13 +18924,19 @@ begin
   end;
 end;
 
+{$endif SCHANNEL_VERIFY}
+
+{$ifdef OSWINDOWS}
+
 procedure TNetworkProtocols._SChannel;
+{$ifdef SCHANNEL_VERIFY}
 var
   body: RawByteString; // reuse the same 16MB random content
   expectedHash: cardinal;
 
   procedure RunCase(const Port: RawUtf8; Trust: TSChannelTestTrust;
-    const Server, Authority, Client: ICryptCert; Flags: TSChannelTestFlags = []);
+    const Server, Authority, Client: ICryptCert; Flags: TSChannelTestFlags = [];
+    const Intermediate: ICryptCert = nil);
   var
     c: TRunCase;
   begin
@@ -18916,6 +18947,7 @@ var
     c.Server := Server;
     c.Authority := Authority;
     c.Client := Client;
+    c.Intermediate := Intermediate;
     c.Flags := Flags;
     c.Body := body;
     c.ExpectedHash := expectedHash;
@@ -18926,9 +18958,12 @@ var
   previous: TNewNetTls;
   algo: TCryptCertAlgo;
   store: TWinCertStore;
-  ca, unknownca: ICryptCert;
+  ca, unknownca, intermediate, chained: ICryptCert;
   server, valid, unknown, expired, wrongusage: ICryptCert;
+  {$endif SCHANNEL_VERIFY}
 begin
+  _SChannelPem;
+  {$ifdef SCHANNEL_VERIFY}
   if OSVersion < wSeven then // no TLS 1.2 available before Windows Seven
   begin
     AddConsole('Deprecated system: skipping SChannel mTLS');
@@ -18950,6 +18985,8 @@ begin
   ca := algo.Generate([cuCA, cuKeyCertSign], 'mORMot SChannel test CA');
   unknownca  := algo.Generate([cuCA, cuKeyCertSign], 'mORMot unknown test CA');
   server     := algo.Generate([cuTlsServer], 'localhost', ca);
+  intermediate := algo.Generate([cuCA, cuKeyCertSign], 'mORMot PEM intermediate', ca);
+  chained := algo.Generate([cuTlsServer], 'localhost', intermediate);
   valid      := algo.Generate([cuTlsClient], 'valid client', ca);
   unknown    := algo.Generate([cuTlsClient], 'unknown client', unknownca);
   expired    := algo.Generate([cuTlsClient], 'expired client', ca, -2, -10);
@@ -18998,6 +19035,15 @@ begin
     // existing one-way SChannel HTTPS behavior must remain unchanged
     RunCase('19002', sttFile, server, ca, nil,
       [stfExpected, stfOneWayTls]);
+    // same mTLS policy and wire handshake with native PEM server credentials
+    RunCase('19021', sttFile, server, ca, valid,
+      [stfExpected, stfPemServer, stfDisableTls13]);
+    RunCase('19022', sttFile, server, ca, valid,
+      [stfExpected, stfPemServer, stfPemEncrypted, stfDisableTls13]);
+    RunCase('19023', sttFile, server, ca, unknown,
+      [stfPemServer, stfDisableTls13]);
+    RunCase('19024', sttFile, chained, ca, valid,
+      [stfExpected, stfPemServer, stfDisableTls13], intermediate);
     // validate many TLS records (huge POST) over TLS 1.2
     RunCase('19003', sttFile, server, ca, valid,
       [stfExpected, stfHugeContent, stfDisableTls13]);
@@ -19066,11 +19112,128 @@ begin
   finally
     NewNetTls := previous;
   end;
+  {$endif SCHANNEL_VERIFY}
 end;
 
-{$endif SCHANNEL_VERIFY}
+procedure TNetworkProtocols._SChannelPem;
+const
+  PWD = 'mormot-pem-test';
+var
+  cert, other: ICryptCert;
+  leaf, key, wrong, encrypted: RawByteString;
+  identity: TWinCertIdentity;
+  provider: TWinCertKeyProviderInfo;
+  prov: NCRYPT_PROV_HANDLE;
+  imported: NCRYPT_KEY_HANDLE;
+  providerName, containerName: SynUnicode;
+  tls: TNetTlsContext;
+  secure: INetTls;
+  keyfile, certfile: TFileName;
+  rejected: boolean;
+  algo: TCryptAsymAlgo;
 
+  procedure Reject(const CertPem, KeyPem: RawByteString; const Password: SpiUtf8);
+  var
+    bad: TWinCertIdentity;
+  begin
+    rejected := false;
+    try
+      bad := TWinCertIdentity.CreatePem(CertPem, KeyPem, Password);
+      bad.Free;
+    except
+      on E: EOSSecurity do
+        rejected := true;
+    end;
+    Check(rejected, 'invalid PEM identity was accepted');
+  end;
 
+  procedure ImportAndRelease(const Pem: RawByteString; const Password: SpiUtf8);
+  begin
+    identity := TWinCertIdentity.CreatePem(leaf, Pem, Password);
+    try
+      Check(WinCertCtxtKeyProvider(identity.Certificate, provider));
+      Check(provider.ProviderType = 0);
+      Check(provider.Container <> '');
+      providerName := SynUnicode(provider.Provider);
+      containerName := SynUnicode(provider.Container);
+      prov := nil;
+      CheckEqual(NCrypt.OpenStorageProvider(prov, pointer(providerName), 0), 0);
+      if prov <> nil then
+      try
+        imported := nil;
+        CheckEqual(NCrypt.OpenKey(prov, imported, pointer(containerName), 0, 0), 0);
+        if imported <> nil then
+          NCrypt.FreeObject(imported);
+      finally
+        NCrypt.FreeObject(prov);
+      end;
+    finally
+      identity.Free;
+    end;
+    prov := nil;
+    CheckEqual(NCrypt.OpenStorageProvider(prov, pointer(providerName), 0), 0);
+    if prov <> nil then
+    try
+      imported := nil;
+      Check(NCrypt.OpenKey(prov, imported, pointer(containerName), 0, 0) <> 0,
+        'owned PEM CNG key survived destruction');
+      if imported <> nil then
+        NCrypt.FreeObject(imported);
+    finally
+      NCrypt.FreeObject(prov);
+    end;
+  end;
+
+begin
+  if (OSVersion < wSeven) or
+     (wsWeakCng in WindowsSpecs) then
+    exit;
+  for algo := low(TCryptAsymAlgo) to high(TCryptAsymAlgo) do
+    if algo in [caaES256, caaRS256] then
+    begin
+      cert := CryptCertX509[algo].Generate([cuTlsServer], 'localhost');
+      other := CryptCertX509[algo].Generate([cuTlsServer], 'localhost');
+      leaf := cert.Save(cccCertOnly, '', ccfPem);
+      key := cert.Save(cccPrivateKeyOnly, '', ccfPem);
+      wrong := other.Save(cccPrivateKeyOnly, '', ccfPem);
+      encrypted := cert.Save(cccPrivateKeyOnly, PWD, ccfPem);
+      keyfile := MakeString([WorkDir, 'schannel-native-key-', ord(algo), '.pem']);
+      certfile := MakeString([WorkDir, 'schannel-native-cert-', ord(algo), '.pem']);
+      try
+        ImportAndRelease(key, '');
+        ImportAndRelease(encrypted, PWD);
+        Reject(leaf, wrong, '');
+        Reject(leaf, encrypted, 'wrong-password');
+        Reject(leaf, key + key, '');
+        Reject(leaf + other.Save(cccCertOnly, '', ccfPem), key, '');
+        // Exercise the real low-level TLS entry point, without OpenSSL TLS.
+        Check(FileFromString(encrypted, keyfile));
+        InitNetTlsContext(tls);
+        tls.CertificateBin := leaf;
+        tls.PrivateKeyFile := StringToUtf8(keyfile);
+        tls.PrivatePassword := PWD;
+        secure := NewSChannelNetTls;
+        secure.AfterBind(nil, tls, 'localhost');
+        Check(tls.AcceptCert <> nil);
+        secure := nil;
+        Check(FileFromString(leaf, certfile));
+        InitNetTlsContext(tls, true, certfile, keyfile, PWD);
+        secure := NewSChannelNetTls;
+        secure.AfterBind(nil, tls, 'localhost');
+        Check(tls.AcceptCert <> nil);
+        secure := nil;
+      finally
+        secure := nil;
+        DeleteFile(keyfile);
+        DeleteFile(certfile);
+        FillZero(key);
+        FillZero(wrong);
+        FillZero(encrypted);
+      end;
+    end;
+end;
+
+{$endif OSWINDOWS}
 
 end.
 

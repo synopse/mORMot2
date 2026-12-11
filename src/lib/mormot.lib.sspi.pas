@@ -1320,12 +1320,12 @@ function MsiVerify(const MsiExeFile: TFileName;
 { **************** Low-Level Cryptography Next Generation (CNG) API }
 
 type
-  // define various CNG handles as abstract pointers
-  NCRYPT_HANDLE             = pointer;
-  NCRYPT_PROV_HANDLE        = type NCRYPT_HANDLE;
-  NCRYPT_KEY_HANDLE         = type NCRYPT_HANDLE;
-  NCRYPT_DESCRIPTOR_HANDLE  = type NCRYPT_HANDLE;
-  PNCRYPT_DESCRIPTOR_HANDLE = ^NCRYPT_DESCRIPTOR_HANDLE;
+  // keep the existing SSPI names as aliases of the raw Windows API types
+  NCRYPT_HANDLE             = mormot.core.os.security.NCRYPT_HANDLE;
+  NCRYPT_PROV_HANDLE        = mormot.core.os.security.NCRYPT_PROV_HANDLE;
+  NCRYPT_KEY_HANDLE         = mormot.core.os.security.NCRYPT_KEY_HANDLE;
+  NCRYPT_DESCRIPTOR_HANDLE  = mormot.core.os.security.NCRYPT_DESCRIPTOR_HANDLE;
+  PNCRYPT_DESCRIPTOR_HANDLE = mormot.core.os.security.PNCRYPT_DESCRIPTOR_HANDLE;
 
   /// RSA PKCS#1 padding parameters expected by NCryptSignHash()
   TBcryptPkcs1PaddingInfo = record
@@ -1358,12 +1358,10 @@ type
     nsmRsaPss);
 
 const
-  /// default Microsoft software Key Storage Provider
-  MS_KEY_STORAGE_PROVIDER = 'Microsoft Software Key Storage Provider';
-
-  // common NCrypt operation flags
-  NCRYPT_SILENT_FLAG      = $00000040;
-  NCRYPT_MACHINE_KEY_FLAG = $00000020;
+  // compatibility names for callers using mormot.lib.sspi alone
+  MS_KEY_STORAGE_PROVIDER = mormot.core.os.security.MS_KEY_STORAGE_PROVIDER;
+  NCRYPT_SILENT_FLAG      = mormot.core.os.security.NCRYPT_SILENT_FLAG;
+  NCRYPT_MACHINE_KEY_FLAG = mormot.core.os.security.NCRYPT_MACHINE_KEY_FLAG;
 
   // NCryptSignHash / NCryptDecrypt padding flags
   NCRYPT_NO_PADDING_FLAG   = $00000001;
@@ -1388,96 +1386,9 @@ type
   /// exception class raised during NCrypt / CNG API process
   ENCrypt = class(ExceptionWithProps);
 
-  /// dynamically loaded CNG key storage API (unavailable on Windows XP)
-  //- don't use TNCrypt.Create but global NCrypt factory function instead
-  TNCrypt = class(TSynLibrary)
-  public
-    /// open a CNG Key Storage Provider
-    // - pszProviderName may be e.g. MS_KEY_STORAGE_PROVIDER
-    // - returns ERROR_SUCCESS on success, or a NTE_* error code
-    // - the returned provider handle should be released by FreeObject()
-    OpenStorageProvider: function(var phProvider: NCRYPT_PROV_HANDLE;
-      pszProviderName: PWideChar; dwFlags: cardinal): integer; stdcall;
-    /// open an existing CNG key from a Key Storage Provider
-    // - the returned key should be released by FreeObject()
-    OpenKey: function(hProvider: NCRYPT_PROV_HANDLE;
-      var phKey: NCRYPT_KEY_HANDLE; pszKeyName: PWideChar;
-      dwLegacyKeySpec, dwFlags: cardinal): integer; stdcall;
-    /// create a new persisted or ephemeral CNG key
-    // - pszAlgId may be e.g. NCRYPT_RSA_ALGORITHM or NCRYPT_ECDSA_P256_ALGORITHM
-    // - pszKeyName=nil creates an ephemeral key, otherwise a persisted key
-    // - dwLegacyKeySpec is usually 0, or AT_KEYEXCHANGE/AT_SIGNATURE if needed
-    // - call SetProperty() as needed, then FinalizeKey() before using the key
-    // - the returned key handle should be released by FreeObject() or DeleteKey()
-    CreatePersistedKey: function(hProvider: NCRYPT_PROV_HANDLE;
-      var phKey: NCRYPT_KEY_HANDLE; pszAlgId, pszKeyName: PWideChar;
-      dwLegacyKeySpec, dwFlags: cardinal): integer; stdcall;
-    /// retrieve a property from a CNG provider or key object
-    GetProperty: function(hObject: NCRYPT_HANDLE; pszProperty: PWideChar;
-      pbOutput: pointer; cbOutput: cardinal; var pcbResult: cardinal;
-      dwFlags: cardinal): integer; stdcall;
-    /// set a property on a CNG provider or key object
-    // - pszProperty identifies the property, e.g. NCRYPT_LENGTH_PROPERTY
-    // - pbInput/cbInput contain the property value
-    // - some key properties should be set before FinalizeKey()
-    // - returns ERROR_SUCCESS on success, or a NTE_* error code
-    SetProperty: function(hObject: NCRYPT_HANDLE; pszProperty: PWideChar;
-      pbInput: pointer; cbInput, dwFlags: cardinal): integer; stdcall;
-    /// finalize a newly created or imported CNG key
-    // - applies the configured key properties and makes the key usable
-    // - should be called once after CreatePersistedKey() and SetProperty()
-    // - returns ERROR_SUCCESS on success, or a NTE_* error code
-    FinalizeKey: function(hKey: NCRYPT_KEY_HANDLE;
-      dwFlags: cardinal): integer; stdcall;
-    /// delete a persisted CNG key and release its handle
-    // - removes the key from its Key Storage Provider
-    // - the supplied handle should not be used after a successful call
-    // - returns ERROR_SUCCESS on success, or a NTE_* error code
-    DeleteKey: function(hKey: NCRYPT_KEY_HANDLE;
-      dwFlags: cardinal): integer; stdcall;
-    /// release a CNG provider or key handle
-    // - accepts handles returned by OpenStorageProvider(), CreatePersistedKey()
-    // and other NCrypt* functions
-    // - does not delete a persisted key from its provider
-    // - returns ERROR_SUCCESS on success, or a NTE_* error code
-    FreeObject: function(hObject: NCRYPT_HANDLE): integer; stdcall;
-    /// create a RSA or ECDSA signature over an already computed hash
-    SignHash: function(hKey: NCRYPT_KEY_HANDLE; pPaddingInfo: pointer;
-      pbHashValue: PByte; cbHashValue: cardinal; pbSignature: PByte;
-      cbSignature: cardinal; var pcbResult: cardinal;
-      dwFlags: cardinal): integer; stdcall;
-    /// decrypt one asymmetric encrypted block
-    // - added here already because it belongs to the same basic NCrypt surface
-    // - used by KeyDecryptPkcs1() for high-level RSA envelope decryption
-    Decrypt: function(hKey: NCRYPT_KEY_HANDLE; pbInput: PByte;
-      cbInput: cardinal; pPaddingInfo: pointer; pbOutput: PByte;
-      cbOutput: cardinal; var pcbResult: cardinal;
-      dwFlags: cardinal): integer; stdcall;
-    /// protect an in-memory secret using a CNG protection descriptor
-    // - hDescriptor defines how the secret is protected
-    // - pbData/cbData contain the clear-text input buffer
-    // - returns an allocated protected blob in ppbProtectedBlob/pcbProtectedBlob
-    // - release the returned buffer with LocalFree()
-    // - returns ERROR_SUCCESS on success, or a NTE_* / Win32 error code
-    ProtectSecret: function(hDescriptor: NCRYPT_DESCRIPTOR_HANDLE; dwFlags: cardinal;
-      pbData: pointer; cbData: cardinal; pMemPara: pointer; hWnd: HWND;
-      var ppbProtectedBlob: pointer; var pcbProtectedBlob: cardinal): integer; stdcall;
-    /// unprotect a blob previously generated by ProtectSecret()
-    // - returns the associated protection descriptor in phDescriptor
-    // - pbProtectedBlob/cbProtectedBlob contain the encrypted input blob
-    // - returns an allocated clear-text buffer in ppbData/pcbData
-    // - release the returned buffer with LocalFree()
-    // - close phDescriptor with CloseProtectionDescriptor() when done
-    // - returns ERROR_SUCCESS on success, or a NTE_* / Win32 error code
-    UnprotectSecret: function(phDescriptor: PNCRYPT_DESCRIPTOR_HANDLE; dwFlags: cardinal;
-      pbProtectedBlob: pointer; cbProtectedBlob: cardinal; pMemPara: pointer;
-      hWnd: HWND; var ppbData: pointer; var pcbData: cardinal): integer; stdcall;
-    /// release a CNG protection descriptor handle
-    // - accepts handles returned by protection descriptor APIs or UnprotectSecret()
-    // - the supplied handle should not be used after a successful call
-    // - returns ERROR_SUCCESS on success, or a NTE_* / Win32 error code
-    CloseProtectionDescriptor: function(
-      hDescriptor: NCRYPT_DESCRIPTOR_HANDLE): integer; stdcall;
+  /// higher-level CNG key helpers over the raw Windows security API
+  // - don't use TNCrypt.Create but global NCrypt factory function instead
+  TNCrypt = class(TWinNCryptApi)
   public
     /// same as FreeObject() but raise ENCrypt on XP instead of GPF
     function FreeSafe(hObject: NCRYPT_HANDLE): integer;
@@ -3224,37 +3135,25 @@ begin
     result := InitializeNCrypt; // delayed thread-safe loading
 end;
 
-const
-  NCRYPT_NAMES: array[0 .. 13] of PAnsiChar = (
-    'OpenStorageProvider',
-    'OpenKey',
-    'CreatePersistedKey',
-    'GetProperty',
-    'SetProperty',
-    'FinalizeKey',
-    'DeleteKey',
-    'FreeObject',
-    'SignHash',
-    'Decrypt',
-    '?ProtectSecret', // Win8+ APIs
-    '?UnprotectSecret',
-    '?CloseProtectionDescriptor',
-    nil);
-
 function InitializeNCrypt: TNCrypt;
 begin
   _NCryptSafe.Lock;
-  result := _NCrypt;
-  if result = nil then
-  begin
-    result := TNCrypt.Create;
-    if (OSVersion >= wVista) and            // not available on XP
-       not (wsWeakCng in WindowsSpecs) then // Wine only implements stubs
-       result.TryLoadResolve(['ncrypt.dll'], 'NCrypt', @NCRYPT_NAMES,
-         @@result.OpenStorageProvider, ESynSspi);
-    _NCrypt := result; // should be set last
+  try
+    result := _NCrypt;
+    if result = nil then
+    begin
+      result := TNCrypt.Create;
+      try
+        result.Load(ESynSspi);
+        _NCrypt := result; // should be set last
+      except
+        result.Free;
+        raise;
+      end;
+    end;
+  finally
+    _NCryptSafe.UnLock;
   end;
-  _NCryptSafe.UnLock;
 end;
 
 

@@ -2536,6 +2536,7 @@ type
   private
     fCertificate: pointer; // PCCERT_CONTEXT from RTL Windows or mormot.core
     fStore: HCERTSTORE;
+    fPemIdentity: TWinCertIdentity;
     fClientRootStore: HCERTSTORE;
     fChainEngine: HCERTCHAINENGINE;
     fCred: TCredHandle;
@@ -2650,7 +2651,7 @@ end;
 procedure TSChannelServerContext.LoadCertificate(Socket: TNetSocket;
   var Context: TNetTlsContext);
 var
-  pfx: RawByteString;
+  pfx, key: RawByteString;
   password: RawUtf8;
   err, flags, keyspec: cardinal;
   prov: HCRYPTPROV;
@@ -2669,8 +2670,33 @@ begin
   if (Context.CertificateRaw = nil) and
      (pfx = '') and
      (Context.CertificateFile <> '') then
-    // try to load from .PFX file
+    // CertificateBin overrides the certificate file, for either PEM or PFX
     pfx := StringFromFile(TFileName(Context.CertificateFile));
+  if (Context.CertificateRaw = nil) and
+     (Context.PrivateKeyFile <> '') then
+  begin
+    // PEM identity: all key import/chain handling stays in mormot.core.os.security.
+    // An explicitly configured but missing file must never select MY instead.
+    if pfx = '' then
+      raise ESChannel.Create('AfterBind: missing PEM certificate chain');
+    key := StringFromFile(TFileName(Context.PrivateKeyFile));
+    try
+      if key = '' then
+        raise ESChannel.Create('AfterBind: missing PEM private key');
+      password := Context.PrivatePassword;
+      if Assigned(Context.OnPrivatePassword) then
+        password := Context.OnPrivatePassword(Socket, @Context, nil);
+      fPemIdentity := TWinCertIdentity.CreatePem(pfx, key, password);
+      // Retain a separate reference so the existing destructor is unchanged.
+      fCertificate := CertDuplicateCertificateContext(fPemIdentity.Certificate);
+      if fCertificate = nil then
+        RaiseLastError('AfterBind: CertDuplicateCertificateContext', ESChannel);
+    finally
+      FillZero(key);
+      FillZero(RawByteString(password));
+    end;
+    exit; // CreatePem already checked certificate/private key correspondence
+  end;
   if (pfx = '') and
      (fCertificate = nil) then
   begin
@@ -3050,6 +3076,7 @@ begin
     CertFreeCertificateContext(fCertificate);
   if fStore <> nil then
     CertCloseStore(fStore, CERT_CLOSE_STORE_DEFAULT);
+  fPemIdentity.Free; // after FreeCredentialsHandle and certificate release
   inherited Destroy;
 end;
 
