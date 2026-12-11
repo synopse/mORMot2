@@ -3433,7 +3433,8 @@ begin
   result := false;
   if Path = nil then
     exit;
-  keeppos := (Path[0] <> '/') or (Path[1] = '/');
+  keeppos := (Path[0] <> '/') or
+             (Path[1] = '/');
   if keeppos then
     Save;
   result := Find(Path) and
@@ -9566,7 +9567,8 @@ begin
   fFileLoadFailed := not result;
   if fFileLoadFailed and
      ((ext = 2) or
-      ((ext < 0) and (fsoReadIni in fSettingsOptions))) then
+      ((ext < 0) and
+       (fsoReadIni in fSettingsOptions))) then
     if IniMissingSection(text, aSectionName) then
       fFileLoadFailed := false; // SaveIfNeeded merges the missing INI section
 end;
@@ -10177,7 +10179,8 @@ begin
   quote := #0;
   repeat
     beg := v;
-    while (v < ve) and (v^ <> '$') do
+    while (v < ve) and
+          (v^ <> '$') do
     begin
       if m = pmTemplate then
         if quote <> #0 then
@@ -10370,8 +10373,10 @@ ok: result := GotoNextNotSpace(result);
         begin
           // detect real // comments but keep valid http://... content
           if ((result^ = '#') or
-              ((result^ = '/') and (result[1] = '/'))) and
-             ((result = value) or (result[-1] <= ' ')) then
+              ((result^ = '/') and
+               (result[1] = '/'))) and
+             ((result = value) or
+              (result[-1] <= ' ')) then
             break;
           // unquoted value in $$ DSL section = till end of line or comment
           if result^ in ['\', '"'] then

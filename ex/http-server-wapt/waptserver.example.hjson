@@ -3,7 +3,22 @@
   server: {
     port: "127.0.0.1:8443"
     thread-count: 4
+    # options: [enable-logging]
+    # log: {
+    #   dest-folder: logs/access
+    #   format: "$time_iso8601 $hostname $request_method $uri $status $elapsedusec"
+    # }
   }
+  # Optional runtime log and HTTP telemetry. Paths are relative to the process.
+  # runtime-log: {
+  #   level: debug
+  #   dest-folder: logs/runtime
+  # }
+  # telemetry: {
+  #   csv: true
+  #   json: true
+  #   dest-folder: logs/telemetry
+  # }
   # Optional ACME and HTTP redirects. See proxy-configuration.md first.
   # acme: {
   #   key-store-folder: acme-store

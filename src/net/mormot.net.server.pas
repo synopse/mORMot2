@@ -513,6 +513,7 @@ type
   // - hsoNoXPoweredHeader excludes 'X-Powered-By: mORMot 2 synopse.info' header
   // - hsoCreateSuspended won't start the server thread immediately
   // - hsoLogVerbose could be used to debug a server in production
+  // - hsoAuditLog enables security audit metadata on THttpAsyncServer
   // - hsoIncludeDateHeader will always include a "Date: ..." HTTP header
   // - hsoEnableTls enables TLS support for THttpServer socket server, using
   // Windows SChannel API or OpenSSL - call WaitStarted() to set the certificates
@@ -566,7 +567,8 @@ type
     hsoIocpWriteDirect,
     hsoDebugError,
     hsoRelayWork,
-    hsoStrictRequestHost);
+    hsoStrictRequestHost,
+    hsoAuditLog);
 
   /// how a THttpServerGeneric class is expected to process incoming requests
   THttpServerOptions = set of THttpServerOption;
@@ -3114,10 +3116,10 @@ end;
 
 procedure THttpServerGeneric.DoIdle(tix64: Int64; sec32: cardinal);
 begin // is called at most every second, but maybe up to 5 seconds delay
-  if Assigned(fLogger) then
-    fLogger.OnIdle(tix64)      // flush log file(s) on idle server
-  else if Assigned(fAnalyzer) then
-    fAnalyzer.OnIdle(tix64);   // consolidate telemetry if needed
+  if Assigned(fAnalyzer) then
+    fAnalyzer.OnIdle(tix64)   // consolidate telemetry and flush chained logs
+  else if Assigned(fLogger) then
+    fLogger.OnIdle(tix64);
   if Assigned(fOnIdle) then
     fOnIdle(self, tix64);      // custom callback
 end;

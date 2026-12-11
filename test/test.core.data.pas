@@ -11025,7 +11025,7 @@ var
   d: double;
   s: single;
   c: currency;
-  q: QWord;
+  {$ifdef HASQWORD} q: QWord; {$endif}
   i: PtrInt;
   v: variant;
 

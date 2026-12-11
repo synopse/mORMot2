@@ -774,7 +774,7 @@ type
   // unless acoOnErrorContinue is defined
   // - acoNoLogRead and acoNoLogWrite could reduce the log verbosity
   // - acoVerboseLog will log transmitted frames content, for debugging purposes
-  // - acoRelayWork enables queued relay actions on the existing writer
+  // - acoAuditLog enables security decision logging via DoAuditLog() at sllUserAuth
   // - acoWritePollOnly and acoWriteNoLoop will be translated into
   // paoWritePollOnly/paoWriteNoLoop raw async TPollAsyncSockets options
   // - acoDebugReadWriteLog would make low-level send/receive logging
@@ -793,11 +793,13 @@ type
   // - acoIocpWriteDirect try sending data in the thread pool instead of the
   // THttpAsyncConnections writing thread - may help serving files on Windows
   // - acoCreateSuspended makes TAsyncConnections thread start suspended
+  // - acoRelayWork enables queued relay actions on the existing writer
   TAsyncConnectionsOptions = set of (
     acoOnErrorContinue,
     acoNoLogRead,
     acoNoLogWrite,
     acoVerboseLog,
+    acoAuditLog,
     acoWritePollOnly,
     acoDebugReadWriteLog,
     acoNoConnectionTrack,
@@ -1012,6 +1014,11 @@ type
     // $   fOwner.LogVerbose(self, ..., fRd);
     procedure LogVerbose(connection: TPollAsyncConnection; const ident: RawUtf8;
       const identargs: array of const; const data: TRawByteStringBuffer);
+    /// emit a security audit event at sllUserAuth
+    // - callers should check acoAuditLog in Options before preparing arguments
+    // - overrides must be thread-safe and handle metadata only
+    procedure DoAuditLog(const TextFmt: RawUtf8; const TextArgs: array of const;
+      Instance: TObject); virtual;
     /// the current monotonic time elapsed, evaluated in seconds
     // - GetTickSecs value set at most every 500ms by ProcessIdleTix()
     property LastOperationSec: TAsyncConnectionSec
@@ -4219,6 +4226,10 @@ begin
     if (aLog = nil) or
        not (sllTrace in aLog.Family.Level) then
       exclude(aOptions, acoVerboseLog); // no need to check verbose
+  if acoAuditLog in aOptions then
+    if (aLog = nil) or
+       not (sllUserAuth in aLog.Family.Level) then
+      exclude(aOptions, acoAuditLog);
   if Assigned(aLog) and
      (acoDebugReadWriteLog in aOptions) then
   begin
@@ -4915,6 +4926,13 @@ begin
   if (self <> nil) and
      Assigned(fLogClass) then
     fLogClass.Add.Log(Level, TextFmt, TextArgs, Instance);
+end;
+
+procedure TAsyncConnections.DoAuditLog(const TextFmt: RawUtf8;
+  const TextArgs: array of const; Instance: TObject);
+begin
+  if fLogClass <> nil then
+    fLogClass.Add.Log(sllUserAuth, TextFmt, TextArgs, Instance);
 end;
 
 function TAsyncConnections.ConnectionCreate(aSocket: TNetSocket;
@@ -6079,12 +6097,18 @@ begin
           EAsyncConnections.RaiseUtf8('%.Missing negotiated virtual host', [self]);
       end;
     except
+      if acoAuditLog in fOptions then
+        DoAuditLog('AfterAccept conn=% check=tls result=fail',
+          [Sender.fHandle], Sender);
       // ProcessRead will close the socket: don't attempt TLS close_notify
       if Sender.fSecure <> nil then
         Sender.fSecure.SocketClosed;
       Sender.fSocket.SetLinger(-1);
       raise;
     end;
+    if acoAuditLog in fOptions then
+      DoAuditLog('AfterAccept conn=% check=tls result=ok host=%',
+        [Sender.fHandle, Sender.fTlsHostIndex], Sender);
     if acoVerboseLog in fOptions then
       DoLog(sllTrace, 'AfterAccept % %',
         [Sender.fSocket, Sender.fSecure.GetCipherName], Sender);
@@ -6949,6 +6973,7 @@ begin
     fHttp.Options := fHttp.Options + [hroHeadersUnfiltered, hroStrictFramingHeaders];
   end;
   fHeadersSec := 0;
+  fAfterResponseStart := 0;
   fBytesRecv := 0; // reset stats
   fBytesSend := 0;
 end;
@@ -7021,6 +7046,7 @@ begin
   if fRequest <> nil then
     fRequest.ClearVerifiedAuthentication;
   fResolvedForwardedFor := '';
+  fAfterResponseStart := 0;
   fHttp.Reset;
   if fServer <> nil then
   begin
@@ -7443,10 +7469,6 @@ end;
 
 function THttpAsyncServerConnection.DecodeHeaders: integer;
 begin
-  // compute the flags corresponding to this request
-  fRequestFlags := HTTP_TLS_FLAGS[Assigned(fSecure)] +
-                   HTTP_UPG_FLAGS[hfConnectionUpgrade in fHttp.HeaderFlags] +
-                   HTTP_10_FLAGS[rfHttp10 in fHttp.ResponseFlags];
   // support optional Basic/Digest authentication
   if (hfHasAuthorization in fHttp.HeaderFlags) and
      (fServer.Authorize <> hraNone) then
@@ -7486,10 +7508,13 @@ function THttpAsyncServerConnection.DoReject(status: integer;
   const ExtraHeader: RawUtf8; E: Exception): TPollAsyncSocketOnReadWrite;
 var
   len, sent: integer; // should not be PtrInt
-  www, keepalive: boolean;
+  www, keepalive, sentok: boolean;
   headers: RawUtf8;
 begin
   result := soClose;
+  if acoAuditLog in fOwner.fOptions then
+    fOwner.DoAuditLog('DoReject conn=% status=%',
+      [fHandle, status], self);
   if status = HTTP_TEAPOT then // from hsoRejectBotUserAgent
   begin
     len := ord(HTTP_BANIP_RESPONSE[0]);
@@ -7521,23 +7546,39 @@ begin
       else
         keepalive := false;
     end;
+    sentok := true;
     if pWrite in fPipelineState then
       fWr.Append(pointer(fHttp.Content), len) // preserve response order
     else
     begin
       sent := len;
-      if (Send(pointer(fHttp.Content), sent) <> nrOK) or
-         (sent <> len) then
+      sentok := (Send(pointer(fHttp.Content), sent) = nrOK) and
+                (sent = len);
+      if not sentok then
         keepalive := false; // never reuse after a truncated response
     end;
+    fRespStatus := status;
     if www then
     begin
       fServer.IncStat(grWwwAuthenticate);
       if not keepalive then
         include(fHttp.HeaderFlags, hfConnectionClose);
+      if not sentok then
+        fAfterResponseStart := 0;
       fHttp.State := hrsResponseDone;
       result := AfterWrite;
       exit;
+    end;
+    // These are complete HTTP responses even though the socket will close.
+    // Log while the parsed request is still available, as in pipelined DoResponse.
+    if sentok and
+       ((status = HTTP_UNAUTHORIZED) or
+        (status = HTTP_NOTFOUND) or
+        (status = HTTP_MISDIRECTED_REQUEST)) and
+       Assigned(fServer.fOnAfterResponse) then
+    begin
+      fHttp.State := hrsResponseDone;
+      DoAfterResponse;
     end;
   end;
   fServer.IncStat(grRejected);
@@ -7648,10 +7689,22 @@ begin
       result := DoReject(HTTP_BADREQUEST);
     exit;
   end;
+  if Assigned(fServer.fOnAfterResponse) then
+    QueryPerformanceMicroSeconds(fAfterResponseStart);
+  fConnectionID := fHandle; // ID is local socket handle by default
+  fRequestFlags := HTTP_TLS_FLAGS[Assigned(fSecure)] +
+                   HTTP_UPG_FLAGS[hfConnectionUpgrade in fHttp.HeaderFlags] +
+                   HTTP_10_FLAGS[rfHttp10 in fHttp.ResponseFlags];
+  // never inherit a resolved address from a previous keep-alive request
+  if pointer(fRemoteIP) <> pointer(fOriginalRemoteIP) then
+    fRemoteIP := fOriginalRemoteIP;
   if fTlsHostIndex <> 0 then
     if HttpParseHostAuthorityFailed(fHttp.Host, fTlsServerName) then
     begin
       fKeepAliveMaxSec := 0;
+      if acoAuditLog in fOwner.fOptions then
+        fOwner.DoAuditLog('DoHeaders conn=% check=host-sni result=fail',
+          [fHandle], self);
       result := DoReject(HTTP_MISDIRECTED_REQUEST, 'Connection: close'#13#10);
       exit;
     end;
@@ -7669,7 +7722,6 @@ begin
     exit; // reject before any route callback or upstream connect
   end;
   fHttp.ParseHeaderFinalize;
-  fConnectionID := fHandle; // ID is local socket handle by default
   if HasFlagFast(fHttp10Port) and
      Assigned(fServer.fOnHttp10Request) then
   begin
@@ -7689,9 +7741,6 @@ begin
       result := soContinue; // AfterWrite closes once all output is sent
     exit;
   end;
-  // never inherit a resolved address from a previous keep-alive request
-  if pointer(fRemoteIP) <> pointer(fOriginalRemoteIP) then
-    fRemoteIP := fOriginalRemoteIP;
   fServer.ParseRemoteIPConnID(fHttp.Headers, fRemoteIP, fConnectionID,
     {ResolveIP=}not Assigned(fServer.fOnResolveRemoteIP));
   if Assigned(fServer.fOnResolveRemoteIP) then
@@ -7934,8 +7983,6 @@ begin
     // ProcessRead exit skips its rearm when the endpoint has been claimed
     if not Front.SetFlag(fProcessing) then
       LockedInc32(@Front.fServer.fCurrentProcess);
-    if Assigned(Front.fServer.OnAfterResponse) then
-      QueryPerformanceMicroSeconds(Front.fAfterResponseStart);
     res := Front.fServer.Clients.StartRequest(nil, Url, Front.fHttp.CommandMethod,
       Headers, '', nil, nil, nil, [], '', '', self, @Addr, {aProxyHeaders=}true, Host);
     if res <> nrOk then
@@ -8608,8 +8655,6 @@ begin
       end;
     end;
   // prepare the HTTP/REST process reusing the THttpServerRequest instance
-  if Assigned(fServer.OnAfterResponse) then
-    QueryPerformanceMicroSeconds(fAfterResponseStart);
   op := GetConnectionOpaque;
   auth := nil;
   authstatus := hraNone;
@@ -8764,8 +8809,11 @@ procedure THttpAsyncServerConnection.DoAfterResponse;
 var
   ctx: TOnHttpServerAfterResponseContext;
 begin
+  if fAfterResponseStart = 0 then
+    exit;
   QueryPerformanceMicroSeconds(ctx.ElapsedMicroSec);
   dec(ctx.ElapsedMicroSec, fAfterResponseStart);
+  fAfterResponseStart := 0;
   ctx.Connection := fConnectionID;
   ctx.Method     := pointer(fHttp.CommandMethod);
   ctx.Host       := pointer(fHttp.Host);
@@ -8992,6 +9040,8 @@ begin
     aco := ASYNC_OPTION_VERBOSE // for server debugging
   else
     aco := ASYNC_OPTION_PROD;   // default is to log only errors/warnings
+  if hsoAuditLog in ProcessOptions then
+    include(aco, acoAuditLog);
   if hsoRelayWork in ProcessOptions then
     include(aco, acoRelayWork);
   if hsoHeadersInterning in ProcessOptions then
@@ -9029,8 +9079,10 @@ begin
     KeepAliveTimeOut, ProcessOptions, aLog);
   // bind and prepare the actual thread-pooled connections async server
   include(aco, acoCreateSuspended);
+  if aLog = nil then
+    aLog := TSynLog; // default async log family
   fAsync := fConnectionsClass.Create(aPort, OnStart, OnStop,
-    fConnectionClass, fProcessName, TSynLog, aco, ServerThreadPoolCount);
+    fConnectionClass, fProcessName, aLog, aco, ServerThreadPoolCount);
   // publish every relationship needed by fAsync.DoExecute and Start + Bind
   fAsync.fAsyncServer := self;
   fAsync.fSelectCredential := fSelectCredential;

@@ -4,11 +4,13 @@ Run: python3 test_virtual_hosts.py /path/to/waptserver [--schannel] [--acme | --
 On Windows run again with --schannel; --tls13 needs OS/provider TLS 1.3.
 """
 import argparse
+import base64
 import http.client
 import json
 from pathlib import Path
 from queue import Empty, Queue
 from shutil import copyfile
+import re
 import socket
 import ssl
 import subprocess
@@ -18,6 +20,8 @@ import time
 
 
 NAMES = ("agent.example.org", "repo.example.org", "strict.example.org")
+AUDIT_MARKER = "wapt-observability-secret-marker"
+AUDIT_TOKEN = base64.b64encode(("reader:" + AUDIT_MARKER).encode()).decode()
 
 
 def openssl(*args):
@@ -80,8 +84,8 @@ def prepare(root, port, schannel, tls13):
     return config, trust, certs
 
 
-def request(sock, host, expected, path="/probe"):
-    sock.sendall(("GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\n\r\n").encode())
+def request(sock, host, expected, path="/probe", headers=""):
+    sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n").encode())
     response = http.client.HTTPResponse(sock)
     response.begin()
     response.read()
@@ -89,6 +93,7 @@ def request(sock, host, expected, path="/probe"):
     if expected == 421:
         assert response.getheader("Connection", "").lower() == "close"
         assert sock.recv(1) == b"", "mismatch did not close the TLS connection"
+    return response
 
 
 def fragment_client_hello(data):
@@ -209,6 +214,49 @@ def check_acme(store, http_port, pending):
             conn.close()
 
 
+def enable_observability(root, config):
+    settings = json.loads(config.read_text())
+    settings["server"].update({
+        "options": ["enable-logging"],
+        "log": {"dest-folder": "access",
+                "format": "$uri $status $elapsedusec"},
+    })
+    settings["runtime-log"] = {"level": "debug", "dest-folder": "runtime"}
+    settings["telemetry"] = {"csv": True, "json": True, "dest-folder": "telemetry"}
+    config.write_text(json.dumps(settings))
+    routes = root / "agent.json"
+    rules = json.loads(routes.read_text())
+    rules.append({"path": "/audit-auth", "return-status": 403,
+                  "require-client-certificate": False,
+                  "authentication": {"mode": "basic", "realm": "audit",
+                                     "users": {"reader": "expected"}}})
+    routes.write_text(json.dumps(rules))
+
+
+def check_observability(cwd):
+    access = (cwd / "access/access.log").read_text()
+    expected = {"/audit-auth": 401, "/audit-missing": 404, "/audit-host": 421}
+    entries = {}
+    for uri, status, elapsed in (line.split() for line in access.splitlines()):
+        if uri in expected:
+            assert uri not in entries, access
+            assert 0 <= int(elapsed) < 5_000_000, (uri, elapsed)
+            entries[uri] = int(status)
+    assert entries == expected, access
+    audit = "\n".join(p.read_text() for p in (cwd / "runtime").glob("*.log"))
+    for outcome in ("ok", "fail"):
+        assert re.search(rf"AfterAccept conn=\d+ check=tls result={outcome}\b", audit)
+    assert re.search(r"Authorize conn=\d+ check=client-cert result=", audit)
+    assert re.search(r"DoHeaders conn=\d+ check=host-sni result=fail", audit)
+    assert re.search(r"\bauth\s+[^\r\n]*Authenticate conn=\d+ "
+                     r"check=credential provider=1 result=asrIncorrectPassword\b", audit)
+    assert AUDIT_MARKER not in access and AUDIT_MARKER not in audit
+    assert AUDIT_TOKEN not in audit and "Authorization:" not in audit
+    telemetry = cwd / "telemetry"
+    assert (telemetry / "telemetry.csv").stat().st_size > 0
+    assert sum(row["c"] for row in json.loads((telemetry / "telemetry.json").read_text())) > 0
+
+
 def run(executable, schannel=False, tls13=False, acme=False, pending=False):
     acme = acme or pending
     with tempfile.TemporaryDirectory() as working:
@@ -223,6 +271,8 @@ def run(executable, schannel=False, tls13=False, acme=False, pending=False):
         config, trust, certs = prepare(root, address[1], schannel and not acme, tls13)
         if acme:
             store = enable_acme(root, config, http_port, pending)
+        else:
+            enable_observability(root, config)
         # Running from a different directory also tests relative configuration paths.
         elsewhere = root / "cwd"
         elsewhere.mkdir()
@@ -261,6 +311,15 @@ def run(executable, schannel=False, tls13=False, acme=False, pending=False):
                 return ctx
 
             agent, repo, strict = NAMES
+            if not acme:
+                with connect(agent) as tls:
+                    response = request(tls, agent, 401, "/audit-auth?" + AUDIT_MARKER,
+                                       f"Authorization: Basic {AUDIT_TOKEN}\r\n")
+                    assert response.getheader("WWW-Authenticate").startswith("Basic ")
+                    request(tls, agent, 403)  # same TLS connection after the challenge
+                    request(tls, agent, 404, "/audit-missing")
+                with connect(agent) as tls:
+                    request(tls, repo, 421, "/audit-host")
             with connect(agent) as tls:
                 assert tls.getpeercert(binary_form=True) == certs[agent]
                 request(tls, agent, 403)
@@ -320,6 +379,8 @@ def run(executable, schannel=False, tls13=False, acme=False, pending=False):
                 process.wait()
                 raise
         assert process.returncode == 0, process.returncode
+        if not acme:
+            check_observability(elsewhere)
 
 
 if __name__ == "__main__":

@@ -13024,7 +13024,7 @@ var
 begin
   p := buf;
   if (p <> nil) and
-     (p <> @tmp) then
+     (p <> @tmp) then // begin ... end because exit fails on Delphi <= 2010 :(
   begin
     FreeMem(p);
     buf := nil;

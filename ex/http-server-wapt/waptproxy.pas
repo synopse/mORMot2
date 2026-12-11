@@ -9,6 +9,7 @@ uses
   sysutils,
   mormot.core.base,
   mormot.core.os,
+  mormot.core.log,
   mormot.core.search,
   mormot.net.acme,
   mormot.net.http,
@@ -16,6 +17,32 @@ uses
   mormot.net.proxy;
 
 type
+  TWaptRuntimeLogSettings = class(TSynPersistent)
+  protected
+    fLevel: TAppLogLevel;
+    fDestFolder: TFileName;
+  public
+    procedure Apply;
+  published
+    property Level: TAppLogLevel
+      read fLevel write fLevel;
+    property DestFolder: TFileName
+      read fDestFolder write fDestFolder;
+  end;
+
+  TWaptTelemetrySettings = class(TSynPersistent)
+  protected
+    fCsv, fJson: boolean;
+    fDestFolder: TFileName;
+  published
+    property Csv: boolean
+      read fCsv write fCsv;
+    property Json: boolean
+      read fJson write fJson;
+    property DestFolder: TFileName
+      read fDestFolder write fDestFolder;
+  end;
+
   /// application settings added to the native proxy's routing and ACL settings
   TWaptRouteSettings = class(THttpProxyUrlSettings)
   protected
@@ -37,10 +64,17 @@ type
 
   TWaptProxySettings = class(TAcmeHttpProxySettings)
   protected
+    fRuntimeLog: TWaptRuntimeLogSettings;
+    fTelemetry: TWaptTelemetrySettings;
     function LoadUrlSettings(One: THttpProxyUrlSettings;
       const Json: RawUtf8): boolean; override;
   public
     constructor Create; override;
+  published
+    property RuntimeLog: TWaptRuntimeLogSettings
+      read fRuntimeLog write fRuntimeLog;
+    property Telemetry: TWaptTelemetrySettings
+      read fTelemetry write fTelemetry;
   end;
 
   TWaptProxyServer = class(TAcmeHttpProxyServer)
@@ -57,6 +91,34 @@ uses
   mormot.crypt.core,
   mormot.net.sock,
   mormot.net.async;
+
+procedure TWaptRuntimeLogSettings.Apply;
+var
+  folder: TFileName;
+  log: TSynLogFamily;
+  levels: TSynLogLevels;
+begin
+  if (self = nil) or (fLevel = aplNone) then
+    exit;
+  folder := fDestFolder;
+  if folder = '' then
+    folder := GetSystemPath(spLog);
+  folder := EnsureDirectoryExists(folder, EHttpProxyServer);
+  if not IsDirectoryWritable(folder, [idwExcludeWinSys]) then
+    EHttpProxyServer.RaiseUtf8('Read-only runtime-log folder %', [folder]);
+  log := TSynLog.Family;
+  log.DestinationPath := folder;
+  log.RotateFileSizeKB := 10240;
+  log.RotateFileCount := 4;
+  // This family is also used by the framework. Keep wire traces and exception
+  // dumps off, even at the debug setting.
+  levels := [sllError];
+  if fLevel >= aplInfo then
+    include(levels, sllNewRun);
+  if fLevel = aplDebug then
+    include(levels, sllUserAuth);
+  log.Level := levels;
+end;
 
 procedure TWaptRouteSettings.ForwardIdentity(Ctxt: THttpServerRequest;
   var Headers: RawUtf8);
@@ -164,8 +226,27 @@ begin
 end;
 
 procedure TWaptProxyServer.SetServer(var Options: THttpServerOptions);
+var
+  config: TWaptProxySettings;
+  telemetry: TWaptTelemetrySettings;
 begin
+  config := TWaptProxySettings(fSettings);
+  // Keep runtime tracing independent from the raw HTTP frame logger.
+  exclude(Options, hsoLogVerbose);
+  if (config.RuntimeLog <> nil) and (config.RuntimeLog.Level = aplDebug) then
+    include(Options, hsoAuditLog);
+  telemetry := config.Telemetry;
+  if telemetry <> nil then
+  begin
+    if telemetry.Csv then
+      include(Options, hsoTelemetryCsv);
+    if telemetry.Json then
+      include(Options, hsoTelemetryJson);
+  end;
   inherited SetServer(Options);
+  if (telemetry <> nil) and (telemetry.DestFolder <> '') and
+     (Server.Analyzer <> nil) then
+    Server.Analyzer.DestFolder := telemetry.DestFolder;
   // Archive routes use a 60-second inactivity window, including Socket.IO.
   Server.ServerKeepAliveTimeOut := 60000;
 end;

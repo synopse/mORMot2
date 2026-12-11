@@ -7258,8 +7258,8 @@ end;
 { **************** Basic ASN.1 Support }
 
 // the longest OID described in the OID repository has 171 chars and 34 arcs
-// the greatest number for an OID arc has 39 digits (to store 128-bit UUID), but
-// we limit to 32-bit - see https://oid-base.com/faq.htm#size-limitations
+// the greatest number for an OID arc has 39 digits (to store 128-bit UUID),
+// but we limit to 32-bit - see https://oid-base.com/faq.htm#size-limitations
 
 procedure AsnEncOidShort(OidText: PUtf8Char; var Dest: ShortString);
 var

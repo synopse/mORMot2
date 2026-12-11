@@ -1118,6 +1118,7 @@ type
 
   /// the available high-level options for THttpProxyServerMainSettings
   // - psoLogVerbose could be used to debug a server in production
+  // - psoAuditLog enables security decision logging as sllUserAuth
   // - psoExcludeDateHeader won't include the default "Date: ..." HTTP header
   // - psoHttpsSelfSigned will enable HTTPS with a self-signed certificate
   // - psoReusePort will set SO_REUSEPORT on POSIX, to bind several servers
@@ -1128,6 +1129,7 @@ type
   // - psoDisableGzip won't use runtime gzip content compression
   THttpProxyServerOption = (
     psoLogVerbose,
+    psoAuditLog,
     psoExcludeDateHeader,
     psoHttpsSelfSigned,
     psoReusePort,
@@ -4016,16 +4018,29 @@ end;
 function THttpProxyUrl.Authorize(Ctxt: THttpServerRequest): cardinal;
 var
   conn: THttpAsyncServerConnection;
+  async: THttpAsyncConnections;
+  allowed: boolean;
 begin
+  async := fOwner.fServer.Async;
   result := HTTP_FORBIDDEN;
-  if ((fAllowedIP4 <> nil) or fAllowedIP6Loopback) and
-     not IsAllowedPeer(Ctxt) then
-    exit;
+  if (fAllowedIP4 <> nil) or fAllowedIP6Loopback then
+  begin
+    allowed := IsAllowedPeer(Ctxt);
+    if acoAuditLog in async.Options then
+      async.DoAuditLog('Authorize conn=% check=peer result=%',
+        [Ctxt.ConnectionID, BOOL_STR[allowed]], self);
+    if not allowed then
+      exit;
+  end;
   if fSettings.RequireClientCertificate then
   begin
     conn := THttpAsyncServerConnection(Ctxt.Connection);
-    if (conn = nil) or
-       (conn.VerifiedClientCertificate = '') then
+    allowed := (conn <> nil) and
+               (conn.VerifiedClientCertificate <> '');
+    if acoAuditLog in async.Options then
+      async.DoAuditLog('Authorize conn=% check=client-cert result=%',
+        [Ctxt.ConnectionID, BOOL_STR[allowed]], self);
+    if not allowed then
     begin
       result := HTTP_UNAUTHORIZED;
       exit;
@@ -4136,6 +4151,8 @@ var
   i, selected: PtrInt;
   authstatus: THttpServerRequestAuthentication;
   tls, valid: boolean;
+  verdict: TAuthServerResult;
+  async: THttpAsyncConnections;
 begin
   result := HTTP_FORBIDDEN;
   if Ctxt.AuthenticationOpaque <> nil then
@@ -4170,6 +4187,7 @@ begin
   req.Opaque := Ctxt.ConnectionID;
   Split(auth, ' ', scheme, req.Token);
   req.Token := TrimU(req.Token);
+  async := fOwner.fServer.Async;
   selected := -1;
   for i := 0 to length(fAuthentication) - 1 do
     if PropNameEquals(scheme, fAuthentication[i].Scheme) then
@@ -4177,17 +4195,46 @@ begin
       selected := i;
       break;
     end;
-  if selected >= 0 then
+  if selected < 0 then
+  begin
+    if acoAuditLog in async.Options then
+      async.DoAuditLog('Authenticate conn=% check=credential result=skipped',
+        [Ctxt.ConnectionID], self);
+  end
+  else
   begin
     if not tls and PropNameEquals(fAuthentication[selected].Scheme, 'Basic') then
+    begin
+      if acoAuditLog in async.Options then
+        async.DoAuditLog('Authenticate conn=% check=basic-tls result=fail',
+          [Ctxt.ConnectionID], self);
       exit; // do not solicit or validate Basic passwords over cleartext HTTP
+    end;
     try
-      if fAuthentication[selected].Runtime.RequiresChannelBinding and
-         not ProxyChannelBinding(Ctxt, req.ChannelBinding) then
-        exit; // never silently downgrade an explicitly required binding
-      if (req.Token <> '') and
-         (fAuthentication[selected].Runtime.Authenticate(
-           fAuthentication[selected].Scheme, req, user, response) = asrMatch) and
+      if fAuthentication[selected].Runtime.RequiresChannelBinding then
+      begin
+        valid := ProxyChannelBinding(Ctxt, req.ChannelBinding);
+        if acoAuditLog in async.Options then
+          async.DoAuditLog(
+            'Authenticate conn=% check=channel-binding result=%',
+            [Ctxt.ConnectionID, BOOL_STR[valid]], self);
+        if not valid then
+          exit;
+      end;
+      verdict := asrUnknownUser;
+      if req.Token <> '' then
+      begin
+        verdict := fAuthentication[selected].Runtime.Authenticate(
+          fAuthentication[selected].Scheme, req, user, response);
+        if acoAuditLog in async.Options then
+          async.DoAuditLog(
+            'Authenticate conn=% check=credential provider=% result=%',
+            [Ctxt.ConnectionID, selected + 1, ToText(verdict)^], self);
+      end
+      else if acoAuditLog in async.Options then
+        async.DoAuditLog('Authenticate conn=% check=credential result=skipped',
+          [Ctxt.ConnectionID], self);
+      if (verdict = asrMatch) and
          (user <> '') and
          (PosExChar(#127, user) = 0) and
          not HasControlChars(pointer(user), length(user)) then
@@ -4213,6 +4260,10 @@ begin
       end;
     except
       // provider exceptions must fail closed; never log a credential/token
+      if acoAuditLog in async.Options then
+        async.DoAuditLog(
+          'Authenticate conn=% check=credential provider=% result=error',
+          [Ctxt.ConnectionID, selected + 1], self);
       Ctxt.ClearVerifiedAuthentication;
       result := HTTP_FORBIDDEN;
     end;
@@ -5750,6 +5801,8 @@ begin
   if Assigned(log) and
      (psoLogVerbose in fSettings.Server.Options) then
     include(hso, hsoLogVerbose);
+  if psoAuditLog in fSettings.Server.Options then
+    include(hso, hsoAuditLog);
   if psoExcludeDateHeader in fSettings.Server.Options then
     exclude(hso, hsoIncludeDateHeader);
   if psoReusePort in fSettings.Server.Options then
@@ -6688,6 +6741,11 @@ begin
   req.Ctxt := Ctxt;
   req.Server := fServer;
   result := req.StartRoute(One, Early);
+  if (acoAuditLog in fServer.Async.Options) and
+     (result >= 400) and
+     (result <= 599) then
+    fServer.Async.DoAuditLog('OnAsyncProxy conn=% status=%',
+      [Ctxt.ConnectionID, result], self);
 end;
 
 function THttpProxyServer.PrepareResponseHeaders(Ctxt: THttpServerRequest;

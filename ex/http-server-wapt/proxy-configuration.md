@@ -485,6 +485,7 @@ Hosts without a matching domain definition need an existing PEM pair.
 | `server` | Listener settings. Put `port`, `thread-count`, `server-name`, `options`, `log`, `favicon-file`, and `trusted-proxies` here. `port` defaults to `"8098"` and accepts a port or bind address and port. The thread count defaults to the logical CPU count plus one. |
 | `hosts` | Required array of virtual hosts. Each host has a separate route table and TLS credential. |
 | `acme` | Optional [ACME settings](#4-issue-server-certificates-with-acme). |
+| `runtime-log`, `telemetry` | Optional [runtime log and HTTP telemetry settings](#logs-and-telemetry). Both are disabled by default. |
 | `mem-cache`, `disk-cache` | Listener-wide [cache defaults](#caching-and-other-native-handlers). |
 | `cgi-max-processes`, `cgi-max-buffered-kb` | Global CGI admission limits, default 64 processes and 262144 KiB of reserved buffering. Individual routes can impose smaller limits. |
 
@@ -508,6 +509,85 @@ proxy can call `ReloadHostCertificate(index)` after replacing the
 configured files. A successful reload changes the credential for new
 handshakes. Existing connections retain their selected credential.
 Serialize manual reloads with configuration changes and Start/Stop.
+
+### Logs and telemetry
+
+The main file can enable three outputs independently. Use a writable
+folder for each output. An explicit relative `dest-folder` is resolved
+from the process working directory. Omit it to use mORMot's OS log
+directory.
+
+**HTTP access log.** Add `enable-logging` to `server.options` and put
+the file and format settings in `server.log`. For example, merge these
+fields into the existing `server` block.
+
+```hjson
+server: {
+  options: [enable-logging]
+  log: {
+    dest-folder: logs/access
+    dest-main-file: access.log
+    dest-error-file: error.log
+    format: "$time_iso8601 $hostname $remote_addr $request_method $uri $status $elapsedusec"
+    default-rotate: daily
+    default-rotate-files: 9
+  }
+}
+```
+
+The example records the response status and elapsed microseconds. `$uri`
+omits query arguments. The default combined format includes the full
+request target, so use the example format if a URL can carry a secret.
+Without rotation settings, the default is 10 MiB and nine rotated
+files. The error file records HTTP processing error states. Completed
+HTTP error responses such as an early `401`, `404`, or `421` appear in
+the access log with their HTTP status.
+
+**Runtime log.** Add `runtime-log` alongside `server` and `hosts`.
+
+```hjson
+runtime-log: {
+  level: debug
+  dest-folder: logs/runtime
+}
+```
+
+`level` uses mORMot application log levels `none`, `critical`, `error`,
+`warning`, `info`, and `debug`. The default is `none`. Use `info` to
+include startup events and `debug` to enable the async security audit
+at `sllUserAuth`. The audit records TLS, rejection, and authorization
+outcomes. A line such as
+`Authenticate conn=42 check=credential provider=1 result=asrMatch`
+shows that the provider was called for that connection. A `skipped`
+credential event indicates that no credential was checked. The TLS
+handshake result and the route's verified client-certificate check
+are separate events. The log excludes request headers and bodies,
+credentials, raw certificates, and query strings. WAPT uses this
+runtime log for debug output and leaves raw frame tracing disabled.
+The standard mORMot log family rotates it at 10 MiB and keeps four
+files including the active file.
+
+Applications embedding the native proxy can enable `audit-log` in
+`server.options` and include `sllUserAuth` in their log class levels
+before creating the connections. The async constructor drops
+`acoAuditLog` if that level is disabled. A descendant can override
+`TAsyncConnections.DoAuditLog` to collect the same audit events.
+
+**HTTP telemetry.** Add `telemetry` at the same level.
+
+```hjson
+telemetry: {
+  csv: true
+  json: true
+  dest-folder: logs/telemetry
+}
+```
+
+Enable either or both formats. The analyzer writes `telemetry.csv` and
+`telemetry.json` with aggregate counts, timing, and bytes by period
+and scope. It consolidates completed periods in the background, starting
+at the minute boundary, and flushes pending data on clean shutdown.
+The files rotate daily and can be collected by a log agent.
 
 ### Route fields and handlers
 

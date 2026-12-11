@@ -8,6 +8,7 @@ uses
   sysutils,
   mormot.core.base,
   mormot.core.os,
+  mormot.core.log,
   mormot.core.unicode,
   mormot.net.sock,
   mormot.net.proxy,
@@ -54,9 +55,17 @@ begin
   settings := TWaptProxySettings.Create;
   try
     settings.LoadVirtualHosts(ParamStr(1));
+    settings.RuntimeLog.Apply;
     server := TWaptProxyServer.Create(settings);
     try
-      server.Start;
+      try
+        server.Start;
+      except
+        TSynLog.DoLog(sllError, 'Start result=fail', []);
+        raise;
+      end;
+      TSynLog.DoLog(sllNewRun, 'Start result=ok hosts=%',
+        [length(settings.Hosts)]);
       writeln('WAPT HTTPS frontend listening on ', settings.Server.Port);
       Flush(Output);
       readln;

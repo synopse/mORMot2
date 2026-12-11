@@ -25,6 +25,9 @@ The [configuration guide](proxy-configuration.md) walks through a complete
 one-host setup, the two-host example, route matching, mTLS and HTTP
 authentication, then ACME. It also explains which paths resolve relative
 to the main configuration and which resolve from the working directory.
+See [logs and telemetry](proxy-configuration.md#logs-and-telemetry) for
+access logs, security audit events at `sllUserAuth`, and CSV/JSON snapshots.
+The sample main file shows how to enable each output.
 
 Run the executable with the **main configuration file**. Press Enter to
 stop it. On Windows, append `--schannel` to select SChannel for TLS.
@@ -55,4 +58,7 @@ Also combine `--schannel` with `--acme` or `--acme-pending`, and run
 `test_acme_first_issuance.py ./waptserver.exe --schannel` to exercise native
 PEM issuance. The first-issuance test uses a loopback CA and checks HTTPS before and
 after certificate activation. The native `NetworkProtocols.VirtualHosts`
-test covers credential replacement and kept-alive requests.
+test covers credential replacement and kept-alive requests. The regular
+virtual-host runs also check the early `401`, `404`, and `421` access-log
+records, reuse of a connection after an authentication challenge, safe
+debug output, and CSV/JSON telemetry files.
