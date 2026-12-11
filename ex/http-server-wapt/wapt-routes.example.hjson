@@ -1,4 +1,4 @@
-# WAPT HTTPS frontend configuration (HJSON).
+# Ordered routes for the WAPT application host in waptserver.example.hjson.
 # Rules are evaluated in declaration order. Keep the catch-all last.
 # Client certificates are required unless a route explicitly opts out.
 # Reverse routes automatically forward the client IP, scheme and Host.

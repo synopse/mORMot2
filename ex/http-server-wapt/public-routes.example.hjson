@@ -1,3 +1,4 @@
+# Ordered routes for the public repository host in waptserver.example.hjson.
 [
   {
     path: "/static/*"

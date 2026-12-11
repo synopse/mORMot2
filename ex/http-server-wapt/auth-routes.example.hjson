@@ -1,0 +1,29 @@
+# Point the localhost host's routes-file at this file for the HTTP auth tutorial.
+# Replace the example password before deploying. Run from the directory
+# containing wapt-static and wapt-repository.
+[
+  {
+    path: "/static/*"
+    strip-prefix: /static
+    source: ./wapt-static
+    require-client-certificate: false
+    options: [no-folder-html-index]
+  }
+  {
+    path: "/downloads/*"
+    strip-prefix: /downloads
+    source: ./wapt-repository
+    require-client-certificate: false
+    options: [no-folder-html-index]
+    authentication: {
+      mode: basic
+      realm: WAPT downloads
+      users: {
+        reader: "example-only-password"
+      }
+    }
+    response-headers: {
+      Cache-Control: "private, no-store"
+    }
+  }
+]
