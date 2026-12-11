@@ -1600,6 +1600,17 @@ procedure TTestCoreProcess.TestJopProcess;
       'bad = {a:1, b}'#10 +
       '$$'#10 +
       '{$(bad)}', jsonCompact), '', 'malformed template');
+    // a missing value must not take the next member as its value
+    CheckEqual(JsonPreprocess(
+      '$$'#10 +
+      'bad = {a:1, b:, c:2}'#10 +
+      '$$'#10 +
+      '{$(bad)}', jsonCompact), '', 'missing value in template');
+    CheckEqual(JsonPreprocess(
+      '$$'#10 +
+      'key = b'#10 +
+      '$$'#10 +
+      '{a:1,$(key),c:2}', jsonCompact), '', 'missing value after variable');
     TestJop(
       '$$'#10 +
       'url = https://example.org/api#section'#10 +
@@ -3653,6 +3664,13 @@ var
     end;
   end;
 
+  function Reformatted(const src: RawUtf8): boolean;
+  var
+    dest: RawUtf8;
+  begin
+    result := JsonBufferReformat(pointer(src), dest, jsonCompact);
+  end;
+
 begin
   JsonConstants;
   TestSimpleEnum;
@@ -4229,6 +4247,35 @@ begin
   Check(not JsonBufferReformat(pointer(U2), J2, jsonCompact), 'open object');
   U2 := '[hello';
   Check(not JsonBufferReformat(pointer(U2), J2, jsonCompact), 'open array');
+  // a name with no value should not take the next member as its value
+  Check(not Reformatted('{a:1,b,c:2}'), 'shifted value');
+  Check(not Reformatted('{"a":1,"b","c":2}'), 'shifted quoted value');
+  Check(not Reformatted('{''a'':1,''b'',''c'':2}'), 'shifted single quoted value');
+  Check(not Reformatted('{a:1,2,c:3}'), 'shifted number name');
+  Check(not Reformatted('{a:1,true,c:3}'), 'shifted constant name');
+  Check(not Reformatted('{a:1,b:,c:2}'), 'shifted value after colon');
+  Check(not Reformatted('{a:1,b=,c:2}'), 'shifted value after equal');
+  Check(not Reformatted('{a:1,"b" /* c */,c:2}'), 'shifted value after comment');
+  Check(not Reformatted('a:1'#10'b'#10'c:2'#10), 'shifted Hjson value');
+  Check(not Reformatted('a:1'#13#10'b'#13#10'c:2'), 'shifted Hjson value');
+  Check(not Reformatted('a:1'#10'"b" # c'#10'c:2'), 'shifted Hjson value #');
+  Check(not Reformatted('a:1'#10'"b" // c'#10'c:2'), 'shifted Hjson value //');
+  Check(not Reformatted('a:1'#10'"b" /* c */'#10'c:2'), 'shifted Hjson value /*');
+  Check(not Reformatted('a:1'#10'b'#10'# c'#10'c:2'), 'shifted Hjson value line');
+  Check(not Reformatted('a:1'#10'b'#10), 'missing last Hjson value');
+  Check(not Reformatted('a:1'#10'b:'#10), 'missing last Hjson value after colon');
+  Check(not Reformatted('a:1'#10'"b" # c'), 'missing last Hjson value before comment');
+  Check(not Reformatted('{a:1,b}'), 'missing last value');
+  Check(not Reformatted('{a:1,b:}'), 'missing last value after colon');
+  Check(not Reformatted('{a:{"b"}}'), 'missing nested value');
+  Check(not Reformatted('[{a}]'), 'missing value within array');
+  Check(not Reformatted('[{a:}]'), 'missing value after colon within array');
+  TestReformat('{"a"'#10':1}', '{"a":1}', jsonCompact);
+  TestReformat('{a'#9'= 1}', '{"a":1}', jsonCompact);
+  TestReformat('a:'#10'  1'#10'b:2', '{"a":1,"b":2}', jsonCompact);
+  Check(Reformatted('{"a" /* c */ :1}'), 'comment before colon');
+  Check(Reformatted('{"a" # c'#10':1}'), 'comment and line feed before colon');
+  Check(Reformatted('{"a" "b"}'), 'missing colon is still tolerated');
   TestReformat('[hello]', '["hello"]', jsonCompact);
   // content bigger than the TTextWriterStackBuffer (was a stack overflow)
   U2 := RawUtf8OfChar('1', 70000);
@@ -11335,6 +11382,8 @@ const
     end;
   end;
 
+var
+  s: TSettingsFileTest;
 begin
   // loading must not overwrite the original file
   CheckFile('json', BADJSON, GOODJSON);
@@ -11348,6 +11397,18 @@ begin
   CheckFile('ini', '[Main'#10'Port=8080',
     '[Main]'#10'Port=8080'#10'Name=edited by hand'#10);
   CheckFile('cfg', BADJSON, GOODJSON); // fallback format detection
+  // a missing value must not take the next setting as its value
+  CheckFile('hjson', 'Port: 8080'#10'Name'#10'Other: 1'#10, GOODJSON);
+  CheckFile('json5', '{Port:8080,Name,Other:1}', GOODJSON);
+  // an invalid content must not be partially loaded
+  s := TSettingsFileTest.Create;
+  try
+    s.Port := 80;
+    Check(not s.LoadFromJsonText('{Port:8080,Name:}'));
+    CheckEqual(s.Port, 80, 'partial load');
+  finally
+    s.Free;
+  end;
 end;
 
 // convert a TOML date/time into its toml-test normalized text and type name

@@ -3295,6 +3295,47 @@ begin
   ReformatEndValue;
 end;
 
+// check the text after a property name not directly followed by ':'
+// - return true if a line feed then a value without : or = would make it the
+// value of this name, e.g. 'a:1'#10'b'#10'c:2' would set "c:2" as "b" value
+// - comma and closing bracket are rejected by the Reformat() main loop
+function JsonNameMissingValue(P: PUtf8Char): boolean;
+var
+  eol: boolean;
+  c: PUtf8Char;
+begin
+  eol := false;
+  repeat
+    case P^ of
+      #10, #13:
+        eol := true;
+      #1 .. #9, #11, #12, #14 .. ' ':
+        ;
+      '#': // # comment until the end of line
+        begin
+          P := GotoNextLineSmall(P);
+          eol := true;
+          continue;
+        end;
+      '/': // /*...*/ or // comment, including the spaces after it
+        begin
+          c := GotoEndOfSlashComment(P);
+          if c = P then
+            break; // not a comment, but an unquoted value
+          if not eol then
+            eol := PosChar(P, c - P, #10) <> nil;
+          P := c;
+          continue;
+        end;
+    else
+      break;
+    end;
+    inc(P);
+  until false;
+  result := eol and
+            not (P^ in [':', '=', '{', '[']);
+end;
+
 function TJsonParser.Reformat(P: PUtf8Char): boolean;
 var
   {$ifndef CPUX86}
@@ -3303,7 +3344,7 @@ var
   Value: PUtf8Char;
   ValueLen: PtrInt;
 label
-  dquote, ident, ident0, comment;
+  dquote, ident, ident0, endvalue, comment;
 begin
   result := false;
   {$ifndef CPUX86}
@@ -3329,7 +3370,7 @@ dquote:   ReformatBeginValue;
               W.AddNoJsonEscapeForcedUnicode(Value, ValueLen) // all \u####
             else // jsonEscapeNoUnicode:
               W.AddNoJsonEscapeForcedNoUnicode(Value, ValueLen); // pure UTF-8
-          ReformatEndValue;
+          goto endvalue;
         end;
       jtSingleQuote: // 'string'
         begin
@@ -3354,7 +3395,7 @@ dquote:   ReformatBeginValue;
             if not AddUnquoted(Value, ValueLen, {ident=}false) then
               W.AddJsonStringBuffer(Value, ValueLen); // as "string"
           end;
-          ReformatEndValue;
+          goto endvalue;
         end;
       jtFirstDigit: // '-', '0'..'9'
         begin
@@ -3365,7 +3406,7 @@ dquote:   ReformatBeginValue;
           begin
             W.AddNoJsonEscape(P, Value - P); // true number, unbounded length
             P := Value;
-            ReformatEndValue;
+            goto endvalue;
           end
           else
             goto ident;
@@ -3378,7 +3419,7 @@ dquote:   ReformatBeginValue;
           begin
             W.AddShort4(NULL_LOW);
             inc(P, 4);
-            ReformatEndValue;
+            goto endvalue;
           end
           else
             goto ident;
@@ -3391,7 +3432,7 @@ dquote:   ReformatBeginValue;
           begin
             W.AddShort4(TRUE_LOW, 4);
             inc(P, 4);
-            ReformatEndValue;
+            goto endvalue;
           end
           else
             goto ident;
@@ -3404,7 +3445,7 @@ dquote:   ReformatBeginValue;
           begin
             W.AddShorter(BOOL_STR[false]);
             inc(P, 5);
-            ReformatEndValue;
+            goto endvalue;
           end
           else
             goto ident;
@@ -3445,7 +3486,13 @@ ident:    Value := P;
             dec(ValueLen);
           if not AddUnquoted(Value, ValueLen, {ident=}true) then
             W.AddJsonStringBuffer(Value, ValueLen); // as regular "string"
-          ReformatEndValue;
+endvalue: ReformatEndValue;
+          if State = stObjectValue then // a property name was just written
+            if P^ = ':' then
+              inc(P) // regular "name":value JSON: no need to parse ':' again
+            else if (StackCount <> 0) and // not a root value
+                    JsonNameMissingValue(P) then
+              exit;
         end;
       jtObjectStart, jtArrayStart: // { [
         begin
@@ -3475,8 +3522,9 @@ ident:    Value := P;
         end;
       jtObjectStop, jtArrayStop: // } ]
         begin
-          if StackCount = 0 then
-            exit; // invalid input
+          if (StackCount = 0) or          // invalid input
+             (State = stObjectValue) then // missing value, e.g. {a:1,b:}
+            exit;
           dec(StackCount);
           State := Stack[StackCount];
           dec(W.fHumanReadableLevel);
@@ -3525,10 +3573,20 @@ comment:    AddStartComment;
             W.AddDirect(#10);
           end;
         end;
+      jtComma:
+        if (State = stObjectValue) and
+           (StackCount <> 0) then
+          exit // missing value, e.g. {a:1,b,c:2} or {a:1,b:,c:2}
+        else
+          inc(P);
       jtEndOfBuffer:
-        break;
+        if (State = stObjectValue) and
+           (StackCount <> 0) then
+          exit // missing value at the end of an implicit Hjson object
+        else
+          break;
     else
-      inc(P); // jtComma/jtAssign/jtEqual are just ignored from input
+      inc(P); // jtAssign/jtEqual are just ignored from input
     end;
   until false;
   if jrfTrailingComma in Fmt then
@@ -11509,14 +11567,10 @@ function JsonNormalizeToObject(var ObjectInstance; const From: RawUtf8;
 var
   json: RawUtf8;
 begin
-  if From = '' then
-    result := false
-  else
-  begin
-    JsonBufferReformat(pointer(From), json, jsonUnquotedPropNameCompact);
+  result := JsonBufferReformat(pointer(From), json, jsonUnquotedPropNameCompact);
+  if result then // don't modify the instance from an invalid input
     JsonToObject(ObjectInstance, pointer(json), result,
       TObjectListItemClass, Options, Interning);
-  end;
 end;
 
 function JsonSettingsToObject(const JsonContent: RawUtf8; Instance: TObject): boolean;
