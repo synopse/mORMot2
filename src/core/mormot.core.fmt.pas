@@ -8955,7 +8955,7 @@ begin
     if old <> nil then
     begin
       FastSetString(V, old, len);
-      if V <> Trim(Value) then
+      if V <> TrimU(Value) then
       begin
         i := old - pointer(Content) + 1;
         delete(Content, i, len);
