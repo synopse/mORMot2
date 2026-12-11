@@ -71,7 +71,12 @@ Run the offline wire check with ACME enabled:
 ```sh
 python3 test_virtual_hosts.py ./waptserver --acme
 python3 test_virtual_hosts.py ./waptserver --acme-pending
+python3 test_acme_first_issuance.py ./waptserver
 ```
+
+The first-issuance test uses a loopback CA to validate HTTP-01 and sign the
+generated CSR. It checks TLS rejection before issuance and per-host client
+certificate verification after activation.
 
 ## How the sample routes work
 
