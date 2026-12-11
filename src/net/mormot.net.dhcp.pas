@@ -6563,11 +6563,16 @@ var
 begin // for 100K leases: SaveToText=4.21ms FileFromString=1.44ms (4.2MB)
   txt := SaveToText(@n);     // make fScopeSafe.ReadLock/ReadUnLock
   hasbak := false;
-  if not (dsoNoFileBak in fOptions) then
+  if not (dsoNoFileBak in fOptions) and
+     FileExists(FileName) then
   begin
     bak := ChangeFileExt(FileName, '.bak');
-    DeleteFile(bak);
-    hasbak := RenameFile(FileName, bak);    // atomic backup
+    hasbak := ReplaceFile(FileName, bak);   // atomic backup
+    if not hasbak then
+    begin
+      result := -1; // do not truncate the existing file on backup failure
+      exit;
+    end;
   end;
   if FileFromString(txt, FileName) then
   begin
@@ -6577,7 +6582,7 @@ begin // for 100K leases: SaveToText=4.21ms FileFromString=1.44ms (4.2MB)
   else
   begin
     if hasbak then
-      RenameFile(bak, FileName);  // restore the previous file (if any)
+      ReplaceFile(bak, FileName); // restore even over a partial write
     result := -1;                 // indicates error writing to disk
   end;
 end;

@@ -77,15 +77,12 @@ one as well, on its cumulated size.
   every platform, so the sample behaves the same everywhere.
 - **Staging files live in `<destination>/.staging`.** They must share the file
   system with the destination, otherwise the final rename fails outright (POSIX
-  `EXDEV`; `MoveFileW` without `MOVEFILE_COPY_ALLOWED`), which rules out putting
+  `EXDEV`; `MoveFileExW` without `MOVEFILE_COPY_ALLOWED`), which rules out putting
   them next to the spool files. The folder is swept at startup, since a process
   killed mid-upload leaves its staging file behind.
-- **Replacing an existing file is last-wins, and not atomic on Windows.** The
-  rename is tried first - on POSIX that already replaces the target atomically.
-  Only if it fails is the target deleted and the rename retried, which is what
-  Windows needs, since `RenameFile()` is `MoveFileW()` without
-  `MOVEFILE_REPLACE_EXISTING`. Doing the delete upfront would be simpler but
-  would destroy the previous file even when the new one cannot be put in place.
+- **Replacing an existing file is last-wins.** `ReplaceFile()` atomically
+  publishes each staging file on Windows and POSIX, without deleting the old
+  target before the move. A real service may prefer versioned names instead.
 - **A failing rename gives `500`, but the result can still be partial**: files
   published by earlier iterations of the loop stay. There is no atomic way to
   publish a whole set; a real service would rather version names than replace.

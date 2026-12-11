@@ -3325,13 +3325,15 @@ function DateTimeToWindowsFileTime(DateTime: TDateTime): integer;
 // - why did Delphi define this slow RTL function as inlined in SysUtils.pas?
 function DeleteFile(const aFileName: TFileName): boolean;
 
-/// redefined here to avoid warning to include "Windows" in uses clause
-// and support FileName longer than MAX_PATH
+/// rename a file or directory, also supporting names longer than MAX_PATH
+// - on Windows, fails if the destination already exists
+// - on POSIX, may replace an existing destination
+// - use ReplaceFile() for portable file replacement semantics
 function RenameFile(const aOld, aNew: TFileName): boolean;
 
-/// same as DeleteFile(aNew) + RenameFile(aOld, aNew)
-// - use MoveFileExW() Windows API in an atomic way, but plain RenameFile() on
-// POSIX since libc __rename() already delete and replace any existing file
+/// atomically move a file over an existing destination, if any
+// - uses MoveFileExW() on Windows, and rename() on POSIX
+// - source and destination should be on the same filesystem
 function ReplaceFile(const aOld, aNew: TFileName): boolean;
 
 /// redefined here to avoid warning to include "Windows" in uses clause
@@ -8623,8 +8625,8 @@ begin
      (FileSize(FileName) > BackupOverMaxSize) then
   begin
     bak := FileName + '.bak';
-    DeleteFile(bak);
-    RenameFile(FileName, bak);
+    if not ReplaceFile(FileName, bak) then
+      exit; // do not truncate the existing file on rotation failure
     h := INVALID_HANDLE_VALUE;
   end
   else

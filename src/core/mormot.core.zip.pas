@@ -3985,12 +3985,7 @@ begin
         FS.Free; // close before rename, notably on Windows
       end;
       if result then
-      begin
-        if FileExists(Dest) then
-          result := DeleteFile(Dest);
-        if result then
-          result := RenameFile(Partial, Dest);
-      end;
+        result := ReplaceFile(Partial, Dest);
     finally
       if not result then
         DeleteFile(Partial); // invalid tag / bad CRC / exception

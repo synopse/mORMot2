@@ -33,7 +33,7 @@ type
     function DoUpload(Ctxt: THttpServerRequestAbstract): cardinal;
     // turn the client supplied file name into a name within fDestFolder
     function SafeDestFile(const aClientName: RawUtf8; out aDest: TFileName): boolean;
-    // publish one staging file, working around the platform rename semantics
+    // atomically publish one staging file, replacing any existing target
     function Publish(const aStaging, aDest: TFileName): boolean;
   public
     /// start the HTTP server on the supplied port
@@ -201,22 +201,7 @@ end;
 
 function TUploadServer.Publish(const aStaging, aDest: TFileName): boolean;
 begin
-  // try the plain rename first: on POSIX it atomically replaces any existing
-  // target, so nothing is ever missing in between
-  result := RenameFile(aStaging, aDest);
-  if result then
-    exit;
-  // it failed - most likely because the target exists and this is Windows,
-  // where RenameFile() is MoveFileW() without MOVEFILE_REPLACE_EXISTING
-  // - deleting the target first is what makes both platforms behave alike, but
-  // it is deliberately the SECOND attempt: doing it upfront would destroy the
-  // previous file even when the new one cannot be put in place
-  // - a real service would rather not replace at all, e.g. by versioning the
-  // name; this sample settles on last-wins and keeps the window as small as
-  // the platform allows
-  if not DeleteFile(aDest) then
-    exit;
-  result := RenameFile(aStaging, aDest);
+  result := ReplaceFile(aStaging, aDest);
 end;
 
 function TUploadServer.DoUpload(Ctxt: THttpServerRequestAbstract): cardinal;

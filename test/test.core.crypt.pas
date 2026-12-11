@@ -7951,6 +7951,13 @@ begin
   CheckEqual(AsnEncOid('1.2.3x'), '');
   CheckEqual(AsnEncOid('1.2.4294967296'), '');
   CheckEqual(AsnEncOid('2.4294967216'), '');
+  CheckEqual(AsnDecOidText(HexToBin('00')), '0.0');
+  CheckEqual(AsnDecOidText(HexToBin('000102')), '0.0.1.2');
+  CheckEqual(AsnDecOidText(HexToBin('883703')), '2.999.3');
+  CheckEqual(AsnDecOidText(HexToBin('2A8FFFFFFF7F')), '1.2.4294967295');
+  CheckEqual(AsnDecOidText(HexToBin('2A9080808000')), '');
+  CheckEqual(AsnDecOidText(HexToBin('5581')), '');
+  CheckEqual(AsnDecOidText(HexToBin('558001')), '');
   // validate XName 500 normalization and escaping
   Check(TextToXa('') = xaNone);
   for a1 := succ(low(a1)) to high(a1) do

@@ -1216,12 +1216,12 @@ begin
     if (jwk = '') or (check = nil) or (check.JwkCompute <> jwk) or
        not IsPem(pem) then
       EAcmeLetsEncrypt.RaiseUtf8('Invalid PEM serialization of ACME account %', [FileName]);
-    // RenameFile replaces the original on both Windows and POSIX: a failed
+    // ReplaceFile replaces the original on both Windows and POSIX: a failed
     // write/rename must not destroy the only copy of an existing account
     tmp := FileName + '.tmp';
     try
       if not FileFromString(pem, tmp) or
-         not RenameFile(tmp, FileName) then
+         not ReplaceFile(tmp, FileName) then
         EAcmeLetsEncrypt.RaiseUtf8('Cannot persist ACME account %', [FileName]);
     finally
       DeleteFile(tmp);
@@ -1370,7 +1370,7 @@ var
     Saved, Installed: boolean): boolean;
   begin
     if Saved then
-      result := RenameFile(Backup, Dest) // replaces any newly installed file
+      result := ReplaceFile(Backup, Dest) // replaces any newly installed file
     else if Installed then
       result := DeleteFile(Dest)
     else

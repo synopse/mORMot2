@@ -282,6 +282,8 @@ type
     procedure Bits;
     /// the fast .ini file content direct access
     procedure IniFiles;
+    /// portable file replacement and safe backup rotation
+    procedure Files;
     /// validate Unicode / Ansi Charset conversion methods
     procedure Charsets;
     /// test UrlEncode() and UrlDecode() functions
@@ -1271,6 +1273,39 @@ begin
   CheckEqual(FindIniEntry(Content, 'Last', 'Name'), 'old');
   CheckEqual(FindIniEntry(Content, 'New', 'Name'), 'new');
   TestSettings;
+end;
+
+procedure TTestCoreBase.Files;
+var
+  src, dst, bak: TFileName;
+begin
+  src := TemporaryFileName(WorkDir, 'replace-file-test');
+  dst := src + '.dst';
+  bak := dst + '.bak';
+  try
+    Check(FileFromString('old', dst));
+    Check(FileFromString('new', src));
+    Check(ReplaceFile(src, dst));
+    Check(not FileExists(src));
+    Check(StringFromFile(dst) = 'new');
+    Check(not ReplaceFile(src, dst)); // missing source must preserve target
+    Check(StringFromFile(dst) = 'new');
+    Check(FileFromString('older', bak));
+    Check(AppendToFile('next', dst, 1)); // rotate over an existing backup
+    Check(StringFromFile(bak) = 'new');
+    Check(StringFromFile(dst) = 'next');
+    Check(DeleteFile(bak));
+    if Check(CreateDir(bak)) then // a directory cannot be replaced by a file
+    begin
+      Check(not AppendToFile('lost', dst, 1));
+      Check(StringFromFile(dst) = 'next'); // failed rotation must not truncate
+    end;
+  finally
+    RemoveDir(bak);
+    DeleteFile(bak);
+    DeleteFile(dst);
+    DeleteFile(src);
+  end;
 end;
 
 procedure TTestCoreBase.Soundex;
