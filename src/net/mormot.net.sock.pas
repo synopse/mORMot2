@@ -1311,7 +1311,9 @@ type
     function GetRawLocal(SignHashName: PRawUtf8 = nil): RawByteString;
     /// the verified client leaf certificate in DER
     // - returns empty outside a server-side connection with a verified client
-    function VerifiedClientCertificate: RawByteString;
+    // - optionally returns its RFC 2253 subject DN (UTF-8), cached at validation
+    // - Subject^ is always reset; on SChannel requires mormot.crypt.x509 to format
+    function VerifiedClientCertificate(Subject: PRawUtf8 = nil): RawByteString;
     /// receive some data from the TLS layer
     function Receive(Buffer: pointer; var Length: integer): TNetResult;
     /// check if there are some input data within the TLS buffers

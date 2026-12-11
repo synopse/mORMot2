@@ -1,6 +1,6 @@
 """Wire-level WAPT virtual host regression (Python 3.8+, OpenSSL CLI).
 
-Run: python3 test_virtual_hosts.py /path/to/waptserver [--schannel | --acme | --acme-pending] [--tls13]
+Run: python3 test_virtual_hosts.py /path/to/waptserver [--schannel] [--acme | --acme-pending] [--tls13]
 On Windows run again with --schannel; --tls13 needs OS/provider TLS 1.3.
 """
 import argparse
@@ -219,7 +219,8 @@ def run(executable, schannel=False, tls13=False, acme=False, pending=False):
             if acme:
                 http_reserve.bind(("127.0.0.1", 0))
                 http_port = http_reserve.getsockname()[1]
-        config, trust, certs = prepare(root, address[1], schannel, tls13)
+        # Exercise PFX on the original SChannel-only run, PEM on ACME runs.
+        config, trust, certs = prepare(root, address[1], schannel and not acme, tls13)
         if acme:
             store = enable_acme(root, config, http_port, pending)
         # Running from a different directory also tests relative configuration paths.
@@ -324,8 +325,8 @@ def run(executable, schannel=False, tls13=False, acme=False, pending=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable")
+    parser.add_argument("--schannel", action="store_true")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--schannel", action="store_true")
     mode.add_argument("--acme", action="store_true")
     mode.add_argument("--acme-pending", action="store_true")
     parser.add_argument("--tls13", action="store_true")

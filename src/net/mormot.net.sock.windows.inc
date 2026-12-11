@@ -2554,7 +2554,7 @@ type
     procedure AddClientCa(Cert: pointer; const Origin: ShortString); overload;
     procedure ValidateClientCertificate(Socket: TNetSocket;
       var Context: TNetTlsContext; Ctxt: PSecHandle; CallAfter: boolean;
-      var VerifiedDer: RawByteString);
+      var VerifiedDer: RawByteString; var VerifiedSubject: RawUtf8);
   public
     constructor Create(Socket: TNetSocket; var Context: TNetTlsContext);
     destructor Destroy; override;
@@ -2588,7 +2588,10 @@ type
     fTlsServerName: RawUtf8;
     fTlsHostIndex: integer;
     fPeerInfo: TWinCertInfo;
+    fVerifiedIdentitySafe: TLightLock;
     fVerifiedClientCertificate: RawByteString;
+    fVerifiedClientSubject: RawUtf8;
+    procedure ValidateClientCertificate(CallAfter: boolean);
     procedure ESChannelRaiseError(const ctx: ShortString; res: cardinal);
     procedure CheckOK(const ctx: ShortString; res: integer);
       {$ifdef HASINLINE} inline; {$endif}
@@ -2621,7 +2624,7 @@ type
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
     function GetRawLocal(SignHashName: PRawUtf8): RawByteString;
-    function VerifiedClientCertificate: RawByteString;
+    function VerifiedClientCertificate(Subject: PRawUtf8): RawByteString;
     function Receive(Buffer: pointer; var Length: integer): TNetResult;
     function ReceivePending: integer;
     function Send(Buffer: pointer; var Length: integer): TNetResult;
@@ -2869,7 +2872,7 @@ end;
 
 procedure TSChannelServerContext.ValidateClientCertificate(Socket: TNetSocket;
   var Context: TNetTlsContext; Ctxt: PSecHandle; CallAfter: boolean;
-  var VerifiedDer: RawByteString);
+  var VerifiedDer: RawByteString; var VerifiedSubject: RawUtf8);
 var
   res: cardinal;
   peer: mormot.core.os.security.PCCERT_CONTEXT;
@@ -2885,8 +2888,10 @@ var
   i, j: PtrInt;
   wasok, accepted: boolean;
   callback: TNetTlsContext;
+  subject: TAsnObject;
 begin
   VerifiedDer := '';
+  VerifiedSubject := '';
   peer := nil;
   chain := nil;
   res := QueryContextAttributesW(Ctxt, SECPKG_ATTR_REMOTE_CERT_CONTEXT, @peer);
@@ -3023,7 +3028,17 @@ begin
       end;
     end;
     if policy.dwError = 0 then
+    begin
       FastSetRawByteString(VerifiedDer, peer^.pbCertEncoded, peer^.cbCertEncoded);
+      // the Windows certificate instance already exposes its DER Name
+      if Assigned(WinX509NameToRfc2253) and // injected from mormot.crypt.x509.pas
+        (peer^.pCertInfo <> nil) then
+      begin
+        FastSetRawByteString(subject, peer^.pCertInfo^.Subject.pbData,
+          peer^.pCertInfo^.Subject.cbData);
+        VerifiedSubject := WinX509NameToRfc2253(subject);
+      end;
+    end;
   finally
     if chain <> nil then
       CertFreeCertificateChain(chain);
@@ -3299,6 +3314,7 @@ begin
   fSizeMaxRecord := 0;
   fCipherName := '';
   fVerifiedClientCertificate := '';
+  fVerifiedClientSubject := '';
   fInputCount := 0;
   fOutputPos := 0;
   fOutputCount := 0;
@@ -3594,8 +3610,7 @@ begin
       fAcceptContext.CipherName := GetCipherName;
     if clientauth then
     begin
-      fServerContext.ValidateClientCertificate(
-        Socket, fAcceptContext, @fCtxt, {callafter=}true, fVerifiedClientCertificate);
+      ValidateClientCertificate({callafter=}true);
       if fAcceptContext.ClientVerifyOnce then
         fFlags := fFlags and not ASC_REQ_MUTUAL_AUTH;
     end;
@@ -3646,9 +3661,42 @@ begin
     SignHashName^ := CertAlgoHash(oid);
 end;
 
-function TSChannelNetTls.VerifiedClientCertificate: RawByteString;
+procedure TSChannelNetTls.ValidateClientCertificate(CallAfter: boolean);
+var
+  der: RawByteString;
+  subject: RawUtf8;
 begin
-  result := fVerifiedClientCertificate;
+  // a new validation round invalidates the previously exposed identity
+  fVerifiedIdentitySafe.Lock;
+  try
+    fVerifiedClientCertificate := '';
+    fVerifiedClientSubject := '';
+  finally
+    fVerifiedIdentitySafe.UnLock;
+  end;
+  // callbacks must run outside the identity lock (they may inspect the peer)
+  fServerContext.ValidateClientCertificate(fSocket, fAcceptContext, @fCtxt,
+    CallAfter, der, subject);
+  fVerifiedIdentitySafe.Lock;
+  try
+    fVerifiedClientCertificate := der;
+    fVerifiedClientSubject := subject;
+  finally
+    fVerifiedIdentitySafe.UnLock;
+  end;
+end;
+
+function TSChannelNetTls.VerifiedClientCertificate(Subject: PRawUtf8): RawByteString;
+begin
+  // never mix DER and DN from different validation rounds
+  fVerifiedIdentitySafe.Lock;
+  try
+    result := fVerifiedClientCertificate;
+    if Subject <> nil then
+      Subject^ := fVerifiedClientSubject;
+  finally
+    fVerifiedIdentitySafe.UnLock;
+  end;
 end;
 
 function TSChannelNetTls.HandshakeStep(buf: PByteArray; var len: integer): cardinal;
@@ -3971,9 +4019,7 @@ begin
             begin
               ResetNetTlsContext(fAcceptContext); // new validation round
               fAcceptContext.CipherName := GetCipherName;
-              fServerContext.ValidateClientCertificate(
-                fSocket, fAcceptContext, @fCtxt, {CallAfter=}false,
-                fVerifiedClientCertificate);
+              ValidateClientCertificate({CallAfter=}false);
             end;
           finally
             fSspiSafe.UnLock; // Lock was done in DecryptInput

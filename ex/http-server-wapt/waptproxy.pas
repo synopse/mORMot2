@@ -10,9 +10,7 @@ uses
   mormot.core.base,
   mormot.core.os,
   mormot.core.search,
-  {$ifdef USE_OPENSSL}
   mormot.net.acme,
-  {$endif USE_OPENSSL}
   mormot.net.http,
   mormot.net.server,
   mormot.net.proxy;
@@ -37,8 +35,7 @@ type
     property AllowRange: boolean read fAllowRange write fAllowRange;
   end;
 
-  TWaptProxySettings = class(
-    {$ifdef USE_OPENSSL}TAcmeHttpProxySettings{$else}THttpProxyServerSettings{$endif})
+  TWaptProxySettings = class(TAcmeHttpProxySettings)
   protected
     function LoadUrlSettings(One: THttpProxyUrlSettings;
       const Json: RawUtf8): boolean; override;
@@ -46,8 +43,7 @@ type
     constructor Create; override;
   end;
 
-  TWaptProxyServer = class(
-    {$ifdef USE_OPENSSL}TAcmeHttpProxyServer{$else}THttpProxyServer{$endif})
+  TWaptProxyServer = class(TAcmeHttpProxyServer)
   protected
     procedure SetServer(var Options: THttpServerOptions); override;
   end;
@@ -60,35 +56,7 @@ uses
   mormot.core.rtti,
   mormot.crypt.core,
   mormot.net.sock,
-  mormot.net.async
-  {$ifdef USE_OPENSSL}
-  , mormot.lib.openssl11
-  {$endif USE_OPENSSL}
-  ;
-
-function CertificateSubject(const Der: RawByteString): RawUtf8;
-{$ifdef USE_OPENSSL}
-var
-  cert: PX509;
-  subject: PX509_NAME;
-{$endif USE_OPENSSL}
-begin
-  result := '';
-  {$ifdef USE_OPENSSL}
-  cert := LoadCertificate(Der);
-  if cert <> nil then
-    try
-      subject := cert^.GetSubjectName;
-      if subject <> nil then
-        // the same DN format as nginx's ssl_client_s_dn
-        subject^.ToUtf8(result, XN_FLAG_RFC2253 and not ASN1_STRFLGS_ESC_MSB);
-    finally
-      cert^.Free;
-    end;
-  {$endif USE_OPENSSL}
-  if (result = '') or HasControlChars(pointer(result), length(result)) then
-    EHttpProxyServer.RaiseUtf8('Unable to format the verified client subject', []);
-end;
+  mormot.net.async;
 
 procedure TWaptRouteSettings.ForwardIdentity(Ctxt: THttpServerRequest;
   var Headers: RawUtf8);
@@ -102,12 +70,14 @@ begin
   if not (hsrSecured in Ctxt.ConnectionFlags) then
     exit;
   front := THttpAsyncServerConnection(Ctxt.Connection);
-  cert := front.VerifiedClientCertificate;
+  cert := front.VerifiedClientCertificate(@subject);
   if cert = '' then
     AppendLine(Headers, ['X-Ssl-Authenticated: NONE'], #13#10)
   else
   begin
-    subject := CertificateSubject(cert);
+    // Never assert SUCCESS if the cached verified identity cannot be formatted.
+    if (subject = '') or HasControlChars(pointer(subject), length(subject)) then
+      EHttpProxyServer.RaiseUtf8('Unable to format the verified client subject', []);
     // SHA-1 is the WAPT identifier. The TLS provider verifies the certificate.
     AppendLine(Headers, ['X-Ssl-Authenticated: SUCCESS'#13#10 +
       'X-Ssl-Client-Dn: ', subject, #13#10'X-Ssl-Client-Sha1: ', Sha1(cert)], #13#10);

@@ -28,20 +28,29 @@ begin
     writeln('Usage: waptserver <waptserver.hjson> [--schannel]');
     Halt(2);
   end;
-  {$ifdef USE_OPENSSL}
-  RegisterOpenSsl;
-  if not OpenSslIsAvailable then
-    EHttpProxyServer.RaiseUtf8('WAPT certificate subject formatting requires OpenSSL', []);
-  {$else}
-  EHttpProxyServer.RaiseUtf8('WAPT certificate subject formatting requires OpenSSL', []);
-  NewNetTls := NewOpenSslNetTls;
-  {$endif USE_OPENSSL}
   if ParamCount = 2 then
+  begin
     {$ifdef OSWINDOWS}
+    // Do not register/load OpenSSL just for SChannel or ACME account signing.
     NewNetTls := NewSChannelNetTls;
     {$else}
     EHttpProxyServer.RaiseUtf8('SChannel requires Windows', []);
     {$endif OSWINDOWS}
+  end
+  else
+  begin
+    {$ifdef USE_OPENSSL}
+    RegisterOpenSsl;
+    if OpenSslIsAvailable then
+      NewNetTls := NewOpenSslNetTls
+    else
+    {$endif USE_OPENSSL}
+      {$ifdef OSWINDOWS}
+      NewNetTls := NewSChannelNetTls;
+      {$else}
+      EHttpProxyServer.RaiseUtf8('No TLS provider available', []);
+      {$endif OSWINDOWS}
+  end;
   settings := TWaptProxySettings.Create;
   try
     settings.LoadVirtualHosts(ParamStr(1));

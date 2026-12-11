@@ -8872,8 +8872,8 @@ begin
   // emoji testing
   EmojiInit; // setup global variables
   check(EMOJI_UTF8[eNone] = '');
-  checkEqual(BinToHex(EMOJI_UTF8[eGrinning]), 'F09F9880');
-  checkEqual(BinToHex(EMOJI_UTF8[ePray]), 'F09F998F');
+  checkEqualHex(EMOJI_UTF8[eGrinning], 'F09F9880');
+  checkEqualHex(EMOJI_UTF8[ePray], 'F09F998F');
   check(EmojiFromText(Pointer(EMOJI_UTF8[eGrinning]), 4) = eNone);
   check(EmojiFromText(nil, 0) = eNone);
   checkEqual(EmojiToDots('toto'), 'toto');
@@ -10736,14 +10736,13 @@ begin
   // \x \u \U escapes are stored as UTF-8, and raw UTF-8 is kept as such
   TomlToVariant('a = "\u00E9\u20AC\U0001F600"', doc);
   u := doc.U['a'];
-  CheckEqual(BinToHex(pointer(u), length(u)), 'C3A9E282ACF09F9880');
+  CheckEqualHex(u, 'C3A9E282ACF09F9880');
   toml := VariantToToml(variant(doc));
-  CheckEqual(BinToHex(pointer(toml), length(toml)),
-    '61203D2022C3A9E282ACF09F9880220A');
+  CheckEqualHex(toml, '61203D2022C3A9E282ACF09F9880220A');
   doc.Clear;
   TomlToVariant(toml, doc);
   u := doc.U['a'];
-  CheckEqual(BinToHex(pointer(u), length(u)), 'C3A9E282ACF09F9880');
+  CheckEqualHex(u, 'C3A9E282ACF09F9880');
   // \u0000 can't be stored, and is decoded as ? as our JSON parser does
   CheckEqual(TomlToJson('a = "x\x00y\u0000\U00000000"'), '{"a":"x?y??"}');
   CheckEqual(TomlToJson('"\u0000" = 1'), '{"?":1}');
@@ -10753,7 +10752,7 @@ begin
   doc.Clear;
   TomlToVariant(toml, doc);
   CheckEqual(doc.Count, 1);
-  CheckEqual(BinToHex(pointer(doc.Names[0]), length(doc.Names[0])), 'C3A9');
+  CheckEqualHex(doc.Names[0], 'C3A9');
   CheckEqual(VariantToToml(variant(doc)), toml + #10);
   // any UTF-8 BOM is ignored
   FastSetString(toml, 8);

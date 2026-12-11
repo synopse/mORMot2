@@ -396,7 +396,7 @@ type
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
     function GetRawLocal(SignHashName: PRawUtf8): RawByteString;
-    function VerifiedClientCertificate: RawByteString;
+    function VerifiedClientCertificate(Subject: PRawUtf8): RawByteString;
     function Receive(Buffer: pointer; var Length: integer): TNetResult; virtual;
     function ReceivePending: integer;
     function Send(Buffer: pointer; var Length: integer): TNetResult; virtual;
@@ -459,9 +459,11 @@ begin
     SignHashName^ := '';
 end;
 
-function TFakeNetTls.VerifiedClientCertificate: RawByteString;
+function TFakeNetTls.VerifiedClientCertificate(Subject: PRawUtf8): RawByteString;
 begin
   result := '';
+  if Subject <> nil then
+    Subject^ := '';
 end;
 
 function TFakeNetTls.Receive(Buffer: pointer; var Length: integer): TNetResult;
@@ -4709,7 +4711,7 @@ begin
     Check(server.AddStatic(UUID_HEX + '=192.168.1.17'));
     uuid := HexToBin('00' + UUID_HEX);
     CheckEqual(length(uuid), 17, 'UUID97 size');
-    CheckEqual(BinToHexLower(uuid), '00' + UUID_HEX, 'UUID97 bytes');
+    CheckEqualHex(uuid, '00' + UUID_HEX, 'UUID97 bytes');
     f := d.ClientNew(dmtDiscover, DHCP_SETUP_MAC);
     DhcpAddOptionBuf(f, doClientIdentifier, @DHCP_SETUP_MAC, SizeOf(TNetMac));
     DhcpAddOptionBuf(f, doUuidClientIdentifier, pointer(uuid), length(uuid));
@@ -14693,6 +14695,8 @@ begin
     Ctxt.OutCustomHeaders := 'X-Origin-IP: ' + value;
   if GetHeader(Ctxt.InHeaders, 'X-FORWARDED-PROTO', value) then
     Ctxt.AddOutHeader(['X-Origin-Proto: ', value]);
+  if GetHeader(Ctxt.InHeaders, 'X-SSL-CLIENT-DN', value) then
+    Ctxt.AddOutHeader(['X-Origin-Dn: ', value]);
   if GetHeader(Ctxt.InHeaders, 'SSL_CLIENT_S_DN', value) or
      GetHeader(Ctxt.InHeaders, 'X_SSL-AUTHENTICATED', value) or
      GetHeader(Ctxt.InHeaders, 'X-REMOTE-IP', value) or
@@ -14710,22 +14714,25 @@ procedure THttpProxyAclTest.ForwardIdentity(Ctxt: THttpServerRequest;
 var
   cert: RawByteString;
   tls: INetTls;
+  subject: RawUtf8;
 begin
   tls := THttpAsyncServerConnection(Ctxt.Connection).Secure;
   if tls <> nil then
     LocalCertificate := tls.GetRawLocal(@LocalCertHash);
-  cert := THttpAsyncServerConnection(Ctxt.Connection).VerifiedClientCertificate;
+  subject := 'stale';
+  cert := THttpAsyncServerConnection(Ctxt.Connection).VerifiedClientCertificate(@subject);
   if cert = '' then
     exit;
   if Headers <> '' then
     Append(Headers, #13#10);
-  Append(Headers, ['X-Ssl-Client-Sha1: ', Sha1(cert)]);
+  Append(Headers, ['X-Ssl-Client-Sha1: ', Sha1(cert), #13#10'X-Ssl-Client-Dn: ', subject]);
 end;
 
 procedure TNetworkProtocols.DoHttpProxyAcl(Sender: TObject);
 const
   FORGED = 'X-Forwarded-For: 192.0.2.1'#13#10 +
            'X-Ssl-Client-Sha1: forged'#13#10'X_SSL-AUTHENTICATED: SUCCESS'#13#10 +
+           'X-Ssl-Client-Dn: forged'#13#10 +
            'SSL_CLIENT_S_DN: forged'#13#10'X-Remote-IP: forged'#13#10 +
            'Client-Cert: :Zm9yZ2Vk:';
 var
@@ -14863,6 +14870,7 @@ begin
       exit;
     CheckEqual(c.Get('/public/ping', 5000, FORGED), HTTP_SUCCESS);
     CheckEqual(c.Content, 'anonymous');
+    CheckEqual(c.HeaderGetValue('X-ORIGIN-DN'), '');
     CheckEqual(c.HeaderGetValue('X-ORIGIN-IP'), '127.0.0.1');
     CheckEqual(c.HeaderGetValue('X-ORIGIN-PROTO'), 'https');
     CheckEqual(c.Get('/protected/socket.io', 5000,
@@ -14875,6 +14883,7 @@ begin
     CheckEqual(c.Get('/protected/test', 5000, FORGED), HTTP_SUCCESS);
     CheckEqual(c.Content, Sha1(clientCert.Save(cccCertOnly, '', ccfBinary)),
       'exact certificate identity on streaming route');
+    CheckEqual(c.HeaderGetValue('X-ORIGIN-DN'), 'CN=proxy ACL agent');
     Check(env.LocalCertificate = serverCert.Save(cccCertOnly, '', ccfBinary),
       'local server certificate must not be the authenticated client leaf');
     CheckEqual(env.LocalCertHash, 'SHA256');
@@ -14885,6 +14894,7 @@ begin
     CheckEqual(c.Get('/public/test', 5000, FORGED), HTTP_SUCCESS);
     CheckEqual(c.Content, Sha1(clientCert.Save(cccCertOnly, '', ccfBinary)),
       'exact certificate identity on buffered route');
+    CheckEqual(c.HeaderGetValue('X-ORIGIN-DN'), 'CN=proxy ACL agent');
     CheckEqual(c.Get('/files/package.txt', 5000), HTTP_SUCCESS);
     CheckEqual(c.Content, 'protected package');
     FreeAndNil(c);
@@ -18766,7 +18776,7 @@ function TRunCase.DoHugeRequest(Ctxt: THttpServerRequestAbstract): cardinal;
 var
   tls: INetTls;
   cert: RawByteString;
-  hash: RawUtf8;
+  hash, subject: RawUtf8;
   digest: THash512Rec;
 begin
   result := HTTP_SUCCESS;
@@ -18776,6 +18786,21 @@ begin
     cert := tls.GetRawLocal(@hash);
     fLocalCertMatches := (cert = Server.Save(cccCertOnly, '', ccfBinary)) and
       (HashForChannelBinding(cert, hash, digest) = 32);
+    // Exercise both server providers, including the TLS 1.3 key-update case.
+    subject := 'stale';
+    cert := tls.VerifiedClientCertificate(@subject);
+    if (Client = nil) or (stfOneWayTls in Flags) or (stfEachInvalid in Flags) then
+    begin
+      Test.Check(cert = '', 'no verified client DER');
+      Test.CheckEqual(subject, '', 'no verified client DN');
+    end
+    else if stfExpected in Flags then
+    begin
+      Test.Check(cert = Client.Save(cccCertOnly, '', ccfBinary), 'verified client DER');
+      Test.CheckEqual(subject, XNameAsRfc2253(Client.GetSubject('DER')),
+        'cached verified client DN');
+      Test.Check(subject <> '', 'verified client subject was not formatted');
+    end;
   end;
   if Ctxt.Url <> '/huge' then
   begin

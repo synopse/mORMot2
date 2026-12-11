@@ -221,7 +221,7 @@ begin
   CheckEqual(TimeToIso8601(rows.ColumnDateTime(10), true), 'T23:59:58', 'time');
   Check(rows.ColumnNull(11), 'null');
   Check(not rows.ColumnNull(0), 'not null');
-  CheckEqual(BinToHex(rows.ColumnBlob(12)), 'AA005CFF', 'blob');
+  CheckEqualHex(rows.ColumnBlob(12), 'AA005CFF', 'blob');
   CheckEqual(rows.ColumnInt(13), 3, 'hugeint');
   CheckEqual(rows.ColumnUtf8(14), '8f14e45f-ceea-467a-a5f0-6e0bd3f1d2a1', 'uuid');
   Check(not rows.Step, 'eof');
@@ -238,7 +238,7 @@ begin
   CheckEqual(rows.ColumnUtf8(0), '2001-02-03 04:05:06.123456+00',
     'timestamptz_ns text');
   Check(rows.ColumnType(1) = ftBlob, 'geometry type');
-  CheckEqual(BinToHex(rows.ColumnBlob(1)),
+  CheckEqualHex(rows.ColumnBlob(1),
     '0101000000000000000000F03F0000000000000040', 'geometry as wkb');
   CheckEqual(rows.ColumnUtf8(2), '42', 'variant as json');
 end;
@@ -1477,29 +1477,29 @@ begin
   Check(not QuackHostIsLocal('example.org'));
   // heartbeat message: type=11 + void connection_id + no client_query_id
   req := QuackSimpleRequest(QUACK_HEARTBEAT_REQUEST, 'abc');
-  CheckEqual(BinToHexLower(req),
+  CheckEqualHex(req,
     '0100' + '10' + '0200' + '03616263' + '0300' + 'ffffffffffffffffff01' +
     'ffff' + 'ffff');
   // the prepare request is made of the sql text and a signed 128-bit uuid
   uuid.Upper := -2;
   uuid.Lower := 300;
   req := QuackPrepareRequest('c', 'select 1', uuid, 3);
-  CheckEqual(BinToHexLower(req),
+  CheckEqualHex(req,
     '0100' + '03' + '0200' + '0163' + '0300' + 'ffffffffffffffffff01' + 'ffff' +
     '0100' + '0873656c65637420' + '31' + '0200' + '7e' + 'ac02' + 'ffff');
   // messages captured from a real DuckDB 1.5.6 server (protocol version 1)
   uuid.Upper := 0;
   uuid.Lower := 0;
-  CheckEqual(BinToHexLower(QuackPrepareRequest(
-    '877CE45F500BE01EAE5EF96DE8FB31AF', 'SELECT 42 AS a', uuid, 1)),
+  CheckEqualHex(QuackPrepareRequest(
+    '877CE45F500BE01EAE5EF96DE8FB31AF', 'SELECT 42 AS a', uuid, 1),
     '01000302002038373743453435463530304245303145414535454639364445384642' +
     '333141460300ffffffffffffffffff01ffff01000e53454c4543542034322041532061' +
     'ffff', 'real prepare');
-  CheckEqual(BinToHexLower(QuackSimpleRequest(QUACK_DISCONNECT_MESSAGE,
-    '877CE45F500BE01EAE5EF96DE8FB31AF')),
+  CheckEqualHex(QuackSimpleRequest(QUACK_DISCONNECT_MESSAGE,
+    '877CE45F500BE01EAE5EF96DE8FB31AF'),
     '01000b02002038373743453435463530304245303145414535454639364445384642' +
     '333141460300ffffffffffffffffff01ffffffff', 'real disconnect');
-  CheckEqual(BinToHexLower(MockEmptyFetchResponseV1),
+  CheckEqualHex(MockEmptyFetchResponseV1,
     '0100080300ffffffffffffffffff01ffff0200ffffffffffffffffff01ffff',
     'real empty fetch');
   resp := TQuackResponse.Create(HexToBin(
@@ -1542,7 +1542,7 @@ begin
   Check((uuid.Lower <> 0) or
         (uuid.Upper <> 0));
   // check the generated mock header byte for byte under FPC i386
-  CheckEqual(BinToHexLower(copy(MockQuery('select 1'), 1, 19)),
+  CheckEqualHex(copy(MockQuery('select 1'), 1, 19),
     '0100040300ffffffffffffffffff01ffff0100', 'mock header bytes');
   // malformed responses are rejected
   TSynLog.Family.ExceptionIgnoreCurrentThread := true;
@@ -1839,7 +1839,7 @@ var
       '2001-02-03T04:05:06.789');
     CheckEqual(rows.ColumnUtf8(3), '2001-02-03 04:05:06.789');
     CheckEqual(rows.ColumnUtf8(4), '[7,8]');
-    CheckEqual(BinToHexLower(rows.ColumnBlob(5)), '0100ff', 'blob');
+    CheckEqualHex(rows.ColumnBlob(5), '0100ff', 'blob');
     Check(rows.ColumnType(1) = ftCurrency);
     Check(rows.ColumnType(2) = ftDate);
     Check(rows.ColumnType(5) = ftBlob);
@@ -2057,7 +2057,7 @@ begin
       CheckEqual(CurrencyToStr(rows.ColumnCurrency(2)), '1234.5678', 'cur');
       CheckEqual(DateTimeToIso8601(rows.ColumnDateTime(3), true, 'T', true),
         '2001-02-03T04:05:06.789');
-      CheckEqual(BinToHexLower(rows.ColumnBlob(4)), '0001275cff');
+      CheckEqualHex(rows.ColumnBlob(4), '0001275cff');
       CheckEqual(DoubleToStr(rows.ColumnDouble(5)), '0.1', 'dbl');
       rows := nil;
       client.ThreadSafeConnection.StartTransaction;

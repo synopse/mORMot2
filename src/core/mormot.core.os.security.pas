@@ -2034,7 +2034,9 @@ const
   ASN1_OBJID           = $06;
   ASN1_ENUM            = $0a;
   ASN1_UTF8STRING      = $0c;
+  ASN1_NUMERICSTRING   = $12;
   ASN1_PRINTSTRING     = $13;
+  ASN1_T61STRING       = $14; // TeletexString
   ASN1_IA5STRING       = $16;
   ASN1_UTCTIME         = $17;
   ASN1_GENTIME         = $18;
@@ -2047,8 +2049,11 @@ const
 
   ASN1_TEXT = [
     ASN1_UTF8STRING,
+    ASN1_NUMERICSTRING,
     ASN1_PRINTSTRING,
+    ASN1_T61STRING,
     ASN1_IA5STRING,
+    ASN1_UNIVERSALSTRING,
     ASN1_BMPSTRING];
 
   ASN1_NUMBERS = [
@@ -3082,6 +3087,13 @@ procedure WinCryptBinaryAppendAsText(Data: pointer; DataLen: cardinal;
 // - returns returns empty Der on invalid input
 function WinCryptTextToBinary(const Pem: RawUtf8;
   Flags: cardinal = CRYPT_STRING_BASE64HEADER): RawByteString;
+
+var
+  /// optional native X.501 name formatter, registered by mormot.crypt.x509
+  // - input is the DER Name, e.g. PCCERT_CONTEXT.pCertInfo.Subject, not a certificate
+  // - RFC 2253 order and UTF-8 escaping, as used by nginx ssl_client_s_dn
+  // - nil if mormot.crypt.x509 was not linked: no dependency on crypt or net units
+  WinX509NameToRfc2253: function(const Der: TAsnObject): RawUtf8;
 
 /// decode one PEM block at Pos using CryptStringToBinaryA()
 // - start with Pos=1, advances to the end of the block, false at end of input
@@ -7632,6 +7644,63 @@ begin
   tmp.Done;
 end;
 
+procedure AsnBmpToUtf8(var Dest: RawUtf8; p: pointer; len: PtrInt);
+var
+  tmp: TSynTempBuffer;
+begin
+  if len and 1 <> 0 then // len in bytes
+    exit;
+  tmp.Init(p, len);
+  bswap16array(tmp.buf, len); // in-place LittleEndian conversion
+  Unicode_ToUtf8(tmp.buf, len shr 1, Dest);
+  tmp.Done;
+end;
+
+procedure AsnLatinToUtf8(var Dest: RawUtf8; p: pointer; len: PtrInt);
+var
+  i: PtrInt;
+  tmp: TSynTempBuffer;
+begin
+  tmp.Init(len * 2); // convert to UTF-16
+  for i := 0 to len - 1 do
+    PWordArray(tmp.buf)[i] := PByteArray(p)[i]; // CP_LATIN1 maps UTF-16
+  Unicode_ToUtf8(tmp.buf, len, Dest);
+  tmp.Done;
+end;
+
+procedure AsnUnivToUtf8(var Dest: RawUtf8; p: pointer; len: PtrInt);
+var
+  i, n: PtrInt;
+  c: cardinal;
+  w: PWordArray;
+  tmp: TSynTempBuffer;
+begin
+  if len and 3 <> 0 then // len in bytes
+    exit;
+  n := 0;
+  w := tmp.Init(len); // max size if only UTF-16 surrogate pairs
+  for i := 0 to (len shr 2) - 1 do
+  begin
+    begin
+      c := bswap32(PCardinalArray(p)[i]);
+      if (c > $10ffff) or
+         ((c >= $d800) and (c <= $dfff)) then
+        c := $fffd // invalid Unicode scalar
+      else if c > $ffff then
+      begin
+        dec(c, $10000);
+        w[n] := $d800 or (c shr 10); // encode as surrogate pairs
+        inc(n);
+        c := $dc00 or (c and $3ff);
+      end;
+      w[n] := c;
+      inc(n);
+    end;
+  end;
+  Unicode_ToUtf8(tmp.buf, n, Dest);
+  tmp.Done;
+end;
+
 procedure SetAsnText(var Dest: RawUtf8; vt: integer; p: pointer; len: PtrInt);
 var
   tmp: TTemp24;
@@ -7647,16 +7716,21 @@ begin
       ASN1_NULL:
         ;
       ASN1_BMPSTRING:
-        if len and 1 = 0 then
-        begin
-          bswap16array(p, len); // in-place LittleEndian conversion
-          Unicode_ToUtf8(p, len shr 1, Dest);
-          bswap16array(p, len); // back to BigEndian
-        end;
+        AsnBmpToUtf8(Dest, p, len);
       ASN1_OBJID:
         AsnDecOidBuffer(p, len, Dest);
+      ASN1_UNIVERSALSTRING:
+        AsnUnivToUtf8(Dest, p, len);
+      ASN1_NUMERICSTRING,
+      ASN1_PRINTSTRING,
+      ASN1_T61STRING,
+      ASN1_IA5STRING:
+        if IsAnsiCompatible(p, len) then
+          FastSetString(Dest, p, len)
+        else
+          AsnLatinToUtf8(Dest, p, len);
     else
-      // ASN1_UTF8STRING, ASN1_OCTSTR or unknown/ASN1_CL_CTR - return as CP_UTF8
+      // ASN1_UTF8STRING, ASN1_OCTSTR or unknown/ASN1_CL_CTR as raw bytes
       FastSetString(Dest, p, len);
     end;
 end;
@@ -7689,28 +7763,47 @@ var
   b: byte;
   x, y: cardinal;
 begin // the longest OID described in the standard repository has 171 chars
-  Dest[0] := #0;
+  PCardinal(@Dest)^ := 0;
+  if (Bin = nil) or
+     (Len <= 0) then
+    exit;
   y := 0;
   while Len > 0 do
   begin
+    if Bin^ = $80 then
+    begin
+      PCardinal(@Dest)^ := 0; // non-minimal encoding
+      exit;
+    end;
     x := 0;
     repeat
       x := x shl 7;
       b := Bin^;
       inc(Bin);
-      dec(Len);
       inc(x, cardinal(b) and $7F);
-    until (b and $80) = 0;
+      dec(Len);
+      if (b and $80) = 0 then
+        break;
+      if Len <> 0 then
+        continue;
+      PCardinal(@Dest)^ := 0; // invalid truncated input
+      exit;
+    until false;
     if y = 0 then
     begin
       y := x div 40; // first byte = two first numbers modulo 40
+      if y > 2 then
+        y := 2;
       dec(x, y * 40);
       AppendShortByte(y, @Dest); // in range '0'..'39'
     end;
     {%H-}AppendShortCharSafe('.', Dest);
     AppendShortCardinal(x, Dest);
   end;
-  Dest[ord(Dest[0]) + 1] := #0; // make ASCIIZ
+  if ord(Dest[0]) = high(Dest) then
+    PCardinal(@Dest)^ := 0
+  else
+    Dest[ord(Dest[0]) + 1] := #0; // make ASCIIZ
 end;
 
 procedure AsnDecOidAdd(Bin: PByte; Len: PtrInt; var Dest: TSynTempAdder);

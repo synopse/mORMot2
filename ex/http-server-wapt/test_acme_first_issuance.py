@@ -1,6 +1,6 @@
 """Issue a WAPT host's first certificate through a loopback ACME CA.
 
-Run: python3 test_acme_first_issuance.py /path/to/waptserver
+Run: python3 test_acme_first_issuance.py /path/to/waptserver [--schannel]
 """
 
 import base64
@@ -128,7 +128,7 @@ class AcmeHandler(BaseHTTPRequestHandler):
             self.reply({"detail": str(exc)}, 500)
 
 
-def run(executable):
+def run(executable, schannel=False):
     with tempfile.TemporaryDirectory() as working:
         root = Path(working)
         with socket.socket() as https, socket.socket() as http:
@@ -145,7 +145,8 @@ def run(executable):
             worker = Thread(target=ca.serve_forever, kwargs={"poll_interval": 0.05})
             worker.start()
             try:
-                with subprocess.Popen([executable, str(config)], stdin=subprocess.PIPE,
+                command = [executable, str(config)] + (["--schannel"] if schannel else [])
+                with subprocess.Popen(command, stdin=subprocess.PIPE,
                                       text=True) as server:
                     try:
                         check_issuance(root, store, address, trust, ca, server)
@@ -224,6 +225,6 @@ def check_issuance(root, store, address, trust, ca, server):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: test_acme_first_issuance.py /path/to/waptserver")
-    run(str(Path(sys.argv[1]).resolve()))
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--schannel"):
+        raise SystemExit("usage: test_acme_first_issuance.py /path/to/waptserver [--schannel]")
+    run(str(Path(sys.argv[1]).resolve()), schannel=len(sys.argv) == 3)

@@ -198,7 +198,7 @@ procedure TTestCoreCrypto.TestSCript(api: TSCriptRaw; const name: RawUtf8);
   begin
     h := api(Password, Salt, N, R, P, length(Expected) div 2);
     Check(h <> '');
-    CheckEqual(BinToHexLower(h), Expected, name);
+    CheckEqualHex(h, Expected, name);
   end;
 
 var
@@ -244,7 +244,7 @@ procedure TTestCoreCrypto.TestArgon2id(api: TArgon2Raw; const name: RawUtf8);
 
   procedure One(const Expected, Password, Salt: RawByteString; M, T, P: cardinal);
   begin
-    CheckEqual(BinToHexLower(api(Password, Salt, M, T, P, length(Expected) shr 1)),
+    CheckEqualHex(api(Password, Salt, M, T, P, length(Expected) shr 1),
       Expected, name);
   end;
 
@@ -3259,6 +3259,7 @@ procedure TTestCoreCrypto._AES;
       a.Free;
     end;
     CheckEqual(mormot.core.text.BinToHex(c), expected);
+    CheckEqualHex(c, expected);
     a := aes.Create(pointer(k)^, ks);
     try
       if iv <> '' then
@@ -3670,7 +3671,7 @@ begin
   try
     orig := mormot.core.text.HexToBin('4920776f756c64206c696b652074686520');
     crypted := cts.EncryptCts(orig);
-    CheckEqual(BinToHex(crypted), 'C6353568F2BF8CB4D8A580362DA7FF7F97');
+    CheckEqualHex(crypted, 'C6353568F2BF8CB4D8A580362DA7FF7F97');
     cts.iv := iv.b; // reset IV
     s2 := cts.DecryptCts(crypted);
     CheckEqual(s2, orig);
@@ -3678,7 +3679,7 @@ begin
     orig := mormot.core.text.HexToBin(
       '4920776f756c64206c696b65207468652047656e6572616c20476175277320');
     crypted := cts.EncryptCts(orig);
-    CheckEqual(BinToHex(crypted),
+    CheckEqualHex(crypted,
       'FC00783E0EFDB2C1D445D4C8EFF7ED2297687268D6ECCCC0C07B25E25ECFE5');
     cts.iv := iv.b;
     s2 := cts.DecryptCts(crypted);
@@ -5248,7 +5249,7 @@ begin
   if CheckFailed(sk2.Load(cka, nil, t, ''), 'acvp dk') then
     exit;
   Check(sk2.Decapsulate(Base64ToBin(_mlkem512c), s2), 'acvp');
-  CheckEqual(BinToHex(s2), _mlkem512k);
+  CheckEqualHex(s2, _mlkem512k);
 end;
 
 procedure TTestCoreCrypto.CatalogPqcDer;
@@ -7758,6 +7759,15 @@ procedure TTestCoreCrypto._X509;
     CheckEqual(y.AsDNText, s);
   end;
 
+  procedure CheckRfc2253(const source, expected: RawUtf8);
+  var
+    x: TXName;
+  begin
+    x.Init;
+    if Check(x.FromDNText(source)) then
+      CheckEqual(XNameAsRfc2253(x.ToBinary), expected);
+  end;
+
   procedure CheckPkcs8;
   const
     // openssl ecparam -name prime256v1 -genkey | openssl pkcs8 -topk8 -nocrypt
@@ -7956,6 +7966,28 @@ begin
   CheckX4514('abc'#0'd', 'abc\00d');
   CheckX4514('a'#13'b', 'a\0db');
   CheckX4514('a'#10'b', 'a\0ab');
+  CheckRfc2253('C=FR,O=Example\, Inc.,CN=Alice',
+    'CN=Alice,O=Example\, Inc.,C=FR');
+  CheckRfc2253('C=FR,O=Example,CN=Alice+UID=42',
+    'UID=42+CN=Alice,O=Example,C=FR');
+  CheckRfc2253('C=FR,CN=\ \ Alice\ \ ', 'CN=\  Alice \ ,C=FR');
+  CheckRfc2253('CN=Line1\0d\0aLine2', 'CN=Line1\0D\0ALine2');
+  CheckRfc2253('CN=\#agent\+test', 'CN=\#agent\+test');
+  CheckEqual(XNameAsRfc2253(''), '');
+  CheckEqual(XNameAsRfc2253(HexToBin('30033101FF')), '');
+  // Unknown OID: OpenSSL dumps the complete DER value, not just its payload.
+  CheckEqual(XNameAsRfc2253(HexToBin('300B3109300706022A030C0141')),
+    '1.2.3=#0C0141');
+  // U+00E9 encoded as UTF8String, BMPString and TeletexString respectively.
+  CheckEqualHex(XNameAsRfc2253(
+    mormot.core.text.HexToBin('300D310B300906035504030C02C3A9')),
+    '434E3DC3A9');
+  CheckEqualHex(XNameAsRfc2253(
+    mormot.core.text.HexToBin('300D310B300906035504031E0200E9')),
+    '434E3DC3A9');
+  CheckEqualHex(XNameAsRfc2253(
+    mormot.core.text.HexToBin('300C310A300806035504031401E9')),
+    '434E3DC3A9');
   CheckXName('CN=Alice');
   CheckXName('CN=www.example.com');
   CheckXName('CN=R3,O=Let''s Encrypt,C=US');

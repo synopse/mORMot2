@@ -3891,8 +3891,10 @@ type
     /// add two AnsiChar just after another Add() within trailing 16 bytes margin
     procedure AddDirect(const c1, c2: AnsiChar); overload;
       {$ifdef HASINLINE}inline;{$endif}
-    /// append one byte as two hexadecimal chars
+    /// append one byte as two hexadecimal lowercase chars
     procedure AddByteHex(b: PtrUInt);
+    /// append one byte as two hexadecimal uppercase chars
+    procedure AddByteHexUpper(b: PtrUInt);
     /// append an unsigned number as text to the internal buffer
     procedure AddU(v: PtrUInt);
     /// write a 16-bit value as network/BigEndian binary
@@ -13144,6 +13146,12 @@ procedure TSynTempAdder.AddByteHex(b: PtrUInt);
 begin
   PCardinal(Add(2))^ := ord(HexCharsLower[b shr 4]) or
                         (ord(HexCharsLower[b and $0f]) shl 8);
+end;
+
+procedure TSynTempAdder.AddByteHexUpper(b: PtrUInt);
+begin
+  PCardinal(Add(2))^ := ord(HexCharsUpper[b shr 4]) or
+                        (ord(HexCharsUpper[b and $0f]) shl 8);
 end;
 
 procedure TSynTempAdder.AddU(v: PtrUInt);

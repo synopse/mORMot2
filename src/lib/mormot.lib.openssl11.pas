@@ -11917,6 +11917,7 @@ type
     fPeer: PX509;
     fCipherName, fServerAddress: RawUtf8;
     fVerifiedClientCertificate: RawByteString;
+    fVerifiedClientSubject: RawUtf8;
     fTlsHostIndex: integer;
     fClientSide: boolean;
     fDoSslShutdown: boolean;
@@ -11943,7 +11944,7 @@ type
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
     function GetRawLocal(SignHashName: PRawUtf8): RawByteString;
-    function VerifiedClientCertificate: RawByteString;
+    function VerifiedClientCertificate(Subject: PRawUtf8): RawByteString;
     function Receive(Buffer: pointer; var Length: integer): TNetResult;
     function ReceivePending: integer;
     function Send(Buffer: pointer; var Length: integer): TNetResult;
@@ -12616,6 +12617,7 @@ procedure TOpenSslNetTls.AfterAccept(Socket: TNetSocket;
   procedure SaveClientCertificate;
   var
     cert: PX509;
+    subject: PX509_NAME;
     context: TNetTlsContext; // local transient thread-safe context
     verified: boolean;
   begin
@@ -12645,7 +12647,13 @@ procedure TOpenSslNetTls.AfterAccept(Socket: TNetSocket;
         context.OnAfterPeerValidate(Socket, @context, fSsl, cert);
       end;
       if verified then
+      begin
         fVerifiedClientCertificate := cert^.ToBinary;
+        subject := cert^.GetSubjectName;
+        if subject <> nil then
+          // default flags match nginx ssl_client_s_dn (RFC2253, UTF-8)
+          subject^.ToUtf8(fVerifiedClientSubject);
+      end;
     finally
       cert^.Free;
     end;
@@ -12658,6 +12666,7 @@ begin
   // this method is called on the Server side for each accepted client TCP socket
   fSocket := Socket;
   fVerifiedClientCertificate := '';
+  fVerifiedClientSubject := '';
   fTlsHostIndex := 0;
   fTlsServerName := '';
   fAcceptContext := BoundContext; // private, including for later peer callbacks
@@ -12761,9 +12770,11 @@ begin
     SignHashName^ := x^.GetSignatureHash;
 end;
 
-function TOpenSslNetTls.VerifiedClientCertificate: RawByteString;
+function TOpenSslNetTls.VerifiedClientCertificate(Subject: PRawUtf8): RawByteString;
 begin
   result := fVerifiedClientCertificate;
+  if Subject <> nil then
+    Subject^ := fVerifiedClientSubject;
 end;
 
 procedure TOpenSslNetTls.CleanShutdown;

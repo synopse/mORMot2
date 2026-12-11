@@ -242,12 +242,20 @@ type
 /// convert a X.501 name ASN.1 binary as a single line Distinguished Name text
 function XNameAsDN(const Der: TAsnObject): RawUtf8;
 
+/// format a DER X.501 name in RFC 2253 order, with unescaped UTF-8 bytes
+// - matches OpenSSL XN_FLAG_RFC2253 without ASN1_STRFLGS_ESC_MSB for XA_TEXT[]
+// - unknown attributes or non-text values are preserved as #hex DER values
+// - returns '' on malformed DER; does not change TXName.AsDNText() ordering
+function XNameAsRfc2253(const Der: TAsnObject): RawUtf8;
+
 /// normalize a X.501 name text into lowercase, removing unneeded spaces
 // - d is in fact of PShortString format, with d[0]=length and result=length+1
 function XNameNormalize(s, send, d: PUtf8Char): PtrInt;
 
 /// append an escaped X.501 name text according to RFC 4514 rules
-procedure XNameRfc4514(var tmp: TSynTempAdder; p, pend: PUtf8Char);
+// - Rfc2253 selects OpenSSL-style boundary escaping and uppercase hex
+procedure XNameRfc4514(var tmp: TSynTempAdder; p, pend: PUtf8Char;
+  Rfc2253: boolean = false);
 
 function ToText(e: TXExtension): PShortString; overload;
 function ToText(u: TXKeyUsage): PShortString; overload;
@@ -1640,10 +1648,39 @@ end;
 const
   RFC4514_ESC = [',', '+', '"', '\', '<', '>', ';'];
 
-procedure XNameRfc4514(var tmp: TSynTempAdder; p, pend: PUtf8Char);
+procedure XNameRfc4514(var tmp: TSynTempAdder; p, pend: PUtf8Char;
+  Rfc2253: boolean);
 var
+  c: AnsiChar;
   trailingspaces: integer;
+  first: PUtf8Char;
 begin
+  if Rfc2253 then
+  begin
+    // X509_NAME_print_ex(RFC2253 and not ESC_MSB): only the first/last
+    // space is escaped, controls use uppercase hex, and UTF-8 is preserved
+    first := p;
+    while p < pend do
+    begin
+      c := p^;
+      if (c < ' ') or
+         (c = #127) then
+      begin
+        tmp.Add('\');
+        tmp.AddByteHexUpper(byte(c));
+      end
+      else
+      begin
+        if (c in RFC4514_ESC) or
+           ((p = first) and (c in [' ', '#'])) or
+           ((p = pend - 1) and (c = ' ')) then
+          tmp.Add('\');
+        tmp.Add(c);
+      end;
+      inc(p);
+    end;
+    exit;
+  end;
   trailingspaces := 0;
   while (p < pend) and
         (pend[-1] = ' ') do
@@ -1682,6 +1719,96 @@ begin
   begin
     tmp.AddShort('\ ');    // escape trailing spaces
     dec(trailingspaces);
+  end;
+end;
+
+// decode just the Name with our existing bounded DER reader: do not construct
+// a TX509 or ICryptCert (its signature/key algorithm is irrelevant here)
+function XNameAsRfc2253(const Der: TAsnObject): RawUtf8;
+var
+  input, seq, rdn, entry, oid, value, raw: TAsnBuffer;
+  rdns, entries: array of TAsnBuffer;
+  i, k, typ, rdns_, entries_: PtrInt;
+  xa: TXAttr;
+  text: RawUtf8;
+  tmp: TSynTempAdder;
+begin
+  FastAssignNew(result);
+  input.Data := pointer(Der);
+  input.Len := length(Der);
+  if (AsnNextDer(input, seq) <> ASN1_SEQ) or
+     (input.Len <> 0) then
+    exit;
+  // match OpenSSL XN_FLAG_DN_REV: traverse the Name in reverse entry order
+  rdns_ := 0;
+  while seq.Len > 0 do
+  begin
+    if (AsnNextDer(seq, rdn) <> ASN1_SETOF) or
+       (rdn.Len = 0) then
+      exit;
+    if rdns_ = length(rdns) then
+      SetLength(rdns, NextGrow(rdns_));
+    rdns[rdns_] := rdn;
+    inc(rdns_);
+  end;
+  dec(rdns_);
+  tmp.Init;
+  try
+    for i := rdns_ downto 0 do // reverse order
+    begin
+      rdn := rdns[i];
+      if i <> rdns_ then
+        tmp.Add(',');
+      entries_ := 0;
+      while rdn.Len > 0 do
+      begin
+        if AsnNextDer(rdn, entry) <> ASN1_SEQ then
+          exit;
+        if entries_ = length(entries) then
+          SetLength(entries, NextGrow(entries_));
+        entries[entries_] := entry;
+      end;
+      dec(entries_);
+      // preserve the multivalued RDN grouping, reversing its entry order too
+      for k := entries_ downto 0 do
+      begin
+        entry := entries[k];
+        if (AsnNextDer(entry, oid) <> ASN1_OBJID) or
+           (oid.Len = 0) then
+          exit;
+        raw := entry; // keep the entire value TLV for unknown attributes/types
+        typ := AsnNextDer(entry, value);
+        if (entry.Len <> 0) or
+           (entry.Data = raw.Data) then
+          exit;
+        if k <> entries_ then
+          tmp.Add('+');
+        xa := OidToXa(oid.Data, oid.Len);
+        if xa = xaNone then
+          AsnDecOidAdd(oid.Data, oid.Len, tmp)
+        else
+          tmp.Add(XA_TEXT[xa]);
+        tmp.Add('=');
+        if (xa = xaNone) or
+           (typ > 255) or
+           not (byte(typ) in ASN1_TEXT) then
+        begin
+          tmp.Add('#');
+          mormot.core.text.BinToHex(raw.Data, tmp.Add(raw.Len * 2), raw.Len);
+        end
+        else
+        begin
+          SetAsnText(text, typ, value.Data, value.Len);
+          XNameRfc4514(tmp, pointer(text), PUtf8Char(pointer(text)) + length(text),
+            {Rfc2253=}true);
+        end;
+      end;
+    end;
+    FastSetString(result, tmp.Buffer, tmp.Size);
+    if not IsValidUtf8(result) then
+      FastAssignNew(result);
+  finally
+    tmp.Store.Done;
   end;
 end;
 
@@ -5101,6 +5228,9 @@ begin
   CryptStoreX509 := TCryptStoreAlgoX509.Create('x509-pki');
   // use our class for X.509 parsing - unless mormot.crypt.openssl is included
   X509Parse := @TX509Parse;
+  {$ifdef OSWINDOWS}
+  WinX509NameToRfc2253 := @XNameAsRfc2253;
+  {$endif OSWINDOWS}
 end;
 
 

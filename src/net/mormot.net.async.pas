@@ -1377,7 +1377,8 @@ type
     procedure DoAfterResponse;
   public
     /// verified TLS client leaf certificate in DER, or empty
-    function VerifiedClientCertificate: RawByteString;
+    // - optionally return the cached RFC 2253 subject DN, not a re-parsed DER
+    function VerifiedClientCertificate(Subject: PRawUtf8 = nil): RawByteString;
     /// binary address returned by accept(), never modified by HTTP headers
     property Peer: TIpAddr
       read fPeer;
@@ -7030,12 +7031,16 @@ begin
   end;
 end;
 
-function THttpAsyncServerConnection.VerifiedClientCertificate: RawByteString;
+function THttpAsyncServerConnection.VerifiedClientCertificate(Subject: PRawUtf8): RawByteString;
 begin
   if fSecure = nil then
-    result := ''
+  begin
+    result := '';
+    if Subject <> nil then
+      Subject^ := '';
+  end
   else
-    result := fSecure.VerifiedClientCertificate;
+    result := fSecure.VerifiedClientCertificate(Subject);
 end;
 
 function THttpAsyncServerConnection.GetConnectionOpaque: PHttpServerConnectionOpaque;

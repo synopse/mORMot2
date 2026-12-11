@@ -28,8 +28,9 @@ to the main configuration and which resolve from the working directory.
 
 Run the executable with the **main configuration file**. Press Enter to
 stop it. On Windows, append `--schannel` to select SChannel for TLS.
-The sample uses OpenSSL for certificate subject formatting in either mode.
-ACME uses the OpenSSL TLS backend.
+OpenSSL remains the default when available; Windows can also run entirely
+with SChannel and native X.509 cryptography, including ACME. Verified client
+subjects are cached by the TLS provider, not parsed by the sample per request.
 
 ```text
 waptserver <waptserver.hjson> [--schannel]
@@ -50,6 +51,8 @@ python3 test_acme_first_issuance.py ./waptserver
 
 On Windows use `./waptserver.exe`, and run the virtual-host tests with
 `--schannel` and, on supported Windows versions, `--schannel --tls13`.
-The first-issuance test uses a loopback CA and checks HTTPS before and
+Also combine `--schannel` with `--acme` or `--acme-pending`, and run
+`test_acme_first_issuance.py ./waptserver.exe --schannel` to exercise native
+PEM issuance. The first-issuance test uses a loopback CA and checks HTTPS before and
 after certificate activation. The native `NetworkProtocols.VirtualHosts`
 test covers credential replacement and kept-alive requests.

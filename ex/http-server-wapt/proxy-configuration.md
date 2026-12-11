@@ -86,9 +86,12 @@ CSV strings. Route files accept an array or one route object. Keep at least
 one enabled route per host. Restart the sample after editing its settings.
 
 On Windows, `waptserver waptserver.hjson --schannel` uses SChannel for TLS.
-Point each host's `certificate-file` at a PFX containing its certificate
-and key, omit `private-key-file`, and set `private-key-password` if needed.
-The executable also needs OpenSSL for verified certificate subject formatting.
+Use the same PEM certificate chain and `private-key-file` as with OpenSSL,
+or point `certificate-file` at a PFX containing the certificate and key and
+omit `private-key-file`. Set `private-key-password` if needed. No OpenSSL DLL
+is required when using SChannel and the native X.509 factory.
+If an older `.acme.pem` account file actually contains PKCS#12, first run
+with the original OpenSSL factory to migrate it to PEM without rekeying.
 
 ## 2. Add the WAPT application and a public repository
 
@@ -412,7 +415,7 @@ checks the immediate peer and host authentication still uses its TLS policy.
 
 ## 4. Issue server certificates with ACME
 
-Use the OpenSSL TLS backend and put a top-level `acme` object beside
+With either OpenSSL or native SChannel TLS, put a top-level `acme` object beside
 `server` and `hosts`. The following complete main file uses one managed
 repository host. Replace the illustrative DNS name, configure DNS, and
 make public TCP port 80 reach this HTTP listener. The host can start
