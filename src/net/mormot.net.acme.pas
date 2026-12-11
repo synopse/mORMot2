@@ -41,6 +41,7 @@ uses
   mormot.crypt.jwt,
   mormot.crypt.secure,
   mormot.crypt.factory,
+  mormot.crypt.x509, // register the native X.509 factory (OpenSSL is optional)
   mormot.net.sock,
   mormot.net.http,
   mormot.net.client, // for TJwsHttpClient
@@ -500,13 +501,20 @@ type
   public
     constructor Create; override;
   published
-    property KeyStoreFolder: TFileName read fKeyStoreFolder write fKeyStoreFolder;
-    property HttpPort: RawUtf8 read fHttpPort write fHttpPort;
-    property DirectoryUrl: RawUtf8 read fDirectoryUrl write fDirectoryUrl;
-    property KeyAlgo: RawUtf8 read fKeyAlgo write fKeyAlgo;
-    property PrivateKeyPassword: SpiUtf8 read fPrivateKeyPassword write fPrivateKeyPassword;
-    property RenewBeforeEndDays: integer read fRenewBeforeEndDays write fRenewBeforeEndDays;
-    property RenewWaitForSeconds: integer read fRenewWaitForSeconds write fRenewWaitForSeconds;
+    property KeyStoreFolder: TFileName
+      read fKeyStoreFolder write fKeyStoreFolder;
+    property HttpPort: RawUtf8
+      read fHttpPort write fHttpPort;
+    property DirectoryUrl: RawUtf8
+      read fDirectoryUrl write fDirectoryUrl;
+    property KeyAlgo: RawUtf8
+      read fKeyAlgo write fKeyAlgo;
+    property PrivateKeyPassword: SpiUtf8
+      read fPrivateKeyPassword write fPrivateKeyPassword;
+    property RenewBeforeEndDays: integer
+      read fRenewBeforeEndDays write fRenewBeforeEndDays;
+    property RenewWaitForSeconds: integer
+      read fRenewWaitForSeconds write fRenewWaitForSeconds;
   end;
 
   /// virtual-host proxy settings with an optional top-level Acme object
@@ -516,7 +524,8 @@ type
   public
     procedure LoadVirtualHosts(const FileName: TFileName); override;
   published
-    property Acme: TAcmeProxySettings read fAcme;
+    property Acme: TAcmeProxySettings
+      read fAcme;
   end;
 
   /// add HTTP-01, HTTPS redirects and certificate renewal to a reverse proxy
@@ -526,20 +535,21 @@ type
   TAcmeHttpProxyServer = class(THttpProxyServer)
   protected
     function AcmeSettings: TAcmeProxySettings;
-    function AcmeHostIndex(Client: TAcmeLetsEncryptClient): integer;
+    function AcmeHostIndex(const CertFile, KeyFile: TFileName;
+      const Subjects: TRawUtf8DynArray): integer;
     procedure AcmePrepareCredential(Client: TAcmeLetsEncryptClient;
       const CertFile, KeyFile: TFileName; out Credential: TNetTlsCredential);
     procedure AcmePublishCredential(Client: TAcmeLetsEncryptClient;
       const Credential: TNetTlsCredential);
     procedure LoadHostCertificate(HostIndex: integer); override;
     procedure AfterServerStarted; override;
+  public
+    /// validate domain definitions without creating ACME accounts or listeners
+    procedure CheckConfig; override;
   end;
 
 
 implementation
-
-uses
-  mormot.crypt.x509; // register the native X.509 factory (OpenSSL is optional)
 
 
 { **************** JWS HTTP-client implementation }
@@ -1213,7 +1223,9 @@ begin
     end;
     jwk := result.JwkCompute;
     check := LoadAccount(factory, pem);
-    if (jwk = '') or (check = nil) or (check.JwkCompute <> jwk) or
+    if (jwk = '') or
+       (check = nil) or
+       (check.JwkCompute <> jwk) or
        not IsPem(pem) then
       EAcmeLetsEncrypt.RaiseUtf8('Invalid PEM serialization of ACME account %', [FileName]);
     // ReplaceFile replaces the original on both Windows and POSIX: a failed
@@ -1235,43 +1247,45 @@ end;
 
 { TAcmeLetsEncryptClient }
 
+procedure ReadAcmeDomain(const FileName: TFileName;
+  out Subjects: TRawUtf8DynArray; out Contact, Kid, MacKey: RawUtf8;
+  out EabAlgo: TSignAlgo);
+var
+  dom: TDocVariantData;
+  json, algo: RawUtf8;
+  eab: PDocVariantData;
+begin
+  json := StringFromFile(FileName);
+  dom.InitJsonInPlace(pointer(json), []);
+  dom.A['subjects'].ToRawUtf8DynArray(Subjects);
+  if Subjects = nil then
+    EAcmeLetsEncrypt.RaiseUtf8('Missing ACME subjects in %', [FileName]);
+  Contact := dom.U['contact'];
+  if Contact = '' then
+    EAcmeLetsEncrypt.RaiseUtf8('Missing ACME contact in %', [FileName]);
+  if dom.GetAsDocVariant('eab', eab) then
+  begin
+    algo := eab^.U['algo'];
+    if not TextToSignAlgo(algo, EabAlgo) then
+      EAcmeLetsEncrypt.RaiseUtf8('Unsupported ACME eab.algo in %', [FileName]);
+    Kid := eab^.U['kid'];
+    MacKey := eab^.U['mac_key'];
+  end;
+end;
+
 constructor TAcmeLetsEncryptClient.Create(
   aOwner: TAcmeLetsEncrypt; const aDomainFile: TFileName);
 var
   local: ICryptCert;
-  dom: TDocVariantData;
-  json, cont: RawUtf8;
+  cont: RawUtf8;
   sub: TRawUtf8DynArray;
-  eab: PDocVariantData;
-  algo: RawUtf8;
 begin
   fOwner := aOwner;
   fDomainJson    := aDomainFile + '.json';
   fReferenceCert := aDomainFile + '.acme.pem';
   fSignedCert    := aDomainFile + '.crt.pem';
   fPrivKey       := aDomainFile + '.key.pem';
-  // load the main domain.json global parameters
-  json := StringFromFile(fDomainJson);
-  fOwner.fLog.Add.Log(sllTrace, 'Create(%) %', [aDomainFile, json], self);
-  dom.InitJsonInPlace(pointer(json), []);
-  dom.A['subjects'].ToRawUtf8DynArray(sub);
-  if sub = nil then
-    EAcmeLetsEncrypt.RaiseUtf8(
-      '%.Create: void "subjects":[] in %', [self, fDomainJson]);
-  cont := dom.U['contact'];
-  if cont = '' then
-    EAcmeLetsEncrypt.RaiseUtf8(
-      '%.Create: missing "contact":"mailto:xx@yy.zz" in %',
-      [self, fDomainJson]);
-  if dom.GetAsDocVariant('eab', eab) then
-  begin
-    algo := eab^.U['algo'];
-    if not TextToSignAlgo(algo, fEabAlgo) then
-      EAcmeLetsEncrypt.RaiseUtf8(
-       '%.Create: unsupported "eab.algo":"%"', [self, algo]);
-    fEabKid    := eab^.U['kid'];
-    fEabMacKey := eab^.U['mac_key'];
-  end;
+  ReadAcmeDomain(fDomainJson, sub, cont, fEabKid, fEabMacKey, fEabAlgo);
   // the account key signs JWK requests and is independent of the deployed TLS pair
   local := LoadAcmeAccount(fOwner.fAlgo, sub[0], fReferenceCert);
   // initialize the process
@@ -1314,7 +1328,8 @@ begin
   fServerContextTix32 := tix32;
   sc := FileAgeToUnixTimeUtc(fSignedCert);
   pk := FileAgeToUnixTimeUtc(fPrivKey);
-  if (sc <= 0) or (pk <= 0) or
+  if (sc <= 0) or
+     (pk <= 0) or
      ((Credential.Provider <> nil) and
       (fSignedCertTime = sc) and
       (fPrivKeyTime = pk)) then
@@ -1395,7 +1410,8 @@ begin
     fOwner.fOnPrepareCredential(self, TempCert, TempKey, credential)
   else
     NewServerCredential(TempCert, TempKey, credential);
-  if (credential.Provider = nil) or (credential.Context.AcceptCert = nil) then
+  if (credential.Provider = nil) or
+     (credential.Context.AcceptCert = nil) then
     EAcmeLetsEncrypt.RaiseU('ACME did not prepare a TLS credential');
   StringToUtf8(fSignedCert, credential.Context.CertificateFile);
   StringToUtf8(fPrivKey, credential.Context.PrivateKeyFile);
@@ -2064,7 +2080,8 @@ begin
   end;
 end;
 
-function TAcmeHttpProxyServer.AcmeHostIndex(Client: TAcmeLetsEncryptClient): integer;
+function TAcmeHttpProxyServer.AcmeHostIndex(const CertFile, KeyFile: TFileName;
+  const Subjects: TRawUtf8DynArray): integer;
 var
   i, j: integer;
   host: THttpProxyVirtualHost;
@@ -2074,41 +2091,42 @@ begin
   for i := 0 to high(Settings.Hosts) do
   begin
     host := Settings.Hosts[i];
-    samecert := AnsiCompareFileName(ExpandFileName(host.CertificateFile),
-      Client.CertificateFile) = 0;
-    samekey := AnsiCompareFileName(ExpandFileName(host.PrivateKeyFile),
-      Client.PrivateKeyFile) = 0;
+    samecert := AnsiCompareFileName(ExpandFileName(host.CertificateFile), CertFile) = 0;
+    samekey := AnsiCompareFileName(ExpandFileName(host.PrivateKeyFile), KeyFile) = 0;
     if not (samecert or samekey) then
       continue;
-    if not (samecert and samekey) or (result >= 0) then
-      EHttpProxyServer.RaiseUtf8('ACME certificate and key must belong to one virtual host: %',
-        [Client.CertificateFile]);
+    if not (samecert and samekey) or
+       (result >= 0) then
+      EHttpProxyServer.RaiseUtf8(
+        'ACME certificate and key must belong to one virtual host: %', [CertFile]);
     result := i;
   end;
   if result < 0 then
-    EHttpProxyServer.RaiseUtf8('ACME certificate and key do not match any virtual host: %',
-      [Client.CertificateFile]);
+    EHttpProxyServer.RaiseUtf8(
+      'ACME certificate and key do not match any virtual host: %', [CertFile]);
   host := Settings.Hosts[result];
-  if length(host.Names) <> length(Client.Subject) then
-    EHttpProxyServer.RaiseUtf8('ACME subjects must match the host names for %',
-      [Client.CertificateFile]);
+  if length(host.Names) <> length(Subjects) then
+    EHttpProxyServer.RaiseUtf8(
+      'ACME subjects must match the host names for %', [CertFile]);
   for j := 0 to high(host.Names) do
-    if not Client.MatchAny(host.Names[j]) then
-      EHttpProxyServer.RaiseUtf8('ACME subjects must match the host names for %',
-        [Client.CertificateFile]);
+    if FindPropName(pointer(Subjects), host.Names[j], length(Subjects)) < 0 then
+      EHttpProxyServer.RaiseUtf8(
+        'ACME subjects must match the host names for %', [CertFile]);
 end;
 
 procedure TAcmeHttpProxyServer.AcmePrepareCredential(Client: TAcmeLetsEncryptClient;
   const CertFile, KeyFile: TFileName; out Credential: TNetTlsCredential);
 begin
-  PrepareHostCredential(AcmeHostIndex(Client), CertFile, KeyFile, Credential);
+  PrepareHostCredential(AcmeHostIndex(Client.CertificateFile, Client.PrivateKeyFile,
+    Client.Subject), CertFile, KeyFile, Credential);
 end;
 
 procedure TAcmeHttpProxyServer.AcmePublishCredential(Client: TAcmeLetsEncryptClient;
   const Credential: TNetTlsCredential);
 begin
   // the HTTPS server joins the renewal worker before Stop clears the slots
-  PublishHostCredential(AcmeHostIndex(Client), Credential);
+  PublishHostCredential(AcmeHostIndex(Client.CertificateFile, Client.PrivateKeyFile,
+    Client.Subject), Credential);
 end;
 
 function TAcmeHttpProxyServer.AcmeSettings: TAcmeProxySettings;
@@ -2145,6 +2163,61 @@ begin
   inherited LoadHostCertificate(HostIndex);
 end;
 
+procedure TAcmeHttpProxyServer.CheckConfig;
+var
+  config: TAcmeProxySettings;
+  host: THttpProxyVirtualHost;
+  managed: TBooleanDynArray;
+  subjects: TRawUtf8DynArray;
+  contact, kid, key: RawUtf8;
+  algo: TSignAlgo;
+  files: TSearchRec;
+  folder, base: TFileName;
+  i: integer;
+  found: boolean;
+begin
+  inherited CheckConfig;
+  config := AcmeSettings;
+  if config = nil then
+    exit;
+  if config.RenewWaitForSeconds <= 0 then
+    EHttpProxyServer.RaiseU('ACME renew-wait-for-seconds must be positive');
+  CheckListenAddress(config.HttpPort);
+  folder := IncludeTrailingPathDelimiter(config.KeyStoreFolder);
+  SetLength(managed, length(Settings.Hosts));
+  found := false;
+  if FindFirst(folder + '*.json', faAnyFile, files) = 0 then
+  try
+    repeat
+      if not SearchRecValidFile(files, {includehidden=}true) then
+        continue;
+      ReadAcmeDomain(folder + files.Name, subjects, contact, kid, key, algo);
+      FillZero(key);
+      base := folder + GetFileNameWithoutExt(files.Name);
+      i := AcmeHostIndex(base + '.crt.pem', base + '.key.pem', subjects);
+      if Settings.Hosts[i].PrivateKeyPassword <> config.PrivateKeyPassword then
+        EHttpProxyServer.RaiseUtf8('ACME and virtual host private key passwords differ for %',
+          [base]);
+      managed[i] := true;
+      found := true;
+    until FindNext(files) <> 0;
+  finally
+    FindClose(files);
+  end;
+  if not found then
+    EHttpProxyServer.RaiseU('No ACME domain definitions were loaded');
+  for i := 0 to high(managed) do
+  begin
+    host := Settings.Hosts[i];
+    if not managed[i] and
+       (host.CertificateFile <> '') and
+       (host.PrivateKeyFile <> '') and
+       (not FileExists(host.CertificateFile) or not FileExists(host.PrivateKeyFile)) then
+      EHttpProxyServer.RaiseUtf8('No ACME domain definition for host % with missing PEM files',
+        [host.Names[0]]);
+  end;
+end;
+
 procedure TAcmeHttpProxyServer.AfterServerStarted;
 var
   config: TAcmeProxySettings;
@@ -2173,7 +2246,8 @@ begin
   SetLength(managed, length(Settings.Hosts));
   for i := 0 to high(acme.Client) do
   begin
-    host := AcmeHostIndex(acme.Client[i]);
+    host := AcmeHostIndex(acme.Client[i].CertificateFile, acme.Client[i].PrivateKeyFile,
+      acme.Client[i].Subject);
     managed[host] := true;
     if Settings.Hosts[host].PrivateKeyPassword <> config.PrivateKeyPassword then
       EHttpProxyServer.RaiseUtf8('ACME and virtual host private key passwords differ for %',

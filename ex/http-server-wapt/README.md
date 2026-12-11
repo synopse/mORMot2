@@ -39,6 +39,53 @@ subjects are cached by the TLS provider, not parsed by the sample per request.
 waptserver <waptserver.hjson> [--schannel]
 ```
 
+## Run as a service
+
+Validate the configuration before starting the listener.
+
+```sh
+waptserver --check /etc/waptserver/waptserver.hjson
+```
+
+The check reads the main file and routes, compiles routing and
+authentication policies, loads installed TLS credentials, and checks
+ACME domain definitions and their host mappings. It opens no listener
+or upstream connection and creates no ACME account. Bind availability
+and ACME issuance are checked during normal operation.
+
+On Linux, use `waptserver --run <config>` for a foreground process that
+waits for SIGTERM or SIGINT independently of stdin. The
+[example systemd unit](waptserver.service) runs under the `waptserver`
+user and group. Install the executable and main config at the paths in
+the unit, create the service account, and grant it access to the configured
+keys, repositories, log directories and ACME store. Adjust the unit paths
+to match your deployment. Copy the unit to
+`/etc/systemd/system/waptserver.service`, then enable it.
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now waptserver
+```
+
+On Windows, run these commands from an elevated shell.
+
+```powershell
+.\waptserver.exe --install "C:\WAPT\waptserver.hjson" --schannel
+sc.exe start waptserver
+sc.exe stop waptserver
+.\waptserver.exe --uninstall
+```
+
+Omit `--schannel` to use the default provider selection. The Windows
+service uses the main configuration's directory as its working
+directory. For a manual `--check`, run from that same directory to
+resolve relative paths the same way. On Linux, relative paths use the
+process working directory, which the example unit sets explicitly.
+
+The service shutdown path stops the proxy and flushes its logs and
+telemetry. Apply configuration changes by checking the new file and
+restarting the service.
+
 ## Regressions
 
 From this directory, with Python and the OpenSSL CLI available, run the

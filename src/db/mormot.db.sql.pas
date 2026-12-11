@@ -1742,7 +1742,7 @@ type
     // published property
     // - return e.g. property type information as:
     // ! 'Name: RawUtf8 read fName write fName index 20;';
-    class function GetFieldORMDefinition(const Column: TSqlDBColumnDefine): RawUtf8;
+    class function GetFieldOrmDefinition(const Column: TSqlDBColumnDefine): RawUtf8;
     /// check if the supplied text word is not a keyword for a given database engine
     class function IsSqlKeyword(aDB: TSqlDBDefinition; aWord: RawUtf8): boolean;
       overload; virtual;
@@ -3986,7 +3986,7 @@ begin
     AppendShortToUtf8(' *', result);
 end;
 
-class function TSqlDBConnectionProperties.GetFieldORMDefinition(
+class function TSqlDBConnectionProperties.GetFieldOrmDefinition(
   const Column: TSqlDBColumnDefine): RawUtf8;
 begin
   // 'Name: RawUtf8 index 20 read fName write fName;';

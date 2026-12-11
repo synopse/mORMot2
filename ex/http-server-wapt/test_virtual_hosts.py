@@ -7,6 +7,7 @@ import argparse
 import base64
 import http.client
 import json
+import os
 from pathlib import Path
 from queue import Empty, Queue
 from shutil import copyfile
@@ -257,6 +258,19 @@ def check_observability(cwd):
     assert sum(row["c"] for row in json.loads((telemetry / "telemetry.json").read_text())) > 0
 
 
+def check_config(executable, config, cwd, schannel, error=None):
+    command = [executable, "--check", str(config)]
+    if schannel:
+        command.append("--schannel")
+    result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=10)
+    detail = result.stdout + result.stderr
+    if error is None:
+        assert result.returncode == 0 and "WAPT configuration is valid" in detail, detail
+    else:
+        assert result.returncode != 0 and error in detail, detail
+
+
 def run(executable, schannel=False, tls13=False, acme=False, pending=False):
     acme = acme or pending
     with tempfile.TemporaryDirectory() as working:
@@ -276,9 +290,18 @@ def run(executable, schannel=False, tls13=False, acme=False, pending=False):
         # Running from a different directory also tests relative configuration paths.
         elsewhere = root / "cwd"
         elsewhere.mkdir()
-        command = [executable, str(config)] + (["--schannel"] if schannel else [])
-        process = subprocess.Popen(command, cwd=elsewhere, stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, text=True)
+        if pending:
+            before = set(store.iterdir())
+            check_config(executable, config, elsewhere, schannel)
+            assert set(store.iterdir()) == before, "config check wrote to the ACME store"
+
+        service = os.name == "posix" and not acme and not tls13
+        command = [executable] + (["--run"] if service else []) + [str(config)]
+        if schannel:
+            command.append("--schannel")
+        process = subprocess.Popen(command, cwd=elsewhere, stdout=subprocess.PIPE,
+                                   stdin=subprocess.DEVNULL if service else subprocess.PIPE,
+                                   text=True)
         try:
             ready = Queue()
             reader = Thread(target=lambda: ready.put(process.stdout.readline()), daemon=True)
@@ -292,6 +315,17 @@ def run(executable, schannel=False, tls13=False, acme=False, pending=False):
             assert banner.startswith("WAPT HTTPS frontend listening on "), banner
             if acme:
                 check_acme(store, http_port, pending)
+            elif not tls13:
+                # The active server holds the configured port during validation.
+                check_config(executable, config, elsewhere, schannel)
+                invalid = json.loads(config.read_text())
+                route = json.loads((root / "repo.json").read_text())[0]
+                (root / "duplicate.json").write_text(json.dumps([route, route]))
+                invalid["hosts"][1]["routes-file"] = "duplicate.json"
+                invalid_file = root / "invalid.json"
+                invalid_file.write_text(json.dumps(invalid))
+                check_config(executable, invalid_file, elsewhere, schannel,
+                             "Duplicate location")
 
             def connect(name, context=trust, session=None):
                 sock = socket.create_connection(address, timeout=5)
@@ -373,7 +407,11 @@ def run(executable, schannel=False, tls13=False, acme=False, pending=False):
                     tls.check_request(name, status)
         finally:
             try:
-                process.communicate("\n", timeout=10)
+                if service:
+                    process.terminate()
+                    process.communicate(timeout=10)
+                else:
+                    process.communicate("\n", timeout=10)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()

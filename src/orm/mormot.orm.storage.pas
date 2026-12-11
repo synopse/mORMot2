@@ -4762,7 +4762,8 @@ type
     /// the log event level
     property Level: TSynLogLevel read fLevel;
     /// the textual message associated to the log event
-    property Content: RawUtf8 read fContent;
+    property Content: RawUtf8
+      read fContent;
   end;
 
 constructor TOrmVirtualTableLog.Create(aModule: TOrmVirtualTableModule;

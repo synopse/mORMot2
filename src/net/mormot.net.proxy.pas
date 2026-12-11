@@ -1538,6 +1538,8 @@ type
     procedure BackgroundFinished(Sender: TObject);
     function SetupTls(var tls: TNetTlsContext): boolean; virtual;
     procedure AfterServerStarted; virtual;
+    function PrepareRoutes(CheckOnly: boolean): TUriRouter;
+    procedure CheckListenAddress(const Address: RawUtf8);
     /// register initialized routes before publishing the replacement router
     procedure BuildRoutes(Router: TUriRouter); virtual;
     procedure OnIdle(Sender: TObject; NowTix: Int64);
@@ -1571,6 +1573,9 @@ type
     // - settings and the process-wide NewNetTls factory must remain stable
     // - serialize reload workers with each other and with server Start/Stop
     procedure ReloadHostCertificate(HostIndex: integer);
+    /// validate the listener address, host credentials and route table
+    // - only on a stopped proxy; opens no listener or upstream connection
+    procedure CheckConfig; virtual;
     /// actually start the HTTP/HTTPS server
     // - you can specify a private key password if not already in Settings
     // - may raise some exceptions if the HTTP server cannot be started
@@ -6004,10 +6009,80 @@ begin
   result := fSettings.Server.SetupTls(tls); // can be overriden if needed
 end;
 
+procedure THttpProxyServer.CheckListenAddress(const Address: RawUtf8);
+var
+  host, port: RawUtf8;
+  addr: TNetAddr;
+begin
+  if Address = '' then
+    exit;
+  {$ifdef OSPOSIX}
+  if IsUnix(pointer(Address)) then
+  begin
+    if addr.SetFrom(Address, '', nlUnix) <> nrOk then
+      EHttpProxyServer.RaiseUtf8('Invalid listener address %', [Address]);
+    exit;
+  end;
+  {$endif OSPOSIX}
+  port := SplitRight(Address, ':', @host);
+  if host = '' then
+    host := '0.0.0.0';
+  if (port = '') or
+     (addr.SetFrom(host, port, nlTcp) <> nrOk) then
+    EHttpProxyServer.RaiseUtf8('Invalid listener address %', [Address]);
+end;
+
+procedure THttpProxyServer.CheckConfig;
+var
+  route: THttpProxyUrlSettings;
+  router: TUriRouter;
+  i: PtrInt;
+begin
+  if fServer <> nil then
+    EHttpProxyServer.RaiseU('CheckConfig requires a stopped proxy');
+  CheckListenAddress(fSettings.Server.Port);
+  try
+    PrepareVirtualHosts;
+    CompileTrustedProxies;
+    if fSettings.Hosts <> nil then
+      include(fFlags, fLocationRouting);
+    for i := 0 to high(fSettings.Url) do
+    begin
+      route := fSettings.Url[i];
+      if route.Disabled then
+        continue;
+      if route.Path <> '' then
+        include(fFlags, fLocationRouting)
+      else if (route.StripPrefix <> '') or
+              (route.Host <> '') then
+        EHttpProxyServer.RaiseU('StripPrefix and Host require a Path pattern');
+    end;
+    router := PrepareRoutes({CheckOnly=}true);
+    router.Free;
+  finally
+    Stop;
+  end;
+end;
+
 procedure THttpProxyServer.AfterServerStarted;
 var
-  uri, nfo: RawUtf8;
   new, old: TUriRouter;
+begin
+  new := PrepareRoutes({CheckOnly=}false);
+  try
+    old := fServer.ReplaceRoute(new); // thread-safe
+    new := nil; // is owned by fServer from now on
+    if old <> nil then
+      PtrArrayAdd(fGC, old); // delayed release at shutdown
+  finally
+    new.Free;
+  end;
+end;
+
+function THttpProxyServer.PrepareRoutes(CheckOnly: boolean): TUriRouter;
+var
+  uri, nfo: RawUtf8;
+  new: TUriRouter;
   one: THttpProxyUrl;
   s: THttpProxyUrlSettings;
   hps: THttpProxySource;
@@ -6054,8 +6129,9 @@ begin
             while (length(one.fFastCgiRoot) > 1) and
                   (one.fFastCgiRoot[length(one.fFastCgiRoot)] = '/') do
               SetLength(one.fFastCgiRoot, length(one.fFastCgiRoot) - 1);
-            one.fFastCgi := TFastCgiAsyncConnections.Create(fServer,
-              one.fRemoteUri, s.FastCgiTimeoutSec, fLog);
+            if not CheckOnly then
+              one.fFastCgi := TFastCgiAsyncConnections.Create(fServer,
+                one.fRemoteUri, s.FastCgiTimeoutSec, fLog);
             if (s.FastCgiIndex <> '') and
                not (hpoFastCgiWsgi in s.Options) then
             begin
@@ -6123,6 +6199,8 @@ begin
       one.fSource := hps;
       if hps = hpsUndefined then
       begin
+        if CheckOnly then
+          EHttpProxyServer.RaiseUtf8('Invalid source for route %', [s.Path]);
         fLog.Add.Log(sllWarning, 'AfterServerStarted: unexpected route %',
           [s.Path], self);
         continue;
@@ -6131,8 +6209,9 @@ begin
       fUrlOptions := fUrlOptions + s.fOptions;
       // normalize cache settings
       nfo := '';
-      if (not (hps in [hpsEvent, hpsFastCgi, hpsCgi, hpsAsyncProxy, hpsReturn])) or
-         (one.fFastCgiFolder <> '') then // front controller static files
+      if not CheckOnly and
+         ((not (hps in [hpsEvent, hpsFastCgi, hpsCgi, hpsAsyncProxy, hpsReturn])) or
+          (one.fFastCgiFolder <> '')) then // front controller static files
       begin
         if not (psoDisableMemCache in fSettings.Server.Options) then
         begin
@@ -6166,7 +6245,7 @@ begin
       end;
       // prepare optional hash cache
       one.fAlgos := [];
-      if hps = hpsLocalFolder then
+      if (hps = hpsLocalFolder) and not CheckOnly then
       begin
         if hpoPublishMd5 in s.Options then
           include(one.fAlgos, hfMd5);
@@ -6192,15 +6271,13 @@ begin
           insert('/', uri, 1);
       end;
       one.fFastCgiPrefix := uri;
-      fLog.Add.Log(sllDebug, 'AfterServerStarted: register % URI as % from %%%',
-        [uri, ToText(hps)^, s.fLocalFolder, one.fRemoteUri.URI, nfo], self);
+      if not CheckOnly then
+        fLog.Add.Log(sllDebug, 'PrepareRoutes: register % URI as % from %%%',
+          [uri, ToText(hps)^, s.fLocalFolder, one.fRemoteUri.URI, nfo], self);
     end;
     BuildRoutes(new);
-    // 2. replace existing routes at once
-    old := fServer.ReplaceRoute(new); // thread-safe
-    new := nil; // is owned by fServer from now on
-    if old <> nil then
-      PtrArrayAdd(fGC, old); // delayed release at shutdown
+    result := new;
+    new := nil;
   finally
     new.Free;
   end;

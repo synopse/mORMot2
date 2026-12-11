@@ -1,0 +1,16 @@
+[Unit]
+Description=WAPT HTTPS frontend
+After=network.target
+
+[Service]
+Type=simple
+User=waptserver
+Group=waptserver
+WorkingDirectory=/etc/waptserver
+ExecStartPre=/usr/local/bin/waptserver --check /etc/waptserver/waptserver.hjson
+ExecStart=/usr/local/bin/waptserver --run /etc/waptserver/waptserver.hjson
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

@@ -1674,8 +1674,10 @@ begin
       else
       begin
         if (c in RFC4514_ESC) or
-           ((p = first) and (c in [' ', '#'])) or
-           ((p = pend - 1) and (c = ' ')) then
+           ((p = first) and
+            (c in [' ', '#'])) or
+           ((p = pend - 1) and
+            (c = ' ')) then
           tmp.Add('\');
         tmp.Add(c);
       end;

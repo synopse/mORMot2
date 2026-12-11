@@ -7284,7 +7284,8 @@ begin
     repeat
       digit := ord(OidText^) - ord('0');
       if (x > 429496729) or
-         ((x = 429496729) and (digit > 5)) then
+         ((x = 429496729) and
+          (digit > 5)) then
       begin
         Dest[0] := #0; // 32-bit documented overflow
         exit;
@@ -7295,7 +7296,8 @@ begin
     if Dest[0] = #0 then
     begin
       // first subidentifier combines the first two arcs
-      if ((first < 2) and (x > 39)) or
+      if ((first < 2) and
+          (x > 39)) or
          (x > cardinal($ffffffff) - first * 40) then
         break;
       inc(x, first * 40);
@@ -7713,7 +7715,8 @@ begin
   begin
     c := bswap32(PCardinalArray(p)[i]);
     if (c > $10ffff) or
-       ((c >= $d800) and (c <= $dfff)) then
+       ((c >= $d800) and
+        (c <= $dfff)) then
       c := $fffd // invalid Unicode scalar
     else if c > $ffff then
     begin

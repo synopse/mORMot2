@@ -711,6 +711,10 @@ process. A CGI saturation limit returns `503`; a timeout returns `504`.
 
 ## 6. Diagnose a request
 
+Use `waptserver --check <main-file>` to verify the route and TLS configuration
+without binding. See [running as a service](README.md#run-as-a-service)
+for working-directory and launch instructions.
+
 Start with the exact DNS name and port. Use `curl --resolve` for local
 tests rather than overriding Host alone. Check TLS before comparing HTTP
 statuses. Then identify the selected host, the first route that matches,
