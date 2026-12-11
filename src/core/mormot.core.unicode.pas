@@ -2849,6 +2849,9 @@ procedure QuickSortRawUtf8(var Values: TRawUtf8DynArray; ValuesCount: integer;
 procedure QuickSortRawUtf8(Values: PRawUtf8Array; L, R: PtrInt;
   caseInsensitive: boolean = false); overload;
 
+/// sort a dynamic array of binary strings, including embedded #0
+procedure QuickSortRawByteString(var Values: TRawByteStringDynArray; Count: integer);
+
 /// compute the sum of all length(Values^[0..n-1])
 function SumRawUtf8Length(Values: PRawUtf8; n: integer): TStrLen;
 
@@ -11433,6 +11436,20 @@ begin
   qs.Compare := StrCompByCase[caseInsensitive];
   qs.CoValues := nil;
   qs.Sort(pointer(Values), L, R);
+end;
+
+function RawByteStringCompare(P1, P2: PUtf8Char): PtrInt;
+begin
+  result := SortDynArrayRawByteString(P1, P2); // needed for "const" parameters
+end;
+
+procedure QuickSortRawByteString(var Values: TRawByteStringDynArray; Count: integer);
+var
+  qs: TQuickSortRawUtf8;
+begin
+  qs.Compare := @RawByteStringCompare;
+  qs.CoValues := nil;
+  qs.Sort(pointer(Values), 0, Count - 1);
 end;
 
 function SumRawUtf8Length(Values: PRawUtf8; n: integer): TStrLen;
