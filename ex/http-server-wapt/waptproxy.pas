@@ -179,12 +179,15 @@ constructor TWaptRouteSettings.Create;
 begin
   inherited Create;
   RequireClientCertificate := true; // public WAPT locations must opt out explicitly
+  ConnectionAffinity := true; // do not share or silently replace an agent session
 end;
 
 procedure TWaptRouteSettings.Configure;
 var
   uri: TUri;
 begin
+  if not ReverseProxy then
+    ConnectionAffinity := false;
   if (ReturnStatus <> 0) or (Redirect <> '') then
   begin
     if fServeFile then

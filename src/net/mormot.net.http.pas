@@ -3505,7 +3505,7 @@ end;
 procedure THttpRequestContext.ParseHeader(P: PUtf8Char; PLen: PtrInt;
   HeadersUnFiltered: boolean);
 var
-  P1, P2: PUtf8Char;
+  P1, P2, PEnd: PUtf8Char;
   header: THttpHeader;
 begin
   if P = nil then
@@ -3587,6 +3587,29 @@ begin
       end;
     hhConnection: // connection: close/upgrade/keep-alive
       begin
+        if hroStrictFramingHeaders in Options then
+        begin
+          // A close token may appear after another connection option.
+          PEnd := P + PLen;
+          P1 := P + 11;
+          while P1 < PEnd do
+          begin
+            while (P1 < PEnd) and
+                  (P1^ in [' ', #9, ',']) do
+              inc(P1);
+            P := P1;
+            while (P1 < PEnd) and
+                  not (P1^ in [' ', #9, ',']) do
+              inc(P1);
+            if (P1 - P = 5) and
+               IdemPChar(P, 'CLOSE') then
+              include(HeaderFlags, hfConnectionClose);
+            while (P1 < PEnd) and
+                  (P1^ <> ',') do
+              inc(P1);
+          end;
+          P := P2;
+        end;
         // 'CONNECTION: '
         P := GotoNextNotSpace(P + 11);
         case PCardinal(P)^ or $20202020 of
@@ -4152,12 +4175,22 @@ begin
             end;
             // match THttpRequestContext.ProcessRead chunk-size decoding
             fContentLeft := ParseHex0x(PAnsiChar(st.Line), {no0x=}true);
-            if fContentLeft > MaxHttpChunkSize then
+            if (ContentLength < 0) or (fContentLeft < 0) or
+               (fContentLeft > MaxHttpChunkSize) or
+               (fContentLeft > High(Int64) - ContentLength) or
+               ((ContentMaxSize > 0) and
+                (fContentLeft > ContentMaxSize - ContentLength)) then
+            begin
+              State := hrsErrorPayloadTooLarge;
               exit;
+            end;
             if fContentLeft = 0 then
               State := hrsGetBodyChunkedDataLastLine
             else
+            begin
+              inc(ContentLength, fContentLeft);
               State := hrsGetBodyChunkedData;
+            end;
           end;
         hrsGetBodyChunkedDataVoidLine,
         hrsGetBodyChunkedDataLastLine:

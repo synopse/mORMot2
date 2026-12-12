@@ -732,9 +732,22 @@ The files rotate daily and can be collected by a log agent.
 | `reverse-proxy`, `rewrite-host`, `forward-ssl-auth` | All default `false`. Enable WAPT forwarding, override outbound Host, and export verified WAPT TLS identity, respectively. |
 | `websocket`, `allow-range` | Default `false` on WAPT reverse routes. Set `websocket: true` for WebSocket upgrades and `allow-range: true` to let the origin answer Range requests. Disallowed upgrades receive `400`. Disallowed Range requests receive `501`. |
 | `max-request-bytes` | Default `0`. Sets a route body limit in bytes. Zero or negative removes the route-specific limit. Greater limits cannot override a lower native limit. |
-| `stream-fixed-length` | The WAPT sample enables fixed-length streaming for every reverse route. Incoming chunked uploads use buffered forwarding, subject to the native 8 MiB body limit. WebSocket upgrades require the streaming path. |
+| `stream-fixed-length` | The WAPT sample enables streaming for every reverse route. Chunked uploads stream with affinity enabled and otherwise use buffered forwarding; both retain the native 8 MiB chunked-request limit. WebSocket upgrades require streaming. |
+| `connection-affinity` | Default `true` for WAPT reverse routes (`false` in the generic native proxy). Dedicate one HTTP/1.1 origin socket to each frontend connection. Never share it with another client. |
 | `return-status`, `redirect` | Terminal handlers use no `source`. Use a status from 400 to 599 for a local error, or use `redirect` with an optional 301, 302, 303, 307, or 308 status. Redirect defaults to 302. ACLs and methods still apply. |
 | `request-headers`, `response-headers` | Optional header policy objects. See below. |
+
+With affinity, every reverse route used on the same frontend connection must
+select the same configured TCP origin, resolved address, and outgoing Host.
+A different origin or a non-affine reverse route receives 421; local routes
+may run between origin requests. The origin must support HTTP/1.1 persistence.
+If it closes, the frontend also closes; the proxy does not replay a request or
+silently replace connection-bound authentication state. Set `connection-affinity`
+to `false` on all reverse routes of a host to retain the previous per-request
+upstream behavior, e.g. for an origin that always closes or mixed origins.
+Chunked requests are decoded and re-chunked (trailers are not forwarded). The
+body cap still applies; an oversized later chunk may be rejected after earlier
+bytes have reached the origin.
 
 The WAPT sample sets a 60-second inactivity window. Route limits count
 HTTP body bytes, excluding chunk framing and later WebSocket messages.

@@ -1312,6 +1312,8 @@ type
     procedure BeforeDestroy; override;
     function OnRead: TPollAsyncSocketOnReadWrite; override;
     function AfterWrite: TPollAsyncSocketOnReadWrite; override;
+    function PrepareRequestHeaders(
+      exchange: THttpAsyncExchange): TPollAsyncSocketOnReadWrite;
     function NotifyStateChange(state: TOnHttpClientState;
       aStartFailed: boolean = false): TPollAsyncSocketOnReadWrite;
       {$ifdef HASINLINE} inline; {$endif}
@@ -1372,7 +1374,12 @@ type
     fAuthUser: RawUtf8;             // transient copy during Recycle()
     fOriginalRemoteIP: RawUtf8;     // initial RemoteIP with legacy local convention
     fResolvedForwardedFor: RawUtf8; // optional verified per-request chain
+    fProxyIdle: THttpAsyncExchange; // owned reference; protected by fRelayWorkSafe
     fPeer: TIpAddr;                 // immutable until Recycle()
+    function AcquireProxyIdle: THttpAsyncExchange;
+    function TakeProxyIdle: THttpAsyncExchange;
+    procedure DropProxyIdle;
+    procedure CheckProxyIdle;
     procedure SavePeerAddress(const aRemoteIP: TNetAddr);
     function GetPeerIP: RawUtf8;
     procedure AfterCreate; override;
@@ -1407,6 +1414,9 @@ type
     function WriteChunk(Data: pointer; Len: integer): boolean;
     procedure DoAfterResponse;
   public
+    /// true while this frontend owns a dedicated idle origin connection
+    function HasProxyAffinity: boolean;
+      {$ifdef HASINLINE} inline; {$endif}
     /// verified TLS client leaf certificate in DER, or empty
     // - optionally return the cached RFC 2253 subject DN, not a re-parsed DER
     function VerifiedClientCertificate(Subject: PRawUtf8 = nil): RawByteString;
@@ -1661,7 +1671,11 @@ type
     fSharedFlags: set of (fConnected, fBackendClosed, fTimedOut); // under fSafe
     // writer-owned state after attachment: never mix with fSharedFlags
     fFlags: set of (fRequestDone, fResponseDone, fFinalStarted, fCloseFront,
-      fChunkedResponse, fHttp10, fStopUpload, fFrontFinished, fBackFinished, fUpgraded);
+      fChunkedResponse, fHttp10, fStopUpload, fFrontFinished, fBackFinished,
+      fUpgraded, fBackParked);
+    fAffinity, fKeepBackend, fChunkedRequest: boolean; // immutable after Start
+    fWaitingReuse: boolean; // writer-owned after publication
+    fOriginKey, fReuseUri, fReuseHeaders, fReuseHost: RawUtf8;
     fArmed: set of TAsyncRelayDirection;
     fHead: RawUtf8;
     fUpgrade: RawUtf8; // immutable after Start
@@ -1683,6 +1697,12 @@ type
     procedure PumpRead(d: TAsyncRelayDirection; ReadReady: boolean);
     procedure PumpHead;
     procedure FinishFront;
+    function ReuseBackend: TNetResult;
+    function FinishBackend: boolean;
+    procedure ProcessParked(aWork: TAsyncRelayWork);
+    procedure WakeReuse;
+    procedure CloseParkedFront;
+    procedure OnParked; virtual;
     procedure CloseBackend;
     procedure ProcessWork(aOwner: TAsyncConnections;
       aWork: TAsyncRelayWork); override;
@@ -1697,7 +1717,8 @@ type
     // only through Release, via Start's finally block
     function Start(Front: THttpAsyncServerConnection; var Url: TUri;
       const Addr: TNetAddr; const Headers: RawUtf8;
-      const Upgrade: RawUtf8 = ''; const Host: RawUtf8 = ''): cardinal;
+      const Upgrade: RawUtf8 = ''; const Host: RawUtf8 = '';
+      Affinity: boolean = false): cardinal;
   end;
 
 const
@@ -4090,6 +4111,8 @@ begin
     begin
       if connection.HasFlagFast(fRelayDial) then
         TAsyncRelayDialConnection(connection).CloseFrontend;
+      if connection is THttpAsyncServerConnection then
+        THttpAsyncServerConnection(connection).DropProxyIdle;
       TAsyncConnection(connection).DetachRelay;
     end;
   end;
@@ -5999,6 +6022,8 @@ begin
     for i := 0 to fConnectionCount - 1 do
     begin
       c := fConnection[i];
+      if c is THttpAsyncServerConnection then
+        THttpAsyncServerConnection(c).CheckProxyIdle;
       if c.HasFlagFast(fHttpExchange) then
       begin
         pair := c.AcquireRelay;
@@ -7019,6 +7044,57 @@ begin
   result := soClose;
 end;
 
+function THttpAsyncClientConnection.PrepareRequestHeaders(
+  exchange: THttpAsyncExchange): TPollAsyncSocketOnReadWrite;
+begin
+  // compute the request command and headers
+  fHttp.Head.Reset;
+  fHttp.Head.Append([
+    fHttp.CommandMethod, ' /', fHttp.CommandUri, ' HTTP/1.1'#13#10 +
+    'Host: ', fHttp.Host, #13#10]);
+  if exchange = nil then
+    fHttp.Head.AppendShort('Connection: Keep-Alive'#13#10)
+  else if exchange.fUpgrade <> '' then
+    fHttp.Head.Append(['Connection: Upgrade'#13#10'Upgrade: ',
+      exchange.fUpgrade, #13#10])
+  else if exchange.fKeepBackend then
+    fHttp.Head.AppendShort('Connection: Keep-Alive'#13#10)
+  else
+    fHttp.Head.AppendShort('Connection: close'#13#10);
+  if fHttp.Headers <> '' then
+    fHttp.Head.Append([fHttp.Headers, #13#10]);
+  if exchange <> nil then
+  begin
+    if exchange.fChunkedRequest then
+      fHttp.Head.AppendShort('Transfer-Encoding: chunked'#13#10)
+    else if exchange.fRequestLength >= 0 then
+    begin
+      fHttp.Head.AppendShort('Content-Length: ');
+      fHttp.Head.Append(exchange.fRequestLength);
+      fHttp.Head.AppendCRLF;
+    end;
+  end
+  else if not fProxyHeaders then
+    fHttp.Head.Append(['User-Agent: ', fHttp.UserAgent, #13#10]);
+  if (exchange = nil) and
+     ((fRequestBody <> '') or
+      (fHttp.ContentType <> '')) then
+  begin
+    fHttp.Head.AppendShort('Content-Length: ');
+    fHttp.Head.Append(length(fRequestBody));
+    fHttp.Head.AppendCRLF;
+  end;
+  if fHttp.ContentType <> '' then
+  begin
+    fHttp.Head.Append(['Content-Type: ', fHttp.ContentType, #13#10]);
+    fHttp.ContentType := ''; // next use belongs to the upstream response
+  end;
+  fHttp.Head.AppendCRLF; // end of header
+  // allow customization
+  fHttp.State := hrsSendHeaders;
+  result := NotifyStateChange(hcsBeforeSendHeaders);
+end;
+
 function THttpAsyncClientConnection.AfterWrite: TPollAsyncSocketOnReadWrite;
 var
   data: PByte;
@@ -7050,48 +7126,7 @@ begin
             except
               break; // e.g. TLS handshake failure
             end;
-          // compute the request command and headers
-          fHttp.Head.Reset;
-          fHttp.Head.Append([
-            fHttp.CommandMethod, ' /', fHttp.CommandUri, ' HTTP/1.1'#13#10 +
-            'Host: ', fHttp.Host, #13#10]);
-          if exchange = nil then
-            fHttp.Head.AppendShort('Connection: Keep-Alive'#13#10)
-          else if exchange.fUpgrade <> '' then
-            fHttp.Head.Append(['Connection: Upgrade'#13#10'Upgrade: ',
-              exchange.fUpgrade, #13#10])
-          else
-            fHttp.Head.AppendShort('Connection: close'#13#10);
-          if fHttp.Headers <> '' then
-            fHttp.Head.Append([fHttp.Headers, #13#10]);
-          if exchange <> nil then
-          begin
-            if exchange.fRequestLength >= 0 then
-            begin
-              fHttp.Head.AppendShort('Content-Length: ');
-              fHttp.Head.Append(exchange.fRequestLength);
-              fHttp.Head.AppendCRLF;
-            end;
-          end
-          else if not fProxyHeaders then
-            fHttp.Head.Append(['User-Agent: ', fHttp.UserAgent, #13#10]);
-          if (exchange = nil) and
-             ((fRequestBody <> '') or
-              (fHttp.ContentType <> '')) then
-          begin
-            fHttp.Head.AppendShort('Content-Length: ');
-            fHttp.Head.Append(length(fRequestBody));
-            fHttp.Head.AppendCRLF;
-          end;
-          if fHttp.ContentType <> '' then
-          begin
-            fHttp.Head.Append(['Content-Type: ', fHttp.ContentType, #13#10]);
-            fHttp.ContentType := ''; // next use belongs to the upstream response
-          end;
-          fHttp.Head.AppendCRLF; // end of header
-          // allow customization
-          fHttp.State := hrsSendHeaders;
-          result := NotifyStateChange(hcsBeforeSendHeaders);
+          result := PrepareRequestHeaders(exchange);
           if result <> soContinue then
             break;
           // synchronous sending of headers
@@ -7430,8 +7465,65 @@ begin
   // inherited AfterCreate; // void parent method
 end;
 
+function THttpAsyncServerConnection.HasProxyAffinity: boolean;
+begin
+  result := fProxyIdle <> nil; // caller owns the frontend endpoint lock
+end;
+
+function THttpAsyncServerConnection.AcquireProxyIdle: THttpAsyncExchange;
+begin
+  result := nil;
+  if fProxyIdle = nil then
+    exit;
+  fOwner.fRelayWorkSafe.Lock;
+  result := fProxyIdle;
+  if result <> nil then
+    result.Retain;
+  fOwner.fRelayWorkSafe.UnLock;
+end;
+
+function THttpAsyncServerConnection.TakeProxyIdle: THttpAsyncExchange;
+begin
+  result := nil;
+  if fProxyIdle = nil then
+    exit;
+  fOwner.fRelayWorkSafe.Lock;
+  result := fProxyIdle;
+  fProxyIdle := nil;
+  fOwner.fRelayWorkSafe.UnLock;
+end;
+
+procedure THttpAsyncServerConnection.DropProxyIdle;
+var
+  pair: THttpAsyncExchange;
+begin
+  pair := TakeProxyIdle;
+  if pair <> nil then
+    try
+      pair.Abort;
+      fOwner.QueueRelayWork(pair, [arwClose]);
+    finally
+      pair.Release;
+    end;
+end;
+
+procedure THttpAsyncServerConnection.CheckProxyIdle;
+var
+  pair: THttpAsyncExchange;
+begin
+  // Called under the registry read lock. No endpoint lock or socket I/O here.
+  pair := AcquireProxyIdle;
+  if pair <> nil then
+    try
+      fOwner.QueueRelayWork(pair, [arwReverseArm]);
+    finally
+      pair.Release;
+    end;
+end;
+
 procedure THttpAsyncServerConnection.Recycle(const aRemoteIP: TNetAddr);
 begin
+  DropProxyIdle;
   inherited Recycle(aRemoteIP);
   SavePeerAddress(aRemoteIP); // the instance now belongs to a different socket
   if fRequest <> nil then
@@ -7470,6 +7562,7 @@ end;
 
 procedure THttpAsyncServerConnection.BeforeDestroy;
 begin
+  DropProxyIdle;
   fHttp.ProcessDone; // ContentStream.Free - before THttpPartials.Remove()
   if Assigned(fServer) and
      Assigned(fServer.fProgressiveRequests) and
@@ -7502,6 +7595,7 @@ end;
 procedure THttpAsyncServerConnection.OnClose;
 begin
   inherited OnClose; // set fClosed flag
+  DropProxyIdle;
   if ClearFlag(fProcessing) then // if not properly done in AfterWrite
     if Assigned(fServer) then
       LockedDec32(@fServer.fCurrentProcess);
@@ -8310,15 +8404,19 @@ begin
 end;
 
 function THttpAsyncExchange.Start(Front: THttpAsyncServerConnection;
-  var Url: TUri; const Addr: TNetAddr; const Headers, Upgrade, Host: RawUtf8): cardinal;
+  var Url: TUri; const Addr: TNetAddr; const Headers, Upgrade, Host: RawUtf8;
+  Affinity: boolean): cardinal;
 var
   res: TNetResult;
 begin
   result := HTTP_BADGATEWAY;
   try
     if (Front = nil) or
-       not (Front.fHttp.State in [hrsGetBodyContentLengthFirst, hrsWaitProcessing]) or
-       (hfTransferChunked in Front.fHttp.HeaderFlags) or
+       not (Front.fHttp.State in [hrsGetBodyContentLengthFirst,
+         hrsGetBodyChunkedHexFirst, hrsWaitProcessing]) or
+       ((hfTransferChunked in Front.fHttp.HeaderFlags) and
+        (not Affinity or (Upgrade <> '') or (rfHttp10 in Front.fHttp.ResponseFlags))) or
+       (Affinity and (Url.Https or (Url.Layer <> nlTcp))) or
        ((Upgrade = '') and
         (hfConnectionUpgrade in Front.fHttp.HeaderFlags)) or
        ((Upgrade <> '') and
@@ -8337,9 +8435,13 @@ begin
       fTimeoutSec := 30;
     fProgressSec := Front.fOwner.fLastOperationSec;
     fUpgrade := Upgrade;
+    fAffinity := Affinity;
+    fWaitingReuse := Front.HasProxyAffinity;
+    fChunkedRequest := hfTransferChunked in Front.fHttp.HeaderFlags;
     fRequestLength := Front.fHttp.ContentLength;
     fFlags := []; // initialize before publishing the exchange
-    if fRequestLength <= 0 then
+    if not fChunkedRequest and
+       (fRequestLength <= 0) then
       include(fFlags, fRequestDone);
     if rfHttp10 in Front.fHttp.ResponseFlags then
       fFlags := fFlags + [fHttp10, fCloseFront]
@@ -8348,6 +8450,25 @@ begin
             (Front.fKeepAliveMaxSec = 0) or
             (Front.fOwner.fLastOperationSec > Front.fKeepAliveMaxSec) then
       include(fFlags, fCloseFront);
+    fKeepBackend := Affinity and
+                    not (fCloseFront in fFlags);
+    if Affinity then
+    begin
+      fReuseHost := Host;
+      if fReuseHost = '' then
+        if Url.Port = DEFAULT_PORT[false] then
+          fReuseHost := Url.Server
+        else
+          Join([Url.Server, ':', Url.Port], fReuseHost);
+      // a route path is not part of the origin identity: never cross an
+      // authority, resolved address or virtual Host boundary when reusing
+      fOriginKey := Join([Url.Server, #0, Url.Port, #0, Addr.IPWithPort, #0, fReuseHost]);
+      if fWaitingReuse then
+      begin
+        fReuseUri := Url.Address;
+        fReuseHeaders := Headers;
+      end;
+    end;
     if (hfExpect100 in Front.fHttp.HeaderFlags) and
        not (fRequestDone in fFlags) then
       fHead := HTTP_CONTINUE_RESPONSE;
@@ -8374,6 +8495,13 @@ begin
     // ProcessRead exit skips its rearm when the endpoint has been claimed
     if not Front.SetFlag(fProcessing) then
       LockedInc32(@Front.fServer.fCurrentProcess);
+    if fWaitingReuse then
+    begin
+      // only the writer transfers the old endpoint to this fresh exchange
+      if not Front.fOwner.QueueRelayWork(self, [arwForwardArm]) then
+        Abort;
+      exit;
+    end;
     res := Front.fServer.Clients.StartRequest(nil, Url, Front.fHttp.CommandMethod,
       Headers, '', nil, nil, nil, [], '', '', self, @Addr, {aProxyHeaders=}true, Host);
     if res <> nrOk then
@@ -8601,6 +8729,10 @@ begin
     result := fWorkOwner.QueueRelayWork(self, [arwReverseArm]);
     exit;
   end;
+  if fAffinity and
+     ((hfConnectionClose in c.fHttp.HeaderFlags) or
+      not IdemPChar(pointer(c.fHttp.CommandUri), 'HTTP/1.1 ')) then
+    include(fFlags, fCloseFront); // never replace a lost connection-bound session
   len := c.fHttp.ContentLength;
   noBody := IsHead(c.fHttp.CommandMethod) or
     (status = HTTP_NOCONTENT) or
@@ -8659,6 +8791,7 @@ var
   credit, n: PtrInt;
   p: PAnsiChar;
   progress: THttpBodyReadResult;
+  rechunk: boolean;
 begin
   result := false;
   credit := ReadBegin(d, data);
@@ -8669,15 +8802,16 @@ begin
   end;
   st.P := c.fRd.Buffer;
   st.Len := c.fRd.Len;
-  if (d = ardReverse) and
-     (fFlags * [fChunkedResponse, fHttp10] = [fChunkedResponse]) then
+  rechunk := ((d = ardForward) and fChunkedRequest) or
+             ((d = ardReverse) and
+              (fFlags * [fChunkedResponse, fHttp10] = [fChunkedResponse]));
+  if rechunk then
     dec(credit, 8); // four hex digits and two CRLFs
   progress := c.fHttp.ProcessReadBodySpan(st, credit);
   n := st.LineLen;
   if progress = hbrInvalid then
     n := 0
-  else if (d = ardReverse) and
-          (fFlags * [fChunkedResponse, fHttp10] = [fChunkedResponse]) then
+  else if rechunk then
   begin
     p := data;
     if n > 0 then
@@ -8809,6 +8943,11 @@ begin
     begin
       if d = ardReverse then
         GatewayError
+      else if h.fHttp.State = hrsErrorPayloadTooLarge then
+      begin
+        GatewayError(HTTP_PAYLOADTOOLARGE);
+        fWorkOwner.QueueRelayWork(self, [arwReverseArm]);
+      end
       else
         Abort;
       exit;
@@ -8834,6 +8973,11 @@ begin
     begin
       if d = ardReverse then
         GatewayError
+      else if h.fHttp.State = hrsErrorPayloadTooLarge then
+      begin
+        GatewayError(HTTP_PAYLOADTOOLARGE);
+        fWorkOwner.QueueRelayWork(self, [arwReverseArm]);
+      end
       else
         Abort;
       exit;
@@ -8842,6 +8986,259 @@ begin
       Arm(c, d);
   finally
     c.UnLock(false);
+  end;
+end;
+
+function THttpAsyncExchange.ReuseBackend: TNetResult;
+var
+  front: THttpAsyncServerConnection;
+  old, taken: THttpAsyncExchange;
+  c: THttpAsyncClientConnection;
+  pc: TPollAsyncConnection;
+  deferred: boolean;
+begin
+  result := nrClosed;
+  front := THttpAsyncServerConnection(fWorkOwner.TryLockRelayEndpoint(
+    self, ardForward, [arwForwardArm], deferred));
+  if front = nil then
+  begin
+    if deferred then
+      result := nrRetry;
+    exit;
+  end;
+  try
+    old := front.AcquireProxyIdle;
+    if old = nil then
+      exit;
+    try
+      if old.Aborted then
+        exit;
+      if not fAffinity or (old.fOriginKey <> fOriginKey) then
+      begin
+        result := nrInvalidParameter;
+        exit;
+      end;
+      c := THttpAsyncClientConnection(fWorkOwner.TryLockRelayEndpoint(
+        old, ardReverse, [arwForwardArm], deferred));
+      if c = nil then
+      begin
+        if deferred then
+          result := nrRetry; // old.WakeReuse will resume us on unlock
+        exit;
+      end;
+      try
+        // A parked backend has no receive posted. Reject EOF, socket error
+        // or unsolicited bytes before sending another request. Never replay.
+        if old.Aborted or c.IsClosed or (c.fRd.Len <> 0) or (c.fWr.Len <> 0) or
+           (c.fSocket.WaitFor(0, [neRead, neError]) <> []) then
+          exit;
+        taken := front.TakeProxyIdle;
+        if taken = nil then
+          exit; // frontend closed concurrently
+        taken.Release; // old's separately retained reference remains valid
+        include(old.fFlags, fBackFinished);
+        c.DetachRelay(false);
+        try
+          if front.IsClosed or not BindEndpoint(c, ardReverse) then
+            exit;
+          c.fHttp.Reset;
+          c.fHttp.CommandMethod := front.fHttp.CommandMethod;
+          c.fHttp.CommandUri := fReuseUri;
+          c.fHttp.Host := fReuseHost;
+          c.fHttp.Headers := fReuseHeaders;
+          c.fResponseStatus := 0;
+          c.fTerminal := false;
+          c.fStartFailed := false;
+          if c.PrepareRequestHeaders(self) <> soContinue then
+            exit;
+          // Ordinary write completion, not a second TCP FinishConnect().
+          c.fWr.Append(c.fHttp.Head.Buffer, c.fHttp.Head.Len);
+          c.fHttp.Head.Reset;
+          if fWorkOwner.fSockets.SubscribeConnection('http reuse', c, pseWrite) then
+            result := nrOk;
+        finally
+          if result <> nrOk then
+          begin
+            pc := c;
+            fWorkOwner.fSockets.CloseConnection(pc, 'http reuse failed');
+          end;
+        end;
+      finally
+        c.UnLock(false);
+      end;
+    finally
+      old.Release;
+    end;
+  finally
+    front.UnLock(false);
+  end;
+end;
+
+procedure THttpAsyncExchange.WakeReuse;
+var
+  c: TAsyncConnection;
+  pair: TAsyncConnectionRelay;
+begin
+  // A contended parked endpoint deferred work on the OLD relay. Resolve
+  // the new frontend attachment rather than keeping a cross-relay reference.
+  pair := nil;
+  fWorkOwner.fConnectionLock.ReadOnlyLock;
+  try
+    c := fWorkOwner.LockedConnectionSearch(fEndpoint[ardForward]);
+    if c <> nil then
+      pair := c.AcquireRelay;
+  finally
+    fWorkOwner.fConnectionLock.ReadOnlyUnLock;
+  end;
+  if pair <> nil then
+    try
+      if pair <> self then
+        fWorkOwner.QueueRelayWork(pair, [arwForwardArm]);
+    finally
+      pair.Release;
+    end;
+end;
+
+procedure THttpAsyncExchange.CloseParkedFront;
+var
+  front: THttpAsyncServerConnection;
+  pc: TPollAsyncConnection;
+begin
+  // The old relay is no longer attached to the frontend. Check identity
+  // under its lock: never close a frontend that has already reused the socket.
+  front := fWorkOwner.ConnectionFindAndWaitLock(fEndpoint[ardForward], false, 0);
+  if front <> nil then
+    try
+      if front.fProxyIdle = self then
+      begin
+        pc := front;
+        fWorkOwner.fSockets.CloseConnection(pc, 'http affinity origin closed');
+      end;
+    finally
+      front.UnLock(false);
+    end;
+  // On contention the frontend's next idle sweep will queue us again.
+end;
+
+procedure THttpAsyncExchange.ProcessParked(aWork: TAsyncRelayWork);
+var
+  c: TAsyncConnection;
+  deferred, lost: boolean;
+begin
+  if arwForwardArm in aWork then
+    WakeReuse;
+  if Aborted then
+  begin
+    CloseBackend; // frontend closed or this pair was abandoned
+    if fBackFinished in fFlags then
+      CloseParkedFront;
+    exit;
+  end;
+  if aWork * [arwReverseArm, arwReverseRead, arwClose] = [] then
+    exit;
+  if fBackFinished in fFlags then
+  begin
+    CloseParkedFront;
+    exit;
+  end;
+  fSafe.Lock;
+  lost := fBackendClosed in fSharedFlags;
+  fSafe.UnLock;
+  c := fWorkOwner.TryLockRelayEndpoint(self, ardReverse, [arwReverseArm], deferred);
+  if c = nil then
+  begin
+    if deferred then
+      exit;
+    lost := true;
+  end
+  else
+    try
+      lost := lost or c.IsClosed or
+              (c.fSocket.WaitFor(0, [neRead, neError]) <> []);
+    finally
+      c.UnLock(false);
+    end;
+  if lost then
+  begin
+    CloseBackend;
+    if fBackFinished in fFlags then
+      CloseParkedFront;
+  end;
+end;
+
+procedure THttpAsyncExchange.OnParked;
+begin
+  // Descendants may discard per-request response policy/captured values here.
+end;
+
+function THttpAsyncExchange.FinishBackend: boolean;
+var
+  c: THttpAsyncClientConnection;
+  deferred, keep: boolean;
+begin
+  result := true;
+  if fBackParked in fFlags then
+    exit;
+  if not fKeepBackend or
+     (fFlags * [fCloseFront, fStopUpload, fUpgraded, fBackFinished] <> []) or
+     not (fRequestDone in fFlags) or not SlotEmpty(ardForward) or
+     (ardReverse in fArmed) then
+  begin
+    if fAffinity then
+      include(fFlags, fCloseFront);
+    CloseBackend;
+    result := fBackFinished in fFlags;
+    exit;
+  end;
+  c := THttpAsyncClientConnection(fWorkOwner.TryLockRelayEndpoint(
+    self, ardReverse, [arwClose], deferred));
+  if c = nil then
+  begin
+    if deferred then
+    begin
+      result := false;
+      exit;
+    end;
+    include(fFlags, fBackFinished);
+    include(fFlags, fCloseFront);
+    exit;
+  end;
+  try
+    fSafe.Lock;
+    keep := not fAborted and not (fBackendClosed in fSharedFlags);
+    fSafe.UnLock;
+    keep := keep and not c.IsClosed and
+            (c.fRd.Len = 0) and (c.fWr.Len = 0) and
+            not c.HasFlagFast(fRelayWriting);
+    if keep then
+    begin
+      // The final read notification is consumed and there is no receive
+      // outstanding. Leave the old attachment dormant until reuse.
+      c.fHttp.Reset;
+      c.fHttp.CommandUri := '';
+      c.fHttp.CommandMethod := '';
+      c.fHttp.Host := '';
+      c.fHttp.Head.Clear;
+      c.fRd.Clear;
+      c.fWr.Clear;
+      fSafe.Lock;
+      fSlot[ardForward].Data.Clear;
+      fSlot[ardReverse].Data.Clear;
+      fSafe.UnLock;
+      fReuseUri := '';
+      fReuseHeaders := '';
+      fReuseHost := '';
+      OnParked;
+      include(fFlags, fBackParked);
+    end;
+  finally
+    c.UnLock(false);
+  end;
+  if not keep then
+  begin
+    include(fFlags, fCloseFront);
+    CloseBackend;
+    result := fBackFinished in fFlags;
   end;
 end;
 
@@ -8883,7 +9280,14 @@ begin
   if c = nil then
   begin
     if not deferred then
+    begin
       include(fFlags, fFrontFinished);
+      if fBackParked in fFlags then
+      begin
+        Abort;
+        CloseBackend;
+      end;
+    end;
     exit;
   end;
   try
@@ -8895,6 +9299,23 @@ begin
     if Assigned(front.fServer.OnAfterResponse) then
       front.DoAfterResponse;
     c.DetachRelay(false);
+    if fBackParked in fFlags then
+    begin
+      fWorkOwner.fRelayWorkSafe.Lock;
+      if not c.IsClosed and (front.fProxyIdle = nil) then
+      begin
+        Retain; // frontend owns the dormant pair until reuse or disconnect
+        front.fProxyIdle := self;
+      end
+      else
+        include(fFlags, fCloseFront);
+      fWorkOwner.fRelayWorkSafe.UnLock;
+      if fCloseFront in fFlags then
+      begin
+        Abort;
+        fWorkOwner.QueueRelayWork(self, [arwClose]);
+      end;
+    end;
     if not (fCloseFront in fFlags) and
        not c.IsClosed then
     begin
@@ -8916,15 +9337,19 @@ procedure THttpAsyncExchange.ProcessWork(aOwner: TAsyncConnections;
   aWork: TAsyncRelayWork);
 var
   connected, backendClosed, timedOut: boolean;
+  reuse: TNetResult;
 begin
   try
+    if fFrontFinished in fFlags then
+    begin
+      if fBackParked in fFlags then
+        ProcessParked(aWork)
+      else
+        CloseBackend;
+      exit;
+    end;
     if not Aborted then
     begin
-      if fFrontFinished in fFlags then
-      begin
-        CloseBackend;
-        exit;
-      end;
       fSafe.Lock;
       connected := fConnected in fSharedFlags;
       backendClosed := fBackendClosed in fSharedFlags;
@@ -8935,6 +9360,26 @@ begin
         // give a generated 504 its own bounded write-drain interval
         fProgressSec := aOwner.fLastOperationSec;
       fSafe.UnLock;
+      if fWaitingReuse then
+        if timedOut then
+          fWaitingReuse := false
+        else
+        begin
+          reuse := ReuseBackend;
+          if reuse = nrRetry then
+            exit;
+          fWaitingReuse := false;
+          if reuse = nrOk then
+            exit; // ClientHeadersSent queues the normal exchange continuation
+          if reuse = nrInvalidParameter then
+            GatewayError(HTTP_MISDIRECTED_REQUEST)
+          else
+            GatewayError;
+          backendClosed := true;
+          fSafe.Lock;
+          include(fSharedFlags, fBackendClosed);
+          fSafe.UnLock;
+        end;
       if timedOut then
         if not (fFinalStarted in fFlags) and
            (fHeadOffset = 0) and
@@ -8983,8 +9428,8 @@ begin
              (fHead = '') and
              SlotEmpty(ardReverse) then
           begin
-            CloseBackend;
-            FinishFront;
+            if FinishBackend then
+              FinishFront;
           end;
         end;
       end;

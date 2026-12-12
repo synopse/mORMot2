@@ -884,7 +884,7 @@ type
   protected
     fUrl, fSource, fPath, fStripPrefix, fAllowedIPs, fHost, fRedirect: RawUtf8;
     fDisabled, fAsyncProxy, fStreamFixedLength, fRequireClientCertificate: boolean;
-    fRewriteHost, fAllowInsecureBasic: boolean;
+    fRewriteHost, fAllowInsecureBasic, fConnectionAffinity: boolean;
     fOptions: THttpProxyUrlOptions;
     fMethods: TUriRouterMethods;
     fReturnStatus, fCacheControlMaxAgeSec: integer;
@@ -968,9 +968,16 @@ type
     property RewriteHost: boolean
       read fRewriteHost write fRewriteHost;
     /// opt in for plain upstreams returning fixed-length or chunked responses
-    // - unknown-length or chunked origin responses will fail on this path
+    // - close-delimited origin responses will fail on this path
     property StreamFixedLength: boolean
       read fStreamFixedLength write fStreamFixedLength;
+    /// dedicate one plain HTTP/1.1 origin socket to each frontend connection
+    // - requires ReverseProxy and StreamFixedLength with a TCP origin
+    // - also streams chunked requests; never silently reconnect or share sockets
+    // - close the frontend if the origin closes; a different origin requires
+    //   a new frontend connection (421)
+    property ConnectionAffinity: boolean
+      read fConnectionAffinity write fConnectionAffinity;
     /// optional literal mount to remove from a matched path before dispatch
     // - e.g. '/static' for Path='/static/*'; otherwise keep the entire path
     // - must be a complete leading segment of the configured pattern
@@ -2870,6 +2877,7 @@ type
     FrontendAuthResponse: RawUtf8; // immutable header, no request/route reference
     function ResponseHeaders(var Http: THttpRequestContext; out Status: integer;
       var Headers: RawUtf8): boolean; override;
+    procedure OnParked; override;
     function ErrorHeaders: RawUtf8; override;
   end;
 
@@ -3242,6 +3250,15 @@ begin
   end;
 end;
 
+procedure THttpProxyExchange.OnParked;
+begin
+  inherited OnParked;
+  // No response callback or request-specific identity survives an idle pair.
+  Finalize(Policy);
+  FillChar(Policy, SizeOf(Policy), 0);
+  FrontendAuthResponse := '';
+end;
+
 function THttpProxyExchange.ErrorHeaders: RawUtf8;
 begin
   result := Policy.ErrorHeaders;
@@ -3315,6 +3332,12 @@ begin
      HasControlChars(pointer(Upstream.Server), length(Upstream.Server)) or
      (PosExChar(' ', Upstream.Address) <> 0) then
     exit;
+  if (Ctxt.Connection is THttpAsyncServerConnection) and
+     THttpAsyncServerConnection(Ctxt.Connection).HasProxyAffinity then
+  begin
+    result := HTTP_MISDIRECTED_REQUEST; // never open a second origin socket
+    exit;
+  end;
   result := HTTP_NOTIMPLEMENTED;
   if (Ctxt.ConnectionHttp = nil) or
      (hfConnectionUpgrade in Ctxt.ConnectionHttp^.HeaderFlags) then
@@ -3395,7 +3418,8 @@ begin
       THttpAsyncServerConnection(Ctxt.Connection).Http.ResponseHeaders);
   // Start consumes the initial reference: no route object is retained
   result := exchange.Start(THttpAsyncServerConnection(Ctxt.Connection),
-    Remote, Addr, Head.Headers, Head.Upgrade, Head.UpstreamHost);
+    Remote, Addr, Head.Headers, Head.Upgrade, Head.UpstreamHost,
+    Settings.ConnectionAffinity);
 end;
 
 // count raw bytes corresponding to a validated, decoded ASCII mount prefix
@@ -6230,6 +6254,11 @@ begin
             hps := hpsLocalFolder;
           end;
         end;
+      if s.ConnectionAffinity and
+         ((hps <> hpsAsyncProxy) or not one.fProxyStreaming or
+          (one.fRemoteUri.Layer <> nlTcp)) then
+        EHttpProxyServer.RaiseUtf8('ConnectionAffinity requires a streaming HTTP TCP origin for %',
+          [s.Path]);
       one.fSource := hps;
       if hps = hpsUndefined then
       begin
@@ -6991,6 +7020,13 @@ begin
   result := one.Authenticate(THttpServerRequest(Ctxt), http, Early);
   if result <> HTTP_SUCCESS then
     exit;
+  if (one.Source = hpsAsyncProxy) and not one.Settings.ConnectionAffinity and
+     (THttpServerRequest(Ctxt).Connection is THttpAsyncServerConnection) and
+     THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection).HasProxyAffinity then
+  begin
+    result := HTTP_MISDIRECTED_REQUEST;
+    exit;
+  end;
   limit := one.Settings.MaxRequestBytes;
   if http <> nil then
   begin
@@ -7029,7 +7065,8 @@ begin
     if not one.fProxyStreaming or
        (http = nil) then
       exit;
-    if hfTransferChunked in http^.HeaderFlags then
+    if (hfTransferChunked in http^.HeaderFlags) and
+       not one.Settings.ConnectionAffinity then
     begin
       if hfConnectionUpgrade in http^.HeaderFlags then
         result := HTTP_BADREQUEST

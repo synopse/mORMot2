@@ -131,7 +131,13 @@ python3 test_virtual_hosts.py ./waptserver --acme
 python3 test_virtual_hosts.py ./waptserver --acme-pending
 python3 test_acme_first_issuance.py ./waptserver
 python3 test_preprocess.py ./waptserver
+python3 test_connection_affinity.py ./waptserver
 ```
+
+The affinity regression uses a persistent HTTP/1.1 origin and checks TCP
+accept counts, separate frontend identities, chunked requests and responses,
+local responses between origin requests, and closure in either direction.
+Run it also on Windows with `--schannel`.
 
 The preprocessing regression checks strict offline validation and starts a
 TLS listener using shared route fragments and repeated CLI definitions. On
