@@ -1978,7 +1978,7 @@ begin
   ms := 0;
   repeat
     SleepHiRes(ms);
-    ms := ms xor 1; // 0,1,0,1,0,1...
+    ms := ms xor 1; // 0,1,0,1,0,1,0,1,
     if IsClosed  then
       break; // no socket to lock any more
     result := TryLock(writer);
@@ -2185,7 +2185,7 @@ begin
     begin
       // notify ProcessRead/ProcessWrite to abort
       connection.fSocket := nil;
-      // A partially negotiated TLS context must never send close_notify.
+      // a partially negotiated TLS context must never send close_notify
       tlsPending := connection.ClearFlag(fTlsPending);
       if tlsPending then
         LockedDec32(@fTlsPendingCount);
@@ -2509,20 +2509,20 @@ begin
   if connection.fIocpSub = nil then
     exit;
   if events = [pseRead] then
-    // The previous zero-byte receive was consumed by the current worker.
+    // the previous zero-byte receive was consumed by the current worker
     result := SetReadInterest('tls read', connection, psmReadRearm)
   else if events = [pseWrite] then
   begin
-    // A zero-byte WSASend may complete even when send() would block.
-    // Leave the socket dormant until the accept owner's zero-time probe
-    // sees writability, then post a custom event to the reader pool.
+    // a zero-byte WSASend may complete even when send() would block:
+    // leave the socket dormant until the accept owner's zero-time probe
+    // sees writability, then post a custom event to the reader pool
     if not connection.SetFlag(fTlsWriteWait) then
       InterlockedIncrement(fTlsWriteCount);
     result := true;
   end;
   {$else}
-  // The epoll reader is level-triggered: a stale notification or failed
-  // TryLock cannot consume the next readiness notification.
+  // the epoll reader is level-triggered: a stale notification or failed
+  // TryLock cannot consume the next readiness notification
   if connection.HasFlag(fSubRead) then
     result := fRead.UpdateInterest(connection.fSocket, events,
       TPollSocketTag(connection))
@@ -2679,7 +2679,8 @@ begin
      connection.IsClosed then
     exit;
   {$ifdef USE_WINIOCP}
-  if (IocpSub <> nil) and (connection.fIocpSub <> IocpSub) then
+  if (IocpSub <> nil) and
+     (connection.fIocpSub <> IocpSub) then
     exit; // stale callback from an already retired subscription
   {$endif USE_WINIOCP}
   if connection.HasFlagFast(fRelayActive) and
@@ -2722,7 +2723,8 @@ begin
       begin
         {$ifdef USE_WINIOCP}
         if connection.IsClosed or
-           ((IocpSub <> nil) and (connection.fIocpSub <> IocpSub)) then
+           ((IocpSub <> nil) and
+            (connection.fIocpSub <> IocpSub)) then
         begin
           connection.UnLock(false);
           exit;
@@ -2743,7 +2745,7 @@ begin
           connection.UnLock(false);
           exit;
         end;
-        // A stale TLS write notification must not run normal HTTP reads.
+        // a stale TLS write notification must not run normal HTTP reads
         if not (pseRead in pse) and
            not connection.HasFlagFast(fTlsPending) then
         begin
@@ -2768,7 +2770,9 @@ begin
             retryms := 50;
         end;
         tlsCompleted := false;
-        tlsState := tasReady;
+        {$ifndef USE_WINIOCP}
+        tlsState := tasReady; // may be used to restore epoll read interest
+        {$endif USE_WINIOCP}
         if connection.HasFlagFast(fTlsPending) then
         begin
           retryms := 0; // never wait in a worker for a pending TLS handshake
@@ -2958,10 +2962,12 @@ begin
         SleepHiRes(0); // avoid switch threads for nothing
         {$ifdef USE_WINIOCP}
         if connection.IsClosed or
-           ((IocpSub <> nil) and (connection.fIocpSub <> IocpSub)) then
+           ((IocpSub <> nil) and
+            (connection.fIocpSub <> IocpSub)) then
           exit;
         if (IocpSub <> nil) and
-           (connection.HasFlagFast(fTlsPending) or (pseWrite in pse)) then
+           (connection.HasFlagFast(fTlsPending) or
+            (pseWrite in pse)) then
         begin
           // a real notification has already been consumed. Transfer its
           // ownership without posting another WSARecv or zero-byte WSASend:
@@ -5688,7 +5694,7 @@ begin
     else if tix >= endtix then
       exit;
     SleepHiRes(ms);
-    ms := ms xor 1; // 0,1,0,1,0,1...
+    ms := ms xor 1; // 0,1,0,1,0,1,0,1,0,1,
   end;
 end;
 
@@ -5885,10 +5891,12 @@ begin
     if c = nil then
       continue;
     try
-      if c.HasFlagFast(fTlsPending) and (c.fSecure <> nil) then
+      if c.HasFlagFast(fTlsPending) and
+         (c.fSecure <> nil) then
       begin
         c.fSecure.GetAcceptState(@deadline);
-        if (deadline <> 0) and (nowtix >= deadline) then
+        if (deadline <> 0) and
+           (nowtix >= deadline) then
           fSockets.CloseConnection(c, 'TLS accept timeout')
         {$ifdef USE_WINIOCP}
         else if writeDue and c.HasFlagFast(fTlsWriteWait) then
@@ -6398,9 +6406,10 @@ begin
              (Sender.fSecure.GetAcceptState <> tasUnsupported);
     if async then
     begin
-      // Bound the retained TLS objects, not the number of executing workers.
+      // bound the retained TLS objects, not the number of executing workers
       pending := InterlockedIncrement(fSockets.fTlsPendingCount);
-      if (fMaxTlsPending > 0) and (pending > fMaxTlsPending) then
+      if (fMaxTlsPending > 0) and
+         (pending > fMaxTlsPending) then
       begin
         InterlockedDecrement(fSockets.fTlsPendingCount);
         capacity := true;
@@ -6413,7 +6422,7 @@ begin
       Sender.fSecure.AfterAccept(Sender.fSocket, fServer.TLS, nil, nil, true);
       exit; // the immediately following Receive() advances the handshake
     end;
-    // Retain the old blocking-provider protection until its backend is async.
+    // retain the old blocking-provider protection until its backend is async
     if InterlockedIncrement(fTlsHandshakeCount) > fTlsHandshakeLimit then
     begin
       InterlockedDecrement(fTlsHandshakeCount);
@@ -7897,8 +7906,8 @@ begin
       result := AfterWrite;
       exit;
     end;
-    // These are complete HTTP responses even though the socket will close.
-    // Log while the parsed request is still available, as in pipelined DoResponse.
+    // these are complete HTTP responses even though the socket will close:
+    // log while the parsed request is still available, as in pipelined DoResponse
     if sentok and
        ((status = HTTP_UNAUTHORIZED) or
         (status = HTTP_NOTFOUND) or

@@ -390,7 +390,8 @@ type
     procedure AfterBind(Socket: TNetSocket; var Context: TNetTlsContext;
       const ServerAddress: RawUtf8);
     procedure AfterAccept(Socket: TNetSocket; const BoundContext: TNetTlsContext;
-      LastError, CipherName: PRawUtf8);
+      LastError, CipherName: PRawUtf8; Async: boolean = false);
+    function GetAcceptState(Deadline: PInt64 = nil): TNetTlsAcceptState;
     function GetServerName(var HostName: RawUtf8): integer;
     function GetCipherName: RawUtf8;
     function GetRawTls: pointer;
@@ -427,8 +428,16 @@ begin
 end;
 
 procedure TFakeNetTls.AfterAccept(Socket: TNetSocket;
-  const BoundContext: TNetTlsContext; LastError, CipherName: PRawUtf8);
+  const BoundContext: TNetTlsContext; LastError, CipherName: PRawUtf8;
+  Async: boolean);
 begin
+end;
+
+function TFakeNetTls.GetAcceptState(Deadline: PInt64): TNetTlsAcceptState;
+begin
+  if Deadline <> nil then
+    Deadline^ := 0;
+  result := tasUnsupported; // this test double does not negotiate TLS
 end;
 
 function TFakeNetTls.GetServerName(var HostName: RawUtf8): integer;
@@ -18344,6 +18353,185 @@ var
     end;
   end;
 
+  procedure CheckAsyncAccept;
+  const
+    REQUEST: RawByteString = 'GET /probe HTTP/1.1'#13#10 +
+      'Host: a.example.org'#13#10'Connection: close'#13#10#13#10;
+  var
+    stalled: array[0..3] of TNetSocket;
+    ctx: PSSL_CTX;
+    ssl: PSSL;
+    rbio, wbio, bio: PBIO;
+    hello, reply: RawByteString;
+    c: TVirtualHostTestSocket;
+    i, n, res: integer;
+    deadline, endtix, nowtix: Int64;
+    net: TNetResult;
+
+    function Pending(var FirstDeadline: Int64): integer;
+    var
+      handles: TConnectionAsyncHandleDynArray;
+      conn: TAsyncConnection;
+      d: Int64;
+      j: PtrInt;
+    begin
+      result := 0;
+      FirstDeadline := High(Int64);
+      handles := proxy.Server.Async.GetConnectionHandles;
+      for j := 0 to high(handles) do
+      begin
+        conn := proxy.Server.Async.ConnectionFindAndWaitLock(handles[j], false, 20);
+        if conn = nil then
+          continue;
+        try
+          if (conn.Secure <> nil) and
+             (conn.Secure.GetAcceptState(@d) in [tasWantRead, tasWantWrite]) and
+             (d <> 0) then
+          begin
+            inc(result);
+            if d < FirstDeadline then
+              FirstDeadline := d;
+          end;
+        finally
+          conn.UnLock(false);
+        end;
+      end;
+    end;
+
+  begin
+    {$ifdef USE_WINIOCP}
+    {$ifdef NO_ASYNC_WINIOCP}
+    exit; // the async server uses the synchronous select fallback
+    {$endif NO_ASYNC_WINIOCP}
+    {$else}
+    if not proxy.Server.Async.Sockets.PollRead.PollClass.FollowEpoll then
+      exit; // this backend still uses synchronous TLS acceptance
+    {$endif USE_WINIOCP}
+    // Generate a genuine TLS 1.2 ClientHello without talking to the socket.
+    // The existing virtual-host server has four threads and both providers
+    // must release them while waiting for the rest of the handshake.
+    FillCharFast(stalled, SizeOf(stalled), 0);
+    ctx := SSL_CTX_new(TLS_client_method);
+    if not Check(ctx <> nil) then
+      exit;
+    ssl := nil;
+    rbio := nil;
+    wbio := nil;
+    try
+      if not CheckEqual(SSL_CTX_set_max_proto_version(ctx, TLS1_2_VERSION),
+           OPENSSLSUCCESS) then
+        exit;
+      ssl := SSL_new(ctx);
+      if not Check(ssl <> nil) then
+        exit;
+      SSL_set_verify(ssl, SSL_VERIFY_NONE, nil);
+      rbio := BIO_new(BIO_s_mem);
+      wbio := BIO_new(BIO_s_mem);
+      if not Check((rbio <> nil) and (wbio <> nil)) then
+        exit;
+      SSL_set_bio(ssl, rbio, wbio); // SSL owns both from now on
+      bio := wbio;
+      rbio := nil;
+      wbio := nil;
+      if not CheckEqual(SSL_set_tlsext_host_name(ssl, 'a.example.org'),
+           OPENSSLSUCCESS) then
+        exit;
+      ERR_clear_error;
+      res := SSL_connect(ssl);
+      if not Check(SSL_get_error(ssl, res) = SSL_ERROR_WANT_READ) then
+        exit;
+      SetLength(hello, 65536);
+      n := BIO_read(bio, pointer(hello), length(hello));
+      if not Check(n > 5, 'ClientHello record') or
+         not Check(BIO_ctrl(bio, _BIO_CTRL_PENDING, 0, nil) = 0) then
+        exit;
+      SetLength(hello, n);
+      // All four clients deliver just a TLS record header: do not sleep or
+      // start any additional client until their pending states are observed.
+      for i := 0 to high(stalled) do
+        if not Check(NewTcpClientSocket('127.0.0.1', port, 5000,
+                 stalled[i]) = nrOK) or
+           not Check(stalled[i].SendAll(pointer(hello), 5) = nrOK) then
+          exit;
+      endtix := mormot.core.os.GetTickCount64 + 2000;
+      repeat
+        n := Pending(deadline);
+        if n = length(stalled) then
+          break;
+        SleepHiRes(1);
+      until mormot.core.os.GetTickCount64 >= endtix;
+      if not CheckEqual(n, length(stalled), 'all TLS accepts are pending') then
+        exit;
+      // Complete the first fragmented ClientHello but suspend the client
+      // between TLS flights, after the server has sent a response.
+      if not Check(stalled[0].SendAll(@PByteArray(hello)[5], length(hello) - 5) = nrOK) or
+         not Check(neRead in stalled[0].WaitFor(2000, [neRead, neError]),
+           'fragmented ClientHello resumed') or
+         not Check(stalled[0].HasData > 0, 'server TLS flight') then
+        exit;
+      Expect(old, 'a.example.org', HTTP_FORBIDDEN); // established HTTPS
+      for i := 1 to 4 do
+      begin
+        c := Connect('b.example.org'); // first attempt, no HTTP retry
+        try
+          Expect(c, 'b.example.org', HTTP_NOTFOUND);
+        finally
+          c.Free;
+        end;
+      end;
+      if not CheckEqual(Pending(nowtix), length(stalled),
+           'healthy clients did not consume pending accepts') or
+         not CheckEqual(nowtix, deadline, 'absolute handshake deadline') or
+         not Check(mormot.core.os.GetTickCount64 < deadline, 'healthy HTTPS before TLS timeout') then
+        exit;
+      // The memory BIO has no remaining output: attach the same SSL object
+      // to the original socket and finish, without sending another ClientHello.
+      stalled[0].SetReceiveTimeout(2000);
+      stalled[0].SetSendTimeout(2000);
+      if not CheckEqual(SSL_set_fd(ssl, integer(stalled[0].Socket)),
+           OPENSSLSUCCESS) then
+        exit;
+      ERR_clear_error;
+      if not CheckEqual(SSL_connect(ssl), OPENSSLSUCCESS, 'resume TLS accept') or
+         not CheckEqual(SSL_write(ssl, pointer(REQUEST), length(REQUEST)),
+           length(REQUEST), 'resumed HTTPS request') then
+        exit;
+      SetLength(reply, length('HTTP/1.1 403'));
+      n := 0;
+      repeat
+        res := SSL_read(ssl, @PByteArray(reply)[n], length(reply) - n);
+        if not Check(res > 0, 'resumed HTTPS response') then
+          exit;
+        inc(n, res);
+      until n = length(reply);
+      CheckEqual(reply, 'HTTP/1.1 403', 'resumed SNI routing');
+      // No more bytes are sent to the other clients. The timer, not another
+      // socket notification, must close them without sending TLS application data.
+      endtix := deadline + 2500;
+      for i := 1 to high(stalled) do
+      begin
+        nowtix := mormot.core.os.GetTickCount64;
+        n := 0;
+        if nowtix < endtix then
+          n := integer(endtix - nowtix);
+        net := stalled[i].RecvWait(n, reply);
+        CheckUtf8(net in [nrClosed, nrFatalError], 'stalled TLS timeout: %', [_NR[net]]);
+        Check(mormot.core.os.GetTickCount64 >= deadline, 'TLS not closed before its deadline');
+      end;
+    finally
+      if rbio <> nil then
+        BIO_free(rbio);
+      if wbio <> nil then
+        BIO_free(wbio);
+      if ssl <> nil then
+        SSL_free(ssl);
+      SSL_CTX_free(ctx);
+      for i := 0 to high(stalled) do
+        if stalled[i] <> nil then
+          stalled[i].Close;
+    end;
+  end;
+
   procedure RunBackend;
   begin
     settings := THttpProxyServerSettings.Create;
@@ -18362,6 +18550,7 @@ var
         'first host certificate');
       Expect(old, 'a.example.org', HTTP_FORBIDDEN);
       Expect(old, 'A.EXAMPLE.ORG:' + port, HTTP_FORBIDDEN);
+      CheckAsyncAccept;
       fresh := Connect('b.example.org');
       Check(fresh.Secure.GetRawCert = second.Save(cccCertOnly, '', ccfBinary),
         'second host certificate');
@@ -18778,11 +18967,15 @@ var
   cert: RawByteString;
   hash, subject: RawUtf8;
   digest: THash512Rec;
+  deadline: Int64;
 begin
   result := HTTP_SUCCESS;
   tls := THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection).Secure;
   if tls <> nil then
   begin
+    Test.Check(tls.GetAcceptState(@deadline) = tasReady,
+      'TLS accepted before HTTP dispatch');
+    Test.CheckEqual(deadline, 0, 'TLS accept deadline cleared');
     cert := tls.GetRawLocal(@hash);
     fLocalCertMatches := (cert = Server.Save(cccCertOnly, '', ccfBinary)) and
       (HashForChannelBinding(cert, hash, digest) = 32);

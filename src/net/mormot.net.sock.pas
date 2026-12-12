@@ -2528,7 +2528,7 @@ type
     // there may be more waiting at the socket level
     function SockInPending(aTimeOutMS: integer): integer;
     /// checks if the low-level socket handle has been assigned
-    // - just a wrapper around PtrInt(fSock)>0
+    // - neither nil nor NO_SOCKET (-1) is a valid handle
     function SockIsDefined: boolean;
       {$ifdef HASINLINE}inline;{$endif}
     /// check the connection status of the socket using getpeername()
@@ -5136,8 +5136,10 @@ begin
     case Name[pos] of
       #0, '.':
         begin
-          if (pos = 0) or (pos > 253) or // textual FQDN without trailing '.'
-             (lab = 0) or (lab > 63) or  // DNS label size
+          if (pos = 0) or
+             (pos > 253) or // textual FQDN without trailing '.'
+             (lab = 0) or
+             (lab > 63) or  // DNS label size
              (Name[pos - 1] = '-') then  // label should end with alphanumeric
             exit;
           if Name[pos] = #0 then
@@ -6087,13 +6089,15 @@ begin
         end;
       // eventually do the actual polling
       if fTerminated or
-         ((fCount = 0) and (fWakeRead = nil)) then
+         ((fCount = 0) and
+          (fWakeRead = nil)) then
         exit; // nothing to track any more (all Unsubscribe)
       n := length(fPoll);
       if n = 0 then
         exit;
-      if (fWakeRead <> nil) and (n > 1) then
-        timeoutMS := MinPtrInt(timeoutMS, 10) // bound time until other groups are sampled
+      if (fWakeRead <> nil) and
+         (n > 1) then // bound time until other groups are sampled
+        timeoutMS := MinPtrInt(timeoutMS, 10)
       else if timeoutMS > 0 then
       begin
         timeoutMS := timeoutMS div n;
@@ -8189,7 +8193,8 @@ end;
 function TCrtSocket.SockIsDefined: boolean;
 begin
   result := (self <> nil) and
-            ({%H-}PtrInt(fSock) > 0);
+            (fSock <> nil) and
+            (fSock <> NO_SOCKET);
 end;
 
 type
@@ -8382,7 +8387,7 @@ begin
       fSecure.SocketClosed; // no close_notify over a closed/reused handle
   fSecure := nil; // will depend on the actual implementation class
   // note: ResetNetTlsContext(TLS) is done in OpenBind()
-  // actually close the socket and mark it as not SockIsDefined (<0)
+  // actually close the socket and mark it as not SockIsDefined (NO_SOCKET)
   {$ifdef SYNCRTDEBUGLOW2}
   QueryPerformanceMicroSeconds(start);
   {$endif SYNCRTDEBUGLOW2}

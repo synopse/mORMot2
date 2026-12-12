@@ -283,8 +283,8 @@ type
     /// assign the published methods of a class instance to their URI via RTTI
     // - the signature of each method should match TOnHttpServerRequest
     // - the method name is used for the URI, e.g. Instance.user as '/user',
-    // with exact case matching, and replacing _ in the method name by '-', e.g.
-    // Instance.cached_query as '/cached-query'
+    // with exact case matching, and replacing _ in the method name by '-',
+    // e.g. Instance.cached_query as '/cached-query'
     procedure RunMethods(RouterMethods: TUriRouterMethods; Instance: TObject;
       const Prefix: RawUtf8 = '/');
 
@@ -505,8 +505,8 @@ type
 
   /// available HTTP server options
   // - some THttpServerGeneric classes may have only partial support of them
-  // - hsoHeadersUnfiltered will store all headers, not only relevant (i.e.
-  // include raw Content-Length, Content-Type and Content-Encoding entries)
+  // - hsoHeadersUnfiltered will store all headers, not only relevant
+  // (i.e. include raw Content-Length, Content-Type and Content-Encoding entries)
   // - hsoHeadersInterning triggers TRawUtf8Interning to reduce memory usage
   // - hsoHeadersSanitize will search and reject any #0 in headers lines
   // - hsoNoStats will disable low-level statistic counters
@@ -703,8 +703,8 @@ type
     // - warning: this void implementation will raise an EHttpServer exception -
     // inherited classes should override it, e.g. as in TWebSocketServerRest
     function Callback(Ctxt: THttpServerRequest; aNonBlocking: boolean): cardinal; virtual;
-    /// send an asynchronous response to the client, when a slow process (e.g.
-    // DB request) has been executed
+    /// send an asynchronous response to the client, when a slow process
+    // (e.g. DB request) has been executed
     // - warning: this void implementation will raise an EHttpServer exception -
     // inherited classes should override it, e.g. as in THttpAsyncServer
     // - CustomHeaders could supply some CRLF separated response headers
@@ -790,7 +790,7 @@ type
     property OnPrepareResponseHeaders: TOnHttpPrepareResponseHeaders
       read fOnPrepareResponseHeaders write fOnPrepareResponseHeaders;
     /// event handler called after response is sent back to client
-    // - main purpose is to apply post-response analysis, logging, etc...
+    // - main purpose is to apply post-response analysis, logging, etc
     // - warning: this handler must be thread-safe (could be called from several
     // threads), and IS called after Route() callbacks execution
     property OnAfterResponse: TOnHttpServerAfterResponse
@@ -832,8 +832,8 @@ type
     // C:\Windows\System32\LogFiles\HTTPERR\httperr*.log) - may appear with
     // thousands of concurrent clients accessing at once the same server -
     // see @http://msdn.microsoft.com/en-us/library/windows/desktop/aa364501
-    // - you can use this property with a reverse-proxy as load balancer, e.g.
-    // with nginx configured as such:
+    // - you can use this property with a reverse-proxy as load balancer,
+    // e.g. with nginx configured as such:
     // $ location / {
     // $       proxy_pass              http://balancing_upstream;
     // $       proxy_next_upstream     error timeout invalid_header http_500 http_503;
@@ -1049,8 +1049,8 @@ type
       read fKeepAliveClient write fKeepAliveClient;
     /// the recognized connection ID, after a call to GetRequest()
     // - identifies either the raw connection on the current server, or
-    // the custom header value as set by a local proxy, e.g.
-    // THttpServerGeneric.RemoteConnIDHeader='X-Conn-ID' for nginx
+    // the custom header value as set by a local proxy,
+    // e.g. THttpServerGeneric.RemoteConnIDHeader='X-Conn-ID' for nginx
     property RemoteConnectionID: THttpServerConnectionID
       read fRemoteConnectionID;
     /// the associated HTTP Server instance - may be nil
@@ -1261,8 +1261,8 @@ type
     /// ensure the HTTP server thread is actually bound to the specified port
     // - for hsoEnableTls support, allow to specify all server-side TLS
     // events, including callbacks, as supported by OpenSSL
-    // - will raise EHttpServer if the server did not start properly, e.g.
-    // could not bind the port within the supplied time
+    // - will raise EHttpServer if the server did not start properly,
+    // e.g. could not bind the port within the supplied time
     procedure WaitStarted(Seconds: integer = 30; TLS: PNetTlsContext = nil); overload;
     /// ensure the server thread is bound as self-signed HTTPS server
     // - wrap InitNetTlsContextSelfSignedServer() and WaitStarted() with
@@ -4687,7 +4687,7 @@ begin
       SleepHiRes(1); // seems to be needed only with Windows select()
       {$endif OSWINDOWS}
     until false;
-    // 1st line is command: 'GET /path HTTP/1.1' e.g.
+    // 1st line is command: e.g. 'GET /path HTTP/1.1'
     SockRecvLn(Http.CommandUri);
     if Http.CommandUri = '' then
       exit; // likely to be a broken or closed connection

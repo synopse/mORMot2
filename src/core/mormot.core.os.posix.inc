@@ -1895,8 +1895,8 @@ function FileIsWritable(const FileName: TFileName): boolean;
 begin
   result := (FileName <> '') and
             (PosixAccess(FileName, W_OK) = 0);
-  { access() does not answer the "can I read/write/execute this file?" question.
-    It answers a slightly different question: "(assuming I'm a setuid binary)
+  { access() does not answer the "can I read/write/execute this file?" question
+    - it answers a slightly different question: "(assuming I'm a setuid binary)
     can the user who invoked me read/write/execute this file?" (man access) }
 end;
 

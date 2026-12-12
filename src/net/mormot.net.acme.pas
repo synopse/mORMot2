@@ -124,8 +124,8 @@ type
   // - is called once before the challenge process with non void Key
   // - is called once after the challenge process with Key = '', so that
   // you can remove the challenge content (e.g. files) from your web server
-  // - should publish the Key content into the expected HTTP server URI, i.e.
-  // http://<Domain>/.well-known/acme-challenge/<Token>
+  // - should publish the Key content into the expected HTTP server URI,
+  // i.e. http://<Domain>/.well-known/acme-challenge/<Token>
   TOnAcmeChallenge = procedure(Sender: TObject;
     const Domain, Key, Token: RawUtf8) of object;
 
@@ -450,8 +450,8 @@ type
     // - by default, the port 80 HTTP server will consume a single thread, but
     // you can set e.g. aHttpServerThreadCount = 2 on a production server
     // - aPort can be set to something else than 80, e.g. behind a reverse proxy
-    // - will raise an exception if port 80 is not available for binding (e.g.
-    // if the user is not root on Linux/POSIX)
+    // - will raise an exception if port 80 is not available for binding
+    // (e.g. if the user is not root on Linux/POSIX)
     constructor Create(aLog: TSynLogClass; const aKeyStoreFolder: TFileName;
       const aDirectoryUrl, aAlgo: RawUtf8; const aPrivateKeyPassword: SpiUtf8;
       aHttpsServer: THttpServerGeneric = nil;
@@ -1404,8 +1404,8 @@ begin
   for i := 0 to high(fSubject) do
     if FindPropName(pointer(names), fSubject[i], length(names)) < 0 then
       EAcmeLetsEncrypt.RaiseUtf8('ACME certificate is missing subject %', [fSubject[i]]);
-  // Prepare the REAL credential (including the proxy's client CA and mTLS
-  // policy) using temporary files. Do not construct a second TLS context.
+  // prepare the REAL credential (including the proxy's client CA and mTLS
+  // policy) using temporary files. Do not construct a second TLS context
   if Assigned(fOwner.fOnPrepareCredential) then
     fOwner.fOnPrepareCredential(self, TempCert, TempKey, credential)
   else
@@ -2151,8 +2151,8 @@ begin
        (host.PrivateKeyFile <> '') and
        (not FileExists(host.CertificateFile) or not FileExists(host.PrivateKeyFile)) then
     begin
-      // Check the configured mTLS mode now. The TLS provider loads the CA when
-      // the full credential is built. AfterServerStarted checks the ACME mapping.
+      // check the configured mTLS mode now. The TLS provider loads the CA when
+      // the full credential is built. AfterServerStarted checks the ACME mapping
       host.SetupTls(tls);
       if (host.CACertificatesFile <> '') and
          not FileExists(host.CACertificatesFile) then
