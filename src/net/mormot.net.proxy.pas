@@ -5828,8 +5828,10 @@ begin
   // compute THttpAsyncServer options from settings
   hso := [hsoNoXPoweredHeader,  // we better hide ourself
           hsoIncludeDateHeader, // as most proxies do
-          hsoThreadSmooting,    // won't hurt and seems the smoothest
-          hsoIocpWriteDirect];  // better IOCP scaling when serving files
+          hsoThreadSmooting];   // won't hurt and seems the smoothest
+  {$ifdef USE_WINIOCP}
+  include(hso, hsoWriteDirect); // better IOCP scaling when serving files
+  {$endif USE_WINIOCP}
   if Assigned(log) and
      (psoLogVerbose in fSettings.Server.Options) then
     include(hso, hsoLogVerbose);

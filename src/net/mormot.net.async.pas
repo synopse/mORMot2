@@ -291,10 +291,13 @@ type
   // poll/epoll/iocp subscription pool
   // - paoWriteNoLoop will disable socket send() loop until short-write occurs
   // - paoRelayWork enables the wake channel needed by queued relay work
+  // - paoWriteDirect will let TPollAsyncSockets.Write() continue to send what
+  // AfterWrite() supplies as long as no read is pending, on poll/epoll
   TPollAsyncSocketsOptions = set of (
     paoWritePollOnly,
     paoWriteNoLoop,
-    paoRelayWork
+    paoRelayWork,
+    paoWriteDirect
   );
 
   /// callback prototype for TPollAsyncSockets.OnStart events
@@ -790,8 +793,10 @@ type
   // - acoThreadSmooting will change the ThreadPollingWakeup() algorithm to
   // focus the process on the first threads of the pool - by design, this
   // setting will disable both acoThreadCpuAffinity and acoThreadSocketAffinity
-  // - acoIocpWriteDirect try sending data in the thread pool instead of the
-  // THttpAsyncConnections writing thread - may help serving files on Windows
+  // - acoWriteDirect try sending data in the thread pool instead of the
+  // THttpAsyncConnections writing thread - may help serving files on Windows;
+  // on POSIX, the next chunks of a big response are sent as long as no read is
+  // pending - may help with several GB/s of output (needs several threads)
   // - acoCreateSuspended makes TAsyncConnections thread start suspended
   // - acoRelayWork enables queued relay actions on the existing writer
   TAsyncConnectionsOptions = set of (
@@ -809,7 +814,7 @@ type
     acoReusePort,
     acoThreadSmooting,
     acoWriteNoLoop,
-    acoIocpWriteDirect,
+    acoWriteDirect,
     acoCreateSuspended,
     acoRelayWork
   );
@@ -1193,6 +1198,9 @@ type
 
 
 const
+  /// deprecated name of acoWriteDirect, which is now cross-platform
+  acoIocpWriteDirect = acoWriteDirect;
+
   /// maximum payload borrowed by one direction of a raw TCP relay (32 KB)
   ASYNC_RELAY_SLOT_SIZE = 32 shl 10;
 
@@ -2338,8 +2346,31 @@ begin
       res := soContinue;
     end
     else
+    begin
       // notify everything written - and maybe call slot.fWr.Append
       res := DoAfterWrite('Write', connection);
+      {$ifndef USE_WINIOCP}
+      // send what AfterWrite() did append until short-write, as ProcessWrite()
+      // does - but from this thread, and not from the single write thread,
+      // unless some reads are waiting for a thread of the pool
+      if paoWriteDirect in fOptions then
+        while (res = soContinue) and
+              (connection.fWr.Len <> 0) and
+              (fRead.fPending.Count = 0) do
+        begin
+          P := connection.fWr.Buffer;
+          datalen := connection.fWr.Len;
+          if not RawWrite(connection, P, datalen) then
+            exit; // aborted
+          if connection.fSocket = nil then
+            exit;
+          connection.fWr.Remove(connection.fWr.Len - datalen);
+          if datalen <> 0 then
+            break; // OS buffers are full: subscribe for ProcessWrite
+          res := DoAfterWrite('Write', connection); // refill fWr
+        end;
+      {$endif USE_WINIOCP}
+    end;
     result := true; // soContinue or soWaitWrite
     case res of
       soContinue:
@@ -4045,7 +4076,7 @@ begin
               fOwner.fSockets.ProcessRead(self, notif);
             end;
           wieSend:
-            if acoIocpWriteDirect in fOwner.fOptions then
+            if acoWriteDirect in fOwner.fOptions then
             begin
               // use this thread of the poll to try to lock and send with no delay
               SetRes(notif, sub^.Tag, [pseWrite]);
@@ -4218,6 +4249,11 @@ begin
     include(opt, paoWritePollOnly);
   if acoWriteNoLoop in aOptions then
     include(opt, paoWriteNoLoop);
+  {$ifndef USE_WINIOCP}
+  if (acoWriteDirect in aOptions) and
+     (aThreadPoolCount > 1) then // needs atpReadPoll to notify pending reads
+    include(opt, paoWriteDirect);
+  {$endif USE_WINIOCP}
   fSockets := TAsyncConnectionsSockets.Create(opt, aThreadPoolCount);
   fSockets.fOwner := self;
   fSockets.OnStart := ProcessClientStart;
@@ -9064,10 +9100,8 @@ begin
   end;
   if hsoReusePort in ProcessOptions then
     include(aco, acoReusePort);
-  {$ifdef USE_WINIOCP}
-  if hsoIocpWriteDirect in ProcessOptions then
-    include(aco, acoIocpWriteDirect);
-  {$endif USE_WINIOCP}
+  if hsoWriteDirect in ProcessOptions then
+    include(aco, acoWriteDirect);
   if fConnectionClass = nil then
     fConnectionClass := THttpAsyncServerConnection;
   if fConnectionsClass = nil then
