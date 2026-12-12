@@ -15383,7 +15383,7 @@ begin
     CheckEqual(st.Len, length(NEXT), 'chunk trailers and pipelined suffix');
     if st.Len = length(NEXT) then
       CheckEqual(CompareBuf(NEXT, st.P, st.Len), 0);
-    // A chunk size must fit before ParseHex0x converts it to a cardinal.
+    // An overflowing hexadecimal size must exceed the chunk limit.
     Init(FIRST + 'Transfer-Encoding: chunked'#13#10#13#10 +
       '100000000'#13#10, true);
     Check(ctx.ProcessRead(st, false));

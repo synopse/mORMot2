@@ -1238,7 +1238,8 @@ function FindPropName(Values: PRawUtf8Array; const Value: RawUtf8;
 function FindPropName(const Names: array of RawUtf8; const Name: RawUtf8): integer; overload;
 
 /// parse a '0x#####' buffer context into a 32-bit binary
-// - jump trailing '0x', then ends at first non hexadecimal character
+// - skip to 'x' unless no0x is set, then stop at the first non-hex digit
+// - returns High(cardinal) if the hexadecimal value overflows 32 bits
 // - internal function to avoid linking mormot.core.buffers.pas for a few bytes
 function ParseHex0x(p: PAnsiChar; no0x: boolean = false): cardinal;
 
@@ -6231,7 +6232,17 @@ begin
     v1 := Hex2Dec(p^);
     if v1 < 0 then
     begin
+      if result > (High(cardinal) shr 4) then
+      begin
+        result := High(cardinal);
+        break;
+      end;
       result := (result shl 4) or cardinal(v0);  // only one char left = 4-bit
+      break;
+    end;
+    if result > (High(cardinal) shr 8) then
+    begin
+      result := High(cardinal);
       break;
     end;
     result := (result shl 8) or (cardinal(v0) shl 4) or cardinal(v1); // 8-bit

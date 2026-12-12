@@ -4083,41 +4083,15 @@ begin
 end;
 
 function THttpRequestContext.ReadChunkSize(const st: TProcessParseLine): boolean;
-var
-  p, first, e: PUtf8Char;
 begin
   result := false;
-  p := st.Line;
-  if hroStrictFramingHeaders in Options then
+  if (hroStrictFramingHeaders in Options) and
+     ((st.LineLen = 0) or (ConvertHexToBin[st.Line^] > 15)) then
   begin
-    // parseHex0x returns a cardinal: check the significant digits before
-    // conversion and require a size before any optional chunk extension
-    e := p + st.LineLen;
-    if (p = e) or
-       (ConvertHexToBin[p^] > 15) then
-    begin
-      State := hrsErrorRejected;
-      exit;
-    end;
-    while (p < e) and (p^ = '0') do
-      inc(p);
-    first := p;
-    while (p < e) and (ConvertHexToBin[p^] <= 15) do
-      inc(p);
-    if p - first > 8 then
-    begin
-      State := hrsErrorPayloadTooLarge;
-      exit;
-    end;
-    while (p < e) and (p^ in [' ', #9]) do
-      inc(p);
-    if (p < e) and (p^ <> ';') then
-    begin
-      State := hrsErrorRejected;
-      exit;
-    end;
+    State := hrsErrorRejected;
+    exit;
   end;
-  fContentLeft := ParseHex0x(st.Line, {no0x=}true);
+  fContentLeft := ParseHex0x(pointer(st.Line), {no0x=}true);
   if (fContentLeft > MaxHttpChunkSize) or
      (fContentLeft > High(Int64) - ContentLength) or
      ((ContentMaxSize > 0) and
@@ -4922,7 +4896,7 @@ end;
 procedure THttpSocket.GetBody(DestStream: TStream);
 var
   chunk: RawUtf8;
-  len: PtrInt;
+  len: cardinal;
   bytes: Int64;
   chunksize: TTemp32; // 32 bits chunk length in hexa
 begin
@@ -4954,14 +4928,14 @@ begin
         until false;
         break;
       end;
-      if len > MaxHttpChunkSize then // allow up to 256 MB chunk
+      if len > cardinal(MaxHttpChunkSize) then // allow up to 256 MB chunk
         ESizeOverflow.RaiseFmt(self, 'GetBody: chunk len=%d', [len]);
       if (Http.ContentMaxSize > 0) and
          (Http.ContentLength + len > Http.ContentMaxSize) then
         ESizeOverflow.RaiseFmt(self, 'GetBody: chunked', []);
       if DestStream <> nil then
       begin
-        if length({%H-}chunk) < len then
+        if cardinal(length({%H-}chunk)) < len then
           FastSetString(chunk, nil, len + len shr 3); // +shr 3 to avoid realloc
         SockInRead(pointer(chunk), len);
         DestStream.WriteBuffer(pointer(chunk)^, len);

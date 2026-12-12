@@ -7812,6 +7812,10 @@ begin
   CheckEqual(length(a), SizeOf(Int64) * 2);
   for i := 1 to length(a) do
     Check(a[1] = 'f');
+  CheckEqual(ParseHex0x('0xffffffff'), High(cardinal));
+  CheckEqual(ParseHex0x('0x100000000'), High(cardinal));
+  CheckEqual(ParseHex0x('123456789a', true), High(cardinal));
+  CheckEqual(ParseHex0x('00000000fffffffe;ext', true), $fffffffe);
   CheckEqual(ParseHex0x('0x3f',   {no0x=}false), $3f, '3f');
   CheckEqual(ParseHex0x('0x3ff',  {no0x=}false), $3ff, '3ff');
   CheckEqual(ParseHex0x(' 0x3ff', {no0x=}false), $3ff, '3ff2');
