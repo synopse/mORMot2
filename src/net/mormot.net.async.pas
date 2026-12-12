@@ -144,7 +144,6 @@ type
     fHandle: TConnectionAsyncHandle;
     // all state flags as 32-bit CAS: never write directly except before publication
     fFlags: cardinal;
-  protected
     /// the current (reusable) receiving data buffer of this connection
     fRd: TRawByteStringBuffer;
     /// the current (reusable) sending data buffer of this connection
@@ -157,6 +156,7 @@ type
     fSecure: INetTls;
     fTlsServerName: RawUtf8;
     fTlsHostIndex: integer;
+    fTlsDeadline: Int64; // immutable from accept until recycle
     /// the thread currently set by ProcessRead - maybe nil e.g. on write
     fReadThread: TSynThread;
     // how many bytes have been transmitted via Send() and Recv() methods
@@ -856,8 +856,9 @@ type
     fLastOperationSec: TAsyncConnectionSec;
     fLastOperationReleaseMemorySeconds: cardinal;
     fKeepConnectionInstanceMS: cardinal;
+    fTlsStarting: cardinal;  // handle being handed from the TLS listener to the poller
     fLastOperationMS: Int64; // = GetTickCount64 as set by ProcessIdleTix()
-    fTlsSweepTix: Int64; // owned by reader poll, or IOCP accept thread
+    fTlsSweepTix: Int64;     // owned by reader poll, or IOCP accept thread
     {$ifdef USE_WINIOCP}
     fTlsWriteSweepTix: Int64; // accept owner, only when fTlsWriteCount > 0
     {$endif USE_WINIOCP}
@@ -1185,7 +1186,7 @@ type
     // the internal thread pool
     property MaxPending: integer
       read fMaxPending write fMaxPending;
-    /// maximum unfinished asynchronous TLS negotiations (0 = unlimited)
+    /// maximum tracked TLS connections from admission to negotiation (0 = unlimited)
     // - independent of thread count; synchronous providers keep their guard
     property MaxTlsPending: integer
       read fMaxTlsPending write fMaxTlsPending;
@@ -2222,8 +2223,13 @@ begin
         // is done now on Epoll/TWinIocp, or at next PollForPendingEvents()
         fRead.Unsubscribe(sock, TPollSocketTag(connection))
       else
-        // close the socket even if not subscribed (e.g. HTTP/1.0)
+      begin
+        // the admission timer can beat the pool's synthetic first read
+        if tlsPending and
+           not connection.HasFlagFast(fFirstRead) then
+          fRead.DeleteOnePending(TPollSocketTag(connection));
         sock.ShutdownAndClose({rdwr=}false);
+      end;
       {$endif USE_WINIOCP}
       result := true;
     end
@@ -2671,6 +2677,9 @@ var
   tlsState, tlsNext: TNetTlsAcceptState;
   tlsEvents: TPollSocketEvents;
   tlsCompleted: boolean;
+  {$ifdef USE_WINIOCP}
+  repost: TWinIocpEvent;
+  {$endif USE_WINIOCP}
   temp: array[0..$7fff] of byte; // up to 32KB moved to small reusable fRd.Buffer
 begin
   result := true; // if closed or properly read: don't retry
@@ -2757,6 +2766,12 @@ begin
         if (not connection.HasFlagFast(fFirstRead)) and
            (not connection.SetFlag(fFirstRead)) then
         begin
+          if connection.HasFlagFast(fTlsPending) and
+             (mormot.core.os.GetTickCount64 >= connection.fTlsDeadline) then
+          begin
+            CloseConnection(connection, 'TLS accept timeout');
+            exit;
+          end;
           // calls e.g. TAsyncServer.OnFirstReadDoTls
           if not connection.OnFirstRead(self) then
           begin
@@ -2984,9 +2999,13 @@ begin
           // ownership without posting another WSARecv or zero-byte WSASend:
           // this retry is only for short connection-lock contention
           if pseWrite in pse then
-            fIocpRecvSend.Enqueue(IocpSub, wieCustom1)
+            repost := wieCustom1
           else
-            fIocpRecvSend.Enqueue(IocpSub, wieRecv);
+            repost := wieRecv;
+          if not fIocpRecvSend.Enqueue(IocpSub, repost) and
+             not connection.IsClosed and
+             (connection.fIocpSub = IocpSub) then
+            CloseConnection(connection, 'TLS accept repost');
           exit;
         end;
         // IOCP requires per-notification subscription
@@ -4031,6 +4050,7 @@ begin
   fRWSafe[0].Init;
   fRWSafe[1].Init;
   fSecure := nil;
+  fTlsDeadline := 0;
   fTlsHostIndex := 0;
   fTlsServerName := '';
   fLastOperation := 0;
@@ -5854,7 +5874,7 @@ end;
 
 procedure TAsyncConnections.CheckTlsTimeouts;
 var
-  nowtix, deadline: Int64;
+  nowtix: Int64;
   handles: TConnectionAsyncHandleDynArray;
   c: TPollAsyncConnection;
   i, n: PtrInt;
@@ -5909,12 +5929,10 @@ begin
     if c = nil then
       continue;
     try
-      if c.HasFlagFast(fTlsPending) and
-         (c.fSecure <> nil) then
+      if c.HasFlagFast(fTlsPending) then
       begin
-        c.fSecure.GetAcceptState(@deadline);
-        if (deadline <> 0) and
-           (nowtix >= deadline) then
+        if (nowtix >= c.fTlsDeadline) and
+           (cardinal(c.fHandle) <> LockedSet32(fTlsStarting, 0, 0)) then
           fSockets.CloseConnection(c, 'TLS accept timeout')
         {$ifdef USE_WINIOCP}
         else if writeDue and c.HasFlagFast(fTlsWriteWait) then
@@ -6394,14 +6412,10 @@ begin
 end;
 
 procedure TAsyncServer.OnFirstReadDoTls(Sender: TPollAsyncConnection);
-var
-  async, capacity: boolean;
-  pending: integer;
 begin
   // the added HTTP port shares this poller but is always plain TCP
   if Sender.HasFlag(fHttp10Port) then
     exit;
-  capacity := false;
   try
     if (fServer = nil) or
        (Sender.fSecure <> nil) then
@@ -6419,24 +6433,11 @@ begin
     Sender.fSecure := NewNetTls;
     if Sender.fSecure = nil then
       EAsyncConnections.RaiseUtf8('%.Missing TLS provider', [self]);
-    async := not (acoNoConnectionTrack in fOptions) and
-             (Sender.fSecure.GetAcceptState <> tasUnsupported);
-    if async then
+    if Sender.HasFlagFast(fTlsPending) and
+       (Sender.fSecure.GetAcceptState <> tasUnsupported) then
     begin
-      // bound the retained TLS objects, not the number of executing workers
-      pending := InterlockedIncrement(fSockets.fTlsPendingCount);
-      if (fMaxTlsPending > 0) and
-         (pending > fMaxTlsPending) then
-      begin
-        InterlockedDecrement(fSockets.fTlsPendingCount);
-        capacity := true;
-        if acoAuditLog in fOptions then
-          DoAuditLog('AfterAccept conn=% check=tls result=capacity',
-            [Sender.fHandle], Sender);
-        EAsyncConnections.RaiseUtf8('%.Too many pending TLS handshakes', [self]);
-      end;
-      Sender.SetFlag(fTlsPending); // Stop owns release on failure/timeout
-      Sender.fSecure.AfterAccept(Sender.fSocket, fServer.TLS, nil, nil, true);
+      Sender.fSecure.AfterAccept(Sender.fSocket, fServer.TLS, nil, nil, true,
+        Sender.fTlsDeadline);
       exit; // the immediately following Receive() advances the handshake
     end;
     // retain the old blocking-provider protection until its backend is async
@@ -6446,14 +6447,16 @@ begin
       EAsyncConnections.RaiseUtf8('%.Too many TLS handshakes', [self]);
     end;
     try
-      Sender.fSecure.AfterAccept(Sender.fSocket, fServer.TLS, nil, nil);
+      Sender.fSecure.AfterAccept(Sender.fSocket, fServer.TLS, nil, nil, false,
+        Sender.fTlsDeadline);
       OnTlsAccepted(Sender);
+      if Sender.ClearFlag(fTlsPending) then
+        LockedDec32(@fSockets.fTlsPendingCount);
     finally
       InterlockedDecrement(fTlsHandshakeCount);
     end;
   except
-    if not capacity and
-       not Sender.HasFlagFast(fTlsPending) and
+    if not Sender.HasFlagFast(fTlsPending) and
        (acoAuditLog in fOptions) then
       DoAuditLog('AfterAccept conn=% check=tls result=fail',
         [Sender.fHandle], Sender);
@@ -6481,7 +6484,12 @@ var
   connection: TAsyncConnection;
   len: integer; // should be integer
   res: TNetResult;
+  deadline: Int64;
 begin
+  deadline := 0;
+  if not aHttp10Port and
+     (acoEnableTls in fOptions) then
+    deadline := NetTlsAcceptDeadline(fServer.TLS.AcceptTimeoutMS);
   result := false; // = continue to next accept() in TAsyncServer.DoExecute
   // ensure we could accept this IP address
   if fBanned.IsBanned(remote) then
@@ -6526,7 +6534,34 @@ begin
     client := nil; // ConnectionCreate transferred ownership
     if aHttp10Port then
       connection.SetFlag(fHttp10Port);
-    result := fSockets.Start(connection);
+    connection.fTlsDeadline := deadline;
+    if (deadline = 0) or
+       (acoNoConnectionTrack in fOptions) then
+      result := fSockets.Start(connection)
+    else if (fMaxTlsPending > 0) and
+            (fSockets.fTlsPendingCount >= fMaxTlsPending) then
+    begin
+      // only the TLS listener admits sessions; workers may release them
+      if acoAuditLog in fOptions then
+        DoAuditLog('AfterAccept conn=% check=tls result=capacity',
+          [connection.fHandle], connection);
+    end
+    else
+    begin
+      // start may hand ownership to a worker before it returns:keep the
+      // sweep from retiring its handle during the handoff, without holding
+      // the connection registry lock across OnStart or socket registration
+      LockedReset32(@fTlsStarting, connection.fHandle);
+      try
+        LockedInc32(@fSockets.fTlsPendingCount);
+        connection.SetFlag(fTlsPending); // stop or successful accept releases it
+        result := fSockets.Start(connection);
+      finally
+        if not result then
+          ConnectionAbortAndNil(connection);
+        LockedReset32(@fTlsStarting);
+      end;
+    end;
     if not result and
        (connection <> nil) then
       ConnectionAbortAndNil(connection);

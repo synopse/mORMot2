@@ -1306,8 +1306,9 @@ type
     // GetAcceptState() until complete; no plaintext is exposed before validation
     // - LastError and CipherName are synchronous outputs only; no caller-owned
     // pointer may be retained by an asynchronous provider
+    // - Deadline is an optional absolute GetTickCount64 time set at admission
     procedure AfterAccept(Socket: TNetSocket; const BoundContext: TNetTlsContext;
-      LastError, CipherName: PRawUtf8; Async: boolean = false);
+      LastError, CipherName: PRawUtf8; Async: boolean = false; Deadline: Int64 = 0);
     /// query initial server negotiation state (and its absolute monotonic deadline)
     // - tasReady means no initial negotiation is pending; tasUnsupported means
     // the provider requires synchronous AfterAccept

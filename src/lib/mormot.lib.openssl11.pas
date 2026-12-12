@@ -11943,7 +11943,7 @@ type
     procedure AfterBind(Socket: TNetSocket; var Context: TNetTlsContext;
       const ServerAddress: RawUtf8);
     procedure AfterAccept(Socket: TNetSocket; const BoundContext: TNetTlsContext;
-      LastError, CipherName: PRawUtf8; Async: boolean = false);
+      LastError, CipherName: PRawUtf8; Async: boolean = false; Deadline: Int64 = 0);
     function GetAcceptState(Deadline: PInt64 = nil): TNetTlsAcceptState;
     function GetServerName(var HostName: RawUtf8): integer;
     function GetCipherName: RawUtf8;
@@ -12677,7 +12677,7 @@ end;
 
 procedure TOpenSslNetTls.AfterAccept(Socket: TNetSocket;
   const BoundContext: TNetTlsContext; LastError, CipherName: PRawUtf8;
-  Async: boolean);
+  Async: boolean; Deadline: Int64);
 var
   peer: ^TOpenSslNetTls;
   prev: TOpenSslNetTls;
@@ -12685,7 +12685,9 @@ begin
   // this method is called on the Server side for each accepted client TCP socket
   fRequireSni := Assigned(BoundContext.OnSelectCredential);
   fAcceptState := tasReady;
-  fAcceptDeadline := 0;
+  if Deadline = 0 then
+    Deadline := NetTlsAcceptDeadline(BoundContext.AcceptTimeoutMS);
+  fAcceptDeadline := Deadline;
   fSocket := Socket;
   fVerifiedClientCertificate := '';
   fVerifiedClientSubject := '';
@@ -12711,12 +12713,12 @@ begin
     begin
       // CheckIO will drive SSL_accept before consuming any application bytes.
       SSL_set_accept_state(fSsl);
-      fAcceptDeadline := NetTlsAcceptDeadline(BoundContext.AcceptTimeoutMS);
       fAcceptState := tasWantRead;
       exit;
     end;
     CheckProc(@SSL_accept, 'AfterAccept SSL_accept');
     FinishAccept;
+    fAcceptDeadline := 0;
     if CipherName <> nil then
       CipherName^ := GetCipherName;
   finally
@@ -12986,7 +12988,7 @@ begin
   if fClientSide then
     endtix := 0
   else
-    endtix := NetTlsAcceptDeadline(fAcceptContext.AcceptTimeoutMS);
+    endtix := fAcceptDeadline;
   repeat
     if (endtix <> 0) and
        (GetTickCount64 >= endtix) then

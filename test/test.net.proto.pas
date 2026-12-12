@@ -388,7 +388,7 @@ type
     procedure AfterBind(Socket: TNetSocket; var Context: TNetTlsContext;
       const ServerAddress: RawUtf8);
     procedure AfterAccept(Socket: TNetSocket; const BoundContext: TNetTlsContext;
-      LastError, CipherName: PRawUtf8; Async: boolean = false);
+      LastError, CipherName: PRawUtf8; Async: boolean = false; Deadline: Int64 = 0);
     function GetAcceptState(Deadline: PInt64 = nil): TNetTlsAcceptState;
     function GetServerName(var HostName: RawUtf8): integer;
     function GetCipherName: RawUtf8;
@@ -427,7 +427,7 @@ end;
 
 procedure TFakeNetTls.AfterAccept(Socket: TNetSocket;
   const BoundContext: TNetTlsContext; LastError, CipherName: PRawUtf8;
-  Async: boolean);
+  Async: boolean; Deadline: Int64);
 begin
 end;
 
@@ -18395,6 +18395,8 @@ var
     deadline, endtix, nowtix: Int64;
     savedtimeout: cardinal;
     net: TNetResult;
+    firstHandle: TConnectionAsyncHandle;
+    padding: integer;
 
     function Pending(var FirstDeadline: Int64): integer;
     var
@@ -18417,6 +18419,8 @@ var
              (d <> 0) then
           begin
             inc(result);
+            if firstHandle = 0 then
+              firstHandle := conn.Handle;
             if d < FirstDeadline then
               FirstDeadline := d;
           end;
@@ -18424,6 +18428,65 @@ var
           conn.UnLock(false);
         end;
       end;
+    end;
+
+    function ResumeAfterWantWrite: boolean;
+    var
+      conn: TAsyncConnection;
+      sent: integer;
+      stop: Int64;
+      state: TNetTlsAcceptState;
+      r: TNetResult;
+      buf: array[0..8191] of byte;
+    begin
+      result := false;
+      conn := proxy.Server.Async.ConnectionFindAndWaitLock(firstHandle, false, 500);
+      if not Check(conn <> nil) then
+        exit;
+      try
+        // Fill only the server-to-client direction. Discard these counted
+        // test bytes before handing this same stream back to the TLS client.
+        conn.Socket.SendBufferSize := SizeOf(buf);
+        FillCharFast(buf, SizeOf(buf), 0);
+        padding := 0;
+        stop := mormot.core.os.GetTickCount64 + 1500;
+        repeat
+          sent := SizeOf(buf);
+          r := conn.Socket.Send(@buf, sent);
+          if r = nrOK then
+            inc(padding, sent)
+          else if not Check(r = nrRetry, 'fill TLS socket') then
+            exit;
+          if (r = nrRetry) and
+             not (neWrite in conn.Socket.WaitFor(50, [neWrite])) then
+            break;
+          if not Check((padding < 4 shl 20) and
+               (mormot.core.os.GetTickCount64 < stop), 'bounded TLS socket fill') then
+            exit;
+        until false;
+        if not Check(stalled[0].SendAll(@PByteArray(hello)[5], length(hello) - 5) = nrOK) then
+          exit;
+      finally
+        conn.UnLock(false);
+      end;
+      stop := mormot.core.os.GetTickCount64 + 1500;
+      repeat
+        conn := proxy.Server.Async.ConnectionFindAndWaitLock(firstHandle, false, 20);
+        if conn <> nil then
+        try
+          state := conn.Secure.GetAcceptState;
+          if state = tasWantWrite then
+            break;
+        finally
+          conn.UnLock(false);
+        end;
+        if not Check(mormot.core.os.GetTickCount64 < stop, 'observed TLS WANT_WRITE') then
+          exit;
+        SleepHiRes(1);
+      until false;
+      SetLength(reply, padding);
+      result := Check(stalled[0].RecvAll(2000, pointer(reply), padding) = nrOK,
+        'restore server writability');
     end;
 
   begin
@@ -18468,11 +18531,26 @@ var
       SetLength(hello, n);
       // All four clients deliver just a TLS record header: do not sleep or
       // start any additional client until their pending states are observed.
+      firstHandle := 0;
       for i := 0 to high(stalled) do
+      begin
         if not Check(NewTcpClientSocket('127.0.0.1', port, 5000,
-                 stalled[i]) = nrOK) or
-           not Check(stalled[i].SendAll(pointer(hello), 5) = nrOK) then
+                 stalled[i]) = nrOK) then
           exit;
+        if i = 0 then
+          stalled[i].RecvBufferSize := 32768;
+        if not Check(stalled[i].SendAll(pointer(hello), 5) = nrOK) then
+          exit;
+        if i = 0 then
+        begin
+          endtix := mormot.core.os.GetTickCount64 + 2000;
+          while (Pending(deadline) = 0) and
+                (mormot.core.os.GetTickCount64 < endtix) do
+            SleepHiRes(1);
+          if not Check(firstHandle <> 0, 'first TLS connection') then
+            exit;
+        end;
+      end;
       endtix := mormot.core.os.GetTickCount64 + 2000;
       repeat
         n := Pending(deadline);
@@ -18484,7 +18562,7 @@ var
         exit;
       // Complete the first fragmented ClientHello but suspend the client
       // between TLS flights, after the server has sent a response.
-      if not Check(stalled[0].SendAll(@PByteArray(hello)[5], length(hello) - 5) = nrOK) or
+      if not ResumeAfterWantWrite or
          not Check(neRead in stalled[0].WaitFor(2000, [neRead, neError]),
            'fragmented ClientHello resumed') or
          not Check(stalled[0].HasData > 0, 'server TLS flight') then
@@ -18562,7 +18640,12 @@ var
     end;
   end;
 
-  procedure RunBackend;
+  procedure RunBackend(SilentOnly: boolean = false);
+  var
+    silent: TNetSocket;
+    reply: RawByteString;
+    net: TNetResult;
+    started: Int64;
   begin
     settings := THttpProxyServerSettings.Create;
     proxy := nil;
@@ -18572,9 +18655,25 @@ var
       Check(SavePfx(first, cert1));
       Check(SavePfx(second, cert2));
       settings.LoadVirtualHosts(config);
+      if SilentOnly then
+        settings.Server.ThreadCount := 1;
       proxy := THttpProxyServer.Create(settings);
       proxy.Start;
       port := proxy.Server.Async.Server.Port;
+      if SilentOnly then
+      begin
+        proxy.Server.Async.Server.TLS.AcceptTimeoutMS := 100;
+        started := mormot.core.os.GetTickCount64;
+        if Check(NewTcpClientSocket('127.0.0.1', port, 2500, silent) = nrOK) then
+        try
+          net := silent.RecvWait(2500, reply); // no ClientHello or other input
+          CheckUtf8(net in [nrClosed, nrFatalError], 'silent TLS timeout: %', [_NR[net]]);
+          Check(mormot.core.os.GetTickCount64 >= started + 100, 'early silent TLS timeout');
+        finally
+          silent.Close;
+        end;
+        exit;
+      end;
       old := Connect('a.example.org');
       Check(old.Secure.GetRawCert = first.Save(cccCertOnly, '', ccfBinary),
         'first host certificate');
@@ -18656,11 +18755,13 @@ begin
       '{"Names":["b.example.org"],"CertificateFile":"b.pfx",' +
       '"PrivateKeyPassword":"vhost-test","RoutesFile":"b.json"}]}', config));
     NewNetTls := NewOpenSslNetTls;
+    RunBackend(true);
     RunBackend;
     {$ifdef SCHANNEL_VERIFY}
     if OSVersion >= wSeven then
     begin
       NewNetTls := NewSChannelNetTls;
+      RunBackend(true);
       RunBackend;
     end;
     {$endif SCHANNEL_VERIFY}

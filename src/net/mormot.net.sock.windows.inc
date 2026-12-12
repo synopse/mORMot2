@@ -2682,7 +2682,7 @@ type
     procedure AfterBind(Socket: TNetSocket; var Context: TNetTlsContext;
       const ServerAddress: RawUtf8);
     procedure AfterAccept(Socket: TNetSocket; const BoundContext: TNetTlsContext;
-      LastError, CipherName: PRawUtf8; Async: boolean = false);
+      LastError, CipherName: PRawUtf8; Async: boolean = false; Deadline: Int64 = 0);
     function GetAcceptState(Deadline: PInt64 = nil): TNetTlsAcceptState;
     function GetServerName(var HostName: RawUtf8): integer;
     function GetCipherName: RawUtf8;
@@ -3712,14 +3712,16 @@ end;
 
 procedure TSChannelNetTls.AfterAccept(Socket: TNetSocket;
   const BoundContext: TNetTlsContext; LastError, CipherName: PRawUtf8;
-  Async: boolean);
+  Async: boolean; Deadline: Int64);
 begin
   ResetState(Socket);
   fAccept := true;
   fTlsServerName := '';
   fTlsHostIndex := 0;
   fAcceptContext := BoundContext;
-  fHandshakeDeadline := NetTlsAcceptDeadline(BoundContext.AcceptTimeoutMS);
+  if Deadline = 0 then
+    Deadline := NetTlsAcceptDeadline(BoundContext.AcceptTimeoutMS);
+  fHandshakeDeadline := Deadline;
   if Async then
   begin
     fAcceptState := tasWantRead;

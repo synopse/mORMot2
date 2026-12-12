@@ -1222,8 +1222,7 @@ type
   TLargeBlockHeader = record
     PreviousLargeBlockHeader: PLargeBlockHeader;
     NextLargeBlockHeader: PLargeBlockHeader;
-    // <> 0 once reused by FPCMM_LARGECACHE, i.e. no longer zeroed by the OS
-    Reused: PtrUInt;
+    Reused: PtrUInt; // <> 0 once reused by FPCMM_LARGECACHE
     BlockSizeAndFlags: PtrUInt;
   end;
 
@@ -3803,7 +3802,7 @@ begin
     WriteHeapStatusDetail(Medium, ' Medium: ');
     WriteHeapStatusDetail(Large,  ' Large:  ');
     {$ifdef FPCMM_LARGECACHE}
-    K(' Large Cache: ', LargeCacheBytes);
+    K(' LargeCache: ', LargeCacheBytes);
     LF('B');
     {$endif FPCMM_LARGECACHE}
     if SleepCount <> 0 then
