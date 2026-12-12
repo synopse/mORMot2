@@ -6532,6 +6532,8 @@ begin
       exit;
     end;
     client := nil; // ConnectionCreate transferred ownership
+    if connection = nil then
+      exit; // e.g. from TRtspOverHttpServer.ConnectionCreate
     if aHttp10Port then
       connection.SetFlag(fHttp10Port);
     connection.fTlsDeadline := deadline;
