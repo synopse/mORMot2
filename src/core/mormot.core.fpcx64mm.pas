@@ -62,6 +62,7 @@ unit mormot.core.fpcx64mm;
 // target a multi-threaded service on a modern CPU (default)
 // - define FPCMM_DEBUG, FPCMM_ASSUMEMULTITHREAD, FPCMM_ERMS, FPCMM_TINYPERTHREAD
 // and FPCMM_MEDIUMTOLARGE unless FPCMM_MEDIUMPERTHREAD is active
+// - define FPCMM_LARGECACHE to reuse the released large blocks
 // - currently mormot2tests run with no contention when FPCMM_SERVER is set :)
 {$define FPCMM_SERVER}
 
@@ -152,6 +153,15 @@ unit mormot.core.fpcx64mm;
 // - would slightly increase OS memory but usually seldom happens
 {.$define FPCMM_MEDIUMTOLARGE}
 
+// keep the released large blocks to reuse them with no mmap/munmap syscall
+// - up to 64 blocks and 64MB are kept, each of 32MB at most, and the most
+// recently released block is reused, if not bigger than twice the request
+// - a growing ReallocMem() also tries those blocks before calling mremap()
+// - defined for FPCMM_SERVER: ex/lang-cmp returning 8MB responses to 50
+// connections on Linux went from 900 to 2100 requests per second (2300 with
+// the libc MM), and its peak RSS from 430MB to 460MB (1050MB with the libc MM)
+{.$define FPCMM_LARGECACHE}
+
 // use the current thread id to identify one of 4 user-medium arenas
 // - warning: EXPERIMENTAL Linux and Win64 ONLY, due to aligned OS allocations
 // and very low-level asm tricks
@@ -225,6 +235,7 @@ interface
     {$define FPCMM_ASSUMEMULTITHREAD}
     {$define FPCMM_ERMS}
     {$define FPCMM_TINYPERTHREAD} // thread affinity matters with a few threads
+    {$define FPCMM_LARGECACHE}    // munmap + mmap + page faults do not scale
     {$ifndef FPCMM_MEDIUMPERTHREAD}
       {$define FPCMM_MEDIUMTOLARGE} // mmap is better than sleeping
     {$endif FPCMM_MEDIUMPERTHREAD}
@@ -288,6 +299,11 @@ type
     // - see also GetSmallBlockContention() for more detailed information
     // - by design, our FreeMem() can't block thanks to its lock-less free list
     SmallGetmemSleepCount: PtrUInt;
+    {$ifdef FPCMM_LARGECACHE}
+    /// how many bytes of released large blocks are kept to be reused
+    // - those blocks are still mapped, so are part of Large.CurrentBytes
+    LargeCacheBytes: PtrUInt;
+    {$endif FPCMM_LARGECACHE}
   end;
   PMMStatus = ^TMMStatus;
 
@@ -431,6 +447,7 @@ const
     {$ifdef FPCMM_TINYPERTHREAD}     + ' tinpt'       {$endif}
     {$ifdef FPCMM_MEDIUMPERTHREAD}   + ' medpt'       {$endif}
     {$ifdef FPCMM_MEDIUMTOLARGE}     + ' medlrg'      {$endif}
+    {$ifdef FPCMM_LARGECACHE}        + ' lrgcache'    {$endif}
     {$ifdef FPCMM_ERMS}              + ' erms'        {$endif}
     {$ifdef FPCMM_DEBUG}             + ' debug'       {$endif}
     {$ifdef FPCMM_REPORTMEMORYLEAKS} + ' repmemleak'  {$endif};
@@ -456,7 +473,8 @@ implementation
   - MEDIUM <= 256 KB
     Separated pool(s) of bitmap-marked chunks, fed from 1.25MB of OS chunks
   - LARGE  > 256 KB
-    Directly fed from OS mmap/virtualalloc with mremap when growing
+    Directly fed from OS mmap/virtualalloc with mremap when growing, or
+    from the last released blocks if FPCMM_LARGECACHE is defined
 
   The original FastMM4 was enhanced as such, especially in FPCMM_SERVER mode:
   - FPC compatibility, even on POSIX/Linux, also for FPC specific API behavior;
@@ -1204,7 +1222,8 @@ type
   TLargeBlockHeader = record
     PreviousLargeBlockHeader: PLargeBlockHeader;
     NextLargeBlockHeader: PLargeBlockHeader;
-    Reserved: PtrUInt;
+    // <> 0 once reused by FPCMM_LARGECACHE, i.e. no longer zeroed by the OS
+    Reused: PtrUInt;
     BlockSizeAndFlags: PtrUInt;
   end;
 
@@ -1219,6 +1238,11 @@ const
   LargeBlockGranularity2Size = 2 shl 21;  // for size >= 4MB
   // on Linux, mremap() on PMD_SIZE=2MB aligned data can make a huge speedup
   {$endif FPCMM_LARGEBIGALIGN}
+  {$ifdef FPCMM_LARGECACHE}
+  LargeCacheMaxCount         = 64;        // released large blocks to keep
+  LargeCacheMaxBytes         = 64 shl 20; // up to 64MB in total
+  LargeCacheMaxBlockSize     = 32 shl 20; // bigger blocks are not kept
+  {$endif FPCMM_LARGECACHE}
 
 // all T*BlockInfo variables are local to this unit, so are FPC_PIC compatible
 
@@ -1243,6 +1267,15 @@ var
   {$endif FPCMM_SMALLNOTWITHMEDIUM}
   LargeBlocksLocked: boolean;
   LargeBlocksCircularList: TLargeBlockHeader;
+  {$ifdef FPCMM_LARGECACHE}
+  // released large blocks, oldest first - protected by LargeBlocksLocked
+  // - Size is stored so that the lookup won't touch any (cold) block header
+  LargeCacheCount: PtrInt;
+  LargeCache: array[0 .. LargeCacheMaxCount - 1] of record
+    Header: PLargeBlockHeader;
+    Size: PtrUInt;
+  end;
+  {$endif FPCMM_LARGECACHE}
 
 
 { ********* Shared Routines }
@@ -1688,10 +1721,88 @@ begin
     result := (size + LargeBlockGranularityAnd) and not LargeBlockGranularityAnd;
 end;
 
+procedure LinkLargeBlock(new: PLargeBlockHeader); inline;
+var
+  old: PLargeBlockHeader;
+begin // within LargeBlocksLocked
+  old := LargeBlocksCircularList.NextLargeBlockHeader;
+  new.PreviousLargeBlockHeader := @LargeBlocksCircularList;
+  LargeBlocksCircularList.NextLargeBlockHeader := new;
+  new.NextLargeBlockHeader := old;
+  old.PreviousLargeBlockHeader := new;
+end;
+
+{$ifdef FPCMM_LARGECACHE}
+
+function AllocateLargeBlockFromCache(size, blocksize: PtrUInt): pointer;
+var
+  i: PtrInt;
+  new: PLargeBlockHeader;
+begin
+  result := nil;
+  if LargeCacheCount = 0 then
+    exit;
+  // at most twice the size, so that ReallocateLargeBlock() won't shrink it
+  inc(size, size + (LargeBlockHeaderSize + BlockHeaderSize));
+  LockLargeBlocks;
+  i := LargeCacheCount;
+  repeat
+    dec(i); // the most recently released is more likely to be in the CPU cache
+    if i < 0 then
+    begin
+      LargeBlocksLocked := false;
+      exit;
+    end;
+  until (LargeCache[i].Size >= blocksize) and
+        (LargeCache[i].Size <= size);
+  new := LargeCache[i].Header;
+  dec(HeapStatus.LargeCacheBytes, LargeCache[i].Size);
+  dec(LargeCacheCount);
+  if i < LargeCacheCount then
+    Move(LargeCache[i + 1], LargeCache[i],
+      (LargeCacheCount - i) * SizeOf(LargeCache[0]));
+  dec(new.BlockSizeAndFlags, IsFreeBlockFlag);
+  new.Reused := 1; // for _AllocMem()
+  LinkLargeBlock(new);
+  LargeBlocksLocked := false;
+  inc(new);
+  result := new;
+end;
+
+// within LargeBlocksLocked: returns the chained blocks to release to the OS
+function ReleaseLargeBlockToCache(header: PLargeBlockHeader;
+  size: PtrUInt): PLargeBlockHeader;
+var
+  oldest: PLargeBlockHeader;
+begin
+  header.NextLargeBlockHeader := nil;
+  result := header;
+  if size > LargeCacheMaxBlockSize then
+    exit;
+  result := nil;
+  while (LargeCacheCount = LargeCacheMaxCount) or
+        (HeapStatus.LargeCacheBytes + size > LargeCacheMaxBytes) do
+  begin
+    oldest := LargeCache[0].Header;
+    dec(HeapStatus.LargeCacheBytes, LargeCache[0].Size);
+    dec(LargeCacheCount);
+    Move(LargeCache[1], LargeCache[0], LargeCacheCount * SizeOf(LargeCache[0]));
+    oldest.NextLargeBlockHeader := result;
+    result := oldest;
+  end;
+  inc(header.BlockSizeAndFlags, IsFreeBlockFlag); // as FreeLargeBlock() expects
+  LargeCache[LargeCacheCount].Header := header;
+  LargeCache[LargeCacheCount].Size := size;
+  inc(LargeCacheCount);
+  inc(HeapStatus.LargeCacheBytes, size);
+end;
+
+{$endif FPCMM_LARGECACHE}
+
 function AllocateLargeBlockFrom(existing: pointer;
   oldblocksize, newblocksize: PtrUInt): pointer;
 var
-  new, old: PLargeBlockHeader;
+  new: PLargeBlockHeader;
 begin
   if existing = nil then
     new := OsAllocLarge(newblocksize)
@@ -1705,11 +1816,7 @@ begin
       NotifyMediumLargeFree(HeapStatus.Large, oldblocksize);
     new.BlockSizeAndFlags := newblocksize or IsLargeBlockFlag;
     LockLargeBlocks;
-    old := LargeBlocksCircularList.NextLargeBlockHeader;
-    new.PreviousLargeBlockHeader := @LargeBlocksCircularList;
-    LargeBlocksCircularList.NextLargeBlockHeader := new;
-    new.NextLargeBlockHeader := old;
-    old.PreviousLargeBlockHeader := new;
+    LinkLargeBlock(new);
     LargeBlocksLocked := false;
     inc(new);
   end;
@@ -1717,8 +1824,15 @@ begin
 end;
 
 function AllocateLargeBlock(size: PtrUInt): pointer;
+var
+  blocksize: PtrUInt;
 begin
-  result := AllocateLargeBlockFrom(nil, 0, ComputeLargeBlockSize(size));
+  blocksize := ComputeLargeBlockSize(size);
+  {$ifdef FPCMM_LARGECACHE}
+  result := AllocateLargeBlockFromCache(size, blocksize);
+  if result = nil then
+  {$endif FPCMM_LARGECACHE}
+    result := AllocateLargeBlockFrom(nil, 0, blocksize);
 end;
 
 procedure FreeLarge(ptr: PLargeBlockHeader; size: PtrUInt);
@@ -1743,9 +1857,20 @@ begin
   next := header.NextLargeBlockHeader;
   next.PreviousLargeBlockHeader := prev;
   prev.NextLargeBlockHeader := next;
-  LargeBlocksLocked := false;
   result := DropMediumAndLargeFlagsMask and header.BlockSizeAndFlags;
+  {$ifdef FPCMM_LARGECACHE}
+  header := ReleaseLargeBlockToCache(header, result);
+  LargeBlocksLocked := false;
+  while header <> nil do
+  begin
+    next := header.NextLargeBlockHeader;
+    FreeLarge(header, DropMediumAndLargeFlagsMask and header.BlockSizeAndFlags);
+    header := next;
+  end;
+  {$else}
+  LargeBlocksLocked := false;
   FreeLarge(header, result);
+  {$endif FPCMM_LARGECACHE}
 end; // returns the size for _FreeMem()
 
 function ReallocateLargeBlock(p: pointer; size: PtrUInt): pointer;
@@ -1795,6 +1920,19 @@ begin
       result := p
     else
     begin
+      {$ifdef FPCMM_LARGECACHE}
+      if size > old then
+      begin
+        // a reused block needs one move, but no mremap() nor any page fault
+        result := AllocateLargeBlockFromCache(new, size);
+        if result <> nil then
+        begin
+          Move(p^, result^, oldavail);
+          FreeLargeBlock(p);
+          exit;
+        end;
+      end;
+      {$endif FPCMM_LARGECACHE}
       // remove previous large block from current chain list
       LockLargeBlocks;
       prev := header^.PreviousLargeBlockHeader;
@@ -3278,7 +3416,17 @@ asm
         jz      @LastQ
         // Large blocks from mmap/VirtualAlloc are already zero filled
         cmp     rbx, MaximumMediumBlockSize - BlockHeaderSize
+        {$ifdef FPCMM_LARGECACHE}
+        jb      @Fill
+        test    rax, rax
+        jz      @Done
+        // unless they were reused - never above 4GB, so "shr ecx" is fine
+        lea     rcx, [rax - LargeBlockHeaderSize]
+        cmp     qword ptr [rcx].TLargeBlockHeader.Reused, 0
+        je      @Done
+@Fill:  {$else}
         jae     @Done
+        {$endif FPCMM_LARGECACHE}
         {$ifdef FPCMM_ERMS}
         cmp     rbx, ErmsMinSize // startup cost of 0..255 bytes
         jae     @erms
@@ -3654,6 +3802,10 @@ begin
     LF;
     WriteHeapStatusDetail(Medium, ' Medium: ');
     WriteHeapStatusDetail(Large,  ' Large:  ');
+    {$ifdef FPCMM_LARGECACHE}
+    K(' Large Cache: ', LargeCacheBytes);
+    LF('B');
+    {$endif FPCMM_LARGECACHE}
     if SleepCount <> 0 then
     begin
       K(' Total Sleep: count=', SleepCount);
@@ -4216,6 +4368,15 @@ begin
   if ObjectLeaksCount <> 0 then
     writeln(' Total objects leaks = ', ObjectLeaksCount);
   {$endif FPCMM_REPORTMEMORYLEAKS_EXPERIMENTAL}
+  {$ifdef FPCMM_LARGECACHE}
+  while LargeCacheCount <> 0 do
+  begin
+    dec(LargeCacheCount);
+    with LargeCache[LargeCacheCount] do
+      FreeLarge(Header, Size);
+  end;
+  HeapStatus.LargeCacheBytes := 0;
+  {$endif FPCMM_LARGECACHE}
   large := LargeBlocksCircularList.NextLargeBlockHeader;
   while large <> @LargeBlocksCircularList do
   begin

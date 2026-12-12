@@ -396,7 +396,9 @@ const
     6291416, 6291417, 6291418);
 var
   i: PtrInt;
-  p: pointer;
+  n: PtrUInt;
+  crc: cardinal;
+  p, q: pointer;
 begin
   for i := 0 to high(Sizes) do
   begin
@@ -407,6 +409,23 @@ begin
       FreeMem(p);
     end;
   end;
+  // FPCMM_LARGECACHE: a reused large block was not zeroed by the OS
+  p := GetMem(1 shl 20);
+  FillCharFast(p^, 1 shl 20, $a5);
+  FreeMem(p);
+  p := AllocMem(1 shl 20);
+  Check(IsZero(p, 1 shl 20), 'AllocMem');
+  // and growing into a reused block should keep the whole content
+  n := MemSize(p);
+  FillIncreasing(p, 1, n shr 2);
+  crc := crc32c(0, p, n);
+  q := GetMem(n + n shr 1);
+  FillCharFast(q^, n + n shr 1, $5a);
+  FreeMem(q);
+  ReallocMem(p, n + n shr 1);
+  Check(MemSize(p) >= n + n shr 1, 'ReallocMem');
+  CheckEqual(crc32c(0, p, n), crc, 'ReallocMem');
+  FreeMem(p);
 end;
 
 {$endif FPC_X64MM}
