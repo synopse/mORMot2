@@ -101,7 +101,9 @@ type
     fWasActive,
     fClosed,
     fFirstRead,
-    {$ifndef USE_WINIOCP}
+    {$ifdef USE_WINIOCP}
+    fTlsWriteWait, // no I/O outstanding; accept owner checks writability
+    {$else}
     fSubRead,
     fSubWrite,
     {$endif USE_WINIOCP}
@@ -351,6 +353,9 @@ type
     fOnFirstRead, fOnStop: TOnPollAsyncProc;
     fOnTlsAccepted: TOnPollAsyncProc;
     fTlsPendingCount: integer;
+    {$ifdef USE_WINIOCP}
+    fTlsWriteCount: integer;
+    {$endif USE_WINIOCP}
     fWaitingWrite: TPollAsyncConnections; // to implement soWaitWrite
     function GetCount: integer;
     procedure DoLog(TextFmt: PUtf8Char; const TextArgs: array of const;
@@ -429,7 +434,8 @@ type
     // - thread-safe handle of any notified incoming packet
     // - return true if something has been read or closed, false to retry later
     function ProcessRead(Sender: TSynThread;
-      const notif: TPollSocketResult): boolean;
+      const notif: TPollSocketResult
+      {$ifdef USE_WINIOCP}; IocpSub: PWinIocpSubscription = nil{$endif}): boolean;
     /// one or several threads could execute this method with the pseWrite notif
     // - thread-safe handle of any outgoing packets using the writer lock
     // - sent  is the number of bytes already sent from connection.fWr buffer,
@@ -851,7 +857,10 @@ type
     fLastOperationReleaseMemorySeconds: cardinal;
     fKeepConnectionInstanceMS: cardinal;
     fLastOperationMS: Int64; // = GetTickCount64 as set by ProcessIdleTix()
-    fTlsSweepTix: Int64; // owned by atpReadPoll or atpReadSingle only
+    fTlsSweepTix: Int64; // owned by reader poll, or IOCP accept thread
+    {$ifdef USE_WINIOCP}
+    fTlsWriteSweepTix: Int64; // accept owner, only when fTlsWriteCount > 0
+    {$endif USE_WINIOCP}
     fRelayWorkSafe: TLightLock;
     fRelayWorkClosed: boolean;
     fRelayWorkHead, fRelayWorkTail: TAsyncConnectionRelay;
@@ -2180,6 +2189,10 @@ begin
       tlsPending := connection.ClearFlag(fTlsPending);
       if tlsPending then
         LockedDec32(@fTlsPendingCount);
+      {$ifdef USE_WINIOCP}
+      if connection.ClearFlag(fTlsWriteWait) then
+        LockedDec32(@fTlsWriteCount);
+      {$endif USE_WINIOCP}
       // clean the TLS state
       if connection.fSecure <> nil then
         try
@@ -2192,8 +2205,11 @@ begin
       // unsubscribe and close the socket
       {$ifdef USE_WINIOCP}
       if connection.fIocpSub <> nil then
-        fIocpRecvSend.Unsubscribe(connection.fIocpSub)
-        // with wioUnsubscribeShutdownSocket for final wieRecv + closesocket()
+        fIocpRecvSend.Unsubscribe(connection.fIocpSub,
+          {Abort=}tlsPending or (caller = 'ProcessRead OnFirstRead'))
+        // incomplete TLS must close immediately, not await a silent peer
+      else if tlsPending then
+        sock.Close
       else
         // close the socket even if not subscribed (e.g. HTTP/1.0)
         sock.ShutdownAndClose({rdwr=}true, {waitms=}100); // ensure sent
@@ -2486,10 +2502,25 @@ function TPollAsyncSockets.SetTlsInterest(connection: TPollAsyncConnection;
   events: TPollSocketEvents): boolean;
 begin
   result := false;
-  {$ifndef USE_WINIOCP}
   if fTerminated or
      (connection.fSocket = nil) then
     exit;
+  {$ifdef USE_WINIOCP}
+  if connection.fIocpSub = nil then
+    exit;
+  if events = [pseRead] then
+    // The previous zero-byte receive was consumed by the current worker.
+    result := SetReadInterest('tls read', connection, psmReadRearm)
+  else if events = [pseWrite] then
+  begin
+    // A zero-byte WSASend may complete even when send() would block.
+    // Leave the socket dormant until the accept owner's zero-time probe
+    // sees writability, then post a custom event to the reader pool.
+    if not connection.SetFlag(fTlsWriteWait) then
+      InterlockedIncrement(fTlsWriteCount);
+    result := true;
+  end;
+  {$else}
   // The epoll reader is level-triggered: a stale notification or failed
   // TryLock cannot consume the next readiness notification.
   if connection.HasFlag(fSubRead) then
@@ -2627,7 +2658,8 @@ begin
 end;
 
 function TPollAsyncSockets.ProcessRead(Sender: TSynThread;
-  const notif: TPollSocketResult): boolean;
+  const notif: TPollSocketResult
+  {$ifdef USE_WINIOCP}; IocpSub: PWinIocpSubscription{$endif}): boolean;
 var
   connection: TPollAsyncConnection;
   recved: integer; // should be integer
@@ -2646,6 +2678,10 @@ begin
   if (self = nil) or
      connection.IsClosed then
     exit;
+  {$ifdef USE_WINIOCP}
+  if (IocpSub <> nil) and (connection.fIocpSub <> IocpSub) then
+    exit; // stale callback from an already retired subscription
+  {$endif USE_WINIOCP}
   if connection.HasFlagFast(fRelayActive) and
      not fTerminated then
     if TAsyncConnection(connection).QueueRelayRead(ResToEvents(notif)) then
@@ -2684,6 +2720,14 @@ begin
       if connection.TryLock({writer=}false) then
       // GetOnePending may be from several threads -> ensure locked
       begin
+        {$ifdef USE_WINIOCP}
+        if connection.IsClosed or
+           ((IocpSub <> nil) and (connection.fIocpSub <> IocpSub)) then
+        begin
+          connection.UnLock(false);
+          exit;
+        end;
+        {$endif USE_WINIOCP}
         // the header-time claim may have happened after the initial flag test
         if connection.HasFlagFast(fRelayActive) then
         begin
@@ -2794,13 +2838,16 @@ begin
                 end;
               tasReady:
                 begin
-                  // Restore normal reader interest before exposing plaintext.
+                  {$ifndef USE_WINIOCP}
+                  // restore normal continuous reader interest on epoll
                   if (tlsState = tasWantWrite) and
                      not SetTlsInterest(connection, [pseRead]) then
                   begin
                     CloseConnection(connection, 'TLS accept restore read');
                     exit;
                   end;
+                  {$endif USE_WINIOCP}
+                  // IOCP rearms just once, below, after draining plaintext
                   try
                     if Assigned(fOnTlsAccepted) then
                       fOnTlsAccepted(connection);
@@ -2910,6 +2957,21 @@ begin
           DoLog('ProcessRead: TryLock failed %', [connection]);
         SleepHiRes(0); // avoid switch threads for nothing
         {$ifdef USE_WINIOCP}
+        if connection.IsClosed or
+           ((IocpSub <> nil) and (connection.fIocpSub <> IocpSub)) then
+          exit;
+        if (IocpSub <> nil) and
+           (connection.HasFlagFast(fTlsPending) or (pseWrite in pse)) then
+        begin
+          // a real notification has already been consumed. Transfer its
+          // ownership without posting another WSARecv or zero-byte WSASend:
+          // this retry is only for short connection-lock contention
+          if pseWrite in pse then
+            fIocpRecvSend.Enqueue(IocpSub, wieCustom1)
+          else
+            fIocpRecvSend.Enqueue(IocpSub, wieRecv);
+          exit;
+        end;
         // IOCP requires per-notification subscription
         if not SetReadInterest('next', connection, psmReadRearm) then
           CloseConnection(connection, 'ProcessRead waitlock iocp');
@@ -4174,10 +4236,15 @@ begin
             begin
               if (sub^.Tag <> 0) and
                  not TPollAsyncConnection(sub^.Tag).HasAnyFlag([
-                   fRelayActive, fHttpReadOnce]) then
+                   fRelayActive, fHttpReadOnce, fTlsPending]) then
                 TPollAsyncConnection(sub^.Tag).BeforeProcessRead;
               SetRes(notif, sub^.Tag, [pseRead]);
-              fOwner.fSockets.ProcessRead(self, notif);
+              fOwner.fSockets.ProcessRead(self, notif, sub);
+            end;
+          wieCustom1: // TLS write readiness from the accept owner, not WSASend
+            begin
+              SetRes(notif, sub^.Tag, [pseWrite]);
+              fOwner.fSockets.ProcessRead(self, notif, sub);
             end;
           wieSend:
             if acoIocpWriteDirect in fOwner.fOptions then
@@ -5767,21 +5834,40 @@ var
   handles: TConnectionAsyncHandleDynArray;
   c: TPollAsyncConnection;
   i, n: PtrInt;
+  timeDue: boolean;
+  {$ifdef USE_WINIOCP}
+  writeDue: boolean;
+  ready: TNetEvents;
+  {$endif USE_WINIOCP}
 begin
-  // One reader-poll owner only, including during sustained read/write traffic.
+  // one poll owner only, including during sustained read/write traffic
   if Terminated or
      (fSockets = nil) or
      (fSockets.fTlsPendingCount = 0) then
     exit;
   nowtix := mormot.core.os.GetTickCount64;
-  if nowtix < fTlsSweepTix then
+  timeDue := nowtix >= fTlsSweepTix;
+  {$ifdef USE_WINIOCP}
+  writeDue := (fSockets.fTlsWriteCount <> 0) and
+              (nowtix >= fTlsWriteSweepTix);
+  if writeDue then
+    fTlsWriteSweepTix := nowtix + 50;
+  if not (timeDue or writeDue) then
     exit;
-  fTlsSweepTix := nowtix + 500;
+  {$else}
+  if not timeDue then
+    exit;
+  {$endif USE_WINIOCP}
+  if timeDue then
+    fTlsSweepTix := nowtix + 500;
   n := 0;
   fConnectionLock.ReadOnlyLock;
   try
     for i := 0 to fConnectionCount - 1 do
-      if fConnection[i].HasFlagFast(fTlsPending) then
+      if (timeDue and fConnection[i].HasFlagFast(fTlsPending))
+         {$ifdef USE_WINIOCP}
+         or (writeDue and fConnection[i].HasFlagFast(fTlsWriteWait))
+         {$endif USE_WINIOCP} then
       begin
         if n = length(handles) then
           SetLength(handles, NextGrow(n));
@@ -5791,8 +5877,8 @@ begin
   finally
     fConnectionLock.ReadOnlyUnLock;
   end;
-  // Resolve handles again; never close under the registry read lock or wait
-  // for a worker which is currently advancing a TLS negotiation.
+  // resolve handles again; never close under the registry read lock or wait
+  // for a worker which is currently advancing a TLS negotiation
   for i := 0 to n - 1 do
   begin
     c := ConnectionFindAndWaitLock(handles[i]);
@@ -5803,7 +5889,24 @@ begin
       begin
         c.fSecure.GetAcceptState(@deadline);
         if (deadline <> 0) and (nowtix >= deadline) then
-          fSockets.CloseConnection(c, 'TLS accept timeout');
+          fSockets.CloseConnection(c, 'TLS accept timeout')
+        {$ifdef USE_WINIOCP}
+        else if writeDue and c.HasFlagFast(fTlsWriteWait) then
+        begin
+          // zero timeout, and only on sockets with unsent TLS wire data:
+          // do not execute TLS or application handlers on the accept owner
+          ready := c.fSocket.WaitFor(0, [neWrite, neError]);
+          if neError in ready then
+            fSockets.CloseConnection(c, 'TLS accept write error')
+          else if neWrite in ready then
+          begin
+            if c.ClearFlag(fTlsWriteWait) then
+              LockedDec32(@fSockets.fTlsWriteCount);
+            if not fSockets.fIocpRecvSend.Enqueue(c.fIocpSub, wieCustom1) then
+              fSockets.CloseConnection(c, 'TLS accept enqueue');
+          end;
+        end
+        {$endif USE_WINIOCP};
       end;
     finally
       if c <> nil then
@@ -6290,12 +6393,9 @@ begin
     Sender.fSecure := NewNetTls;
     if Sender.fSecure = nil then
       EAsyncConnections.RaiseUtf8('%.Missing TLS provider', [self]);
-    async := false;
-    {$ifndef USE_WINIOCP}
-    async := fSocketsEpoll and
+    async := {$ifndef USE_WINIOCP} fSocketsEpoll and {$endif}
              not (acoNoConnectionTrack in fOptions) and
              (Sender.fSecure.GetAcceptState <> tasUnsupported);
-    {$endif USE_WINIOCP}
     if async then
     begin
       // Bound the retained TLS objects, not the number of executing workers.
@@ -6444,7 +6544,9 @@ begin
   relay := fRelayUpstream.Family <> nfUnknown;
   {$ifdef USE_WINIOCP}
   waitms := INFINITE;
-  if relay then
+  if acoEnableTls in fOptions then
+    waitms := 50 // pending TLS write readiness and absolute deadline sweep
+  else if relay then
     waitms := 500; // raw relay listeners have no separate HTTP idle thread
   {$endif USE_WINIOCP}
   // Accept() incoming connections
@@ -6505,16 +6607,18 @@ begin
       PQWord(@notif)^ := 0; // direct blocking accept() by default
       {$ifdef USE_WINIOCP}
       ProcessRelayWork;
+      if acoEnableTls in fOptions then
+        CheckTlsTimeouts;
       if relay then
         ProcessIdleTix(self, mormot.core.os.GetTickCount64);
       wakeup := false;
       sub := fIocpAccept.GetNext(waitms, e, bytes, @wakeup);
       if sub = nil then
         if wakeup or
-           (relay and
+           ((waitms <> INFINITE) and
             (not Terminated) and
             (not fIocpAccept.Terminated)) then
-          continue // owner work or relay idle timeout
+          continue // owner work or periodic TLS/relay sweep
         else
           break; // terminated
       try

@@ -1909,7 +1909,10 @@ type
       tag: TPollSocketTag): PWinIocpSubscription;
     /// unsubscribe for events on a given socket
     // - will also set one := nil to avoid any dangling pointer
-    function Unsubscribe(var one: PWinIocpSubscription): boolean;
+    // - Abort=true closes immediately instead of waiting for a peer receive;
+    // outstanding IOCP references remain valid until their completion drains
+    function Unsubscribe(var one: PWinIocpSubscription;
+      Abort: boolean = false): boolean;
     /// notify IOCP that it needs to track the next event on this subscription
     // - typically called after socket recv/send to re-subscribe for events
     // - for wieRecv events, you should better not supply any buf/buflen to

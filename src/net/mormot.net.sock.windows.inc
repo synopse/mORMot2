@@ -2436,7 +2436,8 @@ begin
       [pointer(one^.socket), Remote.IPShort], self);
 end;
 
-function TWinIocp.Unsubscribe(var one: PWinIocpSubscription): boolean;
+function TWinIocp.Unsubscribe(var one: PWinIocpSubscription;
+  Abort: boolean): boolean;
 var
   res: TNetResult;
   o: PIocpSubscription;
@@ -2451,6 +2452,18 @@ begin
   // o^.pending CAS protects both shutdown and posting the last WSARecv()
   LockedInc32(@o^.pending);
   try
+    if Abort then
+    begin
+      // no new WSARecv on an unfinished handshake: closing cancels any
+      // outstanding I/O, and FinishNext keeps the subscription alive
+      o^.retired := true;
+      if closesocket(o^.socket) = NO_ERROR then
+        o^.closed := true
+      else
+        o^.recvclosing := true; // last FinishNext retries the close
+      result := true;
+      exit;
+    end;
     if wioUnsubscribeShutdownSocket in fOptions then
     begin
       // preserve graceful shutdown: FIN first, then drain pending receive I/O
@@ -2597,6 +2610,12 @@ type
     fAcceptFirst: boolean;
     fCredAcquired: boolean; // an outbound SSPI credential is owned by this client
     fHandshakeDeadline: Int64;
+    fHandshakeStatus: cardinal;
+    fAcceptState: TNetTlsAcceptState;
+    fHandshakeNeedRecv: boolean;
+    // SNI reassembly state: keep completed records across would-block returns
+    fHelloBuf: RawByteString;
+    fHelloOffset, fHelloUsed, fHelloSize: integer;
     fClientCertificate: mormot.core.os.security.PCCERT_CONTEXT; // owned duplicate for outbound mTLS
     fServerContext: TSChannelServerContext;
     fServerContextRef: IInterface; // thread-safe shared sever-side credentials
@@ -2618,8 +2637,14 @@ type
     function SendOutput: TNetResult;
     function SendRawAll(const ctx: ShortString; buf: PByte;
       len, timeout: integer): TNetResult;
-    function RecvRaw(const ctx: ShortString; buf: PByte; len: integer): integer;
-    procedure ReadClientHello;
+    function RecvRaw(const ctx: ShortString; buf: PByte; len: integer;
+      Async: boolean = false): integer;
+    function ReadClientHello(Async: boolean): boolean;
+    function PrepareAccept(Async: boolean): boolean;
+    procedure FinishAccept(NeedCipher: boolean);
+    function ContinueAccept: TNetResult;
+    procedure StartHandshake(NeedRecv: boolean);
+    function ContinueHandshake(Async: boolean): TNetResult;
     function HandshakeStep(buf: PByteArray; var len: integer): cardinal;
     procedure HandshakeLoop(NeedRecv: boolean = true);
     function CompleteHandshakeToken(const ctx: ShortString;
@@ -3219,7 +3244,7 @@ begin
 end;
 
 function TSChannelNetTls.RecvRaw(const ctx: ShortString;
-  buf: PByte; len: integer): integer;
+  buf: PByte; len: integer; Async: boolean): integer;
 var
   res: TNetResult;
   err: integer;
@@ -3236,7 +3261,12 @@ begin
     res := NetLastError(NO_ERROR, @err);
     if res <> nrRetry then
       raise ESChannel.CreateFmt('%s: %s %s', [ctx, _NR[res], WinErrorShort(err)]);
-    WaitRawRetry(ctx, [neRead, neError], endtix, 5000); // asynchronous socket
+    if Async then
+    begin
+      result := 0; // would block, not EOF (which raises above)
+      exit;
+    end;
+    WaitRawRetry(ctx, [neRead, neError], endtix, 5000); // synchronous caller
   until false;
 end;
 
@@ -3328,6 +3358,12 @@ begin
   fSocket := Socket;
   fSessionClosed := false;
   fAcceptFirst := true;
+  fAcceptState := tasReady;
+  fHandshakeDeadline := 0;
+  fHelloBuf := '';
+  fHelloOffset := 0;
+  fHelloUsed := 0;
+  fHelloSize := 0;
   fSizeMaxRecord := 0;
   fCipherName := '';
   fVerifiedClientCertificate := '';
@@ -3433,13 +3469,13 @@ end;
 // collect the complete first handshake message across TLS records: the record
 // and handshake lengths are independent, including for TLS 1.3 (legacy version):
 // keep fInput/fInputCount unchanged for the first AcceptSecurityContext call
-procedure TSChannelNetTls.ReadClientHello;
+function TSChannelNetTls.ReadClientHello(Async: boolean): boolean;
 const
   MAX_HELLO = 256 shl 10;
   MAX_WIRE = MAX_HELLO * 6 + 16384; // allow even one-byte record fragments
 var
   hello: RawByteString;
-  offset, used, size, posi, limit, extEnd, namesEnd, typ, n: integer;
+  size, posi, limit, extEnd, namesEnd, typ, n: integer;
   seenSni: boolean;
 
   procedure Invalid;
@@ -3447,10 +3483,11 @@ var
     raise ESChannel.Create('Invalid TLS ClientHello');
   end;
 
-  procedure Need(count: integer);
+  function Need(count: integer): boolean;
   var
-    available: integer;
+    available, got: integer;
   begin
+    result := false;
     if count > MAX_WIRE then
       Invalid;
     while fInputCount < count do
@@ -3460,9 +3497,13 @@ var
       available := length(fInput) - fInputCount;
       if available > MAX_WIRE - fInputCount then
         available := MAX_WIRE - fInputCount;
-      inc(fInputCount, RecvRaw('ClientHello',
-        @PByteArray(fInput)[fInputCount], available));
+      got := RecvRaw('ClientHello', @PByteArray(fInput)[fInputCount],
+        available, Async);
+      if got = 0 then
+        exit; // fInput and all completed records remain owned by this TLS
+      inc(fInputCount, got);
     end;
+    result := true;
   end;
 
   function Take(bytes: integer): integer;
@@ -3484,38 +3525,44 @@ var
   end;
 
 begin
-  offset := 0;
-  used := 0;
-  size := MAX_HELLO;
+  result := false;
+  if fHelloSize = 0 then
+    fHelloSize := MAX_HELLO;
   repeat
-    Need(offset + 5);
+    if not Need(fHelloOffset + 5) then
+      exit;
     // TLS 1.0..1.3 use the same handshake framing: TLS 1.3's outer record
     // version is deliberately a legacy version, not the negotiated version
-    if (fInput[offset + 1] <> #22) or
-       (fInput[offset + 2] <> #3) or
-       not (fInput[offset + 3] in [#1, #2, #3]) then
+    if (fInput[fHelloOffset + 1] <> #22) or
+       (fInput[fHelloOffset + 2] <> #3) or
+       not (fInput[fHelloOffset + 3] in [#1, #2, #3]) then
       Invalid;
-    n := (ord(fInput[offset + 4]) shl 8) + ord(fInput[offset + 5]);
+    n := (ord(fInput[fHelloOffset + 4]) shl 8) +
+          ord(fInput[fHelloOffset + 5]);
     if (n = 0) or
        (n > 16384) then
       Invalid;
-    inc(offset, 5);
-    Need(offset + n);
-    if used + n > MAX_HELLO + 16384 then
+    if not Need(fHelloOffset + 5 + n) then
+      exit; // do not advance the record offset before its payload is present
+    if fHelloUsed + n > MAX_HELLO + 16384 then
       Invalid;
-    EnsureLength(hello, used + n, TLS_IN_MIN, MAX_HELLO + 16384);
-    MoveFast(fInput[offset + 1], hello[used + 1], n);
-    inc(offset, n);
-    inc(used, n);
-    if used >= 4 then
+    EnsureLength(fHelloBuf, fHelloUsed + n, TLS_IN_MIN, MAX_HELLO + 16384);
+    MoveFast(fInput[fHelloOffset + 6], fHelloBuf[fHelloUsed + 1], n);
+    inc(fHelloOffset, 5 + n);
+    inc(fHelloUsed, n);
+    if fHelloUsed >= 4 then
     begin
-      if hello[1] <> #1 then
+      if fHelloBuf[1] <> #1 then
         Invalid;
-      size := 4 + (ord(hello[2]) shl 16) + (ord(hello[3]) shl 8) + ord(hello[4]);
-      if size > MAX_HELLO then
+      fHelloSize := 4 + (ord(fHelloBuf[2]) shl 16) +
+        (ord(fHelloBuf[3]) shl 8) + ord(fHelloBuf[4]);
+      if fHelloSize > MAX_HELLO then
         Invalid;
     end;
-  until used >= size;
+  until fHelloUsed >= fHelloSize;
+  hello := fHelloBuf;
+  fHelloBuf := ''; // retain fInput for AcceptSecurityContext
+  size := fHelloSize;
   // SslGetServerIdentity (Windows 8/Server 2012+) does not document how to
   // reassemble fragmented records. Use the same bounded parser on every OS
   posi := 5;
@@ -3583,64 +3630,82 @@ begin
   end;
   if fTlsServerName = '' then
     Invalid;
+  result := true;
 end;
 
 function TSChannelNetTls.GetAcceptState(Deadline: PInt64): TNetTlsAcceptState;
 begin
+  result := fAcceptState;
   if Deadline <> nil then
-    Deadline^ := 0;
-  result := tasUnsupported;
+    if result in [tasWantRead, tasWantWrite] then
+      Deadline^ := fHandshakeDeadline
+    else
+      Deadline^ := 0;
+end;
+
+function TSChannelNetTls.PrepareAccept(Async: boolean): boolean;
+var
+  ctx: TObject;
+  bound: INetTls;
+  onselect: TOnNetTlsSelectCredential;
+begin
+  result := false;
+  onselect := fAcceptContext.OnSelectCredential;
+  if Assigned(onselect) then
+  begin
+    if not ReadClientHello(Async) then
+      exit;
+    fTlsHostIndex := onselect(fTlsServerName, @fAcceptContext, bound);
+    if (bound = nil) or
+       (fTlsHostIndex <= 0) then
+      raise ESChannel.Create('Unrecognized TLS server name');
+  end;
+  // Pin the chosen credential before the callback's provider reference drops.
+  ctx := fAcceptContext.AcceptCert;
+  if ctx = nil then
+    raise ESChannel.Create('AfterAccept: missing AfterBind');
+  fServerContext := ctx as TSChannelServerContext;
+  fServerContextRef := fServerContext;
+  ResetNetTlsContext(fAcceptContext);
+  fFlags := ASC_REQ_FLAGS;
+  if fAcceptContext.ClientCertificateAuthentication or
+     fAcceptContext.ClientCertificateOptional then
+    fFlags := fFlags or ASC_REQ_MUTUAL_AUTH;
+  result := true;
+end;
+
+procedure TSChannelNetTls.FinishAccept(NeedCipher: boolean);
+begin
+  if NeedCipher or
+     ((fFlags and ASC_REQ_MUTUAL_AUTH) <> 0) then
+    fAcceptContext.CipherName := GetCipherName;
+  if (fFlags and ASC_REQ_MUTUAL_AUTH) <> 0 then
+  begin
+    ValidateClientCertificate({callafter=}true);
+    if fAcceptContext.ClientVerifyOnce then
+      fFlags := fFlags and not ASC_REQ_MUTUAL_AUTH;
+  end;
 end;
 
 procedure TSChannelNetTls.AfterAccept(Socket: TNetSocket;
   const BoundContext: TNetTlsContext; LastError, CipherName: PRawUtf8;
   Async: boolean);
-var
-  ctx: TObject;
-  clientauth: boolean;
-  bound: INetTls;
 begin
-  if Async then
-    raise ESChannel.Create('Asynchronous SChannel accept is not implemented');
   ResetState(Socket);
   fAccept := true;
   fTlsServerName := '';
   fTlsHostIndex := 0;
   fAcceptContext := BoundContext;
   fHandshakeDeadline := GetTickCount64 + 5000;
+  if Async then
+  begin
+    fAcceptState := tasWantRead;
+    exit; // Receive/Send own all subsequent TLS work, not the caller's pointers
+  end;
   try
-    if Assigned(BoundContext.OnSelectCredential) then
-    begin
-      ReadClientHello; // RecvRaw waits for socket readiness using this deadline
-      fTlsHostIndex := BoundContext.OnSelectCredential(
-        fTlsServerName, @fAcceptContext, bound);
-      if (bound = nil) or
-         (fTlsHostIndex <= 0) then
-        raise ESChannel.Create('Unrecognized TLS server name');
-    end;
-    // only the security context belongs to this connection: the reference is
-    // taken while bound still pins the credential selected by the callback
-    ctx := fAcceptContext.AcceptCert;
-    if ctx = nil then
-      raise ESChannel.Create('AfterAccept: missing AfterBind');
-    fServerContext := ctx as TSChannelServerContext;
-    fServerContextRef := fServerContext;
-    ResetNetTlsContext(fAcceptContext);
-    fFlags := ASC_REQ_FLAGS;
-    clientauth := fAcceptContext.ClientCertificateAuthentication or
-                  fAcceptContext.ClientCertificateOptional;
-    if clientauth then
-      fFlags := fFlags or ASC_REQ_MUTUAL_AUTH;
-    HandshakeLoop(fInputCount = 0); // submit ALL the buffered wire bytes to SSPI
-    if clientauth or
-       (CipherName <> nil) then
-      fAcceptContext.CipherName := GetCipherName;
-    if clientauth then
-    begin
-      ValidateClientCertificate({callafter=}true);
-      if fAcceptContext.ClientVerifyOnce then
-        fFlags := fFlags and not ASC_REQ_MUTUAL_AUTH;
-    end;
+    PrepareAccept(false);
+    HandshakeLoop(fInputCount = 0); // submit ALL buffered wire bytes to SSPI
+    FinishAccept(CipherName <> nil);
   finally
     fHandshakeDeadline := 0;
     if (LastError <> nil) and
@@ -3649,6 +3714,46 @@ begin
     if (CipherName <> nil) and
        (fAcceptContext.CipherName <> '') then
       CipherName^ := fAcceptContext.CipherName;
+  end;
+end;
+
+function TSChannelNetTls.ContinueAccept: TNetResult;
+begin
+  // caller serializes access with fSspiSafe (and the async connection lock)
+  result := nrOK;
+  if fAcceptState = tasReady then
+    exit;
+  if fSessionClosed then
+  begin
+    result := nrFatalError;
+    exit;
+  end;
+  try
+    CheckHandshakeDeadline;
+    if fServerContext = nil then
+    begin
+      if not PrepareAccept(true) then
+      begin
+        fAcceptState := tasWantRead;
+        result := nrRetry;
+        exit;
+      end;
+      StartHandshake(fInputCount = 0);
+    end;
+    result := ContinueHandshake(true);
+    if result = nrOK then
+    begin
+      FinishAccept(false); // verify mTLS before any application data
+      CheckHandshakeDeadline;
+      fHandshakeDeadline := 0;
+      fAcceptState := tasReady;
+    end;
+  except
+    fSessionClosed := true;
+    if GetTickCount64 >= fHandshakeDeadline then
+      result := nrTimeout
+    else
+      result := nrFatalError;
   end;
 end;
 
@@ -3759,12 +3864,19 @@ begin
        ((result = SEC_E_OK) or
         (result = SEC_I_CONTINUE_NEEDED)) then
       fAcceptFirst := false;
-    // An output token may be generated even together with SEC_E_OK
+    // leep an owned copy before releasing the SSPI token: even SEC_E_OK
+    // may generate output: ContinueHandshake must flush it before completion
     if (b.buf[2].pvBuffer <> nil) and
        (b.buf[2].cbBuffer <> 0) then
-      if SendRawAll('HandshakeStep send',
-           b.buf[2].pvBuffer, b.buf[2].cbBuffer, {timeoutms=}5000) <> nrOk then
-        raise ESChannel.Create('HandshakeStep: connection closed');
+    begin
+      if (fOutputCount <> 0) or
+         (fOutputPlainCount <> 0) then
+        raise ESChannel.Create('HandshakeStep: pending TLS output');
+      EnsureLength(fOutput, b.buf[2].cbBuffer, TLS_OUT_MIN, 0);
+      MoveFast(b.buf[2].pvBuffer^, pointer(fOutput)^, b.buf[2].cbBuffer);
+      fOutputPos := 0;
+      fOutputCount := b.buf[2].cbBuffer;
+    end;
   finally
     HandshakeBufFree(b);
   end;
@@ -3779,53 +3891,85 @@ begin
     len := 0;
 end;
 
-procedure TSChannelNetTls.HandshakeLoop(NeedRecv: boolean);
-var
-  res: cardinal;
+procedure TSChannelNetTls.StartHandshake(NeedRecv: boolean);
 begin
-  // NeedRecv=true for initial handshake - wait for the peer before ISC/ASC
-  // NeedRecv=false for SEC_I_RENEGOTIATE/post-handshake processing
+  // NeedRecv=false for SEC_I_RENEGOTIATE/post-handshake processing or
+  // a ClientHello already reassembled for SNI
+  fHandshakeStatus := SEC_I_CONTINUE_NEEDED;
+  fHandshakeNeedRecv := NeedRecv;
+end;
+
+function TSChannelNetTls.ContinueHandshake(Async: boolean): TNetResult;
+var
+  got: integer;
+  endtix: Int64;
+begin
   repeat
     CheckHandshakeDeadline;
-    if NeedRecv then
+    // never call SSPI again until all of its previous token has been sent:
+    // the status (including SEC_E_OK) and ciphertext survive any nrRetry
+    if fOutputCount <> 0 then
+    begin
+      endtix := 0;
+      repeat
+        CheckHandshakeDeadline;
+        result := SendOutput;
+        if result = nrOK then
+          break;
+        if result <> nrRetry then
+          raise ESChannel.CreateFmt('HandshakeStep send: %s', [_NR[result]]);
+        if Async then
+        begin
+          fAcceptState := tasWantWrite;
+          exit;
+        end;
+        WaitRawRetry('HandshakeStep send', [neWrite, neError], endtix, 5000);
+      until false;
+    end;
+    case fHandshakeStatus of
+      SEC_E_OK:
+        break;
+      SEC_I_CONTINUE_NEEDED, SEC_E_INCOMPLETE_MESSAGE:
+        ; // fHandshakeNeedRecv was set by the previous step
+      SEC_I_INCOMPLETE_CREDENTIALS:
+        begin
+          if fAccept or ((fFlags and ISC_REQ_USE_SUPPLIED_CREDS) <> 0) then
+            CheckOK('HandshakeStep', fHandshakeStatus);
+          if fClientCertificate <> nil then
+            ESChannelRaiseError(
+              'HandshakeLoop: explicit client certificate not accepted',
+              fHandshakeStatus);
+          fFlags := fFlags or ISC_REQ_USE_SUPPLIED_CREDS;
+          fHandshakeNeedRecv := false;
+        end;
+    else
+      CheckOK('HandshakeStep', fHandshakeStatus);
+    end;
+    if fHandshakeNeedRecv then
     begin
       EnsureLength(fInput, fInputCount, TLS_IN_MIN, 0);
-      inc(fInputCount, RecvRaw('recv', @PByteArray(fInput)[fInputCount],
-                               length(fInput) - fInputCount));
+      got := RecvRaw('recv', @PByteArray(fInput)[fInputCount],
+        length(fInput) - fInputCount, Async);
+      if got = 0 then
+      begin
+        fAcceptState := tasWantRead;
+        result := nrRetry;
+        exit;
+      end;
+      inc(fInputCount, got);
     end;
-    res := HandshakeStep(pointer(fInput), fInputCount);
-    if (res = SEC_I_INCOMPLETE_CREDENTIALS) and
-       (not fAccept) and
-       ((fFlags and ISC_REQ_USE_SUPPLIED_CREDS) = 0) then
-    begin
-      // an explicit certificate was not acceptable (e.g. wrong issuer):
-      // do not retry anonymously when the caller selected an identity
-      if fClientCertificate <> nil then
-        ESChannelRaiseError(
-          'HandshakeLoop: explicit client certificate not accepted', res);
-      // preserve the old behavior when no client certificate was supplied
-      fFlags := fFlags or ISC_REQ_USE_SUPPLIED_CREDS;
-      res := HandshakeStep(pointer(fInput), fInputCount);
-    end;
-    case res of
+    fHandshakeStatus := HandshakeStep(pointer(fInput), fInputCount);
+    case fHandshakeStatus of
       SEC_E_INCOMPLETE_MESSAGE:
-        // Keep existing bytes and append more TCP data
-        NeedRecv := true;
+        fHandshakeNeedRecv := true; // keep incomplete input bytes
       SEC_I_CONTINUE_NEEDED:
-        // SECBUFFER_EXTRA may already contain the next handshake message -
-        // consume it immediately instead of blocking in recv()
-        NeedRecv := fInputCount = 0;
+        fHandshakeNeedRecv := fInputCount = 0; // consume SECBUFFER_EXTRA first
     else
-      NeedRecv := false;
+      fHandshakeNeedRecv := false;
     end;
-  until (res <> SEC_I_CONTINUE_NEEDED) and
-        (res <> SEC_E_INCOMPLETE_MESSAGE);
+  until false;
   CheckHandshakeDeadline;
-  // fInputCount is intentionally NOT reset here
-  CheckOK('HandshakeStep', res);
-  // on SEC_E_OK, SChannel may return SECBUFFER_EXTRA containing application
-  // records already received together with the final handshake message:
-  // Receive() must decrypt those bytes first
+  // SEC_E_OK is now fully flushed. fInputCount may contain application data
   fCipherName := '';
   CheckOK('QueryContextAttributesW',
     QueryContextAttributesW(
@@ -3833,6 +3977,15 @@ begin
   fSizeMaxRecord := fSizes.cbHeader + fSizes.cbMaximumMessage +  fSizes.cbTrailer;
   if fSizeMaxRecord <= 0 then
     raise ESChannel.CreateFmt('Invalid TLS record size %d', [fSizeMaxRecord]);
+  result := nrOK;
+end;
+
+procedure TSChannelNetTls.HandshakeLoop(NeedRecv: boolean);
+begin
+  StartHandshake(NeedRecv);
+  // synchronous clients, server accepts and existing SEC_I_RENEGOTIATE all
+  // use the same token/record engine, with waiting allowed only here
+  ContinueHandshake(false);
 end;
 
 function TSChannelNetTls.CompleteHandshakeToken(const ctx: ShortString;
@@ -3901,8 +4054,9 @@ end;
 
 destructor TSChannelNetTls.Destroy;
 begin
-  // ensure shutdown robustness
-  if {%H-}PtrInt(fSocket.Socket) > 0 then
+  // never send close_notify on a partially negotiated security context
+  if (fAcceptState = tasReady) and
+     ({%H-}PtrInt(fSocket.Socket) > 0) then
     CleanShutdown;
   // finalize TLS context for this connection
   FinalizeCredCtxt;
@@ -3982,6 +4136,21 @@ begin
   begin
     result := nrClosed;
     exit;
+  end;
+  if fAcceptState in [tasWantRead, tasWantWrite] then
+  begin
+    result := nrRetry;
+    if fSspiSafe.TryLock then
+    try
+      result := ContinueAccept;
+    finally
+      fSspiSafe.UnLock;
+    end;
+    if result <> nrOK then
+    begin
+      Length := 0;
+      exit;
+    end;
   end;
   result := nrFatalError; // default to error on exit
   while fDataCount = 0 do
@@ -4106,6 +4275,12 @@ begin
   end;
   if fSspiSafe.TryLock then // protect SEC_I_RENEGOTIATE in Recv() - paranoid
   try
+    if fAcceptState in [tasWantRead, tasWantWrite] then
+    begin
+      result := ContinueAccept;
+      if result <> nrOK then
+        exit; // Length is still zero, no application bytes consumed
+    end;
     // a previous call already encrypted this same plaintext record but could
     // not completely write its ciphertext: flush it before doing anything else
     if fOutputCount <> 0 then
@@ -4163,7 +4338,8 @@ end;
 function TSChannelNetTls.ReleaseBuffers: PtrInt;
 begin
   result := 0;
-  if (fInputCount <> 0) or
+  if (fAcceptState <> tasReady) or
+     (fInputCount <> 0) or
      (fDataCount <> 0) or
      (fOutputCount <> 0) or
      (fOutputPlainCount <> 0) then
