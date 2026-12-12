@@ -12711,7 +12711,7 @@ begin
     begin
       // CheckIO will drive SSL_accept before consuming any application bytes.
       SSL_set_accept_state(fSsl);
-      fAcceptDeadline := GetTickCount64 + 5000;
+      fAcceptDeadline := NetTlsAcceptDeadline(BoundContext.AcceptTimeoutMS);
       fAcceptState := tasWantRead;
       exit;
     end;
@@ -12986,7 +12986,7 @@ begin
   if fClientSide then
     endtix := 0
   else
-    endtix := GetTickCount64 + 5000; // entire server handshake
+    endtix := NetTlsAcceptDeadline(fAcceptContext.AcceptTimeoutMS);
   repeat
     if (endtix <> 0) and
        (GetTickCount64 >= endtix) then

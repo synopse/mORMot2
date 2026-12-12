@@ -1203,6 +1203,10 @@ type
     // - e.g. 'smtp.example.com,example.com'
     // - not used on SChannel
     HostNamesCsv: RawUtf8;
+    /// input: initial server-side TLS handshake timeout in milliseconds
+    // - 0 = default 5000 ms; applies to the listener before SNI selection
+    // - set before accepting connections; existing deadlines are not changed
+    AcceptTimeoutMS: cardinal;
     /// output: the cipher description, as used for the current connection
     // - text format depends on the used TLS library e.g. on OpenSSL may be e.g.
     // 'ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2 Kx=ECDH Au=RSA Enc=AESGCM(128) Mac=AEAD'
@@ -1385,6 +1389,9 @@ procedure InitNetTlsContext(var TLS: TNetTlsContext; Server: boolean;
 
 /// purge all output fields for a TNetTlsContext instance for proper reuse
 procedure ResetNetTlsContext(var TLS: TNetTlsContext);
+
+/// compute the absolute monotonic deadline for an initial server handshake
+function NetTlsAcceptDeadline(TimeoutMS: cardinal): Int64;
 
 /// setup and return a PNetTlsContext parameter from the specified parameters
 function GetTlsContext(TlsEnabled, IgnoreTlsCertError: boolean;
@@ -5298,6 +5305,13 @@ begin
   FastAssignNew(TLS.PeerInfo);
   TLS.PeerCert := nil;
   FastAssignNew(TLS.LastError);
+end;
+
+function NetTlsAcceptDeadline(TimeoutMS: cardinal): Int64;
+begin
+  if TimeoutMS = 0 then
+    TimeoutMS := 5000;
+  result := mormot.core.os.GetTickCount64 + TimeoutMS;
 end;
 
 function GetTlsContext(TlsEnabled, IgnoreTlsCertError: boolean;

@@ -3696,7 +3696,7 @@ begin
   fTlsServerName := '';
   fTlsHostIndex := 0;
   fAcceptContext := BoundContext;
-  fHandshakeDeadline := GetTickCount64 + 5000;
+  fHandshakeDeadline := NetTlsAcceptDeadline(BoundContext.AcceptTimeoutMS);
   if Async then
   begin
     fAcceptState := tasWantRead;

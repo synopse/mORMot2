@@ -18366,6 +18366,7 @@ var
     c: TVirtualHostTestSocket;
     i, n, res: integer;
     deadline, endtix, nowtix: Int64;
+    savedtimeout: cardinal;
     net: TNetResult;
 
     function Pending(var FirstDeadline: Int64): integer;
@@ -18505,18 +18506,28 @@ var
         inc(n, res);
       until n = length(reply);
       CheckEqual(reply, 'HTTP/1.1 403', 'resumed SNI routing');
-      // No more bytes are sent to the other clients. The timer, not another
-      // socket notification, must close them without sending TLS application data.
-      endtix := deadline + 2500;
+      // Keep the normal deadline for the concurrency/resumption checks above.
       for i := 1 to high(stalled) do
       begin
+        stalled[i].Close;
+        stalled[i] := nil;
+      end;
+      // A separate stalled connection uses a short deadline on this listener
+      // only. No more bytes are sent: the normal idle sweep must close it.
+      savedtimeout := proxy.Server.Async.Server.TLS.AcceptTimeoutMS;
+      proxy.Server.Async.Server.TLS.AcceptTimeoutMS := 100;
+      try
         nowtix := mormot.core.os.GetTickCount64;
-        n := 0;
-        if nowtix < endtix then
-          n := integer(endtix - nowtix);
-        net := stalled[i].RecvWait(n, reply);
+        if not Check(NewTcpClientSocket('127.0.0.1', port, 5000,
+                 stalled[1]) = nrOK) or
+           not Check(stalled[1].SendAll(pointer(hello), 5) = nrOK) then
+          exit;
+        net := stalled[1].RecvWait(2500, reply); // allow for poll/sweep latency
         CheckUtf8(net in [nrClosed, nrFatalError], 'stalled TLS timeout: %', [_NR[net]]);
-        Check(mormot.core.os.GetTickCount64 >= deadline, 'TLS not closed before its deadline');
+        Check(mormot.core.os.GetTickCount64 >= nowtix + 100,
+          'TLS not closed before its deadline');
+      finally
+        proxy.Server.Async.Server.TLS.AcceptTimeoutMS := savedtimeout;
       end;
     finally
       if rbio <> nil then
