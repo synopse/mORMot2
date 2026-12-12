@@ -1376,8 +1376,7 @@ type
     fResolvedForwardedFor: RawUtf8; // optional verified per-request chain
     fProxyIdle: THttpAsyncExchange; // owned reference; protected by fRelayWorkSafe
     fPeer: TIpAddr;                 // immutable until Recycle()
-    function AcquireProxyIdle: THttpAsyncExchange;
-    function TakeProxyIdle: THttpAsyncExchange;
+    function AcquireProxyIdle(Take: boolean = false): THttpAsyncExchange;
     procedure DropProxyIdle;
     procedure CheckProxyIdle;
     procedure SavePeerAddress(const aRemoteIP: TNetAddr);
@@ -1698,12 +1697,11 @@ type
     procedure PumpHead;
     procedure FinishFront;
     function ReuseBackend: TNetResult;
-    function FinishBackend: boolean;
+    function FinishBackend(AllowPark: boolean): boolean;
     procedure ProcessParked(aWork: TAsyncRelayWork);
     procedure WakeReuse;
     procedure CloseParkedFront;
     procedure OnParked; virtual;
-    procedure CloseBackend;
     procedure ProcessWork(aOwner: TAsyncConnections;
       aWork: TAsyncRelayWork); override;
     // policy callback: validate the upstream status and filter its headers
@@ -7470,26 +7468,17 @@ begin
   result := fProxyIdle <> nil; // caller owns the frontend endpoint lock
 end;
 
-function THttpAsyncServerConnection.AcquireProxyIdle: THttpAsyncExchange;
+function THttpAsyncServerConnection.AcquireProxyIdle(Take: boolean): THttpAsyncExchange;
 begin
   result := nil;
   if fProxyIdle = nil then
     exit;
   fOwner.fRelayWorkSafe.Lock;
   result := fProxyIdle;
-  if result <> nil then
+  if Take then
+    fProxyIdle := nil // transfer the frontend's reference
+  else if result <> nil then
     result.Retain;
-  fOwner.fRelayWorkSafe.UnLock;
-end;
-
-function THttpAsyncServerConnection.TakeProxyIdle: THttpAsyncExchange;
-begin
-  result := nil;
-  if fProxyIdle = nil then
-    exit;
-  fOwner.fRelayWorkSafe.Lock;
-  result := fProxyIdle;
-  fProxyIdle := nil;
   fOwner.fRelayWorkSafe.UnLock;
 end;
 
@@ -7497,7 +7486,7 @@ procedure THttpAsyncServerConnection.DropProxyIdle;
 var
   pair: THttpAsyncExchange;
 begin
-  pair := TakeProxyIdle;
+  pair := AcquireProxyIdle({Take=}true);
   if pair <> nil then
     try
       pair.Abort;
@@ -8893,13 +8882,24 @@ var
         h.fRd.Remove(n);
         result := fWorkOwner.QueueRelayWork(self, RELAY_WRITE_WORK[d]);
       end;
-      exit;
-    end;
-    if (d = ardReverse) and
-       not (nfHeadersParsed in h.fHttp.HeaderFlags) then
+    end
+    else if (d = ardReverse) and
+            not (nfHeadersParsed in h.fHttp.HeaderFlags) then
       result := ReadHeaders(THttpAsyncClientConnection(h), yielded)
     else
       result := ReadBody(h, d);
+    if not result then
+    begin
+      if d = ardReverse then
+        GatewayError
+      else if h.fHttp.State = hrsErrorPayloadTooLarge then
+      begin
+        GatewayError(HTTP_PAYLOADTOOLARGE);
+        fWorkOwner.QueueRelayWork(self, [arwReverseArm]);
+      end
+      else
+        Abort;
+    end;
   end;
 
   function NeedInput: boolean;
@@ -8940,18 +8940,7 @@ begin
   try
     h := THttpAsyncConnection(c);
     if not Parse then
-    begin
-      if d = ardReverse then
-        GatewayError
-      else if h.fHttp.State = hrsErrorPayloadTooLarge then
-      begin
-        GatewayError(HTTP_PAYLOADTOOLARGE);
-        fWorkOwner.QueueRelayWork(self, [arwReverseArm]);
-      end
-      else
-        Abort;
       exit;
-    end;
     if yielded or
        not NeedInput then
       exit;
@@ -8970,18 +8959,7 @@ begin
     end;
     if (received = nrOk) and
        not Parse then
-    begin
-      if d = ardReverse then
-        GatewayError
-      else if h.fHttp.State = hrsErrorPayloadTooLarge then
-      begin
-        GatewayError(HTTP_PAYLOADTOOLARGE);
-        fWorkOwner.QueueRelayWork(self, [arwReverseArm]);
-      end
-      else
-        Abort;
       exit;
-    end;
     if not yielded and NeedInput then
       Arm(c, d);
   finally
@@ -9032,7 +9010,7 @@ begin
         if old.Aborted or c.IsClosed or (c.fRd.Len <> 0) or (c.fWr.Len <> 0) or
            (c.fSocket.WaitFor(0, [neRead, neError]) <> []) then
           exit;
-        taken := front.TakeProxyIdle;
+        taken := front.AcquireProxyIdle({Take=}true);
         if taken = nil then
           exit; // frontend closed concurrently
         taken.Release; // old's separately retained reference remains valid
@@ -9041,7 +9019,6 @@ begin
         try
           if front.IsClosed or not BindEndpoint(c, ardReverse) then
             exit;
-          c.fHttp.Reset;
           c.fHttp.CommandMethod := front.fHttp.CommandMethod;
           c.fHttp.CommandUri := fReuseUri;
           c.fHttp.Host := fReuseHost;
@@ -9127,43 +9104,31 @@ var
 begin
   if arwForwardArm in aWork then
     WakeReuse;
-  if Aborted then
-  begin
-    CloseBackend; // frontend closed or this pair was abandoned
-    if fBackFinished in fFlags then
-      CloseParkedFront;
+  if not Aborted and
+     (aWork * [arwReverseArm, arwReverseRead, arwClose] = []) then
     exit;
-  end;
-  if aWork * [arwReverseArm, arwReverseRead, arwClose] = [] then
-    exit;
-  if fBackFinished in fFlags then
+  if not (fBackFinished in fFlags) then
   begin
-    CloseParkedFront;
-    exit;
-  end;
-  fSafe.Lock;
-  lost := fBackendClosed in fSharedFlags;
-  fSafe.UnLock;
-  c := fWorkOwner.TryLockRelayEndpoint(self, ardReverse, [arwReverseArm], deferred);
-  if c = nil then
-  begin
-    if deferred then
-      exit;
-    lost := true;
-  end
-  else
-    try
-      lost := lost or c.IsClosed or
-              (c.fSocket.WaitFor(0, [neRead, neError]) <> []);
-    finally
-      c.UnLock(false);
+    fSafe.Lock;
+    lost := fAborted or (fBackendClosed in fSharedFlags);
+    fSafe.UnLock;
+    if not lost then
+    begin
+      c := fWorkOwner.TryLockRelayEndpoint(self, ardReverse, [arwReverseArm], deferred);
+      if c = nil then
+        lost := not deferred
+      else
+        try
+          lost := c.IsClosed or (c.fSocket.WaitFor(0, [neRead, neError]) <> []);
+        finally
+          c.UnLock(false);
+        end;
     end;
-  if lost then
-  begin
-    CloseBackend;
-    if fBackFinished in fFlags then
-      CloseParkedFront;
+    if lost then
+      FinishBackend({AllowPark=}false);
   end;
+  if fBackFinished in fFlags then
+    CloseParkedFront;
 end;
 
 procedure THttpAsyncExchange.OnParked;
@@ -9171,45 +9136,42 @@ begin
   // Descendants may discard per-request response policy/captured values here.
 end;
 
-function THttpAsyncExchange.FinishBackend: boolean;
+function THttpAsyncExchange.FinishBackend(AllowPark: boolean): boolean;
 var
   c: THttpAsyncClientConnection;
+  pc: TPollAsyncConnection;
   deferred, keep: boolean;
 begin
   result := true;
-  if fBackParked in fFlags then
+  if (fBackFinished in fFlags) or
+     (AllowPark and (fBackParked in fFlags)) then
     exit;
-  if not fKeepBackend or
-     (fFlags * [fCloseFront, fStopUpload, fUpgraded, fBackFinished] <> []) or
-     not (fRequestDone in fFlags) or not SlotEmpty(ardForward) or
-     (ardReverse in fArmed) then
-  begin
-    if fAffinity then
-      include(fFlags, fCloseFront);
-    CloseBackend;
-    result := fBackFinished in fFlags;
-    exit;
-  end;
   c := THttpAsyncClientConnection(fWorkOwner.TryLockRelayEndpoint(
     self, ardReverse, [arwClose], deferred));
   if c = nil then
   begin
-    if deferred then
+    result := not deferred;
+    if result then
     begin
-      result := false;
-      exit;
+      include(fFlags, fBackFinished);
+      if AllowPark and fAffinity then
+        include(fFlags, fCloseFront);
     end;
-    include(fFlags, fBackFinished);
-    include(fFlags, fCloseFront);
     exit;
   end;
   try
-    fSafe.Lock;
-    keep := not fAborted and not (fBackendClosed in fSharedFlags);
-    fSafe.UnLock;
-    keep := keep and not c.IsClosed and
+    keep := AllowPark and fKeepBackend and
+            (fFlags * [fCloseFront, fStopUpload, fUpgraded] = []) and
+            (fRequestDone in fFlags) and SlotEmpty(ardForward) and
+            not (ardReverse in fArmed) and not c.IsClosed and
             (c.fRd.Len = 0) and (c.fWr.Len = 0) and
             not c.HasFlagFast(fRelayWriting);
+    if keep then
+    begin
+      fSafe.Lock;
+      keep := not fAborted and not (fBackendClosed in fSharedFlags);
+      fSafe.UnLock;
+    end;
     if keep then
     begin
       // The final read notification is consumed and there is no receive
@@ -9230,38 +9192,16 @@ begin
       fReuseHost := '';
       OnParked;
       include(fFlags, fBackParked);
-    end;
-  finally
-    c.UnLock(false);
-  end;
-  if not keep then
-  begin
-    include(fFlags, fCloseFront);
-    CloseBackend;
-    result := fBackFinished in fFlags;
-  end;
-end;
-
-procedure THttpAsyncExchange.CloseBackend;
-var
-  c: TAsyncConnection;
-  pc: TPollAsyncConnection;
-  deferred: boolean;
-begin
-  if fBackFinished in fFlags then
-    exit;
-  c := fWorkOwner.TryLockRelayEndpoint(self, ardReverse, [arwClose], deferred);
-  if c = nil then
-  begin
-    if not deferred then
+    end
+    else
+    begin
+      if AllowPark and fAffinity then
+        include(fFlags, fCloseFront);
       include(fFlags, fBackFinished);
-    exit;
-  end;
-  try
-    include(fFlags, fBackFinished);
-    c.DetachRelay(false); // successful finite HTTP exchange is not TCP FIN
-    pc := c;
-    fWorkOwner.fSockets.CloseConnection(pc, 'http upstream complete');
+      c.DetachRelay(false);
+      pc := c;
+      fWorkOwner.fSockets.CloseConnection(pc, 'http upstream complete');
+    end;
   finally
     c.UnLock(false);
   end;
@@ -9285,7 +9225,7 @@ begin
       if fBackParked in fFlags then
       begin
         Abort;
-        CloseBackend;
+        FinishBackend({AllowPark=}false);
       end;
     end;
     exit;
@@ -9345,7 +9285,7 @@ begin
       if fBackParked in fFlags then
         ProcessParked(aWork)
       else
-        CloseBackend;
+        FinishBackend({AllowPark=}false);
       exit;
     end;
     if not Aborted then
@@ -9393,7 +9333,7 @@ begin
           fSafe.Lock;
           include(fSharedFlags, fBackendClosed);
           fSafe.UnLock;
-          CloseBackend;
+          FinishBackend({AllowPark=}false);
         end
         else
           Abort; // downstream/upload inactivity, or a committed final response
@@ -9428,7 +9368,7 @@ begin
              (fHead = '') and
              SlotEmpty(ardReverse) then
           begin
-            if FinishBackend then
+            if FinishBackend({AllowPark=}true) then
               FinishFront;
           end;
         end;

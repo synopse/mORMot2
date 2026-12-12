@@ -74,6 +74,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Origin-Requests", str(self.requests))
         if status == 401:
             self.send_header("WWW-Authenticate", "NTLM")
+        if self.path == "/extension":
+            self.send_header("Connection", "close-notify")
         if self.path == "/close":
             # Close need not be the first Connection token.
             self.send_header("Connection", "keep-alive, close")
@@ -221,6 +223,7 @@ def run(executable, schannel=False, tls13=False):
                         assert origin.accepted == 1, origin.accepted
                         assert request(a, "/local/local.txt")[::2] == (0, b"local")
                         assert request(a, "/challenge", status=401)[0] == first
+                        assert request(a, "/extension") == (first, "", b"ok")
                         assert request(a, method="HEAD")[0] == first
                         assert request(a, "/chunked-response") == (first, "", b"abcde")
                         assert request(a, method="POST", headers=b"Content-Length: 3\r\n",
@@ -262,6 +265,13 @@ def run(executable, schannel=False, tls13=False):
                                 b"5\r\nabcde\r\n0\r\n\r\n", 413)
                         closed(a)
                     wait_for(lambda: origin.active_count() == 0, "rejected chunked upload leaked")
+                    with connect() as a:
+                        request(a)
+                        request(a, "/limited/upload", "POST", b"Transfer-Encoding: chunked\r\n",
+                                b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n", 413)
+                        closed(a)
+                    wait_for(lambda: origin.active_count() == 0, "cumulative limit leaked")
+
                     print("Connection affinity OK; 100 requests used one origin TCP connection")
                 except BaseException:
                     log.flush()

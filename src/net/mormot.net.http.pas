@@ -438,6 +438,7 @@ type
     function DoProcessParseLine(var st: TProcessParseLine; Len: PtrInt): boolean;
     function ParseStrictFramingHeader(P: PUtf8Char; PLen: PtrInt;
       out Header: THttpHeader): boolean;
+    function ReadChunkSize(const st: TProcessParseLine): boolean;
     function ReadBodySize(var st: TProcessParseLine): PtrInt;
       {$ifdef HASINLINE} inline; {$endif}
     procedure AdvanceReadBody(var st: TProcessParseLine);
@@ -3417,6 +3418,7 @@ function THttpRequestContext.ParseStrictFramingHeader(P: PUtf8Char;
   PLen: PtrInt; out Header: THttpHeader): boolean;
 var
   colon, v, e, q: PUtf8Char;
+  left: PtrInt;
   len: Int64;
   digit: integer;
   authority, name, port: RawUtf8;
@@ -3459,6 +3461,22 @@ begin
     if not HttpParseHostAuthority(authority, name, port) then
       exit;
   end
+  else if (colon - P = 10) and
+          IdemPChar(P, 'CONNECTION:') then
+  begin
+    Header := hhConnection;
+    left := e - v;
+    while (v <> nil) and
+          (left > 0) do
+      case GetNextItemBufferLen(v, left, ',', q, {TrimValue=}true) of
+        5: if IdemPChar(q, 'CLOSE') then
+             include(HeaderFlags, hfConnectionClose);
+        7: if IdemPChar(q, 'UPGRADE') then
+             include(HeaderFlags, hfConnectionUpgrade);
+       10: if IdemPChar(q, 'KEEP-ALIVE') then
+             include(HeaderFlags, hfConnectionKeepAlive);
+      end;
+  end
   else if (colon - P = 14) and
           IdemPChar(P, 'CONTENT-LENGTH:') then
   begin
@@ -3494,7 +3512,7 @@ begin
   else
   begin
     Header := KnownHttpHeader(P);
-    if (Header in [hhContentLength, hhTransferEncoding]) or
+    if (Header in [hhContentLength, hhTransferEncoding, hhConnection]) or
        ((hroStrictRequestHost in Options) and
         (Header = hhHost)) then
       Header := hhUnknown; // no approximate match for framing fields
@@ -3505,7 +3523,7 @@ end;
 procedure THttpRequestContext.ParseHeader(P: PUtf8Char; PLen: PtrInt;
   HeadersUnFiltered: boolean);
 var
-  P1, P2, PEnd: PUtf8Char;
+  P1, P2: PUtf8Char;
   header: THttpHeader;
 begin
   if P = nil then
@@ -3586,30 +3604,13 @@ begin
         // always add to headers - 'host:' sometimes parsed directly
       end;
     hhConnection: // connection: close/upgrade/keep-alive
+      if hroStrictFramingHeaders in Options then
       begin
-        if hroStrictFramingHeaders in Options then
-        begin
-          // A close token may appear after another connection option.
-          PEnd := P + PLen;
-          P1 := P + 11;
-          while P1 < PEnd do
-          begin
-            while (P1 < PEnd) and
-                  (P1^ in [' ', #9, ',']) do
-              inc(P1);
-            P := P1;
-            while (P1 < PEnd) and
-                  not (P1^ in [' ', #9, ',']) do
-              inc(P1);
-            if (P1 - P = 5) and
-               IdemPChar(P, 'CLOSE') then
-              include(HeaderFlags, hfConnectionClose);
-            while (P1 < PEnd) and
-                  (P1^ <> ',') do
-              inc(P1);
-          end;
-          P := P2;
-        end;
+        if not HeadersUnFiltered then
+          exit;
+      end
+      else
+      begin
         // 'CONNECTION: '
         P := GotoNextNotSpace(P + 11);
         case PCardinal(P)^ or $20202020 of
@@ -4081,6 +4082,54 @@ begin
   end;
 end;
 
+function THttpRequestContext.ReadChunkSize(const st: TProcessParseLine): boolean;
+var
+  p, first, e: PUtf8Char;
+begin
+  result := false;
+  p := st.Line;
+  if hroStrictFramingHeaders in Options then
+  begin
+    // parseHex0x returns a cardinal: check the significant digits before
+    // conversion and require a size before any optional chunk extension
+    e := p + st.LineLen;
+    if (p = e) or
+       (ConvertHexToBin[p^] > 15) then
+    begin
+      State := hrsErrorRejected;
+      exit;
+    end;
+    while (p < e) and (p^ = '0') do
+      inc(p);
+    first := p;
+    while (p < e) and (ConvertHexToBin[p^] <= 15) do
+      inc(p);
+    if p - first > 8 then
+    begin
+      State := hrsErrorPayloadTooLarge;
+      exit;
+    end;
+    while (p < e) and (p^ in [' ', #9]) do
+      inc(p);
+    if (p < e) and (p^ <> ';') then
+    begin
+      State := hrsErrorRejected;
+      exit;
+    end;
+  end;
+  fContentLeft := ParseHex0x(st.Line, {no0x=}true);
+  if (fContentLeft > MaxHttpChunkSize) or
+     (fContentLeft > High(Int64) - ContentLength) or
+     ((ContentMaxSize > 0) and
+      (fContentLeft > ContentMaxSize - ContentLength)) then
+    State := hrsErrorPayloadTooLarge
+  else
+  begin
+    inc(ContentLength, fContentLeft);
+    result := true;
+  end;
+end;
+
 function THttpRequestContext.ReadBodySize(var st: TProcessParseLine): PtrInt;
 begin
   if st.Len < fContentLeft then
@@ -4173,24 +4222,12 @@ begin
                 result := hbrNeedInput;
               exit;
             end;
-            // match THttpRequestContext.ProcessRead chunk-size decoding
-            fContentLeft := ParseHex0x(PAnsiChar(st.Line), {no0x=}true);
-            if (ContentLength < 0) or (fContentLeft < 0) or
-               (fContentLeft > MaxHttpChunkSize) or
-               (fContentLeft > High(Int64) - ContentLength) or
-               ((ContentMaxSize > 0) and
-                (fContentLeft > ContentMaxSize - ContentLength)) then
-            begin
-              State := hrsErrorPayloadTooLarge;
+            if not ReadChunkSize(st) then
               exit;
-            end;
             if fContentLeft = 0 then
               State := hrsGetBodyChunkedDataLastLine
             else
-            begin
-              inc(ContentLength, fContentLeft);
               State := hrsGetBodyChunkedData;
-            end;
           end;
         hrsGetBodyChunkedDataVoidLine,
         hrsGetBodyChunkedDataLastLine:
@@ -4301,34 +4338,25 @@ begin
       hrsGetBodyChunkedHexNext:
         if ProcessParseLine(st) then
         begin
-          fContentLeft := ParseHex0x(PAnsiChar(st.Line), {noOx=}true);
+          if not ReadChunkSize(st) then
+            break;
           if fContentLeft <> 0 then
-            if fContentLeft > MaxHttpChunkSize then // allow up to 256 MB chunk
-              State := hrsErrorPayloadTooLarge
-            else
+          begin
+            if ContentStream = nil then
             begin
-              if (ContentMaxSize > 0) and
-                 (ContentLength + fContentLeft > ContentMaxSize) then
+              // reserve appended chunk size to Content memory buffer
+              bytes := length(Content) + fContentLeft;
+              if bytes > MaxHttpInMemSize then // 1GB in memory max
               begin
-                State := hrsErrorPayloadTooLarge; // e.g. spool disk overflow
+                State := hrsErrorPayloadTooLarge; // avoid memory overflow
                 break;
               end;
-              if ContentStream = nil then
-              begin
-                // reserve appended chunk size to Content memory buffer
-                bytes := length(Content) + fContentLeft;
-                if bytes > MaxHttpInMemSize then // 1GB in memory max
-                begin
-                  State := hrsErrorPayloadTooLarge; // avoid memory overflow
-                  break;
-                end;
-                SetLength(Content, bytes); // realloc to append new chunk
-                // append at the previous end, not after the reallocated buffer
-                fContentPos := @PByteArray(Content)[bytes - fContentLeft];
-              end;
-              inc(ContentLength, fContentLeft);
-              State := hrsGetBodyChunkedData;
-            end
+              SetLength(Content, bytes); // realloc to append new chunk
+              // append at the previous end, not after the reallocated buffer
+              fContentPos := @PByteArray(Content)[bytes - fContentLeft];
+            end;
+            State := hrsGetBodyChunkedData;
+          end
           else
             State := hrsGetBodyChunkedDataLastLine; // ends with last void chunk
         end
