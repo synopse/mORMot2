@@ -143,7 +143,14 @@ Also combine `--schannel` with `--acme` or `--acme-pending`, and run
 `test_acme_first_issuance.py ./waptserver.exe --schannel` to exercise native
 PEM issuance. The first-issuance test uses a loopback CA and checks HTTPS before and
 after certificate activation. The native `NetworkProtocols.VirtualHosts`
-test covers credential replacement and kept-alive requests. The regular
-virtual-host runs also check the early `401`, `404`, and `421` access-log
-records, reuse of a connection after an authentication challenge, safe
-debug output, and CSV/JSON telemetry files.
+test covers credential replacement, kept-alive requests and expiration of an
+unfinished TLS handshake with a short per-listener timeout. Every wire run
+also suspends four genuine, fragmented TLS handshakes between flights on a
+four-thread listener, then checks an existing HTTPS connection, 32 new clients
+without retry, and successful handshake resumption before the normal timeout.
+Run the same suite on Linux (epoll), macOS/BSD (poll), and Windows (IOCP); on
+Windows also rebuild with `NO_ASYNC_WINIOCP` defined to exercise select, with
+both the default TLS provider and `--schannel`. The regular virtual-host runs
+also check the early `401`, `404`, and `421` access-log records, reuse of a
+connection after an authentication challenge, safe debug output, and CSV/JSON
+telemetry files.

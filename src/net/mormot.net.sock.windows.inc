@@ -1384,6 +1384,8 @@ type
     fWrite: TFDSet;
     function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
       mode: TPollSocketsSubscribeMode): boolean; override;
+    function UpdateInterest(socket: TNetSocket; events: TPollSocketEvents;
+      tag: TPollSocketTag): boolean; override;
   public
     constructor Create(aOwner: TPollSockets); override;
     function Subscribe(socket: TNetSocket; events: TPollSocketEvents;
@@ -1464,6 +1466,27 @@ begin
   if fReadOnce <> nil then
     fReadOnce[fCount] := 0;
   inc(fCount);
+  result := true;
+end;
+
+function TPollSocketSelect.UpdateInterest(socket: TNetSocket;
+  events: TPollSocketEvents; tag: TPollSocketTag): boolean;
+var
+  i: PtrInt;
+begin
+  result := false;
+  if (self = nil) or fTerminated or (socket = nil) or (events = []) then
+    exit;
+  i := PtrUIntScanIndex(pointer(fTagSocket), fCount, PtrUInt(socket));
+  if (i < 0) or (fTagTag[i] <> tag) or
+     ((fReadOnce <> nil) and (fReadOnce[i] <> 0)) then
+    exit; // do not interfere with a one-shot registration
+  FD_CLR(socket, fRead);
+  FD_CLR(socket, fWrite);
+  if pseRead in events then
+    FD_SET(socket, fRead);
+  if pseWrite in events then
+    FD_SET(socket, fWrite);
   result := true;
 end;
 

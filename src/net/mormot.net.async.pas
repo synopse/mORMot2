@@ -2521,8 +2521,8 @@ begin
     result := true;
   end;
   {$else}
-  // the epoll reader is level-triggered: a stale notification or failed
-  // TryLock cannot consume the next readiness notification
+  // epoll, poll and select are level-triggered: a stale notification or
+  // failed TryLock cannot consume the next readiness notification
   if connection.HasFlag(fSubRead) then
     result := fRead.UpdateInterest(connection.fSocket, events,
       TPollSocketTag(connection))
@@ -2771,7 +2771,7 @@ begin
         end;
         tlsCompleted := false;
         {$ifndef USE_WINIOCP}
-        tlsState := tasReady; // may be used to restore epoll read interest
+        tlsState := tasReady; // may be used to restore continuous read interest
         {$endif USE_WINIOCP}
         if connection.HasFlagFast(fTlsPending) then
         begin
@@ -2831,19 +2831,30 @@ begin
             case tlsNext of
               tasWantRead, tasWantWrite:
                 begin
-                  if tlsNext = tasWantRead then
-                    tlsEvents := [pseRead]
-                  else
-                    tlsEvents := [pseWrite];
-                  if not SetTlsInterest(connection, tlsEvents) then
-                    CloseConnection(connection, 'TLS accept subscribe');
+                  // continuous polls need an update only on a direction change
+                  // or the first registration; IOCP must rearm every read
+                  {$ifndef USE_WINIOCP}
+                  if (tlsNext <> tlsState) or
+                     not connection.HasFlag(fSubRead) then
+                  {$endif USE_WINIOCP}
+                  begin
+                    if tlsNext = tasWantRead then
+                      tlsEvents := [pseRead]
+                    else
+                      tlsEvents := [pseWrite];
+                    if not SetTlsInterest(connection, tlsEvents) then
+                    begin
+                      CloseConnection(connection, 'TLS accept subscribe');
+                      exit;
+                    end;
+                  end;
                   connection.UnLock(false);
                   exit; // no HTTP parsing and no wait: return to the pool
                 end;
               tasReady:
                 begin
                   {$ifndef USE_WINIOCP}
-                  // restore normal continuous reader interest on epoll
+                  // restore normal continuous reader interest
                   if (tlsState = tasWantWrite) and
                      not SetTlsInterest(connection, [pseRead]) then
                   begin
@@ -4210,7 +4221,7 @@ var
   bytes: cardinal;
   wakeup: boolean;
   {$else}
-  new, ms: integer;
+  new, ms, waitms: integer;
   resumed: boolean;
   read: TPollReadSockets; // cleaner code
   {$endif USE_WINIOCP}
@@ -4292,8 +4303,14 @@ begin
       read := fOwner.fSockets.fRead;
       if read = nil then
         break;
+      waitms := ms;
       if fProcess in [atpReadSingle, atpReadPoll] then
+      begin
         fOwner.CheckTlsTimeouts;
+        // do not defer short configured TLS deadlines behind a long idle poll
+        if fOwner.fSockets.fTlsPendingCount <> 0 then
+          waitms := MinPtrInt(ms, 100);
+      end;
       case fProcess of
         atpReadSingle:
           // a single thread to rule them all: polling, reading and processing
@@ -4301,7 +4318,7 @@ begin
             if fOwner.ProcessHttpResume(self) then
               resumed := read.GetOne(0, fProcessName, notif)
             else
-              resumed := read.GetOne(ms, fProcessName, notif);
+              resumed := read.GetOne(waitms, fProcessName, notif);
             if resumed then
               fOwner.fSockets.ProcessRead(self, notif);
           end;
@@ -4309,7 +4326,7 @@ begin
           // main thread will just fill pending events from socket polls
           // (no process because a faulty service would delay all reading)
           begin
-            new := read.PollForPendingEvents(ms);
+            new := read.PollForPendingEvents(waitms);
             if Terminated then
               break;
             fEvent.ResetEvent;
@@ -4322,6 +4339,7 @@ begin
             if Terminated then
               break;
             if not (acoRelayWork in fOwner.fOptions) and
+               (fOwner.fSockets.fTlsPendingCount = 0) and
                (read.fPending.Count = 0) and
                (read.SubscribeCount = 0) and
                (read.Count = 0) then
@@ -6401,8 +6419,7 @@ begin
     Sender.fSecure := NewNetTls;
     if Sender.fSecure = nil then
       EAsyncConnections.RaiseUtf8('%.Missing TLS provider', [self]);
-    async := {$ifndef USE_WINIOCP} fSocketsEpoll and {$endif}
-             not (acoNoConnectionTrack in fOptions) and
+    async := not (acoNoConnectionTrack in fOptions) and
              (Sender.fSecure.GetAcceptState <> tasUnsupported);
     if async then
     begin

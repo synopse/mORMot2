@@ -1855,6 +1855,8 @@ type
     procedure FDVacuum;
     function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
       mode: TPollSocketsSubscribeMode): boolean; override;
+    function UpdateInterest(socket: TNetSocket; events: TPollSocketEvents;
+      tag: TPollSocketTag): boolean; override;
   public
     constructor Create(aOwner: TPollSockets); override;
     function Subscribe(socket: TNetSocket; events: TPollSocketEvents;
@@ -1943,6 +1945,29 @@ begin
   end;
   inc(fCount);
   result := true;
+end;
+
+function TPollSocketPoll.UpdateInterest(socket: TNetSocket;
+  events: TPollSocketEvents; tag: TPollSocketTag): boolean;
+var
+  i: PtrInt;
+  s: integer;
+begin
+  result := false;
+  if (self = nil) or fTerminated or (socket = nil) or (events = []) then
+    exit;
+  s := PtrUInt(socket);
+  for i := 0 to fFDCount - 1 do
+    if fFD[i].fd = s then
+    begin
+      if (fTags[i] <> tag) or
+         ((fReadOnce <> nil) and (fReadOnce[i] <> 0)) then
+        exit; // do not interfere with a one-shot registration
+      fFD[i].events := PseToPollEvent(events);
+      fFD[i].revents := 0;
+      result := true;
+      exit;
+    end;
 end;
 
 function TPollSocketPoll.ArmRead(socket: TNetSocket; tag: TPollSocketTag;
@@ -2198,6 +2223,8 @@ type
       tag: TPollSocketTag; op, mode: integer): boolean;
     function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
       mode: TPollSocketsSubscribeMode): boolean; override;
+    function UpdateInterest(socket: TNetSocket; events: TPollSocketEvents;
+      tag: TPollSocketTag): boolean; override;
   public
     constructor Create(aOwner: TPollSockets); override;
     destructor Destroy; override;
@@ -2320,6 +2347,12 @@ function TPollSocketEpoll.Subscribe(socket: TNetSocket; events: TPollSocketEvent
   tag: TPollSocketTag): boolean;
 begin
   result := RegisterEvents(socket, events, tag, EPOLL_CTL_ADD, EPOLLMODE);
+end;
+
+function TPollSocketEpoll.UpdateInterest(socket: TNetSocket;
+  events: TPollSocketEvents; tag: TPollSocketTag): boolean;
+begin
+  result := RegisterEvents(socket, events, tag, EPOLL_CTL_MOD, EPOLLMODE);
 end;
 
 function TPollSocketEpoll.ArmRead(socket: TNetSocket; tag: TPollSocketTag;

@@ -1559,11 +1559,13 @@ type
   // - psmReadOnce adds a dormant read-only registration
   // - psmReadRearm grants one read on an existing dormant registration
   // - psmReadPause disables read interest on an existing registration
+  // - psmUpdateInterest changes an existing continuous registration's mask
   TPollSocketsSubscribeMode = (
     psmContinuous,
     psmReadOnce,
     psmReadRearm,
-    psmReadPause);
+    psmReadPause,
+    psmUpdateInterest);
 
   /// abstract parent class for efficient socket polling
   // - on Linux, FollowEpoll=true uses the epoll API in level-triggered (LT) mode
@@ -1588,6 +1590,9 @@ type
     // - same threading rules as Subscribe() for each polling backend
     function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
       mode: TPollSocketsSubscribeMode): boolean; virtual;
+    // replace a continuous registration's mask in the poll owner
+    function UpdateInterest(socket: TNetSocket; events: TPollSocketEvents;
+      tag: TPollSocketTag): boolean; virtual;
     function WakeUp: boolean; virtual;
   public
     /// initialize the polling
@@ -1713,9 +1718,11 @@ type
     // will take place during the next PollForPendingEvents() call
     function Subscribe(socket: TNetSocket; events: TPollSocketEvents;
       tag: TPollSocketTag): boolean; override;
-    /// replace the event mask of an existing continuous epoll registration
+    /// replace the read/write mask of an existing continuous registration
     // - never removes the registration or closes the socket
-    // - returns false on non-epoll backends; serialize with Unsubscribe()
+    // - on poll/select, success means queued, as with Subscribe()
+    // - serialize with Unsubscribe(); an old level-triggered notification may
+    // still be pending, so callers should check the current desired direction
     function UpdateInterest(socket: TNetSocket; events: TPollSocketEvents;
       tag: TPollSocketTag): boolean;
     /// stop status modifications tracking on one specified TSocket and tag
@@ -5554,6 +5561,12 @@ begin
   result := false; // optional capability for external polling descendants
 end;
 
+function TPollSocketAbstract.UpdateInterest(socket: TNetSocket;
+  events: TPollSocketEvents; tag: TPollSocketTag): boolean;
+begin
+  result := false; // optional capability for external polling descendants
+end;
+
 function TPollSocketAbstract.WakeUp: boolean;
 begin
   result := false;
@@ -5647,15 +5660,11 @@ end;
 function TPollSockets.UpdateInterest(socket: TNetSocket;
   events: TPollSocketEvents; tag: TPollSocketTag): boolean;
 begin
-  {$ifdef POLLSOCKETEPOLL}
   result := (self <> nil) and
             not fTerminated and
-            (fPoll[0] is TPollSocketEpoll) and
-            TPollSocketEpoll(fPoll[0]).RegisterEvents(socket, events, tag,
-              EPOLL_CTL_MOD, EPOLLMODE);
-  {$else}
-  result := false;
-  {$endif POLLSOCKETEPOLL}
+            (events <> []) and
+            (events - [pseRead, pseWrite] = []) and
+            SubscribeMode(socket, events, tag, psmUpdateInterest);
 end;
 
 function TPollSockets.ArmRead(socket: TNetSocket; tag: TPollSocketTag;
@@ -5684,12 +5693,16 @@ begin
     exit;
   {$ifdef POLLSOCKETEPOLL}
   // TPollSocketEpoll is thread-safe and let epoll_wait() work in the background
-  if mode = psmContinuous then
-    result := fPoll[0].Subscribe(socket, events, tag)
+  case mode of
+    psmContinuous:
+      result := fPoll[0].Subscribe(socket, events, tag);
+    psmUpdateInterest:
+      result := fPoll[0].UpdateInterest(socket, events, tag);
   else
     result := fPoll[0].ArmRead(socket, tag, mode);
+  end;
   if result and
-     not (mode in [psmReadRearm, psmReadPause]) then
+     (mode in [psmContinuous, psmReadOnce]) then
     LockedInc32(@fCount);
   {$else}
   // fPoll[0].Subscribe() is not allowed when WaitForModified() is running
@@ -6015,8 +6028,8 @@ begin
             if Assigned(fOnLog) then
               fOnLog(sllTrace, 'PollForPendingEvents sub+unsub sock=%',
                 [pointer(sock)], self);
-            // a pause or rearm refers to an existing registration: remove that
-            // registration below, instead of treating it as never added
+            // a pause/rearm/update refers to an existing registration: remove
+            // it below, instead of treating it as never added
             if sub.Subscribe[s].mode in [psmContinuous, psmReadOnce] then
               sub.Unsubscribe[u] := nil;
             sub.Subscribe[s].socket := nil;
@@ -6056,20 +6069,26 @@ begin
         begin
           poll := nil;
           n := length(fPoll);
-          if sub.Subscribe[s].mode in [psmReadRearm, psmReadPause] then
+          if sub.Subscribe[s].mode in [psmReadRearm, psmReadPause, psmUpdateInterest] then
           begin
             with sub.Subscribe[s] do
             begin
               for p := 0 to n - 1 do
-                if fPoll[p].ArmRead(socket, tag, mode) then
+              begin
+                if mode = psmUpdateInterest then
+                  ok := fPoll[p].UpdateInterest(socket, events, tag)
+                else
+                  ok := fPoll[p].ArmRead(socket, tag, mode);
+                if ok then
                 begin
                   poll := fPoll[p];
                   break;
                 end;
+              end;
               if (poll = nil) and
                  Assigned(fOnLog) then
-                fOnLog(sllTrace, 'PollForPendingEvents ArmRead(%) failed',
-                  [pointer(socket)], self);
+                fOnLog(sllTrace, 'PollForPendingEvents interest change(%) failed mode=%',
+                  [pointer(socket), ord(mode)], self);
             end;
             continue; // existing registration: no change in Count
           end;

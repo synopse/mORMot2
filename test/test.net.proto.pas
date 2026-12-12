@@ -242,6 +242,8 @@ type
     {$ifdef USE_OPENSSL}
     /// validate TNetTlsContext.Groups and the negotiated group over OpenSSL
     procedure DoTlsGroups(Sender: TObject);
+    /// virtual host selection, HTTP keep-alive and credential generation lifetime
+    procedure DoVirtualHosts(Sender: TObject);
     {$endif USE_OPENSSL}
     /// validate TLS options and their backward-compatible persistence
     procedure DoTNetTlsContext;
@@ -350,10 +352,6 @@ type
     procedure IPAddresses;
     /// validate mormot.net.openapi unit
     procedure OpenAPI;
-    {$ifdef USE_OPENSSL}
-    /// virtual host selection, HTTP keep-alive and credential generation lifetime
-    procedure _VirtualHosts;
-    {$endif USE_OPENSSL}
     {$ifdef OSWINDOWS}
     /// validate native PEM loading and, with OpenSSL, SChannel mTLS HTTPS
     // - override the main NewNetTls so can't be run in the background
@@ -809,6 +807,13 @@ begin
   Run(DoHttpProxyServer,       self, 'HttpProxyServer',       true, false);
   Run(DoHttpCgi,               self, 'HttpCgi',               true, false);
   Run(DoHttpFastCgi,           self, 'HttpFastCgi',           true, false);
+  {$ifdef USE_OPENSSL}
+  Run(DoVirtualHosts,          self, 'VirtualHosts',          true, false);
+  {$ifdef FPCPOSIX}
+  if not IsDebuggerPresent then // SIGPIPE is not debugger friendly
+  {$endif FPCPOSIX}
+    Run(DoTlsGroups,           self, 'TlsGroups',             true, false);
+  {$endif USE_OPENSSL}
   Run(DoHttpBodyDownload,      self, 'HttpBodyDownload',      true, false);
   Run(DoHttpBodySpans,         self, 'HttpBodySpans',         true, false);
   Run(DoHttpChunkTrailers,     self, 'HttpChunkTrailers',     true, false);
@@ -821,15 +826,9 @@ begin
   Run(DoHttpAsyncShutdown,     self, 'HttpAsyncShutdown',     true, false);
   Run(DoHttpAsyncResponses,    self, 'HttpAsyncResponses',    true, false);
   Run(DoHttpAsyncPort,         self, 'HttpAsyncPort',         true, false);
-  Run(DoAcmeHttpPort,           self, 'AcmeHttpPort',          true, false);
+  Run(DoAcmeHttpPort,          self, 'AcmeHttpPort',          true, false);
   Run(DoHttpAsyncChunkedClose, self, 'HttpAsyncChunkedClose', true, false);
   Run(DoHttpKeepAliveOptions,  self, 'HttpKeepAliveOptions',  true, false);
-  {$ifdef USE_OPENSSL}
-  {$ifdef FPCPOSIX}
-  if not IsDebuggerPresent then // SIGPIPE is not debugger friendly
-  {$endif FPCPOSIX}
-    Run(DoTlsGroups,           self, 'TlsGroups',             true, false);
-  {$endif USE_OPENSSL}
   Run(DoHttpClientRetry,       self, 'HttpClientRetry',       true, false);
   Run(DoHttpAsyncEarly,        self, 'HttpAsyncEarly',        true, false);
   Run(DoHttpClientWire,        self, 'HttpClientWire',        true, false);
@@ -10766,6 +10765,7 @@ var
 
 var
   status, headers: RawUtf8;
+  res: integer;
   body: RawByteString;
   req: THttpServerRequest;
   ctx: THttpRequestContext;
@@ -10877,7 +10877,9 @@ begin
             'raise no message');
           WaitFreed(7, 'raise freed'); // and the stream is still released
           // a stream supplied already positioned: only the remainder is sent
-          CheckEqual(clt.Get('/offset'), HTTP_SUCCESS, 'offset status');
+          res := clt.Get('/offset');
+          CheckUtf8(res = HTTP_SUCCESS, 'offset status: fam=% status=% context=%',
+            [fam, res, clt.RequestContext]);
           CheckEqual(length(clt.Content), length(outdata) - 1000, 'offset length');
           CheckEqual(clt.Content, copy(outdata, 1001, maxInt), 'offset content');
           CheckEqual(outstreamfreed, 7, 'offset not freed'); // aOwned=false
@@ -12260,6 +12262,18 @@ var
          not Check(poll.Subscribe(peer, [pseRead], TAG), 'ordinary subscribe') or
          not Check(cli.SendAll(pointer(DATA), length(DATA)) = nrOk, 'send data') then
         exit;
+      // TLS handshake readiness changes must keep the same registration and
+      // ignore unread input until the provider asks for read readiness again.
+      if not Ready or
+         not Check(poll.UpdateInterest(peer, [pseWrite], TAG), 'want write') or
+         not Check(poll.GetOne(5000, 'tls-write', notif), 'write ready') or
+         not CheckEqual(ResToTag(notif), TAG, 'write tag') or
+         not Check(ResToEvents(notif) = [pseWrite], 'write only') or
+         not Check(poll.GetOne(5000, 'tls-write', notif), 'continuous write') or
+         not Check(ResToEvents(notif) = [pseWrite], 'still write only') or
+         not CheckEqual(poll.Count, 2, 'write mask keeps registration') or
+         not Check(poll.UpdateInterest(peer, [pseRead], TAG), 'want read') then
+        exit;
       // existing level-triggered registrations still report unread data
       if not Ready or
          not Ready or
@@ -12318,6 +12332,19 @@ var
         exit;
       poll.Unsubscribe(peer, TAG);
       Check(not poll.GetOne(0, 'once', notif), 'removed ordinary reuse');
+      // cancel an update both on an existing and a not-yet-applied registration
+      Check(poll.Subscribe(peer, [pseRead], TAG), 'read before update');
+      if not Ready then
+        exit;
+      Check(poll.UpdateInterest(peer, [pseWrite], TAG), 'update before remove');
+      poll.Unsubscribe(peer, TAG);
+      Check(not poll.GetOne(0, 'once', notif), 'removed pending update');
+      CheckEqual(poll.Count, 0, 'removed updated count');
+      Check(poll.Subscribe(peer, [pseRead], TAG), 'subscribe before cancel');
+      Check(poll.UpdateInterest(peer, [pseWrite], TAG), 'update before cancel');
+      poll.Unsubscribe(peer, TAG);
+      Check(not poll.GetOne(0, 'once', notif), 'canceled subscribe and update');
+      CheckEqual(poll.Count, 0, 'canceled updated count');
       // cancel a new registration before the poll owner applies it
       Check(poll.ArmRead(peer, TAG, psmReadOnce), 'arm before remove');
       poll.Unsubscribe(peer, TAG);
@@ -18288,7 +18315,7 @@ begin
   CreateSockIn;
 end;
 
-procedure TNetworkProtocols._VirtualHosts;
+procedure TNetworkProtocols.DoVirtualHosts(Sender: TObject);
 var
   algo: TCryptCertAlgo;
   ca, first, second, replacement: ICryptCert;
@@ -18400,17 +18427,9 @@ var
     end;
 
   begin
-    {$ifdef USE_WINIOCP}
-    {$ifdef NO_ASYNC_WINIOCP}
-    exit; // the async server uses the synchronous select fallback
-    {$endif NO_ASYNC_WINIOCP}
-    {$else}
-    if not proxy.Server.Async.Sockets.PollRead.PollClass.FollowEpoll then
-      exit; // this backend still uses synchronous TLS acceptance
-    {$endif USE_WINIOCP}
     // Generate a genuine TLS 1.2 ClientHello without talking to the socket.
-    // The existing virtual-host server has four threads and both providers
-    // must release them while waiting for the rest of the handshake.
+    // All built-in pollers (epoll, poll, select and IOCP) must release the
+    // four-thread virtual-host server's workers while waiting for TLS data.
     FillCharFast(stalled, SizeOf(stalled), 0);
     ctx := SSL_CTX_new(TLS_client_method);
     if not Check(ctx <> nil) then

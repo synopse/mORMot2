@@ -5,6 +5,8 @@ On Windows run again with --schannel; --tls13 needs OS/provider TLS 1.3.
 """
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import http.client
 import json
 import os
@@ -122,14 +124,28 @@ def fragment_client_hello(data):
 
 class FragmentedTls:
     """Use a real TLS client, altering only the record layer of its ClientHello."""
-    def __init__(self, sock, context, name):
+    def __init__(self, sock, context, name, pause=False):
         self.sock = sock
         self.incoming, self.outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
         self.tls = context.wrap_bio(self.incoming, self.outgoing, server_hostname=name)
         self.first = True
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.call(self.tls.do_handshake)
+        if pause:
+            # Send the real fragmented ClientHello, then let the server produce
+            # its next flight. Do not feed even one byte back into the TLS engine.
+            try:
+                self.tls.do_handshake()
+            except ssl.SSLWantReadError:
+                self.flush()
+            else:
+                raise AssertionError("unexpected completed first TLS flight")
+            assert self.sock.recv(1, socket.MSG_PEEK) == b"\x16", "missing ServerHello"
+        else:
+            self.resume()
         assert not self.first, "ClientHello was not fragmented"
+
+    def resume(self):
+        self.call(self.tls.do_handshake)
 
     def flush(self):
         while self.outgoing.pending:
@@ -170,6 +186,43 @@ class FragmentedTls:
             assert part, "connection closed before HTTP response"
             reply += part
         assert int(reply.split(b" ")[1]) == status, reply
+
+
+def check_async_accept(address, trust, certs, connect):
+    """A stalled TLS flight must not consume any of the four server threads."""
+    repo = NAMES[1]  # no client certificate needed, including ACME-pending runs
+
+    def healthy():
+        # Exactly one TCP/TLS/HTTP attempt. No retries on a rejected handshake.
+        with connect(repo) as tls:
+            assert tls.getpeercert(binary_form=True) == certs[repo]
+            request(tls, repo, 404)
+
+    with ExitStack() as stack:
+        live = stack.enter_context(connect(repo))
+        request(live, repo, 404)
+        started = time.monotonic()
+        paused = []
+        for _ in range(4):
+            sock = stack.enter_context(socket.create_connection(address, timeout=5))
+            paused.append(FragmentedTls(sock, trust, repo, pause=True))
+        # Four server flights were observed, but none of these clients has sent
+        # its next flight. Exercise an existing connection and 32 fresh clients
+        # concurrently, before even the first 5-second deadline can expire.
+        with ThreadPoolExecutor(max_workers=32) as pool:
+            pending = [pool.submit(healthy) for _ in range(32)]
+            request(live, repo, 404)
+            for future in pending:
+                future.result()
+        assert time.monotonic() - started < 5, "HTTPS waited for TLS accept timeout"
+        paused[0].resume()
+        assert paused[0].tls.getpeercert(binary_form=True) == certs[repo]
+        paused[0].check_request(repo, 404)
+        assert time.monotonic() - started < 5, "resumed handshake too late"
+        # The Pascal VirtualHosts regression tests the actual timer using a
+        # short per-listener deadline; do not add a five-second sleep here.
+        # Close the remaining partially negotiated sockets and verify recovery.
+    healthy()
 
 
 def enable_acme(root, config, http_port, pending=False):
@@ -405,6 +458,7 @@ def run(executable, schannel=False, tls13=False, acme=False, pending=False):
                     tls = FragmentedTls(sock, trust, name)
                     assert tls.tls.getpeercert(binary_form=True) == certs[name]
                     tls.check_request(name, status)
+            check_async_accept(address, trust, certs, connect)
         finally:
             try:
                 if service:
