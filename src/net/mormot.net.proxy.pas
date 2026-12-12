@@ -1657,7 +1657,12 @@ begin
 end;
 
 type
+  {$ifdef USERECORDWITHMETHODS}
+  TCgiParams = record
+  {$else}
   TCgiParams = object
+  {$endif USERECORDWITHMETHODS}
+  public
     Dest: ^TSynTempAdder;
     Env: boolean;
     procedure AddName(Name: PUtf8Char; NameLen, ValueLen: PtrInt);
@@ -2883,6 +2888,7 @@ type
   {$else}
   TAsyncProxyRequest = object
   {$endif USERECORDWITHMETHODS}
+  public
     Ctxt: THttpServerRequest;
     Settings: THttpProxyUrlSettings;
     Route: THttpProxyUrl; // used only during synchronous Start
@@ -4443,6 +4449,7 @@ type
   {$else}
   TStartProxyRequest = object
   {$endif USERECORDWITHMETHODS}
+  public
     ctxt: THttpServerRequestAbstract;
     proxy: THttpProxyUrl;       // server proxy definition
     filename: TFileName;        // full file name, including path

@@ -1272,6 +1272,11 @@ type
       read GetOptions write SetOptions;
   end;
 
+  /// initial server-side negotiation state, independent of application I/O
+  // - tasReady also identifies a provider supporting Async AfterAccept before use
+  // - tasUnsupported identifies a provider requiring synchronous AfterAccept
+  TNetTlsAcceptState = (tasReady, tasUnsupported, tasWantRead, tasWantWrite);
+
   /// abstract definition of the TLS encrypted layer
   // - is implemented e.g. by the SChannel API on Windows by this unit, or
   // OpenSSL on POSIX if you include mormot.lib.openssl11 to your project
@@ -1289,11 +1294,22 @@ type
       const ServerAddress: RawUtf8);
     /// method called for each new connection accepted on server side
     // - should make the proper server-side TLS handshake and create a session
-    // - should raise an exception on error
+    // - should raise an exception on initialization or synchronous error
     // - BoundContext contains the server policy and AcceptCert from AfterBind(),
     // and should remain valid for the accepted connection lifetime
+    // - Async=true requires a non-blocking socket and a supporting provider:
+    // Receive/Send continue the initial negotiation, returning nrRetry and
+    // GetAcceptState() until complete; no plaintext is exposed before validation
+    // - LastError and CipherName are synchronous outputs only; no caller-owned
+    // pointer may be retained by an asynchronous provider
     procedure AfterAccept(Socket: TNetSocket; const BoundContext: TNetTlsContext;
-      LastError, CipherName: PRawUtf8);
+      LastError, CipherName: PRawUtf8; Async: boolean = false);
+    /// query initial server negotiation state (and its absolute monotonic deadline)
+    // - tasReady means no initial negotiation is pending; tasUnsupported means
+    // the provider requires synchronous AfterAccept
+    // - Deadline^ is zero unless an asynchronous initial handshake is pending
+    // - serialize with Receive/Send on the same connection
+    function GetAcceptState(Deadline: PInt64 = nil): TNetTlsAcceptState;
     /// selected virtual host after a successful server handshake (zero if unused)
     function GetServerName(var HostName: RawUtf8): integer;
     /// retrieve the textual name of the cipher used following AfterAccept()
@@ -1690,6 +1706,11 @@ type
     // will take place during the next PollForPendingEvents() call
     function Subscribe(socket: TNetSocket; events: TPollSocketEvents;
       tag: TPollSocketTag): boolean; override;
+    /// replace the event mask of an existing continuous epoll registration
+    // - never removes the registration or closes the socket
+    // - returns false on non-epoll backends; serialize with Unsubscribe()
+    function UpdateInterest(socket: TNetSocket; events: TPollSocketEvents;
+      tag: TPollSocketTag): boolean;
     /// stop status modifications tracking on one specified TSocket and tag
     // - the socket should have been monitored by a previous call to Subscribe()
     // - this method is thread-safe, and the actual fPoll[].UnSubscribe
@@ -5602,6 +5623,20 @@ function TPollSockets.Subscribe(socket: TNetSocket; events: TPollSocketEvents;
   tag: TPollSocketTag): boolean;
 begin
   result := SubscribeMode(socket, events, tag, psmContinuous);
+end;
+
+function TPollSockets.UpdateInterest(socket: TNetSocket;
+  events: TPollSocketEvents; tag: TPollSocketTag): boolean;
+begin
+  {$ifdef POLLSOCKETEPOLL}
+  result := (self <> nil) and
+            not fTerminated and
+            (fPoll[0] is TPollSocketEpoll) and
+            TPollSocketEpoll(fPoll[0]).RegisterEvents(socket, events, tag,
+              EPOLL_CTL_MOD, EPOLLMODE);
+  {$else}
+  result := false;
+  {$endif POLLSOCKETEPOLL}
 end;
 
 function TPollSockets.ArmRead(socket: TNetSocket; tag: TPollSocketTag;

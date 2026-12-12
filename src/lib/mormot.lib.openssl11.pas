@@ -11921,6 +11921,11 @@ type
     fTlsHostIndex: integer;
     fClientSide: boolean;
     fDoSslShutdown: boolean;
+    fRequireSni: boolean;
+    fAcceptState: TNetTlsAcceptState;
+    fAcceptDeadline: Int64;
+    procedure FinishAccept;
+    function ContinueAccept: TNetResult;
     procedure CheckRes(const method: ShortString; res: integer = 0);
       {$ifdef HASINLINE} inline; {$endif}
     function CheckSsl(res: integer; error: PInteger = nil): TNetResult;
@@ -11938,7 +11943,8 @@ type
     procedure AfterBind(Socket: TNetSocket; var Context: TNetTlsContext;
       const ServerAddress: RawUtf8);
     procedure AfterAccept(Socket: TNetSocket; const BoundContext: TNetTlsContext;
-      LastError, CipherName: PRawUtf8);
+      LastError, CipherName: PRawUtf8; Async: boolean = false);
+    function GetAcceptState(Deadline: PInt64 = nil): TNetTlsAcceptState;
     function GetServerName(var HostName: RawUtf8): integer;
     function GetCipherName: RawUtf8;
     function GetRawTls: pointer;
@@ -12611,8 +12617,7 @@ begin
   end;
 end;
 
-procedure TOpenSslNetTls.AfterAccept(Socket: TNetSocket;
-  const BoundContext: TNetTlsContext; LastError, CipherName: PRawUtf8);
+procedure TOpenSslNetTls.FinishAccept;
 
   procedure SaveClientCertificate;
   var
@@ -12644,7 +12649,7 @@ procedure TOpenSslNetTls.AfterAccept(Socket: TNetSocket;
           context.PeerInfo := cert^.PeerInfo;
         if not verified then
           fSsl.IsVerified(@context.LastError);
-        context.OnAfterPeerValidate(Socket, @context, fSsl, cert);
+        context.OnAfterPeerValidate(fSocket, @context, fSsl, cert);
       end;
       if verified then
       begin
@@ -12659,11 +12664,28 @@ procedure TOpenSslNetTls.AfterAccept(Socket: TNetSocket;
     end;
   end;
 
+begin
+  if fRequireSni and
+     ((fTlsHostIndex = 0) or
+      not PropNameEquals(fTlsServerName, fSsl.ServerHostName)) then
+    raise EOpenSslNetTls.Create('AfterAccept: missing virtual host selection');
+  if fContext^.ClientCertificateAuthentication or
+     fContext^.ClientCertificateOptional then
+    SaveClientCertificate;
+  fDoSslShutdown := true;
+end;
+
+procedure TOpenSslNetTls.AfterAccept(Socket: TNetSocket;
+  const BoundContext: TNetTlsContext; LastError, CipherName: PRawUtf8;
+  Async: boolean);
 var
   peer: ^TOpenSslNetTls;
   prev: TOpenSslNetTls;
 begin
   // this method is called on the Server side for each accepted client TCP socket
+  fRequireSni := Assigned(BoundContext.OnSelectCredential);
+  fAcceptState := tasReady;
+  fAcceptDeadline := 0;
   fSocket := Socket;
   fVerifiedClientCertificate := '';
   fVerifiedClientSubject := '';
@@ -12685,20 +12707,80 @@ begin
       CheckRes('AfterAccept SSL_new');
     CheckRes('AfterAccept set_fd',
       SSLSetFdNoSigPipe(fSsl, Socket.Socket)); // MSG_NOSIGNAL on OpenSSL 4+
-    // server TLS negotiation with server
+    if Async then
+    begin
+      // CheckIO will drive SSL_accept before consuming any application bytes.
+      SSL_set_accept_state(fSsl);
+      fAcceptDeadline := GetTickCount64 + 5000;
+      fAcceptState := tasWantRead;
+      exit;
+    end;
     CheckProc(@SSL_accept, 'AfterAccept SSL_accept');
-    if Assigned(BoundContext.OnSelectCredential) and
-       ((fTlsHostIndex = 0) or
-        not PropNameEquals(fTlsServerName, fSsl.ServerHostName)) then
-      raise EOpenSslNetTls.Create('AfterAccept: missing virtual host selection');
-    fDoSslShutdown := true; // need explicit SSL_shutdown() at closing
-    if fContext^.ClientCertificateAuthentication or
-       fContext^.ClientCertificateOptional then
-      SaveClientCertificate;
+    FinishAccept;
     if CipherName <> nil then
       CipherName^ := GetCipherName;
   finally
     fLastError := nil; // error pointer belongs to the caller, not the connection
+    peer^ := prev;
+  end;
+end;
+
+function TOpenSslNetTls.GetAcceptState(Deadline: PInt64): TNetTlsAcceptState;
+begin
+  result := fAcceptState;
+  if Deadline <> nil then
+    Deadline^ := fAcceptDeadline;
+end;
+
+function TOpenSslNetTls.ContinueAccept: TNetResult;
+var
+  res, err: integer;
+  peer: ^TOpenSslNetTls;
+  prev: TOpenSslNetTls;
+begin
+  result := nrTimeout;
+  if GetTickCount64 >= fAcceptDeadline then
+    exit;
+  peer := @_PeerVerify;
+  prev := peer^;
+  peer^ := self; // the next step may run on another worker
+  try
+    try
+      ERR_clear_error;
+      res := SSL_accept(fSsl);
+      if res = OPENSSLSUCCESS then
+      begin
+        if GetTickCount64 >= fAcceptDeadline then
+          exit;
+        FinishAccept;
+        if GetTickCount64 >= fAcceptDeadline then
+        begin
+          fDoSslShutdown := false;
+          exit;
+        end;
+        fAcceptDeadline := 0;
+        fAcceptState := tasReady;
+        result := nrOK;
+        exit;
+      end;
+      result := CheckSsl(res, @err);
+      if result = nrRetry then
+        case err of
+          SSL_ERROR_WANT_READ:
+            fAcceptState := tasWantRead;
+          SSL_ERROR_WANT_WRITE:
+            fAcceptState := tasWantWrite;
+        else
+          result := nrFatalError;
+        end
+      else if result = nrOK then
+        result := nrFatalError;
+    except
+      // Receive/Send report failure instead of raising through the poller.
+      fDoSslShutdown := false;
+      result := nrFatalError;
+    end;
+  finally
     peer^ := prev;
   end;
 end;
@@ -12928,6 +13010,15 @@ var
   peer: ^TOpenSslNetTls;
   prev: TOpenSslNetTls;
 begin
+  if fAcceptState in [tasWantRead, tasWantWrite] then
+  begin
+    result := ContinueAccept;
+    if result <> nrOK then
+    begin
+      Length := 0;
+      exit;
+    end;
+  end;
   peer := @_PeerVerify; // resolve threadvar once
   len := Length;        // preserve original SSL_read() arguments
   endtix := 0;

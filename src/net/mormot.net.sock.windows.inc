@@ -2634,7 +2634,8 @@ type
     procedure AfterBind(Socket: TNetSocket; var Context: TNetTlsContext;
       const ServerAddress: RawUtf8);
     procedure AfterAccept(Socket: TNetSocket; const BoundContext: TNetTlsContext;
-      LastError, CipherName: PRawUtf8);
+      LastError, CipherName: PRawUtf8; Async: boolean = false);
+    function GetAcceptState(Deadline: PInt64 = nil): TNetTlsAcceptState;
     function GetServerName(var HostName: RawUtf8): integer;
     function GetCipherName: RawUtf8;
     function GetRawTls: pointer;
@@ -3584,13 +3585,23 @@ begin
     Invalid;
 end;
 
+function TSChannelNetTls.GetAcceptState(Deadline: PInt64): TNetTlsAcceptState;
+begin
+  if Deadline <> nil then
+    Deadline^ := 0;
+  result := tasUnsupported;
+end;
+
 procedure TSChannelNetTls.AfterAccept(Socket: TNetSocket;
-  const BoundContext: TNetTlsContext; LastError, CipherName: PRawUtf8);
+  const BoundContext: TNetTlsContext; LastError, CipherName: PRawUtf8;
+  Async: boolean);
 var
   ctx: TObject;
   clientauth: boolean;
   bound: INetTls;
 begin
+  if Async then
+    raise ESChannel.Create('Asynchronous SChannel accept is not implemented');
   ResetState(Socket);
   fAccept := true;
   fTlsServerName := '';
