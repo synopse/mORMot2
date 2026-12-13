@@ -6075,6 +6075,10 @@ begin
        MicroSecFrom(start)], self);
 end;
 
+var
+  // shared by all TAsyncConnections instances of this process
+  MemoryManagerCacheTix: TAsyncConnectionSec;
+
 procedure TAsyncConnections.ProcessIdleTix(Sender: TObject; NowTix: Int64);
 var
   ms32: integer; // change at most every 32ms
@@ -6115,6 +6119,13 @@ begin
           [sec, fLastOperationSec], self);
       fLastOperationSec := sec;
       IdleEverySecond;
+      // release the memory blocks which were not reused for 16 .. 32 seconds
+      sec := sec shr 4;
+      if sec <> MemoryManagerCacheTix then
+      begin
+        MemoryManagerCacheTix := sec;
+        ReleaseMemoryManagerCache({aged=}true);
+      end;
     end;
     // notify the SetOnIdle() registered events
     if fOnIdle <> nil then
