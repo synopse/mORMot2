@@ -4086,7 +4086,8 @@ function THttpRequestContext.ReadChunkSize(const st: TProcessParseLine): boolean
 begin
   result := false;
   if (hroStrictFramingHeaders in Options) and
-     ((st.LineLen = 0) or (ConvertHexToBin[st.Line^] > 15)) then
+     ((st.LineLen = 0) or
+      (ConvertHexToBin[st.Line^] > 15)) then
   begin
     State := hrsErrorRejected;
     exit;

@@ -2246,16 +2246,18 @@ begin
   SetLength(managed, length(Settings.Hosts));
   for i := 0 to high(acme.Client) do
   begin
-    host := AcmeHostIndex(acme.Client[i].CertificateFile, acme.Client[i].PrivateKeyFile,
-      acme.Client[i].Subject);
+    host := AcmeHostIndex(acme.Client[i].CertificateFile,
+      acme.Client[i].PrivateKeyFile, acme.Client[i].Subject);
     managed[host] := true;
     if Settings.Hosts[host].PrivateKeyPassword <> config.PrivateKeyPassword then
       EHttpProxyServer.RaiseUtf8('ACME and virtual host private key passwords differ for %',
         [acme.Client[i].PrivateKeyFile]);
   end;
   for host := 0 to high(managed) do
-    if not managed[host] and (fCredentials[host].Provider = nil) then
-      EHttpProxyServer.RaiseUtf8('No ACME domain definition for host % with missing PEM files',
+    if not managed[host] and
+       (fCredentials[host].Provider = nil) then
+      EHttpProxyServer.RaiseUtf8(
+        'No ACME domain definition for host % with missing PEM files',
         [Settings.Hosts[host].Names[0]]);
   acme.RenewBeforeEndDays := config.RenewBeforeEndDays;
 end;

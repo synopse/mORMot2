@@ -4210,7 +4210,8 @@ begin
   headers := Ctxt.InHeaders;
   valid := ProxyFrontendHeaders(headers, fAuthentication <> nil, auth);
   Ctxt.InHeaders := headers;
-  if Early and (Http <> nil) then
+  if Early and
+     (Http <> nil) then
     Http^.Headers := headers;
   if not valid then
   begin

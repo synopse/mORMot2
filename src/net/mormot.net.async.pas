@@ -2234,7 +2234,8 @@ begin
       {$ifdef USE_WINIOCP}
       if connection.fIocpSub <> nil then
         fIocpRecvSend.Unsubscribe(connection.fIocpSub,
-          {Abort=}tlsPending or (caller = 'ProcessRead OnFirstRead'))
+          {Abort=}tlsPending or
+                 (caller = 'ProcessRead OnFirstRead'))
         // incomplete TLS must close immediately, not await a silent peer
       else if tlsPending then
         sock.Close
@@ -2842,8 +2843,10 @@ begin
         begin
           retryms := 0; // never wait in a worker for a pending TLS handshake
           tlsState := connection.fSecure.GetAcceptState;
-          if ((tlsState = tasWantRead) and not (pseRead in pse)) or
-             ((tlsState = tasWantWrite) and not (pseWrite in pse)) then
+          if ((tlsState = tasWantRead) and
+              not (pseRead in pse)) or
+             ((tlsState = tasWantWrite) and
+              not (pseWrite in pse)) then
           begin
             connection.UnLock(false); // obsolete notification
             exit;
@@ -2961,7 +2964,8 @@ begin
             connection.fRd.Reserve(1024); // minimal reusable fRd.Buffer
           connection.fRd.Append(@temp, recved);
           inc(added, recved);
-        until ((recved < SizeOf(temp)) and not tlsCompleted) or
+        until ((recved < SizeOf(temp)) and
+               not tlsCompleted) or
               connection.HasFlagFast(fHttpProbe) or
               (added + SizeOf(temp) > fReadMaxBytes);
         // process the received data by calling connection.OnRead
@@ -4127,7 +4131,9 @@ begin
   tlsPending := (connection <> nil) and connection.HasFlagFast(fTlsPending);
   try
     result := inherited Stop(connection, caller);
-    if result and tlsPending and (acoAuditLog in fOwner.fOptions) then
+    if result and
+       tlsPending and
+       (acoAuditLog in fOwner.fOptions) then
       if caller = 'TLS accept timeout' then
         fOwner.DoAuditLog('AfterAccept conn=% check=tls result=timeout',
           [connection.fHandle], connection)
@@ -7536,7 +7542,7 @@ procedure THttpAsyncServerConnection.CheckProxyIdle;
 var
   pair: THttpAsyncExchange;
 begin
-  // Called under the registry read lock. No endpoint lock or socket I/O here.
+  // called under the registry read lock: no endpoint lock or socket I/O here
   pair := AcquireProxyIdle;
   if pair <> nil then
     try
@@ -8440,8 +8446,12 @@ begin
        not (Front.fHttp.State in [hrsGetBodyContentLengthFirst,
          hrsGetBodyChunkedHexFirst, hrsWaitProcessing]) or
        ((hfTransferChunked in Front.fHttp.HeaderFlags) and
-        (not Affinity or (Upgrade <> '') or (rfHttp10 in Front.fHttp.ResponseFlags))) or
-       (Affinity and (Url.Https or (Url.Layer <> nlTcp))) or
+        (not Affinity or
+         (Upgrade <> '') or
+         (rfHttp10 in Front.fHttp.ResponseFlags))) or
+       (Affinity and
+        (Url.Https or
+         (Url.Layer <> nlTcp))) or
        ((Upgrade = '') and
         (hfConnectionUpgrade in Front.fHttp.HeaderFlags)) or
        ((Upgrade <> '') and
@@ -9027,7 +9037,8 @@ begin
     try
       if old.Aborted then
         exit;
-      if not fAffinity or (old.fOriginKey <> fOriginKey) then
+      if not fAffinity or
+         (old.fOriginKey <> fOriginKey) then
       begin
         result := nrInvalidParameter;
         exit;
@@ -9041,9 +9052,12 @@ begin
         exit;
       end;
       try
-        // A parked backend has no receive posted. Reject EOF, socket error
-        // or unsolicited bytes before sending another request. Never replay.
-        if old.Aborted or c.IsClosed or (c.fRd.Len <> 0) or (c.fWr.Len <> 0) or
+        // a parked backend has no receive posted. Reject EOF, socket error
+        // or unsolicited bytes before sending another request - never replay
+        if old.Aborted or
+           c.IsClosed or
+           (c.fRd.Len <> 0) or
+           (c.fWr.Len <> 0) or
            (c.fSocket.WaitFor(0, [neRead, neError]) <> []) then
           exit;
         taken := front.AcquireProxyIdle({Take=}true);
@@ -9053,7 +9067,8 @@ begin
         include(old.fFlags, fBackFinished);
         c.DetachRelay(false);
         try
-          if front.IsClosed or not BindEndpoint(c, ardReverse) then
+          if front.IsClosed or
+             not BindEndpoint(c, ardReverse) then
             exit;
           c.fHttp.CommandMethod := front.fHttp.CommandMethod;
           c.fHttp.CommandUri := fReuseUri;
@@ -9064,7 +9079,7 @@ begin
           c.fStartFailed := false;
           if c.PrepareRequestHeaders(self) <> soContinue then
             exit;
-          // Ordinary write completion, not a second TCP FinishConnect().
+          // ordinary write completion, not a second TCP FinishConnect()
           c.fWr.Append(c.fHttp.Head.Buffer, c.fHttp.Head.Len);
           c.fHttp.Head.Reset;
           if fWorkOwner.fSockets.SubscribeConnection('http reuse', c, pseWrite) then
@@ -9092,8 +9107,8 @@ var
   c: TAsyncConnection;
   pair: TAsyncConnectionRelay;
 begin
-  // A contended parked endpoint deferred work on the OLD relay. Resolve
-  // the new frontend attachment rather than keeping a cross-relay reference.
+  // a contended parked endpoint deferred work on the OLD relay. Resolve
+  // the new frontend attachment rather than keeping a cross-relay reference
   pair := nil;
   fWorkOwner.fConnectionLock.ReadOnlyLock;
   try
@@ -9117,8 +9132,8 @@ var
   front: THttpAsyncServerConnection;
   pc: TPollAsyncConnection;
 begin
-  // The old relay is no longer attached to the frontend. Check identity
-  // under its lock: never close a frontend that has already reused the socket.
+  // the old relay is no longer attached to the frontend - check identity
+  // under its lock: never close a frontend that has already reused the socket
   front := fWorkOwner.ConnectionFindAndWaitLock(fEndpoint[ardForward], false, 0);
   if front <> nil then
     try
@@ -9130,7 +9145,7 @@ begin
     finally
       front.UnLock(false);
     end;
-  // On contention the frontend's next idle sweep will queue us again.
+  // on contention the frontend's next idle sweep will queue us again
 end;
 
 procedure THttpAsyncExchange.ProcessParked(aWork: TAsyncRelayWork);
@@ -9146,7 +9161,8 @@ begin
   if not (fBackFinished in fFlags) then
   begin
     fSafe.Lock;
-    lost := fAborted or (fBackendClosed in fSharedFlags);
+    lost := fAborted or
+            (fBackendClosed in fSharedFlags);
     fSafe.UnLock;
     if not lost then
     begin
@@ -9155,7 +9171,8 @@ begin
         lost := not deferred
       else
         try
-          lost := c.IsClosed or (c.fSocket.WaitFor(0, [neRead, neError]) <> []);
+          lost := c.IsClosed or
+                  (c.fSocket.WaitFor(0, [neRead, neError]) <> []);
         finally
           c.UnLock(false);
         end;
@@ -9169,7 +9186,7 @@ end;
 
 procedure THttpAsyncExchange.OnParked;
 begin
-  // Descendants may discard per-request response policy/captured values here.
+  // descendants may discard per-request response policy/captured values here
 end;
 
 function THttpAsyncExchange.FinishBackend(AllowPark: boolean): boolean;
@@ -9180,7 +9197,8 @@ var
 begin
   result := true;
   if (fBackFinished in fFlags) or
-     (AllowPark and (fBackParked in fFlags)) then
+     (AllowPark and
+      (fBackParked in fFlags)) then
     exit;
   c := THttpAsyncClientConnection(fWorkOwner.TryLockRelayEndpoint(
     self, ardReverse, [arwClose], deferred));
@@ -9198,20 +9216,24 @@ begin
   try
     keep := AllowPark and fKeepBackend and
             (fFlags * [fCloseFront, fStopUpload, fUpgraded] = []) and
-            (fRequestDone in fFlags) and SlotEmpty(ardForward) and
-            not (ardReverse in fArmed) and not c.IsClosed and
-            (c.fRd.Len = 0) and (c.fWr.Len = 0) and
+            (fRequestDone in fFlags) and
+            SlotEmpty(ardForward) and
+            not (ardReverse in fArmed) and
+            not c.IsClosed and
+            (c.fRd.Len = 0) and
+            (c.fWr.Len = 0) and
             not c.HasFlagFast(fRelayWriting);
     if keep then
     begin
       fSafe.Lock;
-      keep := not fAborted and not (fBackendClosed in fSharedFlags);
+      keep := not fAborted and
+              not (fBackendClosed in fSharedFlags);
       fSafe.UnLock;
     end;
     if keep then
     begin
-      // The final read notification is consumed and there is no receive
-      // outstanding. Leave the old attachment dormant until reuse.
+      // the final read notification is consumed and there is no receive
+      // outstanding: leave the old attachment dormant until reuse
       c.fHttp.Reset;
       c.fHttp.CommandUri := '';
       c.fHttp.CommandMethod := '';
@@ -9278,7 +9300,8 @@ begin
     if fBackParked in fFlags then
     begin
       fWorkOwner.fRelayWorkSafe.Lock;
-      if not c.IsClosed and (front.fProxyIdle = nil) then
+      if not c.IsClosed and
+         (front.fProxyIdle = nil) then
       begin
         Retain; // frontend owns the dormant pair until reuse or disconnect
         front.fProxyIdle := self;

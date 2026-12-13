@@ -3576,7 +3576,8 @@ end;
 
 function IsUnix(Name: PUtf8Char): boolean;
 begin
-  result := (Name <> nil) and (PCardinal(Name)^ and $dfdfdfdf =
+  result := (Name <> nil) and
+            (PCardinal(Name)^ and $dfdfdfdf =
               ord('U') + ord('N') shl 8 + ord('I') shl 16 + ord('X') shl 24) and
             (PWord(Name + 4)^ = ord(':') + ord('/') shl 8);
 end;
@@ -6332,7 +6333,10 @@ begin
         tix := mormot.core.os.GetTickCount64;
         if Assigned(fOnGetOneIdle) then
           fOnGetOneIdle(self, tix);
-        if result or fWakeReceived or fTerminated or (tix >= endtix) then
+        if result or
+           fWakeReceived or
+           fTerminated or
+           (tix >= endtix) then
           exit;
         timeoutMS := endtix - tix;
       until false;
