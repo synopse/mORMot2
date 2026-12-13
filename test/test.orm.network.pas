@@ -195,7 +195,10 @@ begin
         result := HTTP_ASYNCRESPONSE;
       exit;
     end;
-  Ctxt.OutContent := 'ok';
+  if Ctxt.Url = '/root/upload' then
+    Ctxt.OutContent := Ctxt.InContentType
+  else
+    Ctxt.OutContent := 'ok';
   Ctxt.OutContentType := TEXT_CONTENT_TYPE;
   result := HTTP_SUCCESS;
 end;
@@ -203,6 +206,16 @@ end;
 procedure TTestClientServerAccess.HttpClientRetryOptions;
 var
   srv: THttpAsyncServer;
+
+  procedure CheckUpload(cli: TRestHttpClientSocket; head: RawUtf8;
+    const expected: RawUtf8);
+  var
+    data, resp: RawUtf8;
+  begin
+    data := '{"invoice":123}';
+    CheckEqual(cli.Uri('root/upload', 'POST', @resp, @head, @data), HTTP_SUCCESS);
+    CheckEqual(resp, expected, 'upload content type');
+  end;
 
   procedure Run(const method: RawUtf8; options: THttpClientOptions;
     expectedStatus, expectedCount: integer; direct: boolean);
@@ -239,6 +252,9 @@ var
           cli.Socket.Close;
           CheckEqual(cli.Uri('root/ok', 'POST'), HTTP_SUCCESS,
             'safe retry before sending');
+          // A JSON file sent as a RawBlob must remain a binary argument.
+          CheckUpload(cli, BINARY_CONTENT_TYPE_HEADER, BINARY_CONTENT_TYPE);
+          CheckUpload(cli, '', JSON_CONTENT_TYPE);
         end;
       end;
       data := 'item=42';
