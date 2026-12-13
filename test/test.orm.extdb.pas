@@ -29,6 +29,9 @@ uses
   mormot.db.sql,
   mormot.db.sql.sqlite3,
   mormot.db.sql.oledb,
+  {$ifdef USEIBX}
+  mormot.db.sql.ibx,
+  {$endif USEIBX}
   mormot.db.nosql.bson,
   mormot.db.raw.sqlite3,
   mormot.db.raw.sqlite3.static,
@@ -1446,14 +1449,44 @@ var
   conn: TSqlDBConnection;
   raised: boolean;
 
-  function Count(const table: RawUtf8): integer;
+  function Count(db: TSqlDBConnectionProperties; const table: RawUtf8): integer;
   begin
-    with props.Execute(FormatUtf8('select count(*) from %', [table]), []) do
+    with db.Execute(FormatUtf8('select count(*) from %', [table]), []) do
     begin
       CheckUtf8(Step, table);
       result := ColumnInt(0);
     end;
   end;
+
+  {$ifdef USEIBX}
+  // Requires FBIntf and the embedded Firebird engine.
+  procedure CheckIbxRollback;
+  var
+    db: TSqlDBIbxConnectionProperties;
+    c: TSqlDBIbxConnection;
+    fn: TFileName;
+  begin
+    fn := TemporaryFileName(GetCurrentDir);
+    db := TSqlDBIbxConnectionProperties.Create('', StringToUtf8(fn), '', '');
+    try
+      db.ExecuteNoResult('create table items(id integer primary key)', []);
+      c := db.MainConnection as TSqlDBIbxConnection;
+      c.StartTransaction;
+      db.ExecuteNoResult('insert into items values (1)', []);
+      c.Commit;
+      c.StartTransaction;
+      db.ExecuteNoResult('insert into items values (2)', []);
+      c.Rollback;
+      CheckEqual(c.TransactionCount, 0);
+      Check(not c.Transaction.InTransaction, 'IBX rollback');
+      c.Disconnect;
+      CheckEqual(Count(db, 'items'), 1, 'IBX after reconnect');
+    finally
+      db.Free;
+      DeleteFile(fn);
+    end;
+  end;
+  {$endif USEIBX}
 
 begin
   // a failed COMMIT (here a SQLite3 deferred foreign key) left the connection
@@ -1475,7 +1508,7 @@ begin
       Check(props.SharedTransaction(1, transCommitWithoutException) = nil, 'commit');
       CheckEqual(conn.TransactionCount, 0, 'counter');
       Check(not TSqlDBSQLite3Connection(conn).DB.TransactionActive, 'rolled back');
-      CheckEqual(Count('c'), 0, 'row rolled back');
+      CheckEqual(Count(props, 'c'), 0, 'row rolled back');
       // another transaction counted on the same connection is kept as such
       conn := props.SharedTransaction(1, transBegin);
       Check(conn <> nil, 'begin 2');
@@ -1487,7 +1520,7 @@ begin
       Check(TSqlDBSQLite3Connection(conn).DB.TransactionActive, 'left to its owner');
       conn.Rollback;
       CheckEqual(conn.TransactionCount, 0, 'counter 2');
-      CheckEqual(Count('p'), 0, 'owner rolled back');
+      CheckEqual(Count(props, 'p'), 0, 'owner rolled back');
       // with exception: same cleaning, and the error is propagated
       conn := props.SharedTransaction(1, transBegin);
       props.ExecuteNoResult('INSERT INTO c VALUES (999)', []);
@@ -1511,6 +1544,9 @@ begin
     props.Free;
     DeleteFile('sharedtx.db3');
   end;
+  {$ifdef USEIBX}
+  CheckIbxRollback;
+  {$endif USEIBX}
 end;
 
 procedure TTestExternalDatabase.StatementCacheLostConnection;

@@ -1336,12 +1336,8 @@ begin
   inherited Rollback;
   if fTransaction = nil then
     ESqlDBIbx.RaiseUtf8('Invalid %.Rollback call', [self]);
-  try
-    if InTransaction then
-       fTransaction.Rollback;
-  except
-    raise;
-  end;
+  if fTransaction.InTransaction then
+    fTransaction.Rollback;
 end;
 
 
