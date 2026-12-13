@@ -1808,6 +1808,14 @@ begin
 end;
 
 type
+  TTestPipeStream = class(TPipeStreamAbstract)
+  public
+    Notifications: array[boolean] of integer;
+    NotifyLocked: boolean;
+  protected
+    procedure Notify(wr: boolean); override;
+  end;
+
   TPipeThread = class(TLoggedThread)
   protected
     Pipe: TPipeStream;
@@ -1858,9 +1866,19 @@ begin
   end;
 end;
 
+procedure TTestPipeStream.Notify(wr: boolean);
+begin
+  inc(Notifications[wr]);
+  if fLock.TryLock then
+    fLock.UnLock
+  else
+    NotifyLocked := true;
+end;
+
 procedure TTestCoreBase.TStreamSlow(Context: TObject);
 var
   P: TPipeStream;
+  A: TTestPipeStream;
   R, W: TPipeThread;
   s1, s2: TStream;
   S, D: RawUtf8;
@@ -1872,6 +1890,58 @@ var
   tmp: TBuffer1K; // small 1K buffer to stress (should be e.g. 64KB in practice)
 begin
   S := RandomAnsi7(100000);
+  // same ring buffer without any TSynEvent: asynchronous readiness edges
+  A := TTestPipeStream.Create(8);
+  try
+    A.Options := [psoReadNonBlocking, psoWriteNonBlocking];
+    CheckEqual(A.Read(tmp, SizeOf(tmp)), 0, 'empty pipe');
+    CheckEqual(A.Notifications[false], 0);
+    CheckEqual(A.Write(pointer(S)^, 3), 3);
+    CheckEqual(A.Notifications[false], 1, 'empty -> readable');
+    CheckEqual(A.Write(PAnsiChar(pointer(S))[3], 8), 5, 'partial write');
+    CheckEqual(A.Notifications[false], 1, 'already readable');
+    CheckEqual(A.Pending, A.Capacity);
+    CheckEqual(A.Write(PAnsiChar(pointer(S))[8], 1), 0, 'full pipe');
+    CheckEqual(A.Read(tmp, 5), 5);
+    CheckEqual(crc32c(0, @tmp, 5), crc32c(0, pointer(S), 5));
+    CheckEqual(A.Notifications[true], 1, 'full -> writable');
+    CheckEqual(A.Read(tmp, 1), 1);
+    CheckEqual(crc32c(0, @tmp, 1), crc32c(0, PAnsiChar(pointer(S)) + 5, 1));
+    CheckEqual(A.Notifications[true], 1, 'already writable');
+    CheckEqual(A.Write(PAnsiChar(pointer(S))[8], 6), 6, 'wrap around');
+    CheckEqual(A.Read(tmp, SizeOf(tmp)), 8);
+    CheckEqual(crc32c(0, @tmp, 8), crc32c(0, PAnsiChar(pointer(S)) + 6, 8));
+    CheckEqual(A.Notifications[true], 2);
+    CheckEqual(A.Pending, 0);
+    CheckEqual(A.Position, 14);
+    CheckEqual(A.Read(tmp, SizeOf(tmp)), 0);
+    CheckEqual(A.Write(PAnsiChar(pointer(S))[14], 1), 1);
+    CheckEqual(A.Notifications[false], 2, 'readable again');
+    A.Abort;
+    Check(A.Closed);
+    CheckEqual(A.Notifications[false], 3, 'abort reader');
+    CheckEqual(A.Notifications[true], 3, 'abort writer');
+    CheckEqual(A.Read(tmp, 1), -1);
+    CheckEqual(A.Write(tmp, 1), -1);
+    A.Abort;
+    CheckEqual(A.Notifications[false], 3, 'idempotent abort');
+    CheckEqual(A.Notifications[true], 3);
+    Check(not A.NotifyLocked, 'notifications outside the pipe lock');
+  finally
+    A.Free;
+  end;
+  // without non-blocking options the default WaitNotify() still never waits
+  A := TTestPipeStream.Create(8);
+  try
+    CheckEqual(A.Read(tmp, 1), 0);
+    CheckEqual(A.Write(pointer(S)^, 9), 8);
+    CheckEqual(A.Write(tmp, 1), 0);
+    A.ExpectedSize := 8;
+    CheckEqual(A.Read(tmp, SizeOf(tmp)), 8);
+    CheckEqual(A.Read(tmp, 1), 0, 'expected size reached');
+  finally
+    A.Free; // also tests implicit Abort in the abstract destructor
+  end;
   // validate TBufferedStreamReader
   D := S;
   s1 := TRawByteStringStream.Create(S);

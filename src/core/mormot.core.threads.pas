@@ -1902,23 +1902,29 @@ type
   /// define TPipeStream optional behavior
   TPipeStreamOptions = set of TPipeStreamOption;
 
-  /// a TStream which transmits its Write() method buffer into its blocking Read()
+  /// abstract TStream which transmits its Write() method into its Read()
   // - used e.g. to efficiently synchronize/pipe data between two threads,
   // as exactly one producer/Write thread and one consumer/Read thread
   // - purpose is to replace e.g. a TFileStream with some asynchronous source
   // of data, e.g. a HTTP request made in its background thread
-  TPipeStream = class(TStreamWithNoSeek)
+  // - descendants supply their own notification/waiting mechanism
+  TPipeStreamAbstract = class(TStreamWithNoSeek)
   protected
-    fLock: TLightLock;  // enough to protect MoveFast + TSynEvent.ResetEvent
+    fLock: TLightLock;  // protects MoveFast + ResetNotify
+    fOptions: TPipeStreamOptions;
     fBuffer: PAnsiChar; // =nil after Close
     fBufferSize, fPending: integer;
     fReadPos, fWritePos: integer;
     fReadTimeout, fWriteTimeout: cardinal;
-    fCanRead: TSynEvent;
-    fCanWrite: TSynEvent;
-    fOptions: TPipeStreamOptions;
     fOnClose: TNotifyEvent;
     fCallingThread: array[{wr=}boolean] of TThreadID;
+    // wr=false for the reader, wr=true for the writer
+    // called outside fLock on readiness transitions or Abort; should not raise
+    procedure Notify(wr: boolean); virtual; abstract;
+    // called within fLock before checking/consuming the available data/space
+    procedure ResetNotify(wr: boolean); virtual;
+    // called outside fLock; default false means no blocking wait
+    function WaitNotify(wr: boolean): boolean; virtual;
     procedure CheckCallingThread(wr: boolean);
     function DoClose(wr: boolean): integer;
     function GetSize: Int64; override;
@@ -1928,6 +1934,7 @@ type
     constructor Create(aBufSize: cardinal = 65536); reintroduce;
     /// finalize this instance and its buffer
     // - both producer/consumer threads should not use this instance from now on
+    // - descendants must call Abort before releasing notification resources
     destructor Destroy; override;
     /// abort/close any blocking Read/Write process
     // - as eventually called by Destroy - so you should not have to call this
@@ -1935,17 +1942,17 @@ type
     // - will force Read() and Write() to return -1 from now on or raise exception
     procedure Abort; virtual;
     /// read up to Count bytes waiting for data sent on Write()
-    // - this method blocks when the internal buffer is empty (Pending = 0)
+    // - this method may block when the internal buffer is empty (Pending = 0)
     // - may return less than Count bytes if there is some data in the buffer
-    // - return 0 if aReadTimeout has been reached or psoReadNonBlocking was set
+    // - return 0 if no data is available in non-blocking mode or on timeout
     // - return -1 or raise exception if the pipe has been invalidated by Abort
     // - by default, TPipeStream.Position/Size reflect the total number of bytes
     // from Read(), unless the psoWritePosition option is set
     function Read(var Buffer; Count: Longint): Longint; override;
     /// send Count bytes to the corresponding Read() on the other side of pipe
-    // - blocks when the internal buffer is full, until Count bytes are sent
-    // - write less than Count bytes only if aWriteTimeout has been reached,
-    // or if psoWritePartial/psoWriteNonBlocking options have been set
+    // - may block when the internal buffer is full, until Count bytes are sent
+    // - may write less than Count bytes in non-blocking mode, on timeout,
+    // or if psoWritePartial has been set
     // - return -1 or raise exception if the pipe has been invalidated by Abort
     function Write(const Buffer; Count: Longint): Longint; override;
     /// check if Abort has been called and pipe process was stopped
@@ -1976,6 +1983,22 @@ type
     /// called by Destroy/Abort e.g. to force shutdown of the running threads
     property OnClose: TNotifyEvent
       read fOnClose write fOnClose;
+  end;
+
+  /// a pipe with TSynEvent-based blocking Read/Write synchronization
+  // - preserves the historical TPipeStream behavior, including timeouts
+  TPipeStream = class(TPipeStreamAbstract)
+  protected
+    fCanRead: TSynEvent;
+    fCanWrite: TSynEvent;
+    procedure Notify(wr: boolean); override;
+    procedure ResetNotify(wr: boolean); override;
+    function WaitNotify(wr: boolean): boolean; override;
+  public
+    /// initialize this TStream and its internal buffer
+    constructor Create(aBufSize: cardinal = 65536); reintroduce;
+    /// finalize this instance and its buffer
+    destructor Destroy; override;
   end;
 
   /// abstract TPipeStream class holding a Thread for background Write() process
@@ -5404,9 +5427,9 @@ end;
 
 { ************* TPipeStream Read/Write synchronization between two threads }
 
-{ TPipeStream }
+{ TPipeStreamAbstract }
 
-constructor TPipeStream.Create(aBufSize: cardinal);
+constructor TPipeStreamAbstract.Create(aBufSize: cardinal);
 begin
   inherited Create;
   fBufferSize := NextPowerOfTwo(aBufSize); // for efficient "and size-1" modulo
@@ -5414,37 +5437,42 @@ begin
   fWriteTimeout := INFINITE;
   fSize := -1; // eventual Size metadata is disabled by default
   GetMem(fBuffer, fBufferSize);
-  fCanRead := TSynEvent.Create;
-  fCanWrite := TSynEvent.Create;
-  fCanWrite.SetEvent; // initially empty => writable
 end;
 
-destructor TPipeStream.Destroy;
+destructor TPipeStreamAbstract.Destroy;
 begin
-  Abort; // do-nothing if already called
-  fCanRead.Free;
-  fCanWrite.Free;
+  if fBuffer <> nil then
+    Abort; // a descendant may have already called it
   inherited Destroy;
 end;
 
-procedure TPipeStream.Abort;
+procedure TPipeStreamAbstract.Abort;
 begin
   fLock.Lock;
   try
-    if fBuffer <> nil then // make the method re-entrant (e.g. from Destroy)
-    begin
-      DoTerminate;
-      FreeMem(fBuffer);
-    end;
-    fBuffer := nil;    // mark as closed
+    if fBuffer = nil then
+      exit; // already closed: don't notify again (e.g. inherited Destroy)
+    DoTerminate;
+    FreeMem(fBuffer);
+    fBuffer := nil; // mark as closed
   finally
     fLock.UnLock;
   end;
-  fCanRead.SetEvent; // always release both Read() and Write() methods
-  fCanWrite.SetEvent;
+  Notify(false); // release both Read() and Write() methods
+  Notify(true);
 end;
 
-procedure TPipeStream.DoTerminate;
+procedure TPipeStreamAbstract.ResetNotify(wr: boolean);
+begin
+  // no event to reset in a non-blocking descendant
+end;
+
+function TPipeStreamAbstract.WaitNotify(wr: boolean): boolean;
+begin
+  result := false; // no blocking wait by default
+end;
+
+procedure TPipeStreamAbstract.DoTerminate;
 begin
   if Assigned(fOnClose) then
   try
@@ -5457,7 +5485,7 @@ end;
 const
   _RW: array[boolean] of TShort7 = ('Read', 'Write');
 
-procedure TPipeStream.CheckCallingThread(wr: boolean);
+procedure TPipeStreamAbstract.CheckCallingThread(wr: boolean);
 var
   tid: TThreadID;
 begin
@@ -5469,12 +5497,12 @@ begin
       ESynThread.RaiseUtf8('%.% called from wrong thread', [self, _RW[wr]]);
 end;
 
-function TPipeStream.Closed: boolean;
+function TPipeStreamAbstract.Closed: boolean;
 begin
   result := fBuffer = nil;
 end;
 
-function TPipeStream.DoClose(wr: boolean): integer;
+function TPipeStreamAbstract.DoClose(wr: boolean): integer;
 begin
   if (fSize >= 0) and
      (fPosition = fSize) then
@@ -5490,7 +5518,7 @@ begin
   ESynThread.RaiseUtf8('%.% called after Abort', [self, _RW[wr]]);
 end;
 
-function TPipeStream.Read(var Buffer; Count: Longint): Longint;
+function TPipeStreamAbstract.Read(var Buffer; Count: Longint): Longint;
 var
   tail: integer;
   wakewriter: boolean;
@@ -5518,7 +5546,7 @@ begin
          (fSize >= 0) and
          (fPosition >= fSize) then
         break; // return with result = 0 if reached expected size
-      fCanRead.ResetEvent;
+      ResetNotify(false);
       if fPending > 0 then
       begin
         wakewriter := fPending = fBufferSize; // Write() blocks on full buffer
@@ -5536,7 +5564,7 @@ begin
     finally
       fLock.UnLock;
       if wakewriter then
-        fCanWrite.SetEvent; // trigger to fill some more from Write()
+        Notify(true); // trigger to fill some more from Write()
     end;
     if Closed then
     begin
@@ -5544,11 +5572,11 @@ begin
       exit;
     end;
   until (psoReadNonBlocking in fOptions) or
-        not fCanRead.WaitForSafe(fReadTimeout, not(psoReadCheckSynchronize in fOptions));
+        not WaitNotify(false);
   result := 0; // emulate to return 0 on timeout or non-blocking
 end;
 
-function TPipeStream.Write(const Buffer; Count: Longint): Longint;
+function TPipeStreamAbstract.Write(const Buffer; Count: Longint): Longint;
 var
   avail, towrite, tail: integer;
   wakereader: boolean;
@@ -5573,7 +5601,7 @@ begin
         result := DoClose(true);
         exit;
       end;
-      fCanWrite.ResetEvent;
+      ResetNotify(true);
       wakereader := fPending = 0; // Read() blocks on empty buffer
       avail := fBufferSize - fPending;
       if avail > 0 then
@@ -5594,7 +5622,7 @@ begin
       fLock.UnLock;
     end;
     if wakereader then
-      fCanRead.SetEvent; // trigger to consume some more from Read()
+      Notify(false); // trigger to consume some more from Read()
     if Closed then
     begin
       result := DoClose(true);
@@ -5604,14 +5632,62 @@ begin
         (psoWriteNonBlocking in fOptions) or
         ((result <> 0) and
          (psoWritePartial in fOptions)) or    // optional partial Write()
-        not fCanWrite.WaitFor(fWriteTimeout); // partial Write() on timeout
+        not WaitNotify(true); // partial Write() on timeout
 end;
 
-function TPipeStream.GetSize: Int64;
+function TPipeStreamAbstract.GetSize: Int64;
 begin
   result := fSize; // custom ExpectedSize meta-data value
   if result < 0 then
     result := fPosition;
+end;
+
+
+{ TPipeStream }
+
+constructor TPipeStream.Create(aBufSize: cardinal);
+begin
+  inherited Create(aBufSize);
+  fCanRead := TSynEvent.Create;
+  fCanWrite := TSynEvent.Create;
+  fCanWrite.SetEvent; // initially empty => writable
+end;
+
+destructor TPipeStream.Destroy;
+begin
+  Abort; // notify before destroying the events
+  fCanRead.Free;
+  fCanWrite.Free;
+  inherited Destroy;
+end;
+
+procedure TPipeStream.Notify(wr: boolean);
+var
+  event: TSynEvent;
+begin
+  if wr then
+    event := fCanWrite
+  else
+    event := fCanRead;
+  if event <> nil then // constructor may fail before allocate both
+    event.SetEvent;
+end;
+
+procedure TPipeStream.ResetNotify(wr: boolean);
+begin
+  if wr then
+    fCanWrite.ResetEvent
+  else
+    fCanRead.ResetEvent;
+end;
+
+function TPipeStream.WaitNotify(wr: boolean): boolean;
+begin
+  if wr then
+    result := fCanWrite.WaitFor(fWriteTimeout)
+  else
+    result := fCanRead.WaitForSafe(fReadTimeout,
+      not(psoReadCheckSynchronize in fOptions));
 end;
 
 
