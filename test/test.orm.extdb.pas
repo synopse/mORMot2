@@ -91,6 +91,8 @@ type
     procedure SharedTransactionCommitFailure;
     /// NewStatementPrepared() cache after a connection lost without Disconnect
     procedure StatementCacheLostConnection;
+    /// split an external BATCH DELETE and clear the associated references
+    procedure BatchDelete;
     /// initialize needed RESTful client (and server) instances
     // - i.e. a RESTful direct access to an external DB
     procedure ExternalRecords;
@@ -216,7 +218,7 @@ type
     procedure CacheChanged(Sender: TObject);
   public
     Lost: boolean;
-    Created, Destroyed, PublishedRefCount: integer;
+    Created, Destroyed, PublishedRefCount, BoundIDs: integer;
     procedure WatchCachePublication;
     function IsConnected: boolean; override;
     function NewStatement: TSqlDBStatement; override;
@@ -225,6 +227,8 @@ type
   TSqlDBSQLite3StatementCounted = class(TSqlDBSQLite3Statement)
   public
     Num: integer; // 1,2,3... in creation order
+    procedure BindArray(Param: integer; ParamType: TSqlDBFieldType;
+      const Values: TRawUtf8DynArray; ValuesCount: integer); override;
     destructor Destroy; override;
   end;
 
@@ -295,6 +299,25 @@ begin
   inc(Created);
   result := TSqlDBSQLite3StatementCounted.Create(self);
   TSqlDBSQLite3StatementCounted(result).Num := Created;
+end;
+
+procedure TSqlDBSQLite3StatementCounted.BindArray(Param: integer;
+  ParamType: TSqlDBFieldType; const Values: TRawUtf8DynArray; ValuesCount: integer);
+var
+  i: integer;
+begin
+  // emulate array binding of a single DELETE parameter on SQLite3
+  inherited BindArray(Param, ParamType, Values, ValuesCount);
+  inc(TSqlDBSQLite3ConnectionLost(Connection).BoundIDs, ValuesCount);
+  for i := 0 to ValuesCount - 1 do
+  begin
+    if i <> 0 then
+    begin
+      ExecutePrepared;
+      Reset;
+    end;
+    Bind(Param, GetInt64(pointer(Values[i])));
+  end;
 end;
 
 destructor TSqlDBSQLite3StatementCounted.Destroy;
@@ -1634,6 +1657,64 @@ begin
     end;
   finally
     model.Free;
+  end;
+end;
+
+procedure TTestExternalDatabase.BatchDelete;
+var
+  props: TSqlDBConnectionProperties;
+  model: TOrmModel;
+  server: TRestServerDB;
+  link: TOrmTestJoin;
+  batch: TRestBatch;
+  res: TIDDynArray;
+  i: integer;
+begin
+  props := TSqlDBSQLite3ConnectionPropertiesLost.Create(
+    SQLITE_MEMORY_DATABASE_NAME, '', '', '');
+  model := TOrmModel.Create([TOrmPeopleExt, TOrmTestJoin]);
+  try
+    TSqlDBConnectionPropertiesHook(props).fBatchSendingAbilities := [cDelete];
+    props.BatchMaxSentAtOnce := 3;
+    OrmMapExternal(model, TOrmPeopleExt, props, 'BatchPeople');
+    server := TRestServerDB.Create(model, SQLITE_MEMORY_DATABASE_NAME);
+    try
+      server.Server.CreateMissingTables;
+      link := TOrmTestJoin.Create;
+      try
+        for i := 1 to 6 do
+        begin
+          props.ExecuteNoResult('insert into BatchPeople (ID) values (?)', [i]);
+          link.IDValue := 0;
+          link.People := TOrmPeopleExt(i);
+          CheckEqual(server.Orm.Add(link, true), i);
+        end;
+        batch := TRestBatch.Create(server.Orm, TOrmPeopleExt, 1000);
+        try
+          for i := 1 to 5 do
+            CheckEqual(batch.Delete(i), i - 1);
+          CheckEqual(server.Orm.BatchSend(batch, res), HTTP_SUCCESS);
+        finally
+          batch.Free;
+        end;
+        CheckEqual(TSqlDBSQLite3ConnectionLost(props.MainConnection).BoundIDs, 5);
+        CheckEqual(server.Orm.TableRowCount(TOrmPeopleExt), 1);
+        for i := 1 to 5 do
+        begin
+          Check(server.Orm.Retrieve(i, link));
+          CheckEqual(link.People.ID, 0);
+        end;
+        Check(server.Orm.Retrieve(6, link));
+        CheckEqual(link.People.ID, 6);
+      finally
+        link.Free;
+      end;
+    finally
+      server.Free;
+    end;
+  finally
+    model.Free;
+    props.Free;
   end;
 end;
 
