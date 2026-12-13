@@ -3239,7 +3239,9 @@ begin
           if fDebugLog <> nil then
             fDebugLog.Add.Log(sllTrace, '% % closed by AfterWrite handle=%',
               [caller, pointer(connection.fSocket), connection.Handle], self);
-          connection.fWr.Clear;
+          // keep drained storage for the existing connection instance GC
+          if connection.fWr.Len <> 0 then
+            connection.fWr.Clear;
         end;
       soWaitWrite:
         ObjArrayAdd(fWaitingWrite.Items, connection,
@@ -3503,11 +3505,8 @@ begin
     begin
       posted := false;
       try
-        if endpoint.fWr.Capacity <> ASYNC_RELAY_SLOT_SIZE then
-        begin
-          endpoint.fWr.Clear;
-          endpoint.fWr.Reserve(ASYNC_RELAY_SLOT_SIZE);
-        end;
+        // reserve never shrinks: append needs 32 bytes of extra capacity
+        endpoint.fWr.Reserve(ASYNC_RELAY_SLOT_SIZE + 32);
         endpoint.fWr.Append(data, count);
         endpoint.SetFlag(fRelayWriting);
         sockets := aOwner.fSockets;
@@ -7956,7 +7955,7 @@ begin
      (rfProgressiveStatic in fHttp.ResponseFlags) then
     fServer.DoProgressiveRequestFree(fHttp);
   fHttp.ProcessDone;   // ContentStream.Free
-  fHttp.Process.Clear; // CompressContentAndFinalizeHead may have allocated it
+  fHttp.Process.Reset; // keep storage until reuse or ReleaseReadMemoryOnIdle
   if ClearFlag(fProcessing) then
     LockedDec32(@fServer.fCurrentProcess);
   if Assigned(fServer.fOnAfterResponse) then

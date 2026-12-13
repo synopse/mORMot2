@@ -4544,7 +4544,7 @@ begin
         begin
           // single socket send() is possible (body fits in the sending buffer)
           result := @Process; // DoRequest will use the Process buffer
-          Process.Reserve(Head.Len + ContentLength);
+          Process.Reserve(Head.Len + ContentLength + 32); // Append overhead
           Process.Append(Head.Buffer, Head.Len);
           Process.Append(fContentPos, ContentLength);
           Content := ''; // release ASAP
