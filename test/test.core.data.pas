@@ -109,6 +109,9 @@ uses
   mormot.net.sock,
   mormot.db.core,
   mormot.db.nosql.bson,
+  {$ifndef MONGO_OLDPROTOCOL}
+  mormot.db.nosql.mongodb,
+  {$endif MONGO_OLDPROTOCOL}
   {$ifdef TEST_DBRAD}
   fmtbcd,
   mormot.db.rad,
@@ -6902,6 +6905,23 @@ var
   st: string;
   timer: TPrecisionTimer;
   dec: TDecimal128;
+  {$ifndef MONGO_OLDPROTOCOL}
+  cursor: TMongoReplyCursor;
+
+  procedure ReadMongoBatch(const body: RawUtf8);
+  var
+    reply: TMongoReply;
+  begin
+    // OP_MSG consists of the wire header, flags, section kind and BSON body.
+    SetLength(reply, SizeOf(TMongoWireHeader) + 5);
+    FillCharFast(pointer(reply)^, length(reply), 0);
+    reply := reply + Bson(body);
+    PMongoWireHeader(reply)^.MessageLength := length(reply);
+    PMongoWireHeader(reply)^.OpCode := 2013;
+    cursor.Init(nil, reply, 0);
+    cursor.ExtractBatch;
+  end;
+  {$endif MONGO_OLDPROTOCOL}
 
   procedure CheckElemIsBsonArray;
   var
@@ -6943,6 +6963,13 @@ begin
   CheckEqual(ord(bbtEncryptedBsonValue), $06);
   CheckEqual(ord(bbtCompressedBsonColumn), $07);
   CheckEqual(ord(bbtUser), $80);
+  {$ifndef MONGO_OLDPROTOCOL}
+  ReadMongoBatch('{cursor:{id:5200000123,firstBatch:[{qty:2}]},ok:1}');
+  CheckEqual(cursor.DocumentCount, 1);
+  CheckEqual(cursor.CursorID, Int64(5200000123), 'getMore required');
+  ReadMongoBatch('{cursor:{id:0,nextBatch:[{qty:3}]},ok:1}');
+  CheckEqual(cursor.CursorID, 0, 'last batch');
+  {$endif MONGO_OLDPROTOCOL}
   CheckEqual(SizeOf(TBsonObjectID), 12);
   CheckEqual(SizeOf(TBsonVariantData), SizeOf(variant));
   Check(@PBsonVariantData(nil)^.VBlob = @PVarData(nil)^.VAny);
