@@ -157,6 +157,10 @@ unit mormot.core.fpcx64mm;
 // - up to 64 blocks and 64MB are kept, each of 32MB at most, and the most
 // recently released block is reused, if not bigger than twice the request
 // - a growing ReallocMem() also tries those blocks before calling mremap()
+// - aging: every 1024 FreeMem() of a large block, the blocks which were not
+// reused since the previous such sweep are released to the OS - with no more
+// large blocks activity, ReleaseLargeCache() should be called instead, as
+// the mormot.net.async servers do every 16 seconds
 // - defined for FPCMM_SERVER: ex/lang-cmp returning 8MB responses to 50
 // connections on Linux went from 900 to 2100 requests per second (2300 with
 // the libc MM), and its peak RSS from 430MB to 460MB (1050MB with the libc MM)
@@ -339,6 +343,17 @@ function _MemSize(P: pointer): PtrUInt; inline;
 // - note that FPC GetHeapStatus and GetFPCHeapStatus is only about the
 // current thread (irrelevant for sure) whereas CurrentHeapStatus is global
 function CurrentHeapStatus: TMMStatus;
+
+/// release to the OS the large blocks kept for reuse by FPCMM_LARGECACHE
+// - those blocks are also released when not reused during some large blocks
+// activity, so this call is only needed after a peak of memory use, in a
+// process which won't release any large block for a while - it is what
+// malloc_trim() does for the libc memory manager
+// - if aged is true, only release the blocks which were already kept at the
+// previous call and not reused since: could be called from a timer with no
+// impact on a busy server, e.g. via mormot.core.log ReleaseMemoryManagerCache()
+// - returns the number of bytes released, i.e. 0 without FPCMM_LARGECACHE
+function ReleaseLargeCache(aged: boolean = false): PtrUInt;
 
 {$ifdef FPCMM_STANDALONE}
 
@@ -1241,6 +1256,7 @@ const
   LargeCacheMaxCount         = 64;        // released large blocks to keep
   LargeCacheMaxBytes         = 64 shl 20; // up to 64MB in total
   LargeCacheMaxBlockSize     = 32 shl 20; // bigger blocks are not kept
+  LargeCacheAging            = 1024;      // FreeMem() between two sweeps
   {$endif FPCMM_LARGECACHE}
 
 // all T*BlockInfo variables are local to this unit, so are FPC_PIC compatible
@@ -1270,6 +1286,10 @@ var
   // released large blocks, oldest first - protected by LargeBlocksLocked
   // - Size is stored so that the lookup won't touch any (cold) block header
   LargeCacheCount: PtrInt;
+  // aging: LargeCache[0 .. LargeCacheOld - 1] were already there at the last
+  // sweep, and will be released to the OS by the next one, unless reused
+  LargeCacheOld: PtrInt;
+  LargeCacheFrees: PtrInt; // FreeMem() of large blocks since the last sweep
   LargeCache: array[0 .. LargeCacheMaxCount - 1] of record
     Header: PLargeBlockHeader;
     Size: PtrUInt;
@@ -1757,6 +1777,8 @@ begin
   new := LargeCache[i].Header;
   dec(HeapStatus.LargeCacheBytes, LargeCache[i].Size);
   dec(LargeCacheCount);
+  if i < LargeCacheOld then
+    dec(LargeCacheOld); // reused since the last sweep
   if i < LargeCacheCount then
     Move(LargeCache[i + 1], LargeCache[i],
       (LargeCacheCount - i) * SizeOf(LargeCache[0]));
@@ -1768,27 +1790,53 @@ begin
   result := new;
 end;
 
+// within LargeBlocksLocked: chain the n oldest blocks before next
+function PurgeLargeCache(n: PtrInt; next: PLargeBlockHeader): PLargeBlockHeader;
+var
+  i: PtrInt;
+begin
+  result := next;
+  if n = 0 then
+    exit;
+  for i := 0 to n - 1 do
+  begin
+    dec(HeapStatus.LargeCacheBytes, LargeCache[i].Size);
+    next := LargeCache[i].Header;
+    next.NextLargeBlockHeader := result;
+    result := next;
+  end;
+  dec(LargeCacheCount, n);
+  Move(LargeCache[n], LargeCache[0], LargeCacheCount * SizeOf(LargeCache[0]));
+  dec(LargeCacheOld, n);
+  if LargeCacheOld < 0 then
+    LargeCacheOld := 0;
+end;
+
+// within LargeBlocksLocked: chain the blocks not reused since the last sweep
+function SweepLargeCache: PLargeBlockHeader;
+begin
+  result := PurgeLargeCache(LargeCacheOld, nil);
+  LargeCacheOld := LargeCacheCount; // for the next sweep
+  LargeCacheFrees := 0;
+end;
+
 // within LargeBlocksLocked: returns the chained blocks to release to the OS
 function ReleaseLargeBlockToCache(header: PLargeBlockHeader;
   size: PtrUInt): PLargeBlockHeader;
-var
-  oldest: PLargeBlockHeader;
 begin
-  header.NextLargeBlockHeader := nil;
-  result := header;
-  if size > LargeCacheMaxBlockSize then
-    exit;
   result := nil;
+  inc(LargeCacheFrees);
+  if LargeCacheFrees = LargeCacheAging then
+    result := SweepLargeCache; // aging with no timer nor clock
+  if size > LargeCacheMaxBlockSize then
+  begin
+    header.NextLargeBlockHeader := result;
+    result := header;
+    exit;
+  end;
   while (LargeCacheCount = LargeCacheMaxCount) or
         (HeapStatus.LargeCacheBytes + size > LargeCacheMaxBytes) do
-  begin
-    oldest := LargeCache[0].Header;
-    dec(HeapStatus.LargeCacheBytes, LargeCache[0].Size);
-    dec(LargeCacheCount);
-    Move(LargeCache[1], LargeCache[0], LargeCacheCount * SizeOf(LargeCache[0]));
-    oldest.NextLargeBlockHeader := result;
-    result := oldest;
-  end;
+    result := PurgeLargeCache(1, result);
   inc(header.BlockSizeAndFlags, IsFreeBlockFlag); // as FreeLargeBlock() expects
   LargeCache[LargeCacheCount].Header := header;
   LargeCache[LargeCacheCount].Size := size;
@@ -1840,6 +1888,45 @@ begin
   OsFreeLarge(ptr, size);
 end;
 
+{$ifdef FPCMM_LARGECACHE}
+
+// outside of LargeBlocksLocked: release the chained blocks to the OS
+procedure FreeLargeChained(header: PLargeBlockHeader);
+var
+  next: PLargeBlockHeader;
+begin
+  while header <> nil do
+  begin
+    next := header.NextLargeBlockHeader;
+    FreeLarge(header, DropMediumAndLargeFlagsMask and header.BlockSizeAndFlags);
+    header := next;
+  end;
+end;
+
+function ReleaseLargeCache(aged: boolean): PtrUInt;
+var
+  header: PLargeBlockHeader;
+begin
+  LockLargeBlocks;
+  result := HeapStatus.LargeCacheBytes;
+  if aged then
+    header := SweepLargeCache
+  else
+    header := PurgeLargeCache(LargeCacheCount, nil);
+  dec(result, HeapStatus.LargeCacheBytes);
+  LargeBlocksLocked := false;
+  FreeLargeChained(header);
+end;
+
+{$else}
+
+function ReleaseLargeCache(aged: boolean): PtrUInt;
+begin
+  result := 0;
+end;
+
+{$endif FPCMM_LARGECACHE}
+
 function FreeLargeBlock(p: pointer): PtrInt;
 var
   header, prev, next: PLargeBlockHeader;
@@ -1860,12 +1947,7 @@ begin
   {$ifdef FPCMM_LARGECACHE}
   header := ReleaseLargeBlockToCache(header, result);
   LargeBlocksLocked := false;
-  while header <> nil do
-  begin
-    next := header.NextLargeBlockHeader;
-    FreeLarge(header, DropMediumAndLargeFlagsMask and header.BlockSizeAndFlags);
-    header := next;
-  end;
+  FreeLargeChained(header);
   {$else}
   LargeBlocksLocked := false;
   FreeLarge(header, result);
@@ -3539,6 +3621,7 @@ begin
   FillChar(result{%H-}, sizeof(result), 0);
   PShortString(@result.TotalAddrSpace)^ := 'fpcx64mm'; // magic
   PPointer(@result.Unused)^ := @_GetHeapInfo;
+  PPointer(@result.FreeSmall)^ := @ReleaseLargeCache;
 end;
 
 type
@@ -4368,13 +4451,7 @@ begin
     writeln(' Total objects leaks = ', ObjectLeaksCount);
   {$endif FPCMM_REPORTMEMORYLEAKS_EXPERIMENTAL}
   {$ifdef FPCMM_LARGECACHE}
-  while LargeCacheCount <> 0 do
-  begin
-    dec(LargeCacheCount);
-    with LargeCache[LargeCacheCount] do
-      FreeLarge(Header, Size);
-  end;
-  HeapStatus.LargeCacheBytes := 0;
+  FreeLargeChained(PurgeLargeCache(LargeCacheCount, nil));
   {$endif FPCMM_LARGECACHE}
   large := LargeBlocksCircularList.NextLargeBlockHeader;
   while large <> @LargeBlocksCircularList do

@@ -399,6 +399,8 @@ var
   n: PtrUInt;
   crc: cardinal;
   p, q: pointer;
+  b: PPointer;
+  blocks: array[0 .. 7] of pointer;
 begin
   for i := 0 to high(Sizes) do
   begin
@@ -426,6 +428,37 @@ begin
   Check(MemSize(p) >= n + n shr 1, 'ReallocMem');
   CheckEqual(crc32c(0, p, n), crc, 'ReallocMem');
   FreeMem(p);
+  // and its aging should only release the blocks which are not in use
+  FillCharFast(blocks, SizeOf(blocks), 0);
+  for i := 0 to 4095 do
+  begin
+    b := @blocks[i and 7];
+    p := b^;
+    if p <> nil then
+    begin
+      n := PPtrUInt(p)^;
+      CheckEqual(PPtrInt(PAnsiChar(p) + n - SizeOf(i))^, i - 8, 'aging');
+      FreeMem(p);
+    end;
+    n := Sizes[i mod length(Sizes)];
+    p := GetMem(n);
+    PPtrUInt(p)^ := n;
+    PPtrInt(PAnsiChar(p) + n - SizeOf(i))^ := i;
+    b^ := p;
+    if (i < 2048) and // then let FreeMem() trigger its own sweeps
+       (i and 255 = 255) then
+      ReleaseMemoryManagerCache({aged=}i and 1023 <> 1023);
+  end;
+  for i := 0 to high(blocks) do
+    FreeMem(blocks[i]);
+  // and no block should remain in the cache once released to the OS
+  if not fOwner.MultiThread then
+  begin
+    n := ReleaseMemoryManagerCache;
+    Check((n >= Sizes[0]) or
+          (PosEx(' lrgcache', RetrieveMemoryManagerInfo) = 0), 'release');
+    CheckEqual(ReleaseMemoryManagerCache, 0, 'released');
+  end;
 end;
 
 {$endif FPC_X64MM}

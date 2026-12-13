@@ -617,6 +617,13 @@ function FromAppLogLevel(const Text: RawUtf8): TSynLogLevels;
 // - as used by TSynLog.AddMemoryStats
 function RetrieveMemoryManagerInfo: RawUtf8;
 
+/// release to the OS the memory blocks kept for reuse by the memory manager
+// - will detect mormot.core.fpcx64mm and call its ReleaseLargeCache() function
+// - if aged is true, only release the blocks which were not reused since the
+// previous call - as done every 16 seconds by the mormot.net.async servers
+// - returns the number of bytes released, i.e. 0 with any other memory manager
+function ReleaseMemoryManagerCache(aged: boolean = false): PtrUInt;
+
 var
   /// is set to TRUE before ObjArrayClear(SynLogFile) in unit finalization
   // - defined here to avoid unexpected GPF at shutdown
@@ -4536,6 +4543,18 @@ end;
 {$ifdef FPC}
 type
   THeapInfo = function: RawUtf8;
+  THeapRelease = function(aged: boolean): PtrUInt;
+
+function ReleaseMemoryManagerCache(aged: boolean): PtrUInt;
+begin
+  result := 0;
+  {$ifdef ASMX64}
+  with GetHeapStatus do
+    if (PShortString(@TotalAddrSpace)^ = 'fpcx64mm') and // magic marker
+       (PPointer(@FreeSmall)^ <> nil) then
+      result := THeapRelease(PPointer(@FreeSmall)^)(aged);
+  {$endif ASMX64}
+end;
 
 function RetrieveMemoryManagerInfo: RawUtf8;
 begin
@@ -4602,6 +4621,11 @@ begin
          KBNoSpace(Overhead)], result);
   {$endif ISDELPHI2007ANDUP}
   {$endif OSWINDOWS}
+end;
+
+function ReleaseMemoryManagerCache(aged: boolean): PtrUInt;
+begin
+  result := 0; // only implemented by mormot.core.fpcx64mm
 end;
 {$endif FPC}
 
