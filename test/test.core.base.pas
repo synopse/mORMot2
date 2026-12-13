@@ -1860,6 +1860,7 @@ end;
 
 procedure TTestCoreBase.TStreamSlow(Context: TObject);
 var
+  group: TRawByteStringGroup;
   P: TPipeStream;
   R, W: TPipeThread;
   s1, s2: TStream;
@@ -1900,6 +1901,15 @@ begin
   finally
     s1.Free;
   end;
+  // compact a group large enough to shrink its internal array
+  group.Clear;
+  for i := 1 to 256 do
+    group.Add('ab');
+  group.Compact;
+  CheckEqual(group.Count, 1);
+  CheckEqual(length(group.AsText), 512);
+  group.Add('cd');
+  CheckEqual(length(group.AsText), 514);
   // basic integrity from two threads
   P := TPipeStream.Create(512);
   R := TPipeThread.Create({suspended=}true, nil, nil, TSynLog, 'rd');
