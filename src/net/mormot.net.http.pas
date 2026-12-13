@@ -4562,6 +4562,8 @@ end;
 
 function THttpRequestContext.ProcessBody(var Dest: TRawByteStringBuffer;
   MaxSize: PtrInt): THttpRequestProcessBody;
+var
+  buf: PRawByteStringBuffer;
 begin
   result := hrpAbort;
   // send in the background up to MaxSize (128/256KB typical) content
@@ -4571,12 +4573,19 @@ begin
     exit; // paranoid abort on server logic failure
   if ContentStream <> nil then
   begin
-    Process.Reserve(MaxSize);
-    MaxSize := ContentStream.Read(Process.Buffer^, MaxSize);
+    // read straight into the reusable sending buffer when it is empty
+    buf := @Dest;
+    if Dest.Len <> 0 then
+      buf := @Process; // preserve any pending output
+    buf^.Reserve(MaxSize + 32);
+    MaxSize := ContentStream.Read(buf^.Buffer^, MaxSize);
     if MaxSize <= 0 then
       exit; // unexpected EOF (e.g. file truncated meanwhile): abort, since
             // returning hrpSend would loop forever on this missing content
-    Dest.Append(Process.Buffer, MaxSize);
+    if buf = @Dest then
+      Dest.Len := MaxSize
+    else
+      Dest.Append(buf^.Buffer, MaxSize);
   end
   else
   begin
@@ -4591,6 +4600,7 @@ function THttpRequestContext.ProcessBody(Source: THandle;
   var Dest: TRawByteStringBuffer; MaxSize: PtrInt): THttpRequestProcessBody;
 var
   offs, avail: Int64;
+  buf: PRawByteStringBuffer;
 begin
   result := hrpAbort;
   // check current state of the progressive/partial file
@@ -4638,8 +4648,12 @@ begin
     MaxSize := ContentLength;
   if MaxSize <= 0 then
     exit; // paranoid abort on server logic failure
-  Process.Reserve(MaxSize);
-  MaxSize := FileRead(Source, Process.Buffer^, MaxSize);
+  // same direct read as the TStream overload, with an append fallback
+  buf := @Dest;
+  if Dest.Len <> 0 then
+    buf := @Process;
+  buf^.Reserve(MaxSize + 32);
+  MaxSize := FileRead(Source, buf^.Buffer^, MaxSize);
   if MaxSize <= 0 then
   begin
     if MaxSize = 0 then
@@ -4647,7 +4661,10 @@ begin
     exit;
   end;
   inc(fProgressivePosition, MaxSize);
-  Dest.Append(Process.Buffer, MaxSize);
+  if buf = @Dest then
+    Dest.Len := MaxSize
+  else
+    Dest.Append(buf^.Buffer, MaxSize);
   dec(ContentLength, MaxSize);
   result := hrpSend;
 end;

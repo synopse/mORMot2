@@ -7967,6 +7967,8 @@ begin
     exit; // return soClose
   end;
   // state = hrsResponseDone: whole headers (+ body) outgoing content were sent
+  if fRequest <> nil then
+    fRequest.InContent := ''; // don't keep the completed input body on keep-alive
   if acoVerboseLog in fOwner.fOptions then
     fOwner.DoLog(sllTrace, 'AfterWrite Done=% ContentLength=% Wr=% Flags=%',
       [fRespStatus, fHttp.ContentLength, fWr.Len, ToText(fHttp.HeaderFlags)], self);

@@ -133,6 +133,7 @@ type
     bodystreamed, bodyhash: cardinal;
     bodyseq: integer;
     bodyeventlen: Int64;
+    bodymemhandle: TConnectionAsyncHandle;
     // for AsyncShutdown
     shutdownsrv: THttpAsyncServer;
     shutdownslow, shutdownrequests: integer;
@@ -9752,12 +9753,26 @@ begin
   try
     ctx.ContentStream := ms;
     ctx.ContentLength := 8; // claim 3 bytes more than the stream can supply
-    dest.Reset;
+    ctx.Process.Clear;
+    dest.Clear;
+    dest.Reserve(1024);
     Check(ctx.ProcessBody(dest, 100) = hrpSend, 'body avail');
     CheckEqual(dest.Len, 5, 'body avail len');
+    CheckEqual(dest.Capacity, 1024, 'body reused destination');
+    CheckEqual(ctx.Process.Capacity, 0, 'body no scratch buffer');
+    dest.AsText(s);
+    CheckEqual(s, '12345', 'body direct content');
     dest.Reset;
     Check(ctx.ProcessBody(dest, 100) = hrpAbort, 'body eof aborts');
     CheckEqual(dest.Len, 0, 'body eof len');
+    // a nonempty destination must preserve its already queued output
+    ms.Position := 0;
+    ctx.ContentLength := 5;
+    dest.Append('prefix');
+    Check(ctx.ProcessBody(dest, 100) = hrpSend, 'body append');
+    dest.AsText(s);
+    CheckEqual(s, 'prefix12345', 'body append content');
+    CheckEqual(ctx.ContentLength, 0, 'body append done');
   finally
     ctx.ContentStream := nil;
     ms.Free;
@@ -10377,6 +10392,9 @@ begin
     Check(Ctxt.InContentStream = nil, 'mem no stream');
     h := crc32cHash(Ctxt.InContent);
     CheckEqual(h, bodyhash, 'mem hash');
+    if THttpServerRequest(Ctxt).Connection is THttpAsyncServerConnection then
+      bodymemhandle := THttpAsyncServerConnection(
+        THttpServerRequest(Ctxt).Connection).Handle;
   end
   else if Ctxt.Url = '/pipe' then
   begin
@@ -15529,11 +15547,16 @@ begin
   end;
 end;
 
+type
+  THttpBodyDownloadConnection = class(THttpAsyncServerConnection);
+
 procedure TNetworkProtocols.DoHttpBodyDownload(Sender: TObject);
 var
   srv: THttpServerSocketGeneric;
   clt: THttpClientSocket;
   raw: TCrtSocket;
+  conn: THttpBodyDownloadConnection;
+  completed: boolean;
   fam, status, prev, n, endsec: cardinal;
   body8mb: RawByteString;
   mp, ok, hosthead, mpct, mptext, mptrunc, cmd: RawUtf8;
@@ -15579,10 +15602,36 @@ begin
           // the spool file should be deleted just after the request processing
           WaitDeleted(bodyfile, 'big file deletion');
           // in-memory fallback when the event returns nil
-          status := clt.Post('/mem', body8mb, bodytype);
+          bodymemhandle := 0;
+          status := clt.Post('/mem', body8mb, bodytype, {keepalive=}30000);
           CheckEqual(status, HTTP_SUCCESS, 'mem status');
           CheckEqual(clt.Content, ok, 'mem resp');
           CheckEqual(bodystreamed, prev + 1, 'mem not streamed');
+          if (fam <> 0) and Check(bodymemhandle <> 0, 'mem handle') then
+          begin
+            // the client may receive the last byte before AfterWrite finishes
+            endsec := GetTickSec + 5;
+            completed := false;
+            repeat
+              conn := THttpAsyncServer(srv).Async.ConnectionFindAndWaitLock(
+                bodymemhandle, false, 100);
+              if conn <> nil then
+              try
+                if conn.Http.State = hrsGetCommand then
+                begin
+                  completed := true;
+                  if Check(conn.fRequest <> nil, 'mem request') then
+                    CheckEqual(length(conn.fRequest.InContent), 0,
+                      'mem request body released');
+                end;
+              finally
+                conn.UnLock(false);
+              end;
+              if not completed then
+                SleepHiRes(1);
+            until completed or (GetTickSec >= endsec);
+            Check(completed, 'mem keep-alive ready');
+          end;
           // a TFileStreamEventuallyDelete spool removes its own file, so the
           // server does not set rfContentFileNameNeedDelete for it
           prev := bodystreamed;

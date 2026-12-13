@@ -1751,13 +1751,13 @@ begin
   i := LargeCacheCount;
   cache := @LargeCache[i];
   repeat
-    dec(cache);
-    dec(i); // the most recently released is more likely to be in the CPU cache
-    if i < 0 then
+    if i = 0 then
     begin
       LargeBlocksLocked := false;
       exit;
     end;
+    dec(cache);
+    dec(i); // the most recently released is more likely to be in the CPU cache
   until (cache^.Size >= blocksize) and
         (cache^.Size <= size);
   new := cache^.Header;
