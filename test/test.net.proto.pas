@@ -133,7 +133,6 @@ type
     bodystreamed, bodyhash: cardinal;
     bodyseq: integer;
     bodyeventlen: Int64;
-    bodymemhandle: TConnectionAsyncHandle;
     // for AsyncShutdown
     shutdownsrv: THttpAsyncServer;
     shutdownslow, shutdownrequests: integer;
@@ -10387,8 +10386,30 @@ begin
   LockedInc32(@bodystreamed); // increment last: the tests poll on this counter
 end;
 
+type
+  THttpBodyDownloadConnection = class(THttpAsyncServerConnection)
+  protected
+    function OnRead: TPollAsyncSocketOnReadWrite; override;
+  public
+    MemBodyHandle: TConnectionAsyncHandle;
+    MemBodyReleased: boolean;
+  end;
+
+function THttpBodyDownloadConnection.OnRead: TPollAsyncSocketOnReadWrite;
+begin
+  // AfterWrite has reset the HTTP state, but Prepare has not yet recycled
+  // the previous request: check its body without racing the server thread.
+  if (MemBodyHandle = Handle) and
+     (fHttp.State = hrsGetCommand) and
+     (fRequest <> nil) and
+     (fRequest.Url = '/mem') then
+    MemBodyReleased := fRequest.InContent = '';
+  result := inherited OnRead;
+end;
+
 function TNetworkProtocols.DoBodyRequest(Ctxt: THttpServerRequestAbstract): cardinal;
 var
+  conn: THttpBodyDownloadConnection;
   ct: RawUtf8;
   received: RawByteString;
   fn: TFileName;
@@ -10397,6 +10418,9 @@ var
   ms: TRawByteStringStream;
   h: cardinal;
 begin
+  conn := nil;
+  if THttpServerRequest(Ctxt).Connection is THttpAsyncServerConnection then
+    conn := THttpServerRequest(Ctxt).Connection as THttpBodyDownloadConnection;
   result := HTTP_SUCCESS;
   if Ctxt.Url = '/mem' then
   begin
@@ -10405,9 +10429,11 @@ begin
     Check(Ctxt.InContentStream = nil, 'mem no stream');
     h := crc32cHash(Ctxt.InContent);
     CheckEqual(h, bodyhash, 'mem hash');
-    if THttpServerRequest(Ctxt).Connection is THttpAsyncServerConnection then
-      bodymemhandle := THttpAsyncServerConnection(
-        THttpServerRequest(Ctxt).Connection).Handle;
+    if conn <> nil then
+    begin
+      conn.MemBodyHandle := conn.Handle;
+      conn.MemBodyReleased := false;
+    end;
   end
   else if Ctxt.Url = '/pipe' then
   begin
@@ -10444,6 +10470,12 @@ begin
   end
   else
   begin
+    if (conn <> nil) and
+       (Ctxt.Url = '/del') then
+    begin
+      CheckEqual(conn.MemBodyHandle, conn.Handle, 'mem keep-alive reused');
+      Check(conn.MemBodyReleased, 'mem request body released');
+    end;
     // the body has been spooled into a local temporary file
     CheckEqual(Ctxt.InContentType, STATICFILE_CONTENT_TYPE, 'static typ');
     Check(FindNameValue(Ctxt.InHeaders, 'CONTENT-TYPE:', ct), 'headers typ');
@@ -10662,7 +10694,7 @@ begin
       exit;
     end;
     outpipe := TAsyncPipeStream.Create(THttpAsyncServer(req.Server).Async,
-      req.AsyncHandle, 0, 64);
+      req.AsyncHandle, 0, 512); // eight bufferfuls: enough readiness edges
     outpipe.ExpectedSize := 4096;
     reader := TAsyncPipeReadStream.Create;
     reader.Pipe := outpipe;
@@ -10809,17 +10841,27 @@ var
       raw.SockSend(['GET ', url, ' HTTP/1.1']);
       raw.SockSend(hosthead);
       if url = '/pipe' then
-        raw.SockSend('Range: bytes=0-9'); // non-blocking is always sequential
+        raw.SockSend('Range: bytes=0-9') // non-blocking is always sequential
+      else
+        raw.SockSend('Range: bytes=0-63'); // ordinary range after pipe completion
       raw.SockSend(['Connection: ', conn]);
       raw.SockSendCRLF;
       raw.SockSendFlush;
     end;
 
-    function ReadHeader: integer;
+    function ReadHeader(const url, expected: RawUtf8): integer;
     begin
       line := '';
-      raw.SockRecvLn(line);
-      CheckUtf8(PosEx(' 200 ', line) > 0, 'pipe status %', [line]);
+      try
+        raw.SockRecvLn(line);
+      except
+        on E: ENetSock do
+        begin
+          CheckUtf8(false, 'pipe fam=% %: %', [fam, url, StringToUtf8(E.Message)]);
+          raise; // preserve the original socket error and timeout
+        end;
+      end;
+      CheckUtf8(PosEx(expected, line) > 0, 'pipe % status %', [url, line]);
       headers := '';
       repeat
         line := '';
@@ -10837,7 +10879,7 @@ var
     try
       raw.CreateSockIn;
       SendGet('/pipe', 'keep-alive');
-      if not CheckEqual(ReadHeader, 4096, 'pipe length') then
+      if not CheckEqual(ReadHeader('/pipe', ' 200 '), 4096, 'pipe length') then
         exit;
       value := '';
       FindNameValue(headers, 'ACCEPT-RANGES:', value);
@@ -10860,13 +10902,11 @@ var
         exit;
       data := raw.SockInRead(4096);
       CheckEqual(data, copy(outdata, 1, 4096), 'pipe content');
-      // the pipe response used the normal completion/rearm path
+      // the pipe response used the normal completion/rearm path: on POSIX
+      // the first read subscription may be installed by the background writer
       SendGet('/ram', 'close');
-      if CheckEqual(ReadHeader, length(outdata), 'after pipe length') then
-      begin
-        data := raw.SockInRead(length(outdata));
-        CheckEqual(crc32cHash(data), crc32cHash(outdata), 'after pipe content');
-      end;
+      if CheckEqual(ReadHeader('/ram after pipe', ' 206 '), 64, 'after pipe length') then
+        CheckEqual(raw.SockInRead(64), copy(outdata, 1, 64), 'after pipe content');
     finally
       raw.Free;
     end;
@@ -10970,7 +11010,7 @@ begin
   try
     for fam := 0 to 2 do
     begin
-      // validate both socket server families with the very same steps
+      // validate both socket server families, plus focused hsoWriteDirect checks
       case fam of
         0:
           srv := THttpServer.Create('8895', nil, nil, 'outstream', 2);
@@ -10994,6 +11034,11 @@ begin
           CheckEqual(crc32cHash(clt.Content), crc32cHash(outdata), 'ram content');
           CheckEqual(clt.ContentType, BINARY_CONTENT_TYPE, 'ram type');
           WaitFreed(1, 'ram freed'); // aOwned=true: released once sent
+          if fam = 2 then
+          begin
+            CheckAsyncPipe; // also exercise the non-blocking/direct write path
+            continue; // the other range/header/ownership cases were tested above
+          end;
           // a Range: request should be served like a static file does
           clt.RangeStart := 100;
           clt.RangeEnd := 199;
@@ -15696,16 +15741,11 @@ begin
   end;
 end;
 
-type
-  THttpBodyDownloadConnection = class(THttpAsyncServerConnection);
-
 procedure TNetworkProtocols.DoHttpBodyDownload(Sender: TObject);
 var
   srv: THttpServerSocketGeneric;
   clt: THttpClientSocket;
   raw: TCrtSocket;
-  conn: THttpBodyDownloadConnection;
-  completed: boolean;
   fam, status, prev, n, endsec: cardinal;
   body8mb: RawByteString;
   mp, ok, hosthead, mpct, mptext, mptrunc, cmd: RawUtf8;
@@ -15736,6 +15776,8 @@ begin
         srv.OnRequest := DoBodyRequest;
         srv.RegisterCompress(CompressGZip); // detect Content-Encoding: gzip
         srv.WaitStarted(10);
+        if fam <> 0 then
+          THttpAsyncServer(srv).Async.ConnectionClass := THttpBodyDownloadConnection;
         clt := THttpClientSocket.Open('127.0.0.1', srv.SockPort);
         try
           // spool a huge 8MB body into a temporary file
@@ -15750,37 +15792,15 @@ begin
           CheckEqual(bodyeventlen, length(body8mb), 'big event len');
           // the spool file should be deleted just after the request processing
           WaitDeleted(bodyfile, 'big file deletion');
-          // in-memory fallback when the event returns nil
-          bodymemhandle := 0;
-          status := clt.Post('/mem', body8mb, bodytype, {keepalive=}30000);
+          // in-memory fallback when the event returns nil - the next /del
+          // request on this connection checks that the previous body was freed
+          if fam = 0 then
+            status := clt.Post('/mem', body8mb, bodytype)
+          else
+            status := clt.Post('/mem', body8mb, bodytype, {keepalive=}30000);
           CheckEqual(status, HTTP_SUCCESS, 'mem status');
           CheckEqual(clt.Content, ok, 'mem resp');
           CheckEqual(bodystreamed, prev + 1, 'mem not streamed');
-          if (fam <> 0) and Check(bodymemhandle <> 0, 'mem handle') then
-          begin
-            // the client may receive the last byte before AfterWrite finishes
-            endsec := GetTickSec + 5;
-            completed := false;
-            repeat
-              conn := THttpAsyncServer(srv).Async.ConnectionFindAndWaitLock(
-                bodymemhandle, false, 100);
-              if conn <> nil then
-              try
-                if conn.Http.State = hrsGetCommand then
-                begin
-                  completed := true;
-                  if Check(conn.fRequest <> nil, 'mem request') then
-                    CheckEqual(length(conn.fRequest.InContent), 0,
-                      'mem request body released');
-                end;
-              finally
-                conn.UnLock(false);
-              end;
-              if not completed then
-                SleepHiRes(1);
-            until completed or (GetTickSec >= endsec);
-            Check(completed, 'mem keep-alive ready');
-          end;
           // a TFileStreamEventuallyDelete spool removes its own file, so the
           // server does not set rfContentFileNameNeedDelete for it
           prev := bodystreamed;

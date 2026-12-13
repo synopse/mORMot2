@@ -7849,6 +7849,16 @@ begin
   result := fOwner.fSockets.SetReadInterest('http resume', self, mode);
   if not result then
     ClearFlag(fHttpReadArmed);
+  {$ifndef USE_WINIOCP}
+  if result and
+     (mode = psmReadOnce) and
+     (fOwner.fThreadReadPoll <> nil) then
+    // AfterWrite may add the first read subscription from the writer while
+    // R0 is in its idle WaitForEver (no read sockets). epoll_ctl alone won't
+    // wake that event; publish the subscription before waking R0, just as
+    // TAsyncConnectionsSockets.SubscribeClientRead does.
+    fOwner.fThreadReadPoll.fEvent.SetEvent;
+  {$endif USE_WINIOCP}
 end;
 
 function ReadHttpInput(c: TAsyncConnection; ReadReady: boolean): TNetResult;
