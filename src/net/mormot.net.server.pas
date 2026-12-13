@@ -537,7 +537,11 @@ type
   // - hsoRejectBotUserAgent identifies and rejects Bots via IsHttpUserAgentBot()
   // - hsoTextError will return a small and non-verbose UTF-8 text in case of
   // HTTP errors, instead of the default human-friendly HTML page
-  // - hsoIocpWriteDirect try to reduce IOCP async sending contention on Windows
+  // - hsoWriteDirect let THttpAsyncServer send from its thread pool instead of
+  // its single writing thread: on Windows, it reduces the IOCP async sending
+  // contention; on POSIX, the big responses are sent as long as no request is
+  // pending - may help with several GB/s of output, e.g. over the loopback,
+  // between VMs or on a high-end network, for about twice the CPU time
   // - hsoDebugError will include exception messages in HTTP error responses
   // for debugging purposes - may disclose sensitive information to clients
   // - hsoRelayWork enables queued relay actions on THttpAsyncServer
@@ -564,7 +568,7 @@ type
     hsoContentTypeNoGuess,
     hsoRejectBotUserAgent,
     hsoTextError,
-    hsoIocpWriteDirect,
+    hsoWriteDirect,
     hsoDebugError,
     hsoRelayWork,
     hsoStrictRequestHost,
@@ -912,6 +916,9 @@ type
 
 
 const
+  /// deprecated name of hsoWriteDirect, which is now cross-platform
+  hsoIocpWriteDirect = hsoWriteDirect;
+
   /// used to compute the request ConnectionFlags from the socket TLS state
   HTTP_TLS_FLAGS: array[{tls=}boolean] of THttpServerRequestFlags = (
     [],
