@@ -2818,6 +2818,8 @@ end;
 
 function TRestOrmServerDB.InternalBatchDirectOne(Encoding: TRestBatchEncoding;
   RunTableIndex: integer; const Fields: TFieldBits; Sent: PUtf8Char): TID;
+var
+  options: TRestBatchOptions;
 begin
   // called a second time with the proper Sent JSON, returning added ID
   // same logic than MainEngineAdd() but with no memory allocation
@@ -2837,6 +2839,15 @@ begin
           self, Fields, Sent, fModel.TableProps[RunTableIndex].Props);
         exit;
       end;
+  end;
+  // a multi-INSERT shares one set of columns for all its rows
+  if (Encoding <> encSimple) and
+     (fBatch^.SimpleFieldsCount <> 0) and
+     not IsEqual(fBatch^.SimpleFields, Fields) then
+  begin
+    options := fBatch^.Options;
+    InternalBatchStop;
+    InternalBatchStart(Encoding, options);
   end;
   // compute ID from Max(ID) if was not set by encPostHexID
   PrepareBatchAdd(self, RunTableIndex, result);

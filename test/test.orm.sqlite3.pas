@@ -2819,6 +2819,49 @@ var
     end;
   end;
 
+  procedure AddFields(WithID: boolean);
+  var
+    r: TOrmBatchUpdA;
+    i: integer;
+  begin
+    r := TOrmBatchUpdA.Create;
+    b := TRestBatch.Create(db.Orm, TOrmBatchUpdA);
+    try
+      for i := 0 to 3 do
+      begin
+        if WithID then
+          r.IDValue := 100 + i;
+        r.X := i + 10;
+        r.Y := i + 20;
+        if i < 2 then
+          b.Add(r, true, WithID, r.OrmProps.FieldBitsFromCsv('X'))
+        else
+          b.Add(r, true, WithID, r.OrmProps.FieldBitsFromCsv('Y'));
+      end;
+      CheckEqual(db.Orm.BatchSend(b, res), HTTP_SUCCESS);
+      if CheckEqual(length(res), 4) then
+        for i := 0 to 3 do
+        begin
+          if WithID then
+            CheckEqual(res[i], 100 + i);
+          Check(db.Orm.Retrieve(res[i], r));
+          if i < 2 then
+          begin
+            CheckEqual(r.X, i + 10);
+            CheckEqual(r.Y, 0);
+          end
+          else
+          begin
+            CheckEqual(r.X, 0);
+            CheckEqual(r.Y, i + 20);
+          end;
+        end;
+    finally
+      b.Free;
+      r.Free;
+    end;
+  end;
+
   procedure AddUpdates(Table: TOrmClass; Base: integer);
   var
     r: TOrmBatchUpdA;
@@ -2901,6 +2944,9 @@ begin
     end;
     CheckEqual(Values(TOrmBatchUpdB), '501,402,503', 'rollbacked');
     CheckEqual(Values(TOrmBatchUpdA), '301,302,303');
+    // same table and encoding, but the INSERT column changes
+    AddFields(false);
+    AddFields(true);
   finally
     db.Free;
   end;
