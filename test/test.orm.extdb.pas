@@ -192,6 +192,8 @@ uses
 {$endif OSWINDOWS}
 
 type
+  TSqlDBConnectionHook = class(TSqlDBConnection);
+
   // class hooks to access DMBS property for TTestExternalDatabase.AutoAdaptSQL
   TSqlDBConnectionPropertiesHook = class(TSqlDBConnectionProperties);
   TRestStorageExternalHook = class(TRestStorageExternal);
@@ -1441,6 +1443,72 @@ begin
 end;
 
 procedure TTestExternalDatabase.SharedTransactionCommitFailure;
+
+  procedure CheckStartTransaction(owner: TSqlDBSQLite3Connection);
+  var
+    other: TSqlDBSQLite3ConnectionProperties;
+    c: TSqlDBSQLite3Connection;
+    db: TSqlDataBase;
+    saved: boolean;
+    rows: Int64;
+
+    procedure CheckRejected(aConn: TSqlDBConnection);
+    var
+      rejected: boolean;
+    begin
+      rejected := false;
+      try
+        aConn.StartTransaction;
+      except
+        on ESqlDBException do
+          rejected := true;
+      end;
+      Check(rejected, 'second BEGIN');
+    end;
+
+  begin
+    db := owner.DB;
+    other := TSqlDBSQLite3ConnectionProperties.Create(db);
+    try
+      c := other.MainConnection as TSqlDBSQLite3Connection;
+      c.Connect;
+      Check(c.DB = db);
+      owner.StartTransaction;
+      db.Execute('INSERT INTO p VALUES (10)');
+      // neither connection may discard the pending insert
+      saved := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        CheckRejected(owner);
+        CheckRejected(c);
+        Check(other.SharedTransaction(2, transBegin) = nil, 'shared BEGIN');
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := saved;
+      end;
+      CheckEqual(owner.TransactionCount, 1);
+      CheckEqual(c.TransactionCount, 0);
+      Check(db.TransactionActive);
+      owner.Commit;
+      Check(not db.TransactionActive);
+      db.Execute('select count(*) from p', rows);
+      CheckEqual(rows, 1, 'first insert committed');
+      // retry the same session and nest via SharedTransaction
+      Check(other.SharedTransaction(2, transBegin) = c, 'retry');
+      Check(other.SharedTransaction(2, transBegin) = c, 'nested');
+      other.ExecuteNoResult('INSERT INTO p VALUES (20)', []);
+      Check(other.SharedTransaction(2, transCommitWithException) = c);
+      CheckEqual(c.TransactionCount, 1);
+      Check(db.TransactionActive);
+      Check(other.SharedTransaction(2, transRollback) = c);
+      CheckEqual(c.TransactionCount, 0);
+      Check(not db.TransactionActive);
+      db.Execute('select count(*) from p', rows);
+      CheckEqual(rows, 1, 'second insert rolled back');
+    finally
+      other.Free;
+    end;
+  end;
+
 var
   props: TSqlDBSQLite3ConnectionProperties;
   conn: TSqlDBConnection;
@@ -1479,7 +1547,8 @@ begin
       // another transaction counted on the same connection is kept as such
       conn := props.SharedTransaction(1, transBegin);
       Check(conn <> nil, 'begin 2');
-      conn.StartTransaction;
+      // simulate a second counted level without issuing another SQLite3 BEGIN
+      inc(TSqlDBConnectionHook(conn).fTransactionCount);
       props.ExecuteNoResult('INSERT INTO p VALUES (1)', []);
       props.ExecuteNoResult('INSERT INTO c VALUES (999)', []);
       Check(props.SharedTransaction(1, transCommitWithoutException) = nil, 'commit 2');
@@ -1507,6 +1576,7 @@ begin
     Check(props.SharedTransaction(1, transBegin) <> nil, 'begin again');
     Check(props.SharedTransaction(1, transRollback) <> nil, 'rollback');
     CheckEqual(conn.TransactionCount, 0, 'counter 4');
+    CheckStartTransaction(TSqlDBSQLite3Connection(conn));
   finally
     props.Free;
     DeleteFile('sharedtx.db3');
