@@ -397,6 +397,10 @@ type
     function WriteCore(connection: TPollAsyncConnection;
       data: pointer; datalen: integer; timeout: integer;
       closeOnFailure: boolean): boolean;
+    // refill fWr after a drained write, with the ordinary direct-write loop
+    function WriteAfterDrain(connection: TPollAsyncConnection): TPollAsyncSocketOnReadWrite;
+    // caller owns the connection lock; a pending socket write keeps ownership
+    function ResumeWrite(connection: TPollAsyncConnection): boolean;
     function DoAfterWrite(const caller: ShortString;
       connection: TPollAsyncConnection): TPollAsyncSocketOnReadWrite;
     procedure ProcessWaitingWrite; // pending soWaitWrite
@@ -668,6 +672,12 @@ type
     procedure DetachRelay(NotifyPair: boolean = true);
     procedure UnlockRelay;
     procedure DeferHttpRead(events: TPollSocketEvents);
+    // enable handle-based continuations before publishing a pipe to its peer
+    // - caller owns the (non-separate) connection lock
+    function EnableResume: boolean;
+    // executed in the existing worker pool, with the connection locked
+    // - return false to close; a notification may be redundant
+    function ProcessResume(Sender: TSynThread): boolean; virtual;
     // called after TAsyncConnections.GetLastOperationIdleSeconds of no activity
     // - Sender.Write() could be used to send e.g. a hearbeat frame
     // - should finish quickly and be non-blocking
@@ -974,6 +984,10 @@ type
     // - never Write() within a cReadOnly lock: it may need ConnectionDelete()
     function ConnectionFindAndLock(aHandle: TConnectionAsyncHandle;
       aLock: TRWLockContext; aIndex: PInteger = nil): TAsyncConnection;
+    /// schedule a continuation of an enabled connection on the reader pool
+    // - no socket readiness is fabricated, and no endpoint lock is waited for
+    // - repeated or stale notifications are harmless; the worker checks state
+    procedure ResumeConnection(Handle: TConnectionAsyncHandle);
     /// high-level access to a connection instance, from its handle
     // - use efficient O(log(n)) binary search
     // - this method won't keep the main Lock, but this class will ensure that
@@ -1260,6 +1274,27 @@ type
   THttpAsyncPortListener = class;
   THttpAsyncExchange = class;
 
+  /// a non-blocking pipe notifying connections of the existing async pool
+  // - a zero handle denotes an endpoint managed by the caller
+  // - the reader can be used as a known-length SetOutStream() response
+  // with hosNonBlocking and the matching reader handle and owner
+  // - keep the non-blocking options and abort on premature producer failure
+  // - if ExpectedSize is set, it must agree with the announced body length
+  // and Position must track bytes read, not bytes written
+  // - an async writer endpoint must enable and implement ProcessResume()
+  // - the caller owns this pipe and must keep it alive until both endpoints
+  // are done; call Abort before releasing its TAsyncConnections owner
+  TAsyncPipeStream = class(TPipeStreamAbstract)
+  protected
+    fOwner: TAsyncConnections;
+    fEndpoint: array[boolean] of TConnectionAsyncHandle;
+    procedure Notify(wr: boolean); override;
+  public
+    constructor Create(aOwner: TAsyncConnections;
+      aReader, aWriter: TConnectionAsyncHandle;
+      aBufSize: cardinal = 65536); reintroduce;
+  end;
+
   /// abstract HTTP server or client connection to our non-blocking THttpAsyncServer
   THttpAsyncConnection = class(TAsyncConnection)
   protected
@@ -1400,7 +1435,7 @@ type
     function ProcessHttpInput: TPollAsyncSocketOnReadWrite;
     // caller owns the endpoint lock, and no new ordinary read is pending
     function ResumeHttpRead(Buffered: boolean; CheckTls: boolean = true): boolean;
-    function ProcessHttpResume(Sender: TSynThread): boolean;
+    function ProcessResume(Sender: TSynThread): boolean; override;
     function DoEarlyRequest: integer;
     function PrepareExchange: boolean;
     // redirect to fHttp.ProcessWrite()
@@ -2409,31 +2444,8 @@ begin
       res := soContinue;
     end
     else
-    begin
-      // notify everything written - and maybe call slot.fWr.Append
-      res := DoAfterWrite('Write', connection);
-      {$ifndef USE_WINIOCP}
-      // send what AfterWrite() did append until short-write, as ProcessWrite()
-      // does - but from this thread, and not from the single write thread,
-      // unless some reads are waiting for a thread of the pool
-      if paoWriteDirect in fOptions then
-        while (res = soContinue) and
-              (connection.fWr.Len <> 0) and
-              (fRead.fPending.Count = 0) do
-        begin
-          P := connection.fWr.Buffer;
-          datalen := connection.fWr.Len;
-          if not RawWrite(connection, P, datalen) then
-            exit; // aborted
-          if connection.fSocket = nil then
-            exit;
-          connection.fWr.Remove(connection.fWr.Len - datalen);
-          if datalen <> 0 then
-            break; // OS buffers are full: subscribe for ProcessWrite
-          res := DoAfterWrite('Write', connection); // refill fWr
-        end;
-      {$endif USE_WINIOCP}
-    end;
+      // notify everything written and use the same path as a pipe continuation
+      res := WriteAfterDrain(connection);
     result := true; // soContinue or soWaitWrite
     case res of
       soContinue:
@@ -2466,6 +2478,61 @@ begin
     LockedDec32(@fProcessingWrite);
   end;
   //DoLog('Write: done fProcessingWrite=%', [fProcessingWrite]);
+end;
+
+function TPollAsyncSockets.WriteAfterDrain(
+  connection: TPollAsyncConnection): TPollAsyncSocketOnReadWrite;
+{$ifndef USE_WINIOCP}
+var
+  P: PByte;
+  datalen: integer;
+{$endif USE_WINIOCP}
+begin
+  result := DoAfterWrite('Write', connection);
+  {$ifndef USE_WINIOCP}
+  // refill and send from this worker, unless another read needs processing
+  if (paoWriteDirect in fOptions) and
+     not (paoWritePollOnly in fOptions) then
+    while (result = soContinue) and
+          (connection.fWr.Len <> 0) and
+          (fRead.fPending.Count = 0) do
+    begin
+      P := connection.fWr.Buffer;
+      datalen := connection.fWr.Len;
+      if not RawWrite(connection, P, datalen) or
+         (connection.fSocket = nil) then
+      begin
+        result := soClose;
+        exit;
+      end;
+      connection.fWr.Remove(connection.fWr.Len - datalen);
+      if datalen <> 0 then
+        break;
+      result := DoAfterWrite('Write', connection);
+    end;
+  {$endif USE_WINIOCP}
+end;
+
+function TPollAsyncSockets.ResumeWrite(connection: TPollAsyncConnection): boolean;
+var
+  res: TPollAsyncSocketOnReadWrite;
+begin
+  result := false;
+  if fTerminated or connection.IsClosed then
+    exit;
+  result := true;
+  if connection.fWr.Len <> 0 then
+    exit; // an outstanding poll/IOCP write already owns the continuation
+  LockedInc32(@fProcessingWrite);
+  try
+    res := WriteAfterDrain(connection);
+    result := res <> soClose;
+    if (res = soContinue) and
+       (connection.fWr.Len <> 0) then
+      result := SubscribeConnection('resume write', connection, pseWrite);
+  finally
+    LockedDec32(@fProcessingWrite);
+  end;
 end;
 
 function TPollAsyncSockets.SetReadInterest(const caller: ShortString;
@@ -4114,6 +4181,25 @@ begin
   aRemoteIP.IP(fRemoteIP, RemoteIPLocalHostAsVoidInServers);
 end;
 
+function TAsyncConnection.EnableResume: boolean;
+begin
+  result := false;
+  if IsClosed or fOwner.Terminated or
+     (acoNoConnectionTrack in fOwner.fOptions) or
+     HasAnyFlag([fSeparateWLock, fRelayActive]) then
+    exit;
+  // set while owning the endpoint lock, before a peer may notify us
+  SetFlag(fRelayUnlock);
+  if not HasFlagFast(fRegistered) then
+    fOwner.ConnectionAdd(self);
+  result := true;
+end;
+
+function TAsyncConnection.ProcessResume(Sender: TSynThread): boolean;
+begin
+  result := true; // no continuation by default
+end;
+
 function TAsyncConnection.OnLastOperationIdle(nowsec: TAsyncConnectionSec): boolean;
 begin
   result := false; // nothing happened
@@ -4964,6 +5050,41 @@ begin
   result := true;
 end;
 
+procedure TAsyncConnections.ResumeConnection(Handle: TConnectionAsyncHandle);
+var
+  c: TAsyncConnection;
+  wake: boolean;
+begin
+  if (Handle <= 0) or (self = nil) or Terminated or
+     (acoNoConnectionTrack in fOptions) then
+    exit;
+  wake := false;
+  fConnectionLock.ReadOnlyLock;
+  try
+    c := LockedConnectionSearch(Handle);
+    if c = nil then
+      exit;
+    fRelayWorkSafe.Lock;
+    try
+      if fRelayWorkClosed or
+         not c.HasFlagFast(fRelayUnlock) or
+         c.HasAnyFlag([fRelayActive, fSeparateWLock, fHttpReadArmed]) then
+        exit;
+      // UnlockRelay serializes this check with releasing the endpoint lock
+      if c.fRWSafe[0].IsLocked then
+        c.SetFlag(fHttpResumeOnUnlock)
+      else
+        wake := QueueHttpResumeLocked(c);
+    finally
+      fRelayWorkSafe.UnLock;
+    end;
+  finally
+    fConnectionLock.ReadOnlyUnLock;
+  end;
+  if wake then
+    WakeupHttpResume;
+end;
+
 procedure TAsyncConnections.WakeupHttpResume;
 begin
   if Terminated or
@@ -5037,7 +5158,7 @@ begin
   LockedInc32(@fSockets.fProcessingRead);
   try
     try
-      if not THttpAsyncServerConnection(c).ProcessHttpResume(Sender) then
+      if not c.ProcessResume(Sender) then
         fSockets.CloseConnection(pc, 'http resume');
     except
       fSockets.CloseConnection(pc, 'http resume exception');
@@ -6963,6 +7084,24 @@ end;
 
 { ******************** THttpAsyncServer Event-Driven HTTP Server }
 
+{ TAsyncPipeStream }
+
+constructor TAsyncPipeStream.Create(aOwner: TAsyncConnections;
+  aReader, aWriter: TConnectionAsyncHandle; aBufSize: cardinal);
+begin
+  inherited Create(aBufSize);
+  fOwner := aOwner;
+  fEndpoint[false] := aReader;
+  fEndpoint[true] := aWriter;
+  fOptions := [psoReadNonBlocking, psoWriteNonBlocking];
+end;
+
+procedure TAsyncPipeStream.Notify(wr: boolean);
+begin
+  if (fOwner <> nil) and (fEndpoint[wr] <> 0) then
+    fOwner.ResumeConnection(fEndpoint[wr]);
+end;
+
 { THttpAsyncConnection }
 
 function THttpAsyncConnection.ReleaseReadMemoryOnIdle: PtrInt;
@@ -7656,7 +7795,13 @@ begin
   if not HasFlagFast(fHttpReadOnce) then
   begin
     result := ProcessHttpInput;
-    exit;
+    // a first pipe response may have switched to one-shot reads and already
+    // completed synchronously: don't lose the buffered pipelined input
+    if (result <> soContinue) or
+       not HasFlagFast(fHttpReadOnce) or
+       (fHttp.State <> hrsGetCommand) or
+       (fRd.Len = 0) then
+      exit;
   end;
   SetFlag(fHttpParsing);
   try
@@ -7740,11 +7885,18 @@ begin
   end;
 end;
 
-function THttpAsyncServerConnection.ProcessHttpResume(Sender: TSynThread): boolean;
+function THttpAsyncServerConnection.ProcessResume(Sender: TSynThread): boolean;
 begin
   result := true;
-  if HasFlagFast(fRelayActive) or
-     (fHttp.State in [hrsWaitAsyncProcessing .. hrsResponseDone]) then
+  if HasFlagFast(fRelayActive) then
+    exit;
+  if (fHttp.State = hrsSendBody) and
+     (hosNonBlocking in fHttp.ContentStreamOptions) then
+  begin
+    result := fOwner.fSockets.ResumeWrite(self);
+    exit;
+  end;
+  if fHttp.State in [hrsWaitAsyncProcessing .. hrsResponseDone] then
     exit;
   fReadThread := Sender;
   if fRd.Len <> 0 then
@@ -7942,10 +8094,15 @@ begin
           result := soContinue;
           exit;
         end;
-      hrpWait: // not yet available (rfProgressiveStatic mode)
+      hrpWait: // not yet available
         begin
-          fServer.fExecuteEvent.SetEvent; // wake up the write thread
-          result := soWaitWrite;
+          if hosNonBlocking in fHttp.ContentStreamOptions then
+            result := soDone // producer resumes this connection, no timer
+          else
+          begin
+            fServer.fExecuteEvent.SetEvent; // progressive file retry
+            result := soWaitWrite;
+          end;
           exit;
         end;
     end; // hrpAbort, hrpDone will check hrsResponseDone
@@ -9447,6 +9604,7 @@ var
   op: PHttpServerConnectionOpaque;
   auth: pointer;
   authstatus: THttpServerRequestAuthentication;
+  parsing: boolean;
 begin
   // check the status
   if nfHeadersParsed in fHttp.HeaderFlags then
@@ -9555,7 +9713,36 @@ begin
     include(fHttp.HeaderFlags, hfConnectionClose); // before SetupResponse
   end;
   // finalize the response and send it back to the client
-  result := DoResponse(result);
+  if hosNonBlocking in fRequest.OutContentStreamOptions then
+  begin
+    if not EnableResume then
+    begin
+      result := soClose;
+      exit;
+    end;
+    // the response can temporarily have no pending output: preserve input
+    // and suspend socket reads until its ordinary AfterWrite completion
+    {$ifdef USE_WINIOCP}
+    SetFlag(fHttpReadOnce); // current receive completion owns read interest
+    {$else}
+    if not SetFlag(fHttpReadOnce) then
+      if HasFlagFast(fSubRead) and
+         not fOwner.fSockets.SetReadInterest('non-blocking response', self, psmReadPause) then
+      begin
+        result := soClose;
+        exit;
+      end;
+    {$endif USE_WINIOCP}
+    parsing := SetFlag(fHttpParsing);
+    try
+      result := DoResponse(result);
+    finally
+      if not parsing then
+        ClearFlag(fHttpParsing);
+    end;
+  end
+  else
+    result := DoResponse(result);
 end;
 
 function THttpAsyncServerConnection.DoResponse(

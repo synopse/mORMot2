@@ -10123,8 +10123,16 @@ var
   // how many TCountedStringStream have been released, to validate that
   // SetOutStream(aOwned=true) does free the stream - and aOwned=false does not
   outstreamfreed: integer;
+  outpipe: TAsyncPipeStream; // borrowed by /pipe until its response completes
 
 type
+  // a non-blocking TStream which is deliberately not a TPipeStreamAbstract
+  TAsyncPipeReadStream = class(TStreamWithNoSeek)
+  public
+    Pipe: TAsyncPipeStream; // borrowed: the test owns the actual pipe
+    function Read(var Buffer; Count: Longint): Longint; override;
+  end;
+
   // a stream which does count its own destruction, from the server threads
   TCountedStringStream = class(TRawByteStringStream)
   public
@@ -10200,6 +10208,11 @@ type
     destructor Destroy; override;
     function Finish: RawByteString;
   end;
+
+function TAsyncPipeReadStream.Read(var Buffer; Count: Longint): Longint;
+begin
+  result := Pipe.Read(Buffer, Count);
+end;
 
 destructor TCountedStringStream.Destroy;
 begin
@@ -10636,9 +10649,30 @@ function TNetworkProtocols.DoOutStreamRequest(
 var
   ms: TNoSeekReadStream;
   tmp: RawByteString;
+  req: THttpServerRequest;
+  reader: TAsyncPipeReadStream;
 begin
   result := HTTP_SUCCESS;
-  if Ctxt.Url = '/ram' then
+  if Ctxt.Url = '/pipe' then
+  begin
+    req := Ctxt as THttpServerRequest;
+    if not (req.Server is THttpAsyncServer) or (outpipe <> nil) then
+    begin
+      result := HTTP_SERVERERROR;
+      exit;
+    end;
+    outpipe := TAsyncPipeStream.Create(THttpAsyncServer(req.Server).Async,
+      req.AsyncHandle, 0, 64);
+    outpipe.ExpectedSize := 4096;
+    reader := TAsyncPipeReadStream.Create;
+    reader.Pipe := outpipe;
+    result := req.SetOutStream(reader, [hosOwned, hosNonBlocking],
+      BINARY_CONTENT_TYPE, 4096);
+  end
+  else if Ctxt.Url = '/nonblocking' then
+    result := Ctxt.SetOutStream(TRawByteStringStream.Create('123'),
+      [hosOwned, hosNonBlocking], BINARY_CONTENT_TYPE, 3)
+  else if Ctxt.Url = '/ram' then
     // the regular case: a stream owned by the server, released once sent
     Ctxt.SetOutStream(TCountedStringStream.Create(outdata), [hosOwned],
       BINARY_CONTENT_TYPE)
@@ -10762,6 +10796,82 @@ var
     end;
   end;
 
+  procedure CheckAsyncPipe;
+  var
+    raw: TCrtSocket;
+    line, headers, value: RawUtf8;
+    data: RawByteString;
+    pos, n: integer;
+    deadline: Int64;
+
+    procedure SendGet(const url, conn: RawUtf8);
+    begin
+      raw.SockSend(['GET ', url, ' HTTP/1.1']);
+      raw.SockSend(hosthead);
+      if url = '/pipe' then
+        raw.SockSend('Range: bytes=0-9'); // non-blocking is always sequential
+      raw.SockSend(['Connection: ', conn]);
+      raw.SockSendCRLF;
+      raw.SockSendFlush;
+    end;
+
+    function ReadHeader: integer;
+    begin
+      line := '';
+      raw.SockRecvLn(line);
+      CheckUtf8(PosEx(' 200 ', line) > 0, 'pipe status %', [line]);
+      headers := '';
+      repeat
+        line := '';
+        raw.SockRecvLn(line);
+        if line <> '' then
+          AppendLine(headers, [line]);
+      until line = '';
+      value := '';
+      FindNameValue(headers, 'CONTENT-LENGTH:', value);
+      result := GetInteger(pointer(value));
+    end;
+
+  begin
+    raw := TCrtSocket.Open('127.0.0.1', srv.SockPort, nlTcp, 5000);
+    try
+      raw.CreateSockIn;
+      SendGet('/pipe', 'keep-alive');
+      if not CheckEqual(ReadHeader, 4096, 'pipe length') then
+        exit;
+      value := '';
+      FindNameValue(headers, 'ACCEPT-RANGES:', value);
+      CheckEqual(value, 'none', 'pipe no range');
+      if not Check(outpipe <> nil, 'pipe created') then
+        exit;
+      // the header was sent with an empty pipe: the producer now repeatedly
+      // fills its tiny buffer, without occupying an async worker or a timer
+      pos := 0;
+      deadline := GetTickCount64 + 5000;
+      repeat
+        n := outpipe.Write(outdata[pos + 1], 4096 - pos);
+        if n < 0 then
+          break;
+        inc(pos, n);
+        if n = 0 then
+          SleepHiRes(1);
+      until (pos = 4096) or (GetTickCount64 >= deadline);
+      if not CheckEqual(pos, 4096, 'pipe produced') then
+        exit;
+      data := raw.SockInRead(4096);
+      CheckEqual(data, copy(outdata, 1, 4096), 'pipe content');
+      // the pipe response used the normal completion/rearm path
+      SendGet('/ram', 'close');
+      if CheckEqual(ReadHeader, length(outdata), 'after pipe length') then
+      begin
+        data := raw.SockInRead(length(outdata));
+        CheckEqual(crc32cHash(data), crc32cHash(outdata), 'after pipe content');
+      end;
+    finally
+      raw.Free;
+    end;
+  end;
+
   function HeaderValue(const headers, name: RawUtf8): RawUtf8;
   begin
     result := ''; // needed before being supplied as a var parameter below
@@ -10809,6 +10919,17 @@ begin
     CheckEqual(req.SetOutStream(TRaiseSeekStream.Create('123'), [hosOwned]),
       HTTP_SERVERERROR, 'no length refused');
     Check(req.OutContentStream = nil, 'no length freed');
+    // even a measurable Size is not a promised length for a growing stream
+    CheckEqual(req.SetOutStream(TRawByteStringStream.Create('123'),
+      [hosOwned, hosNonBlocking]), HTTP_SERVERERROR, 'non-blocking length');
+    Check(req.OutContentStream = nil, 'non-blocking length freed');
+    CheckEqual(req.SetOutStream(TRawByteStringStream.Create('123'),
+      [hosOwned, hosNonBlocking], BINARY_CONTENT_TYPE, 3), HTTP_SUCCESS,
+      'non-blocking explicit length');
+    Check(not req.OutContentStreamToBuffer, 'non-blocking not bufferable');
+    CheckEqual(req.RespStatus, HTTP_SERVERERROR, 'non-blocking buffer status');
+    Check(req.OutContentStream = nil, 'non-blocking buffer freed');
+    Check(req.OutContentStreamOptions = [], 'pending options cleared');
   finally
     req.Free;
   end;
@@ -10816,6 +10937,21 @@ begin
   // SetOutFile() - must not be leaked, nor make us free a stream we do not own
   FillCharFast(ctx, SizeOf(ctx), 0);
   ctx.Reset;
+  ctx.CommandMethod := 'GET';
+  // identical empty TStreams must have different EOF/wait semantics
+  try
+    CheckEqual(ctx.ContentFromStream(TRawByteStringStream.Create(''), 0, 1,
+      [hosOwned, hosNonBlocking]), HTTP_SUCCESS, 'non-blocking context');
+    Check(ctx.ProcessBody(ctx.Head, 1) = hrpWait, 'empty non-blocking stream');
+    CheckEqual(ctx.ContentLength, 1, 'no content consumed on wait');
+    ctx.ProcessDone;
+    Check(ctx.ContentStreamOptions = [], 'context options cleared');
+    CheckEqual(ctx.ContentFromStream(TRawByteStringStream.Create(''), 0, 1,
+      [hosOwned]), HTTP_SUCCESS, 'ordinary context');
+    Check(ctx.ProcessBody(ctx.Head, 1) = hrpAbort, 'ordinary EOF aborts');
+  finally
+    ctx.Reset;
+  end;
   ctx.CommandMethod := 'GET';
   outstreamfreed := 0;
   ctx.ContentStream := TCountedStringStream.Create('12345');
@@ -10990,8 +11126,21 @@ begin
           Make(['bytes 0-99/', length(outdata) - 1000]), 'offset content-range');
         CheckEqual(body, copy(outdata, 1001, 100), 'offset 206 body');
         WaitFreed(11, 'raw freed'); // 2 x /ram + /notfound + /routed owned one
+        if fam <> 0 then
+          CheckAsyncPipe
+        else
+        begin
+          status := RawGet('/nonblocking', '', headers, @body);
+          CheckUtf8(PosEx(' 500 ', status) > 0, 'blocking server status %',
+            [status]);
+        end;
       finally
+        // the test owns its pipe: cancel before destroying its notification
+        // owner, and free it only after the workers have stopped using it
+        if outpipe <> nil then
+          outpipe.Abort;
         srv.Free;
+        FreeAndNil(outpipe);
       end;
     end;
   finally

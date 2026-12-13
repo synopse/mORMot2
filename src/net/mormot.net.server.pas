@@ -2403,6 +2403,15 @@ end;
 
 procedure THttpServerRequest.ProcessOutStream(var Context: THttpRequestContext);
 begin
+  if (hosNonBlocking in fOutContentStreamOpt) and
+     (fConnectionAsyncHandle = 0) then
+  begin
+    // a blocking server has no producer-driven continuation
+    OutContentStreamDiscard;
+    fRespStatus := HTTP_SERVERERROR;
+    fErrorMessage := 'Non-blocking output stream requires an async server';
+    exit;
+  end;
   // hand a SetOutStream() body to the context, as ProcessStaticFile() does
   if not StatusCodeIsSuccess(fRespStatus) then
   begin
@@ -2522,6 +2531,7 @@ begin
       exclude(Context.ResponseFlags, rfContentStreamNeedFree);
     end;
     Context.ContentStream := nil;
+    Context.ContentStreamOptions := [];
     Context.ContentLength := 0;
     Context.ResponseFlags := Context.ResponseFlags -
       [rfAcceptRange, rfWantRange, rfRange, rfProgressiveStatic];

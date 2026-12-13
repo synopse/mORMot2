@@ -394,14 +394,20 @@ type
   // return an 'Accept-Ranges: none' header instead - note that a
   // TStreamWithNoSeek, or a stream raising on Position/Size, is detected as
   // such by itself, so this option is only needed for other classes
+  // - hosNonBlocking requires a known length and implies hosNoRange: Read()
+  // must not block, 0 means no data yet, and a negative result means failure
+  // (including premature EOF) - the producer must notify the async server
+  // when data or failure becomes available, even after an empty Read()
   THttpOutStreamOption = (
     hosOwned,
-    hosNoRange);
+    hosNoRange,
+    hosNonBlocking);
   THttpOutStreamOptions = set of THttpOutStreamOption;
 
   /// define THttpRequestContext.ProcessBody response
   // - hrpSend should try to send the Dest buffer content
-  // - hrpWait is returned in rfProgressiveStatic mode to wait for more data
+  // - hrpWait is returned in rfProgressiveStatic or hosNonBlocking mode
+  // to wait for more data (by polling or producer notification respectively)
   // - hrpAbort needs to close the connection
   // - hrpDone indicates that the whole body content has been sent
   THttpRequestProcessBody = (
@@ -457,13 +463,15 @@ type
     /// the current state of this HTTP context
     State: THttpRequestState;
     /// map the presence of some HTTP headers, retrieved during ParseHeader()
-    HeaderFlags: THttpRequestHeaderFlags;
+    HeaderFlags: THttpRequestHeaderFlags;        { 8-bit }
     /// some flags used when sending the response
-    ResponseFlags: THttpRequestResponseFlags;
+    ResponseFlags: THttpRequestResponseFlags;    { 8-bit }
     /// customize the HTTP process
-    Options: THttpRequestOptions;
+    Options: THttpRequestOptions;                { 8-bit }
+    /// output stream options transferred by ContentFromStream()
+    ContentStreamOptions: THttpOutStreamOptions; { 8-bit }
     /// most used output headers as recognized by HeadAddCustom()
-    HeadCustom: THttpHeaders;
+    HeadCustom: THttpHeaders;                    { 32-bit }
     /// could be set so that ParseHeader/GetTrimmed will intern RawUtf8 values
     Interning: PRawUtf8InterningSlot;
     /// will contain the first header line on client side
@@ -613,8 +621,9 @@ type
     // origin of any 'Range: ' request; aLength is the content size in bytes
     // - hosOwned does set rfContentStreamNeedFree, i.e. the stream is released
     // by ProcessDone once the response has been sent
-    // - hosNoRange serves no range: an 'Accept-Ranges: none' header is
-    // returned instead, and any Range: request is ignored
+    // - hosNoRange or hosNonBlocking serves no range: an 'Accept-Ranges: none'
+    // header is returned instead, and any Range: request is ignored
+    // - hosNonBlocking makes ProcessBody() return hrpWait on an empty Read()
     // - returns HTTP_SUCCESS or HTTP_RANGENOTSATISFIABLE
     function ContentFromStream(aStream: TStream; aStart, aLength: Int64;
       aOptions: THttpOutStreamOptions): integer;
@@ -1176,9 +1185,13 @@ type
     // - the body is not compressed, just like a static file is not
     // - a stream supplying less bytes than announced aborts the response and
     // closes the connection, once the headers have been sent
-    // - a stream raising in Read() is not catched by the sending loop: as for
-    // any ContentStream, it will abort the whole THttpAsyncServer write
-    // thread, so a handler stream should return 0 rather than raise
+    // - a handler stream should report a Read() failure without raising
+    // - hosNonBlocking is for THttpAsyncServer only: aContentLength must be
+    // supplied explicitly, no Position/Size/Seek is attempted, and a positive
+    // Read() result supplies bytes, 0 means not ready yet, <0 aborts the response
+    // - with hosNonBlocking, the producer must schedule ResumeConnection()
+    // on the corresponding async owner/handle when data or failure is ready,
+    // e.g. via TAsyncPipeStream.Notify(); no progressive-file timer is used
     // - the length is mandatory: a stream with no Size and no aContentLength
     // is rejected with HTTP_SERVERERROR, since the send loop always emits a
     // Content-Length: and has no chunked response encoding
@@ -1205,6 +1218,9 @@ type
     // has been set even if OutContent is void
     property OutContentStream: TStream
       read fOutContentStream;
+    /// options of the pending SetOutStream() response body
+    property OutContentStreamOptions: THttpOutStreamOptions
+      read fOutContentStreamOpt;
   published
     /// input parameter containing the caller URI
     property Url: RawUtf8
@@ -3240,6 +3256,7 @@ end;
 
 procedure THttpRequestContext.ProcessDone;
 begin
+  ContentStreamOptions := [];
   if rfContentStreamNeedFree in ResponseFlags then
   begin // ensure no leak on (reused) broken connection
     FreeAndNilSafe(ContentStream);
@@ -4580,8 +4597,12 @@ begin
     buf^.Reserve(MaxSize + 32);
     MaxSize := ContentStream.Read(buf^.Buffer^, MaxSize);
     if MaxSize <= 0 then
-      exit; // unexpected EOF (e.g. file truncated meanwhile): abort, since
-            // returning hrpSend would loop forever on this missing content
+    begin
+      if (MaxSize = 0) and
+         (hosNonBlocking in ContentStreamOptions) then
+        result := hrpWait; // the producer will notify when data or failure is ready
+      exit; // otherwise unexpected EOF or error: abort, don't loop on hrpSend
+    end;
     if buf = @Dest then
       Dest.Len := MaxSize
     else
@@ -4680,7 +4701,10 @@ begin
   if rfContentStreamNeedFree in ResponseFlags then
     FreeAndNilSafe(ContentStream);
   exclude(ResponseFlags, rfContentStreamNeedFree);
+  ContentStreamOptions := [];
   ContentLength := aLength;
+  if hosNonBlocking in aOptions then
+    include(aOptions, hosNoRange);
   if hosNoRange in aOptions then
   begin
     // this stream can only be read forward: no Range: support at all
@@ -4712,6 +4736,7 @@ begin
   if not (hosNoRange in aOptions) then
     include(ResponseFlags, rfAcceptRange);
   ContentStream := aStream;
+  ContentStreamOptions := aOptions;
   if hosOwned in aOptions then
     include(ResponseFlags, rfContentStreamNeedFree);
 end;
@@ -4723,6 +4748,7 @@ var
   h: THandle;
 begin
   result := HTTP_NOTFOUND;
+  ContentStreamOptions := [];
   Content := '';
   if FileName = '' then
     exit;
@@ -5405,23 +5431,28 @@ begin
   if aStream = nil then
     exit;
   fOutContentStreamOpt := aOptions;
-  if aStream.InheritsFrom(TStreamWithNoSeek) then
-    include(fOutContentStreamOpt, hosNoRange); // detected: no Range: support
-  // capture the initial position now: it is the origin of any later Range:,
-  // and both Position and Size may raise on a stream which has none - note
-  // that a TStreamWithNoSeek does allow to read its position, just not to
-  // change it, so a partially consumed one still reports the correct length
-  fOutContentStreamPos := 0;
-  try
-    fOutContentStreamPos := aStream.Position;
-    if aContentLength < 0 then
-      // as ContentFromFile() does with the file size: send up to the end
-      aContentLength := aStream.Size - fOutContentStreamPos;
-  except
-    // a stream with no Position/Size at all: send it sequentially, and let
-    // the caller-supplied aContentLength be the only length we know
-    include(fOutContentStreamOpt, hosNoRange);
-    fOutContentStreamPos := 0;
+  if hosNonBlocking in aOptions then
+    // a growing stream has no stable Size and is always read sequentially
+    include(fOutContentStreamOpt, hosNoRange)
+  else
+  begin
+    if aStream.InheritsFrom(TStreamWithNoSeek) then
+      include(fOutContentStreamOpt, hosNoRange); // detected: no Range: support
+    // capture the initial position now: it is the origin of any later Range:,
+    // and both Position and Size may raise on a stream which has none - note
+    // that a TStreamWithNoSeek does allow to read its position, just not to
+    // change it, so a partially consumed one still reports the correct length
+    try
+      fOutContentStreamPos := aStream.Position;
+      if aContentLength < 0 then
+        // as ContentFromFile() does with the file size: send up to the end
+        aContentLength := aStream.Size - fOutContentStreamPos;
+    except
+      // a stream with no Position/Size at all: send it sequentially, and let
+      // the caller-supplied aContentLength be the only length we know
+      include(fOutContentStreamOpt, hosNoRange);
+      fOutContentStreamPos := 0;
+    end;
   end;
   if aContentLength < 0 then
   begin
@@ -5456,8 +5487,9 @@ begin
     exit;
   // this server can not stream a response body: read it as a regular content,
   // but only up to the size we would keep in memory for a static file
-  if fOutContentStreamLength > HttpContentFromFileSizeInMemory then
-    result := false // too big to be buffered by this kind of server
+  if (hosNonBlocking in fOutContentStreamOpt) or
+     (fOutContentStreamLength > HttpContentFromFileSizeInMemory) then
+    result := false // can't wait for notifications or buffer a huge body
   else if fOutContentStreamLength <> 0 then
     try
       result := StreamReadAll(fOutContentStream,
