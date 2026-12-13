@@ -2854,6 +2854,45 @@ var
     result := db.Orm.OneFieldValues(Table, 'Y', '');
   end;
 
+  procedure CheckRollbackCache;
+  var
+    a: TOrmBatchUpdA;
+    b: TOrmBatchUpdB;
+    id: TID;
+  begin
+    // One SQLite3 transaction may change several cached tables.
+    Check(db.Orm.Cache.SetCache(TOrmBatchUpdA, 1));
+    Check(db.Orm.Cache.SetCache(TOrmBatchUpdB));
+    a := TOrmBatchUpdA.Create;
+    b := TOrmBatchUpdB.Create;
+    try
+      Check(db.Orm.Retrieve(1, a));
+      CheckEqual(a.Y, 301);
+      if not Check(db.Orm.TransactionBegin(TOrmBatchUpdA)) then
+        exit;
+      try
+        a.Y := 999;
+        Check(db.Orm.Update(a));
+        Check(db.Orm.Retrieve(1, a));
+        CheckEqual(a.Y, 999);
+        id := db.Orm.Add(b, true);
+        Check(id > 0);
+        Check(db.Orm.Retrieve(id, b));
+        CheckEqual(db.Orm.Cache.CachedEntries, 2);
+      finally
+        db.Orm.RollBack;
+      end;
+      CheckEqual(db.Orm.Cache.CachedEntries, 0);
+      Check(not db.Orm.Retrieve(id, b), 'rolled back insert');
+      Check(db.Orm.Retrieve(1, a));
+      CheckEqual(a.Y, 301, 'rolled back update');
+      CheckEqual(db.Orm.Cache.CachedEntries, 1, 'cache still enabled');
+    finally
+      b.Free;
+      a.Free;
+    end;
+  end;
+
 begin
   db := TRestServerDB.CreateWithOwnModel([TOrmBatchUpdA, TOrmBatchUpdB],
     SQLITE_MEMORY_DATABASE_NAME);
@@ -2900,6 +2939,7 @@ begin
       TSynLog.Family.ExceptionIgnoreCurrentThread := false;
     end;
     CheckEqual(Values(TOrmBatchUpdB), '501,402,503', 'rollbacked');
+    CheckRollbackCache;
     CheckEqual(Values(TOrmBatchUpdA), '301,302,303');
   finally
     db.Free;
