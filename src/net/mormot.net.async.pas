@@ -358,6 +358,7 @@ type
     fSendBufferSize: integer; // retrieved at first connection Start()
     fReadWaitMs: integer;
     fReadMaxBytes: integer;
+    fWriteMaxBytes: integer; // optional HTTP batch size override
     fOnStart: TOnPollAsyncFunc;
     fOnFirstRead, fOnStop: TOnPollAsyncProc;
     fOnTlsAccepted: TOnPollAsyncProc;
@@ -367,6 +368,7 @@ type
     {$endif USE_WINIOCP}
     fWaitingWrite: TPollAsyncConnections; // to implement soWaitWrite
     function GetCount: integer;
+    function GetWriteMaxBytes: integer; {$ifdef HASINLINE} inline; {$endif}
     procedure DoLog(TextFmt: PUtf8Char; const TextArgs: array of const;
       Level: TSynLogLevel = sllTrace);
     // pseError: return false to close socket and connection
@@ -501,13 +503,18 @@ type
     property ReadWaitMs: integer
       read fReadWaitMs write fReadWaitMs;
     /// how many bytes ProcessRead() may receive before calling OnRead()
-    // - i.e. the maximum fRd input buffered per connection between two OnRead()
-    // calls, so that e.g. a big request body is streamed by blocks of this size
+    // - limits newly received bytes, not retained unconsumed input, so that
+    // e.g. a big request body is streamed by blocks of this size
     // instead of being retrieved as a whole when the client sends faster than
     // the server reads it, e.g. on the loopback or a loaded server
     // - equals 1MB by default - but at least one recv() of up to 32KB is made
     property ReadMaxBytes: integer
       read fReadMaxBytes write fReadMaxBytes;
+    /// HTTP output processing batch size, in bytes (not a socket buffer size)
+    // - set before serving requests; 0 uses the existing OS-derived default
+    // - reads return the effective size once the first socket has started
+    property WriteMaxBytes: integer
+      read GetWriteMaxBytes write fWriteMaxBytes;
     {$ifdef USE_WINIOCP}
     /// low-level access to the IOCP polling class used for all events
     property IocpRecvSend: TWinIocp
@@ -2227,6 +2234,13 @@ end;
 
 
 { TPollAsyncSockets }
+
+function TPollAsyncSockets.GetWriteMaxBytes: integer;
+begin
+  result := fWriteMaxBytes;
+  if result <= 0 then
+    result := fSendBufferSize;
+end;
 
 constructor TPollAsyncSockets.Create(aOptions: TPollAsyncSocketsOptions;
   aThreadCount: integer);
@@ -7574,7 +7588,7 @@ end;
 function THttpAsyncClientConnection.WriteRequestBody: TPollAsyncSocketOnReadWrite;
 begin
   if fUpload.ContentLength <> 0 then
-    case fUpload.ProcessBody(fWr, fOwner.fSockets.fSendBufferSize) of
+    case fUpload.ProcessBody(fWr, fOwner.fSockets.GetWriteMaxBytes) of
       hrpSend:
         begin
           result := soContinue;
@@ -8733,7 +8747,7 @@ begin
   if fHttp.State = hrsSendBody then
   begin
     // use the HTTP state machine to fill fWr with outgoing body chunk
-    hrp := fServer.DoProcessBody(fHttp, fWr, fOwner.fSockets.fSendBufferSize);
+    hrp := fServer.DoProcessBody(fHttp, fWr, fOwner.fSockets.GetWriteMaxBytes);
     if acoVerboseLog in fOwner.fOptions then
       fOwner.DoLog(sllTrace, 'AfterWrite ProcessBody=% ContentLength=% Wr=%',
         [ToText(hrp)^, fHttp.ContentLength, fWr.Len], self);
@@ -9382,7 +9396,7 @@ begin
   result := res;
   // compute the response for the HTTP state machine
   output := fRequest.SetupResponse(fHttp, fServer.fCompressGz,
-    fServer.fAsync.fSockets.fSendBufferSize);
+    fServer.fAsync.fSockets.GetWriteMaxBytes);
   // SetupResponse() set fHttp.State as hrsSendBody or hrsResponseDone
   fRespStatus := fRequest.RespStatus;
   if pWrite in fPipelineState then
@@ -10078,7 +10092,7 @@ begin
       include(c.fHttp.HeaderFlags, hfConnectionClose);
       c.fRd.Reset; // discard any already received pipelined input
       output := c.fRequest.SetupResponse(c.fHttp, {compressgz=}-1,
-        fAsync.fSockets.fSendBufferSize, {chunked=}true);
+        fAsync.fSockets.GetWriteMaxBytes, {chunked=}true);
       c.fRespStatus := Status;
       // WriteNoClose may call AfterWrite immediately: don't finalize yet
       c.fHttp.State := hrsSendChunked;

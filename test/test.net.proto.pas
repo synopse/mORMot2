@@ -13933,6 +13933,7 @@ var
   addr: TNetAddr;
   refused: TNetSocket;
   listener: TCrtSocket;
+  readbytes, streambytes: integer;
   {$ifdef USE_OPENSSL}
   tls: TNetTlsContext;
   {$endif USE_OPENSSL}
@@ -15019,7 +15020,7 @@ var
       CheckEqual(length(req), n + 3, 'no frame sent before upstream 101');
       case Mode of
         0:
-          reply := SWITCH + ACCEPT + #13#10 + SERVERFRAME;
+          reply := Join([SWITCH + ACCEPT + #13#10, SERVERFRAME]);
         1:
           reply := 'HTTP/1.1 403 Forbidden'#13#10'Content-Length: 0'#13#10#13#10;
         2:
@@ -15105,6 +15106,24 @@ begin
     settings := THttpProxyServerSettings.Create;
     settings.Server.Port := '0';
     settings.Server.ThreadCount := 2;
+    CheckEqual(settings.Server.ReadBatchKB, 0);
+    CheckEqual(settings.Server.StreamBufferKB, 0);
+    settings.Server.ResolveBufferSizes(true, readbytes, streambytes);
+    CheckEqual(readbytes, 32 shl 10, 'readbytes');
+    CheckEqual(streambytes, 32 shl 10, 'streambytes');
+    settings.Server.ResolveBufferSizes(false, readbytes, streambytes);
+    {$ifdef CPU32}
+    CheckEqual(streambytes, 32 shl 10, 'streambytes32');
+    {$else}
+    if SystemMemorySize > 1 shl 30 then
+      CheckEqual(streambytes, 64 shl 10, 'streambytes64')
+    else
+      CheckEqual(streambytes, 32 shl 10, 'streambytes64');
+    {$endif CPU32}
+    CheckEqual(readbytes, streambytes, 'stream=read');
+    // exercise existing fixed/chunked streaming cases with explicit sizes
+    settings.Server.ReadBatchKB := 64;
+    settings.Server.StreamBufferKB := 32;
     uri := 'http://127.0.0.1:' + env.Second.Async.Server.Port + '/base';
     with settings.AddAsyncProxy(uri, 'buffered') do
     begin
@@ -15217,6 +15236,8 @@ begin
       ResponseHeaders := _Json('{"X-Policy-Error":"$request_uri","Server":null}');
     proxy := THttpProxyServer.Create(settings);
     proxy.Start;
+    CheckEqual(proxy.Server.Async.Sockets.ReadMaxBytes, 64 shl 10);
+    CheckEqual(proxy.Server.Async.Sockets.WriteMaxBytes, 32 shl 10);
     client := THttpClientSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port);
     if not Check(client <> nil, 'routed proxy client') then
       exit;
@@ -15406,8 +15427,14 @@ begin
       FreeAndNil(client);
       FreeAndNil(proxy);
       settings.Server.Options := settings.Server.Options + [psoHttpsSelfSigned];
+      settings.Server.ReadBatchKB := 0;
+      settings.Server.StreamBufferKB := 0;
       proxy := THttpProxyServer.Create(settings);
       proxy.Start;
+      CheckEqual(proxy.Server.Async.Sockets.ReadMaxBytes, 32 shl 10);
+      CheckEqual(proxy.Server.Async.Sockets.WriteMaxBytes, 32 shl 10);
+      CheckEqual(settings.Server.ReadBatchKB, 0);
+      CheckEqual(settings.Server.StreamBufferKB, 0);
       InitNetTlsContext(tls);
       tls.IgnoreCertificateErrors := true;
       client := THttpClientSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port,

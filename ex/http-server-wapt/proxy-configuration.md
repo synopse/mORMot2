@@ -612,7 +612,7 @@ Hosts without a matching domain definition need an existing PEM pair.
 
 | Object or setting | Role |
 | --- | --- |
-| `server` | Listener settings. Put `port`, `thread-count`, `server-name`, `options`, `log`, `favicon-file`, and `trusted-proxies` here. `port` defaults to `"8098"` and accepts a port or bind address and port. The thread count defaults to the logical CPU count plus one. |
+| `server` | Listener settings. Put `port`, `thread-count`, `server-name`, `options`, `log`, `favicon-file`, `trusted-proxies`, `read-batch-kb`, and `stream-buffer-kb` here. `port` defaults to `"8098"` and accepts a port or bind address and port. The thread count defaults to the logical CPU count plus one. |
 | `hosts` | Required array of virtual hosts. Each host has a separate route table and TLS credential. |
 | `acme` | Optional [ACME settings](#4-issue-server-certificates-with-acme). |
 | `runtime-log`, `telemetry` | Optional [runtime log and HTTP telemetry settings](#logs-and-telemetry). Both are disabled by default. |
@@ -756,9 +756,18 @@ and upstream-request callbacks as headers-only, so they do not prevent
 streaming. Body-dependent callbacks in applications embedding the native
 proxy can still require buffered request processing.
 
-The transport uses bounded in-memory pipes (64 KiB by default) with
-backpressure, without per-transfer threads or temporary spool files. The
-pipe capacity is not a body size limit. `max-request-bytes` limits cumulative
+The transport uses bounded in-memory pipes with backpressure, without
+per-transfer threads or temporary spool files. Two optional listener settings
+control user-space buffer sizes (in KiB):
+
+| Setting | Default and meaning |
+| --- | --- |
+| `server.stream-buffer-kb` | `0` (auto): 32 for TLS listeners, 32-bit processes, or systems with unknown or at most 1 GiB RAM; otherwise 64. Sets both streaming pipe capacities and the HTTP output batch. Explicit values are powers of two from 32 to 1024. |
+| `server.read-batch-kb` | `0` uses the resolved stream buffer size. An explicit value must be a multiple of 32 from 32 to 1024. Limits newly received data per HTTP processing batch on both frontend and upstream sockets. |
+
+Auto-selection uses detected physical RAM, not container memory quotas.
+These settings do not change kernel socket buffers or impose a hard RSS
+or body size limit. `max-request-bytes` limits cumulative
 request body bytes, excluding chunk framing and later WebSocket messages.
 The listener and parser limits still apply (the native default maximum
 individual HTTP chunk is 256 MiB). A large declared request can be rejected

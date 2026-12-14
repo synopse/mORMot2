@@ -1203,6 +1203,7 @@ type
     fPort: RawUtf8;
     fOptions: THttpProxyServerOptions;
     fThreadCount: integer;
+    fReadBatchKB, fStreamBufferKB: integer;
     fServerName: RawUtf8;
     fLog: THttpLoggerSettings;
     fFaviconFile: TFileName;
@@ -1210,6 +1211,8 @@ type
   public
     /// initialize the default settings
     constructor Create; override;
+    /// resolve and validate buffer sizes in bytes, without modifying settings
+    procedure ResolveBufferSizes(UseTls: boolean; out ReadBytes, StreamBytes: integer);
   published
     /// the local port used for HTTP/HTTPS content delivery
     // - is '8098' by default (THttpPeerCache uses 8099), unassigned by IANA
@@ -1224,6 +1227,15 @@ type
     // well if no content is to be generated
     property ThreadCount: integer
       read fThreadCount write fThreadCount;
+    /// receive batch before HTTP processing, in KiB
+    // - 0 uses the resolved StreamBufferKB; otherwise a multiple of 32, up to 1024
+    property ReadBatchKB: integer
+      read fReadBatchKB write fReadBatchKB default 0;
+    /// request/response pipe capacity and HTTP output batch, in KiB
+    // - 0 selects 32 for TLS, CPU32 or <= 1 GiB/unknown RAM, else 64
+    // - explicit values must be powers of two from 32 to 1024
+    property StreamBufferKB: integer
+      read fStreamBufferKB write fStreamBufferKB default 0;
     /// custom log settings for the psoEnableLogging option
     // - e.g. to override default LOGFORMAT_COMBINED output, or rotation settings
     property Log: THttpLoggerSettings
@@ -1520,6 +1532,7 @@ type
     fSources: THttpProxySources;
     fUrlOptions: THttpProxyUrlOptions; // consolidated from all fUrl[].Options
     fTempFilesTix: cardinal;
+    fStreamBufferBytes: integer; // resolved once before route publication
     fServer: THttpAsyncServer;
     fGC: TObjectDynArray;
     fPartials: THttpPartials;
@@ -2869,7 +2882,7 @@ type
     Policy: TProxyHeaderContext;
     Server: THttpAsyncServer;
     Handle: TConnectionAsyncHandle;
-    Limit: integer;
+    Limit, BufferSize: integer;
     StreamResponse, Affinity: boolean;
     RequestPipe, Pipe: TAsyncPipeStream;
     PendingUri: TUri;
@@ -3385,7 +3398,7 @@ begin
   len := http^.ContentLength;
   if hfTransferChunked in http^.HeaderFlags then
     len := -1;
-  p := TAsyncPipeStream.Create(Connection.Owner, Handle, Connection.Handle);
+  p := TAsyncPipeStream.Create(Connection.Owner, Handle, Connection.Handle, BufferSize);
   try
     p.ExpectedSize := len;
     if not Connection.SetInStream(p, [hosNonBlocking]) then
@@ -3671,8 +3684,11 @@ begin
   exchange := THttpProxyUpstream.Create;
   try
     if Settings <> nil then
+    begin
       exchange.Policy.InitEvent(Ctxt, Settings.OnDownstreamResponseHeaders,
         Route.fResponsePolicy, ResponseValues);
+      exchange.BufferSize := Route.fOwner.fStreamBufferBytes;
+    end;
     exchange.Server := Server;
     exchange.Handle := Ctxt.AsyncHandle;
     exchange.Limit := Limit;
@@ -3689,7 +3705,8 @@ begin
     begin
       if not (hfTransferChunked in http^.HeaderFlags) then
         bodylen := http^.ContentLength;
-      exchange.RequestPipe := TAsyncPipeStream.Create(Server.Async, 0, exchange.Handle);
+      exchange.RequestPipe := TAsyncPipeStream.Create(Server.Async, 0,
+        exchange.Handle, exchange.BufferSize);
       exchange.RequestPipe.ExpectedSize := bodylen;
       result := HTTP_SERVERERROR;
       if not aFront.SetAsyncRequestStream(exchange.RequestPipe,
@@ -5094,6 +5111,38 @@ begin
   fPort := '8098';
 end;
 
+procedure THttpProxyServerMainSettings.ResolveBufferSizes(UseTls: boolean;
+  out ReadBytes, StreamBytes: integer);
+var
+  streamkb, readkb: integer;
+begin
+  streamkb := fStreamBufferKB;
+  if streamkb = 0 then
+  begin
+    streamkb := 32;
+    {$ifndef CPU32}
+    if not UseTls and
+       (SystemMemorySize > 1 shl 30) then
+      streamkb := 64;
+    {$endif CPU32}
+  end
+  else if (streamkb < 32) or
+          (streamkb > 1024) or
+          (NextPowerOfTwo(streamkb) <> cardinal(streamkb)) then
+    EHttpProxyServer.RaiseUtf8(
+      'StreamBufferKB=% must be 0 or a power of two from 32 to 1024', [streamkb]);
+  readkb := fReadBatchKB;
+  if readkb = 0 then
+    readkb := streamkb
+  else if (readkb < 32) or
+          (readkb > 1024) or
+          ((readkb and 31) <> 0) then
+    EHttpProxyServer.RaiseUtf8(
+      'ReadBatchKB must be 0 or a multiple of 32 from 32 to 1024', [readkb]);
+  ReadBytes := readkb shl 10;
+  StreamBytes := streamkb shl 10;
+end;
+
 function THttpProxyTlsSettings.SetupTls(var tls: TNetTlsContext): boolean;
 var
   password: RawUtf8;
@@ -6141,6 +6190,7 @@ var
   {%H-}log: ISynLog;
   hso: THttpServerOptions;
   early, responsepolicies, authroutes: boolean;
+  readbytes: integer;
   tls: TNetTlsContext;
   fav: RawByteString;
   i: PtrInt;
@@ -6245,8 +6295,12 @@ begin
      (psoHttpsSelfSigned in fSettings.Server.Options) or
      SetupTls(tls) then
     include(hso, hsoEnableTls);
-  // launch the HTTP(S) server
+  fSettings.Server.ResolveBufferSizes(hsoEnableTls in hso, readbytes,
+    fStreamBufferBytes);
+  // launch the HTTP(S) server and tune its shared frontend/upstream socket pool
   SetServer(hso); // virtual method to initialize and set fServer instance
+  fServer.Async.Sockets.ReadMaxBytes := readbytes;
+  fServer.Async.Sockets.WriteMaxBytes := fStreamBufferBytes;
   if fTrustedNetworks <> nil then
     fServer.OnResolveRemoteIP := ResolveRemoteIP;
   if responsepolicies then
@@ -6404,9 +6458,12 @@ var
   route: THttpProxyUrlSettings;
   router: TUriRouter;
   i: PtrInt;
+  readbytes, streambytes: integer;
 begin
   if fServer <> nil then
     EHttpProxyServer.RaiseU('CheckConfig requires a stopped proxy');
+  // validate explicit sizes; the TLS-dependent defaults are resolved at Start
+  fSettings.Server.ResolveBufferSizes(false, readbytes, streambytes);
   CheckListenAddress(fSettings.Server.Port);
   try
     PrepareVirtualHosts;
