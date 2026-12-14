@@ -13857,14 +13857,18 @@ begin
     Ctxt.OutContent := RawUtf8OfChar('s', 4 shl 20);
   if Ctxt.Url = '/base/large' then
     Ctxt.OutContent := RawUtf8OfChar('l', 9 shl 20);
+  if Ctxt.Url = '/base/upload-digest' then
+    // validate a large binary upload without sending it back over both sockets
+    Ctxt.OutContent := FormatUtf8('%:%', [length(Ctxt.InContent),
+      crc32cHash(Ctxt.InContent)]);
   if Ctxt.Url = '/base/range' then
   begin
-    Ctxt.OutContent := 'abc';
-    Ctxt.OutCustomHeaders := 'Content-Range: bytes 1-3/7';
-    result := HTTP_PARTIALCONTENT;
-  end
-  else
-    result := HTTP_SUCCESS;
+    // Let the origin HTTP engine apply Range to the full representation.
+    Ctxt.OutContent := '0abc456';
+    if GetHeader(Ctxt.InHeaders, 'RANGE', value) then
+      Ctxt.AddOutHeader(['X-Origin-Range: ', value]);
+  end;
+  result := HTTP_SUCCESS;
 end;
 
 type
@@ -14244,7 +14248,8 @@ var
   var
     oldlimit: Int64;
     accepted: Int64;
-    big: RawUtf8;
+    big, chunks, digest, path: RawUtf8;
+    i: integer;
   begin
     CheckRequestLimit('/limit-buffered/x', FIXED4 + CLOSE, 'abcd', HTTP_SUCCESS, 'abcd');
     CheckRequestLimit('/limit-buffered/x', FIXED5 + EXPECT100 + CLOSE, '', HTTP_PAYLOADTOOLARGE);
@@ -14254,16 +14259,31 @@ var
     CheckRequestLimit('/limit-large/x', 'Content-Length: 8388609'#13#10 + EXPECT100 + CLOSE,
       '', HTTP_PAYLOADTOOLARGE);
     CheckRequestLimit('/limit-large/x', CHUNKED + CLOSE, '800001'#13#10, HTTP_PAYLOADTOOLARGE);
-    // streamed requests use the route limit, not the buffered transport cap
-    CheckRequestLimit('/limit-streamed/x', 'Content-Length: 16777217'#13#10 +
-      EXPECT100 + CLOSE, '', HTTP_PAYLOADTOOLARGE);
-    CheckRequestLimit('/limit-streamed/x', CHUNKED + CLOSE, '1000001'#13#10,
-      HTTP_PAYLOADTOOLARGE);
-    big := RawUtf8OfChar('p', 9 shl 20);
-    CheckRequestLimit('/limit-streamed/x', 'Content-Length: 9437184'#13#10 + CLOSE,
-      big, HTTP_SUCCESS, big);
-    CheckRequestLimit('/limit-streamed/x', CHUNKED + CLOSE,
-      '900000'#13#10 + big + #13#10'0'#13#10#13#10, HTTP_SUCCESS, big);
+    // Just above the buffered cap, with distinct bytes across the pipe boundaries.
+    // The origin returns length + CRC32C instead of echoing the whole upload:
+    // all four combinations below transfer less data than two full 9 MiB echoes.
+    big := RawUtf8OfChar('p', (8 shl 20) + 1);
+    for i := 0 to 127 do
+      big[(i shl 16) + 1] := AnsiChar(i);
+    big[length(big)] := #0;
+    digest := FormatUtf8('%:%', [length(big), crc32cHash(big)]);
+    // Neither chunk alone exceeds the old cap, but their cumulative size does.
+    chunks := '400000'#13#10 + copy(big, 1, 4 shl 20) + #13#10'400001'#13#10 +
+      copy(big, (4 shl 20) + 1, MaxInt) + #13#10'0'#13#10#13#10;
+    for i := 0 to 1 do
+    begin
+      if i = 0 then
+        path := '/limit-streamed/upload-digest'
+      else
+        path := '/limit-streamed-independent/upload-digest';
+      // streaming is independent of affinity, but still honors the route limit
+      CheckRequestLimit(path, 'Content-Length: 16777217'#13#10 + EXPECT100 + CLOSE,
+        '', HTTP_PAYLOADTOOLARGE);
+      CheckRequestLimit(path, CHUNKED + CLOSE, '1000001'#13#10, HTTP_PAYLOADTOOLARGE);
+      CheckRequestLimit(path, 'Content-Length: 8388609'#13#10 + CLOSE,
+        big, HTTP_SUCCESS, digest);
+      CheckRequestLimit(path, CHUNKED + CLOSE, chunks, HTTP_SUCCESS, digest);
+    end;
     // A smaller listener limit must also win, including for cumulative chunks.
     oldlimit := proxy.Server.MaximumAllowedContentLength;
     proxy.Server.MaximumAllowedContentLength := 3;
@@ -14686,7 +14706,7 @@ var
     CheckEqual(copy(req, n + 4, MaxInt), Body, 'affinity request payload');
   end;
 
-  procedure CheckAffinity(Mode: integer);
+  procedure CheckAffinity(Mode: integer; Chunked: boolean = false);
   const
     FIRST: RawByteString = 'GET /wire-affinity/one HTTP/1.1'#13#10 +
       'Host: localhost'#13#10#13#10;
@@ -14698,8 +14718,8 @@ var
     c: THttpSocket;
     peer: TNetSocket;
     remote: TNetAddr;
-    part: RawByteString;
-    status: RawUtf8;
+    part, firstbody, lastbody: RawByteString;
+    status, framing: RawUtf8;
   begin
     peer := nil;
     c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
@@ -14724,21 +14744,40 @@ var
       case Mode of
         0:
           begin
+            if Chunked then
+            begin
+              framing := 'Transfer-Encoding: chunked'#13#10;
+              firstbody := '00000001'#13#10'a'#13#10;
+              lastbody := '00000001'#13#10'b'#13#10'0'#13#10#13#10;
+            end
+            else
+            begin
+              framing := 'Content-Length: 2'#13#10;
+              firstbody := 'a';
+              lastbody := 'b';
+            end;
             c.SndLow('POST /wire-affinity/two HTTP/1.1'#13#10'Host: localhost'#13#10 +
               'Content-Type: application/octet-stream'#13#10 +
-              'Content-Length: 2'#13#10'Expect: 100-continue'#13#10#13#10);
+              framing + 'Expect: 100-continue'#13#10#13#10);
             c.SockRecvLn(status);
             if not Check(PosEx(' 100 ', status) > 0) or
                not Check(c.GetHeader(true)) then
               exit;
-            c.SndLow('a');
-            if not ReadAffinityRequest(peer, 'POST /two', 'a') then
+            if Chunked then
+              c.SndLow('1'#13#10'a'#13#10)
+            else
+              c.SndLow('a');
+            // even after reuse, the first chunk reaches the same origin before EOF
+            if not ReadAffinityRequest(peer, 'POST /two', firstbody) then
               exit;
-            c.SndLow('b');
-            SetLength(part, 1);
-            if not Check(peer.RecvAll(5000, pointer(part), 1) = nrOk) then
+            if Chunked then
+              c.SndLow('1'#13#10'b'#13#10'0'#13#10#13#10)
+            else
+              c.SndLow('b');
+            SetLength(part, length(lastbody));
+            if not Check(peer.RecvAll(5000, pointer(part), length(part)) = nrOk) then
               exit;
-            CheckEqual(part, 'b');
+            CheckEqual(part, lastbody);
             if not Check(peer.SendAll(pointer(LAST), length(LAST)) = nrOk) then
               exit;
             c.SockRecvLn(status);
@@ -14863,7 +14902,7 @@ var
   end;
 
   procedure CheckWebSocket(Mode: integer; aTls: PNetTlsContext = nil;
-    Affinity: boolean = false);
+    Affinity: boolean = false; HeaderCallbacks: boolean = false);
   const
     UPGRADE: RawByteString = ' HTTP/1.1'#13#10 +
       'Host: localhost'#13#10'Connection: Upgrade'#13#10'Upgrade: websocket'#13#10 +
@@ -14919,8 +14958,22 @@ var
       c.CreateSockIn;
       if Affinity then
         request := 'GET /wire-affinity/ws' + UPGRADE
+      else if HeaderCallbacks then
+      begin
+        request := 'GET /wire-callbacks/ws' + UPGRADE;
+        if Mode <> 5 then
+          Append(request, 'X-Stream-Allow: yes'#13#10);
+      end
       else
         request := 'GET /wire-buffered/ws' + UPGRADE;
+      if Mode = 5 then
+      begin
+        c.SndLow(request + #13#10);
+        c.SockRecvLn(status);
+        Check(PosEx(' 403 ', status) > 0, 'upgrade denied by route callback');
+        Check(not (neRead in listener.Sock.WaitFor(0, [neRead])), 'no upstream dial');
+        exit;
+      end;
       if Mode = 4 then
       begin
         c.SndLow(Join([request, 'Content-Length: 1'#13#10#13#10]));
@@ -14960,6 +15013,9 @@ var
       Check(PosEx('GET /ws HTTP/1.1', req) = 1, 'rewritten target');
       Check(PosEx('Connection: Upgrade'#13#10, req) > 0, 'upstream connection');
       Check(PosEx('Upgrade: websocket'#13#10, req) > 0, 'upstream protocol');
+      if HeaderCallbacks then
+        Check(PosEx(#13#10'X-Stream-Callback: yes'#13#10, req) > 0,
+          'upstream upgrade header callback');
       CheckEqual(length(req), n + 3, 'no frame sent before upstream 101');
       case Mode of
         0:
@@ -15073,6 +15129,13 @@ begin
       OnUpstreamRequest := env.ForwardStream;
       RequestCallbacksHeadersOnly := true;
       ConnectionAffinity := true;
+    end;
+    with settings.AddAsyncProxy(uri, 'limit-streamed-independent') do
+    begin
+      MaxRequestBytes := 16 shl 20;
+      OnUpstreamRequest := env.ForwardStream;
+      RequestCallbacksHeadersOnly := true;
+      ConnectionAffinity := false;
     end;
     with settings.AddAsyncProxy(uri) do
     begin
@@ -15221,8 +15284,9 @@ begin
     CheckEqual(client.Get('/preserved/g%65t?key=two', 5000), HTTP_SUCCESS);
     CheckEqual(client.HeaderGetValue('X-ORIGIN-REQUEST'),
       'GET /base/preserved/g%65t?key=two', 'preserve encoded path and query');
-    CheckEqual(client.Get('/api/range', 5000), HTTP_PARTIALCONTENT);
+    CheckEqual(client.Get('/api/range', 5000, 'Range: bytes=1-3'), HTTP_PARTIALCONTENT);
     CheckEqual(client.HeaderGetValue('CONTENT-RANGE'), 'bytes 1-3/7');
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-RANGE'), 'bytes=1-3');
     CheckEqual(client.Content, 'abc');
     payload := RandomWinAnsi(128 shl 10) + #0;
     CheckEqual(client.Post('/api/post?q=two', payload, BINARY_CONTENT_TYPE, 5000),
@@ -15287,17 +15351,19 @@ begin
     CheckStreamedRequest(true, false, HTTP_NOCONTENT);
     CheckFailedUpload;
     CheckAffinity(0);
+    CheckAffinity(0, true); // chunked upload on a reused upstream connection
     CheckAffinity(1);
     CheckAffinity(2);
     CheckAffinity(3);
     CheckAffinity(4);
     if not fOwner.MultiThread then
       CheckAffinityIdle;
-    CheckWebSocket(0);
+    CheckWebSocket(0, nil, false, true); // authorized route + header callback
     CheckWebSocket(1);
     CheckWebSocket(2);
     CheckWebSocket(3);
     CheckWebSocket(4);
+    CheckWebSocket(5, nil, false, true); // denied before dialing the origin
     CheckWebSocket(0, nil, true);
     CheckRejectedStream;
     CheckPipeline;
