@@ -3208,25 +3208,29 @@ begin
         RequestPipe := nil;
       end;
     hcsHeadersReceived:
-      if (Connection.ResponseStatus = HTTP_NOCONTENT) or
-         (Connection.ResponseStatus = HTTP_NOTMODIFIED) then
-        http^.State := hrsWaitProcessing // no payload, even with a length on 304
-      else if StreamResponse and
-              not IsHead(http^.CommandMethod) and
-              (Connection.ResponseStatus <> HTTP_RESETCONTENT) and
-              not ((Connection.ResponseStatus = HTTP_PARTIALCONTENT) and
-                   (hfTransferChunked in http^.HeaderFlags)) and
-              (http^.State in [hrsGetBodyChunkedHexFirst,
-                               hrsGetBodyContentLengthFirst]) then
       begin
-        if not StartResponse(Connection) then
-          result := soClose;
-      end
-      else if (http^.ContentLength > Limit) or
-              ((http^.ContentLength < 0) and
-               not (hfTransferChunked in http^.HeaderFlags) and
-               (Connection.ResponseStatus <> HTTP_RESETCONTENT)) then
-        result := soClose; // oversized or EOF-delimited upstream response
+        if RequestPipe <> nil then
+          RequestPipe.SetReader(0); // the final response detached the upload reader
+        if (Connection.ResponseStatus = HTTP_NOCONTENT) or
+           (Connection.ResponseStatus = HTTP_NOTMODIFIED) then
+          http^.State := hrsWaitProcessing // no payload, even with a length on 304
+        else if StreamResponse and
+                not IsHead(http^.CommandMethod) and
+                (Connection.ResponseStatus <> HTTP_RESETCONTENT) and
+                not ((Connection.ResponseStatus = HTTP_PARTIALCONTENT) and
+                     (hfTransferChunked in http^.HeaderFlags)) and
+                (http^.State in [hrsGetBodyChunkedHexFirst,
+                                 hrsGetBodyContentLengthFirst]) then
+        begin
+          if not StartResponse(Connection) then
+            result := soClose;
+        end
+        else if (http^.ContentLength > Limit) or
+                ((http^.ContentLength < 0) and
+                 not (hfTransferChunked in http^.HeaderFlags) and
+                 (Connection.ResponseStatus <> HTTP_RESETCONTENT)) then
+          result := soClose; // oversized or EOF-delimited upstream response
+      end;
     hcsFinished,
     hcsFailed:
       begin

@@ -127,7 +127,8 @@ type
     fHttpResumeOnUnlock,
     fHttpResumeQueued,
     fHttp10Port,
-    fTlsPending); // initial TLS negotiation owns the reader readiness mask
+    fTlsPending, // initial tls negotiation owns the reader readiness mask
+    fHttpUpload); // a client body writer may resume with a read armed
   TPollAsyncConnectionFlags = set of TPollAsyncConnectionFlag;
   PPollAsyncConnectionFlags = ^TPollAsyncConnectionFlags;
 
@@ -395,6 +396,7 @@ type
     function WriteCore(connection: TPollAsyncConnection;
       data: pointer; datalen: integer; timeout: integer;
       closeOnFailure: boolean): boolean;
+    function WriteFailed(connection: TPollAsyncConnection): TPollAsyncSocketOnReadWrite;
     // refill fWr after a drained write, with the ordinary direct-write loop
     function WriteAfterDrain(connection: TPollAsyncConnection): TPollAsyncSocketOnReadWrite;
     // caller owns the connection lock; a pending socket write keeps ownership
@@ -1337,7 +1339,8 @@ type
   // - hcsBeforeTlsHandshake allows to change connection.Tls parameters
   // - hcsAfterTlsHandshake can validate the connection.Tls information
   // - hcsBeforeSendHeaders allows to change emitted connection.Http.Head
-  // - hcsAfterSendHeaders is called just before read subscription
+  // - hcsAfterSendHeaders is called after the complete request was sent
+  // - a final response may arrive first and omit this event for a streamed body
   // - hcsReadStateChanged is called by connection.OnRead when Http.State changed
   // - hcsHeadersReceived is called when response has set connection.ResponseStatus
   // and connection.Http.Headers have been set
@@ -1374,6 +1377,7 @@ type
     fTls: TNetTlsContext;
     fSecureHost: RawUtf8;
     fRequestBody: RawByteString;
+    fUpload: THttpRequestContext; // outgoing body while fHttp parses the response
     fSender: TObject;
     procedure AfterCreate; override;
     procedure OnClose; override;
@@ -1381,6 +1385,8 @@ type
     function OnRead: TPollAsyncSocketOnReadWrite; override;
     function AfterWrite: TPollAsyncSocketOnReadWrite; override;
     function ProcessResume(Sender: TSynThread): boolean; override;
+    procedure EndRequestBody(Cancel: boolean);
+    function WriteRequestBody: TPollAsyncSocketOnReadWrite;
     function PrepareRequestHeaders: TPollAsyncSocketOnReadWrite;
     function NotifyStateChange(state: TOnHttpClientState;
       aStartFailed: boolean = false): TPollAsyncSocketOnReadWrite;
@@ -1575,7 +1581,8 @@ type
     // - the producer must notify ResumeConnection() on readiness or completion
     // - hosOwned transfers stream ownership only on nrOk
     // - aDestFileName is incompatible with aBodyStream: use SetInStream() instead
-    // - response reception starts after the request body has been sent
+    // - response reception overlaps aBodyStream once the headers have been sent
+    // - a final response detaches the upload before hcsHeadersReceived
     // - the aOnStateChanged event will be called after each http.State change
     // - aProxyHeaders accepts already validated headers:
     //   no PurgeHeaders or default User-Agent
@@ -1665,8 +1672,8 @@ type
     // - may be called before Request() returned HTTP_ASYNCRESPONSE (once
     // Ctxt.AsyncHandle was retrieved): will wait for it, but raise an
     // EHttpAsyncConnections after 5 seconds
-    // - an early asynchronous request may be rejected before its body ends
-    // with an error status: the body sink is aborted and the connection closed
+    // - a final response may complete an early asynchronous request before its
+    // body ends: the input sink is aborted and the connection closed after output
     procedure AsyncResponse(Handle: TConnectionAsyncHandle;
       const Content, ContentType: RawUtf8; Status: cardinal = HTTP_SUCCESS;
       const CustomHeaders: RawUtf8 = ''); override;
@@ -2467,6 +2474,21 @@ begin
   //DoLog('Write: done fProcessingWrite=%', [fProcessingWrite]);
 end;
 
+function TPollAsyncSockets.WriteFailed(
+  connection: TPollAsyncConnection): TPollAsyncSocketOnReadWrite;
+begin
+  result := soClose;
+  if connection.HasFlagFast(fHttpUpload) and
+     (connection.fSocket <> nil) and
+     not fTerminated then
+  begin
+    // the reader may still receive a final rejection after a failed send
+    THttpAsyncClientConnection(connection).EndRequestBody(true);
+    result := soDone;
+  end;
+end;
+
+
 function TPollAsyncSockets.WriteAfterDrain(
   connection: TPollAsyncConnection): TPollAsyncSocketOnReadWrite;
 {$ifndef USE_WINIOCP}
@@ -2489,7 +2511,7 @@ begin
       if not RawWrite(connection, P, datalen) or
          (connection.fSocket = nil) then
       begin
-        result := soClose;
+        result := WriteFailed(connection);
         exit;
       end;
       connection.fWr.Remove(connection.fWr.Len - datalen);
@@ -2516,7 +2538,8 @@ begin
     result := res <> soClose;
     if (res = soContinue) and
        (connection.fWr.Len <> 0) then
-      result := SubscribeConnection('resume write', connection, pseWrite);
+      if not SubscribeConnection('resume write', connection, pseWrite) then
+        result := WriteFailed(connection) = soDone;
   finally
     LockedDec32(@fProcessingWrite);
   end;
@@ -3200,12 +3223,15 @@ begin
             QueryPerformanceMicroSeconds(start);
           if not RawWrite(connection, buf, buflen) then
           begin
-            {$ifndef USE_WINIOCP} // no TWinIocp.PrepareNext() call is enough
-            fWrite.Unsubscribe(connection.fSocket, TPollSocketTag(connection));
-            connection.ClearFlag(fSubWrite);
+            res := WriteFailed(connection);
+            {$ifndef USE_WINIOCP}
+            if res = soClose then
+            begin
+              fWrite.Unsubscribe(connection.fSocket, TPollSocketTag(connection));
+              connection.ClearFlag(fSubWrite);
+            end;
             {$endif USE_WINIOCP}
-            res := soClose;
-            exit; // socket closed gracefully or unrecoverable error -> abort
+            exit;
           end;
           dec(w, buflen); // buflen = remaining data to send
           inc(sent, w);   // beforewrite = actually sent by RawWrite()
@@ -3229,7 +3255,7 @@ begin
       {$ifdef USE_WINIOCP}
       if res = soContinue then
         if not connection.IocpPrepareNextWrite(fIocpRecvSend) then
-          res := soClose;
+          res := WriteFailed(connection);
       {$else}
       if connection.fWr.Len = 0 then
       begin
@@ -5018,7 +5044,9 @@ begin
   if fRelayWorkClosed or
      Terminated or
      c.IsClosed or
-     c.HasAnyFlag([fRelayActive, fHttpReadArmed, fHttpResumeQueued]) then
+     c.HasAnyFlag([fRelayActive, fHttpResumeQueued]) or
+     (c.HasFlagFast(fHttpReadArmed) and
+      not c.HasFlagFast(fHttpUpload)) then
     exit;
   n := fHttpResumeCount;
   if n = length(fHttpResumeQueue) then
@@ -5057,7 +5085,9 @@ begin
     try
       if fRelayWorkClosed or
          not c.HasFlagFast(fRelayUnlock) or
-         c.HasAnyFlag([fRelayActive, fSeparateWLock, fHttpReadArmed]) then
+         c.HasAnyFlag([fRelayActive, fSeparateWLock]) or
+         (c.HasFlagFast(fHttpReadArmed) and
+          not c.HasFlagFast(fHttpUpload)) then
         exit;
       // UnlockRelay serializes this check with releasing the endpoint lock
       if c.fRWSafe[0].IsLocked then
@@ -5131,7 +5161,9 @@ begin
     try
       if (not c.ClearFlag(fHttpResumeQueued)) or
          fRelayWorkClosed or
-         c.HasAnyFlag([fRelayActive, fHttpReadArmed]) then
+         c.HasFlagFast(fRelayActive) or
+         (c.HasFlagFast(fHttpReadArmed) and
+          not c.HasFlagFast(fHttpUpload)) then
         exit;
       if not c.TryLock(false) then
       begin
@@ -7190,7 +7222,8 @@ begin
     SetFlag(fHttpResumeOnUnlock);
     exit;
   end;
-  ClearFlag(fHttpResumeOnUnlock);
+  if not HasFlagFast(fHttpUpload) then
+    ClearFlag(fHttpResumeOnUnlock); // otherwise it may own a writer notification
   mode := psmReadOnce;
   {$ifdef USE_WINIOCP}
   if fIocpSub <> nil then
@@ -7279,19 +7312,74 @@ end;
 procedure THttpAsyncClientConnection.OnClose;
 begin
   inherited OnClose;
+  EndRequestBody(false);
   NotifyStateChange(hcsFailed); // ignored after any terminal state
 end;
 
 procedure THttpAsyncClientConnection.BeforeDestroy;
 begin
+  fUpload.ProcessDone;
   fHttp.ProcessDone; // ContentStream.Free
   // inherited BeforeDestroy; // void parent method
 end;
+
+procedure THttpAsyncClientConnection.EndRequestBody(Cancel: boolean);
+begin
+  if not ClearFlag(fHttpUpload) then
+    exit;
+  if Cancel then
+  begin
+    // iocp owns a private copy of any already posted send
+    fWr.Reset;
+    {$ifndef USE_WINIOCP}
+    if HasFlagFast(fSubWrite) then
+    begin
+      fOwner.fSockets.fWrite.Unsubscribe(fSocket, TPollSocketTag(self));
+      ClearFlag(fSubWrite);
+    end;
+    {$endif USE_WINIOCP}
+  end;
+  fUpload.ProcessDone;
+  fUpload.ContentStream := nil;
+end;
+
+function THttpAsyncClientConnection.WriteRequestBody: TPollAsyncSocketOnReadWrite;
+begin
+  if fUpload.ContentLength <> 0 then
+    case fUpload.ProcessBody(fWr, fOwner.fSockets.fSendBufferSize) of
+      hrpSend:
+        begin
+          result := soContinue;
+          exit;
+        end;
+      hrpWait:
+        begin
+          result := soDone;
+          exit;
+        end;
+      hrpAbort:
+        begin
+          result := soClose;
+          exit;
+        end;
+    end;
+  EndRequestBody(false);
+  if NotifyStateChange(hcsAfterSendHeaders) = soContinue then
+    result := soDone
+  else
+    result := soClose;
+end;
+
 
 function THttpAsyncClientConnection.OnRead: TPollAsyncSocketOnReadWrite;
 var
   st: TProcessParseLine;
   previous: THttpRequestState;
+  limit: Int64;
+  stream: TStream;
+  options: THttpOutStreamOptions;
+  readoptions: THttpRequestOptions;
+  owned: boolean;
 begin
   // cut-down version of THttpAsyncServerConnection.OnRead
   if fTerminal then
@@ -7323,8 +7411,34 @@ begin
         begin
           // we just received command + all headers
           result := soClose;
-          if not fHttp.ParseResponse(fResponseStatus) then
+          if not fHttp.ParseResponse(fResponseStatus, 100) then
             break;
+          if fResponseStatus < HTTP_SUCCESS then
+          begin
+            // informational responses have no body and do not end the upload
+            if (fResponseStatus = 101) or
+               (fHttp.State <> hrsWaitProcessing) then
+              break;
+            limit := fHttp.ContentMaxSize;
+            stream := fHttp.ContentStream;
+            options := fHttp.ContentStreamOptions;
+            readoptions := fHttp.Options;
+            owned := rfContentStreamNeedFree in fHttp.ResponseFlags;
+            fHttp.ContentStream := nil;
+            exclude(fHttp.ResponseFlags, rfContentStreamNeedFree);
+            fHttp.Reset;
+            fHttp.ContentMaxSize := limit;
+            fHttp.ContentStream := stream;
+            fHttp.ContentStreamOptions := options;
+            if owned then
+              include(fHttp.ResponseFlags, rfContentStreamNeedFree);
+            fHttp.Options := readoptions;
+            fHttp.State := hrsGetCommand;
+            fResponseStatus := 0;
+            result := soContinue;
+            continue;
+          end;
+          EndRequestBody(true); // no more upload bytes after final headers
           fHttp.ParseHeaderFinalize;
           result := NotifyStateChange(hcsHeadersReceived);
           if result <> soContinue then
@@ -7356,6 +7470,7 @@ begin
       result := soClose;
   fOwner.DoLog(sllWarning, 'OnRead=%: state=%',
     [ToText(result)^, HTTP_STATE[fHttp.State]], self);
+  EndRequestBody(false);
   NotifyStateChange(hcsFailed);
   result := soClose;
 end;
@@ -7405,6 +7520,13 @@ var
   datalen: integer; // warning: datalen should be defined as integer, not PtrInt
 begin
   repeat // just to avoid a goto
+    if HasFlagFast(fHttpUpload) then
+    begin
+      result := WriteRequestBody;
+      if result <> soClose then
+        exit;
+      break;
+    end;
     result := soClose; // e.g. unexpected state
     case fHttp.State of
       hrsConnect:
@@ -7466,30 +7588,28 @@ begin
     end;
     if hosNonBlocking in fHttp.ContentStreamOptions then
     begin
-      if fHttp.State <> hrsSendBody then
-      begin
-        if not PauseHttpRead then
-          break;
-        fHttp.State := hrsSendBody;
-      end;
-      if fHttp.ContentLength <> 0 then
-        case fHttp.ProcessBody(fWr, fOwner.fSockets.fSendBufferSize) of
-          hrpSend:
-            begin
-              result := soContinue;
-              exit;
-            end;
-          hrpWait:
-            begin
-              result := soDone;
-              exit;
-            end;
-          hrpAbort:
-            break;
-        end;
-      fHttp.ProcessDone;
+      if not PauseHttpRead then
+        break;
+      // move only the outgoing stream state before starting the normal reader
+      fUpload.ContentStream := fHttp.ContentStream;
+      fUpload.ContentLength := fHttp.ContentLength;
+      fUpload.ContentStreamOptions := fHttp.ContentStreamOptions;
+      if rfContentStreamNeedFree in fHttp.ResponseFlags then
+        include(fUpload.ResponseFlags, rfContentStreamNeedFree);
       fHttp.ContentStream := nil;
+      fHttp.ContentStreamOptions := [];
+      exclude(fHttp.ResponseFlags, rfContentStreamNeedFree);
       fHttp.ContentLength := -1;
+      fHttp.Headers := '';
+      fHttp.Options := [hroHeadersUnfiltered];
+      fHttp.State := hrsGetCommand;
+      SetFlag(fHttpUpload);
+      if not ResumeHttpRead(false) then
+        break;
+      result := WriteRequestBody;
+      if result <> soClose then
+        exit;
+      break;
     end;
     fHttp.Headers := '';
     fHttp.Options := [hroHeadersUnfiltered];
@@ -7509,15 +7629,22 @@ begin
   until true;
   fOwner.DoLog(sllWarning, 'AfterWrite=%: state=%',
     [ToText(result)^, HTTP_STATE[fHttp.State]], self);
+  EndRequestBody(false);
   NotifyStateChange(hcsFailed);
   result := soClose; // mandatory: let ProcessWrite close the connection
 end;
 
 function THttpAsyncClientConnection.ProcessResume(Sender: TSynThread): boolean;
 begin
-  if (fHttp.State = hrsSendBody) and
-     (hosNonBlocking in fHttp.ContentStreamOptions) then
-    result := fOwner.fSockets.ResumeWrite(self)
+  if HasFlagFast(fHttpUpload) then
+  begin
+    result := true;
+    if not HasFlagFast(fHttpReadArmed) then
+      result := inherited ProcessResume(Sender);
+    if result and
+       HasFlagFast(fHttpUpload) then
+      result := fOwner.fSockets.ResumeWrite(self);
+  end
   else
     result := inherited ProcessResume(Sender);
 end;
@@ -9252,8 +9379,8 @@ begin
        ((c.fHttp.State <> hrsWaitAsyncProcessing) and
         (not Assigned(c.fOnStreamDone) or
          not (c.fHttp.State in [hrsGetBodyChunkedHexFirst .. hrsGetBodyStreamWait]) or
-         (Status < 400) or
-         (aStream <> nil))) then
+         (Status < HTTP_SUCCESS) or
+         (Status > 599))) then
     begin
       fAsync.DoLog(sllWarning, 'AsyncResponse(#%) failed state=%',
         [Handle, ToText(c.fHttp.State)^], self);
@@ -9261,7 +9388,7 @@ begin
     end;
     if c.fHttp.State <> hrsWaitAsyncProcessing then
     begin
-      // an upstream failure may reject an incomplete asynchronous upload
+      // detach the unfinished request before installing any final response
       c.ClearFlag(fHttpReadArmed); // ignore any outstanding read completion
       c.ClearFlag(fHttpResumeRead);
       include(c.fHttp.HeaderFlags, hfConnectionClose);

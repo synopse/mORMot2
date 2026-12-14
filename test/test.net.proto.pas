@@ -14471,7 +14471,7 @@ var
     end;
   end;
 
-  procedure CheckStreamedRequest(Chunked, Aborted: boolean);
+  procedure CheckStreamedRequest(Chunked, Aborted: boolean; EarlyStatus: integer);
   const
     REPLY: RawByteString = 'HTTP/1.1 200 OK'#13#10'Content-Length: 2'#13#10#13#10'ab';
     NEXT: RawByteString = 'GET /api/after HTTP/1.1'#13#10'Host: localhost'#13#10#13#10;
@@ -14479,7 +14479,7 @@ var
     c: THttpSocket;
     peer: TNetSocket;
     remote: TNetAddr;
-    req, part, first, last: RawByteString;
+    req, part, first, last, earlyreply: RawByteString;
     status, framing: RawUtf8;
     n: PtrInt;
     deadline: Int64;
@@ -14536,6 +14536,49 @@ var
         FreeAndNil(c);
         Check(peer.RecvWait(5000, part) = nrClosed, 'aborted upload closes origin');
         exit;
+      end;
+      if EarlyStatus <> 0 then
+      begin
+        earlyreply := 'HTTP/1.1 103 Early Hints'#13#10'Link: </x>; rel=preload'#13#10#13#10;
+        if not Check(peer.SendAll(pointer(earlyreply), length(earlyreply)) = nrOk) then
+          exit;
+        if EarlyStatus <> 103 then
+        begin
+          if EarlyStatus = HTTP_NOCONTENT then
+            earlyreply := 'HTTP/1.1 204 No Content'#13#10#13#10
+          else
+          begin
+            if EarlyStatus = HTTP_SUCCESS then
+              earlyreply := 'HTTP/1.1 200 OK'#13#10
+            else
+              earlyreply := 'HTTP/1.1 413 Payload Too Large'#13#10;
+            if Chunked then
+              Append(earlyreply, 'Transfer-Encoding: chunked'#13#10#13#10)
+            else
+              Append(earlyreply, 'Content-Length: 2'#13#10#13#10);
+          end;
+          if not Check(peer.SendAll(pointer(earlyreply), length(earlyreply)) = nrOk) then
+            exit;
+          c.SockRecvLn(status);
+          if not Check(PosEx(' ' + UInt32ToUtf8(EarlyStatus) + ' ', status) > 0,
+                       'final status before upload completion') or
+             not Check(c.GetHeader(true)) then
+            exit;
+          Check(hfConnectionClose in c.Http.HeaderFlags, 'unfinished request closes');
+          if EarlyStatus <> HTTP_NOCONTENT then
+          begin
+            if Chunked then
+              earlyreply := '2'#13#10'ab'#13#10'0'#13#10#13#10
+            else
+              earlyreply := 'ab';
+            if not Check(peer.SendAll(pointer(earlyreply), length(earlyreply)) = nrOk) then
+              exit;
+            c.GetBody;
+            CheckEqual(c.Http.Content, 'ab', 'early streamed response');
+          end;
+          Check(peer.RecvWait(5000, part) = nrClosed, 'early response closes origin');
+          exit;
+        end;
       end;
       if Chunked then
         c.SndLow('1'#13#10'b'#13#10'0'#13#10'X-Upload-Trailer: ignored'#13#10#13#10 + NEXT)
@@ -14829,10 +14872,16 @@ begin
     Append(payload, #0);
     CheckEqual(client.Post('/api/upload', payload, BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
     CheckEqual(client.Content, payload, 'request larger than the pipe');
-    CheckStreamedRequest(false, false);
-    CheckStreamedRequest(true, false);
-    CheckStreamedRequest(false, true);
-    CheckStreamedRequest(true, true);
+    CheckStreamedRequest(false, false, 0);
+    CheckStreamedRequest(true, false, 0);
+    CheckStreamedRequest(false, true, 0);
+    CheckStreamedRequest(true, true, 0);
+    CheckStreamedRequest(false, false, 103);
+    CheckStreamedRequest(true, false, 103);
+    CheckStreamedRequest(false, false, HTTP_PAYLOADTOOLARGE);
+    CheckStreamedRequest(true, false, HTTP_PAYLOADTOOLARGE);
+    CheckStreamedRequest(false, false, HTTP_SUCCESS);
+    CheckStreamedRequest(true, false, HTTP_NOCONTENT);
     CheckFailedUpload;
     CheckRejectedStream;
     CheckPipeline;
@@ -15195,10 +15244,9 @@ function THttpAsyncClientPipeTest.StateChanged(Sender: TObject;
 begin
   if State = hcsBeforeSendHeaders then
     Pipe := TAsyncPipeStream.Create(Connection.Owner, Connection.Handle, 0, 512)
-  else if State = hcsAfterSendHeaders then
+  else if State in [hcsAfterSendHeaders, hcsHeadersReceived] then
     Detached := (Connection.Http.ContentStream = nil) and
-                (Connection.Http.ContentStreamOptions = []) and
-                (Connection.Http.ContentLength = -1);
+                (Connection.Http.ContentStreamOptions = []);
   result := TNetworkProtocols(Sender).DoHttpAsyncClientState(
     Sender, State, Connection);
 end;
