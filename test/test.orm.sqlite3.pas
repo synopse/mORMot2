@@ -2862,6 +2862,44 @@ var
     end;
   end;
 
+  procedure AddIgnored;
+  var
+    r: TOrmBatchUpdB;
+    x, y: TFieldBits;
+  begin
+    db.DB.Execute('CREATE UNIQUE INDEX BatchUpdBX ON BatchUpdB(X)');
+    db.DB.Execute('CREATE TRIGGER BatchUpdJump AFTER INSERT ON BatchUpdB ' +
+      'WHEN NEW.Y=6 BEGIN INSERT INTO BatchUpdB(ID,X) VALUES(100,100); END');
+    r := TOrmBatchUpdB.Create;
+    b := TRestBatch.Create(db.Orm, TOrmBatchUpdB, 1000,
+      [boExtendedJson, boInsertOrIgnore]);
+    try
+      x := r.OrmProps.FieldBitsFromCsv('X');
+      y := r.OrmProps.FieldBitsFromCsv('Y');
+      r.X := 4;
+      b.Add(r, true, false, x);
+      b.Add(r, true, false, x); // ignored, but ID 5 was allocated
+      r.Y := 6;
+      b.Add(r, true, false, y); // trigger also inserts ID 100
+      r.X := 7;
+      b.Add(r, true, false, x);
+      CheckEqual(db.Orm.BatchSend(b, res), HTTP_SUCCESS);
+      if CheckEqual(length(res), 4) then
+      begin
+        CheckEqual(res[0], 4);
+        CheckEqual(res[1], 5);
+        CheckEqual(res[2], 6);
+        CheckEqual(res[3], 101);
+      end;
+      Check(not db.Orm.MemberExists(TOrmBatchUpdB, 5));
+      CheckEqual(db.Orm.OneFieldValues(TOrmBatchUpdB, 'Y', 'ID=6'), '6');
+      CheckEqual(db.Orm.OneFieldValues(TOrmBatchUpdB, 'X', 'ID=101'), '7');
+    finally
+      b.Free;
+      r.Free;
+    end;
+  end;
+
   procedure AddUpdates(Table: TOrmClass; Base: integer);
   var
     r: TOrmBatchUpdA;
@@ -2947,6 +2985,7 @@ begin
     // same table and encoding, but the INSERT column changes
     AddFields(false);
     AddFields(true);
+    AddIgnored;
   finally
     db.Free;
   end;
