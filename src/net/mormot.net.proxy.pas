@@ -6231,8 +6231,7 @@ begin
     end;
     if s.fAsyncProxy then
     begin
-      include(hso, hsoHeadersUnfiltered);
-      include(hso, hsoRelayWork);
+      hso := hso + [hsoHeadersUnfiltered, hsoRelayWork];
       early := true; // also bound the buffered request before reading its body
     end;
   end;

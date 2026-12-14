@@ -405,9 +405,12 @@ type
       closeOnFailure: boolean): boolean;
     function WriteFailed(connection: TPollAsyncConnection): TPollAsyncSocketOnReadWrite;
     // refill fWr after a drained write, with the ordinary direct-write loop
-    function WriteAfterDrain(connection: TPollAsyncConnection): TPollAsyncSocketOnReadWrite;
+    function WriteAfterDrain(connection: TPollAsyncConnection;
+      DirectTlsOnce: boolean = false): TPollAsyncSocketOnReadWrite;
     // caller owns the connection lock; a pending socket write keeps ownership
-    function ResumeWrite(connection: TPollAsyncConnection): boolean;
+    // - DirectTlsOnce allows one direct TLS output buffer on the resume worker
+    function ResumeWrite(connection: TPollAsyncConnection;
+      DirectTlsOnce: boolean = false): boolean;
     function DoAfterWrite(const caller: ShortString;
       connection: TPollAsyncConnection): TPollAsyncSocketOnReadWrite;
     procedure ProcessWaitingWrite; // pending soWaitWrite
@@ -2582,7 +2585,7 @@ end;
 
 
 function TPollAsyncSockets.WriteAfterDrain(
-  connection: TPollAsyncConnection): TPollAsyncSocketOnReadWrite;
+  connection: TPollAsyncConnection; DirectTlsOnce: boolean): TPollAsyncSocketOnReadWrite;
 {$ifndef USE_WINIOCP}
 var
   P: PByte;
@@ -2591,13 +2594,17 @@ var
 begin
   result := DoAfterWrite('Write', connection);
   {$ifndef USE_WINIOCP}
-  // refill and send from this worker, unless another read needs processing
-  if (paoWriteDirect in fOptions) and
+  // distribute one resumed TLS buffer even if other reads are pending;
+  // subsequent buffers obey the usual direct-write policy and fairness
+  if (DirectTlsOnce or
+      (paoWriteDirect in fOptions)) and
      not (paoWritePollOnly in fOptions) then
     while (result = soContinue) and
           (connection.fWr.Len <> 0) and
-          (fRead.fPending.Count = 0) do
+          (DirectTlsOnce or
+           ((paoWriteDirect in fOptions) and (fRead.fPending.Count = 0))) do
     begin
+      DirectTlsOnce := false; // once per while loop
       P := connection.fWr.Buffer;
       datalen := connection.fWr.Len;
       if not RawWrite(connection, P, datalen) or
@@ -2614,7 +2621,8 @@ begin
   {$endif USE_WINIOCP}
 end;
 
-function TPollAsyncSockets.ResumeWrite(connection: TPollAsyncConnection): boolean;
+function TPollAsyncSockets.ResumeWrite(connection: TPollAsyncConnection;
+  DirectTlsOnce: boolean): boolean;
 var
   res: TPollAsyncSocketOnReadWrite;
 begin
@@ -2626,7 +2634,7 @@ begin
     exit; // an outstanding poll/IOCP write already owns the continuation
   LockedInc32(@fProcessingWrite);
   try
-    res := WriteAfterDrain(connection);
+    res := WriteAfterDrain(connection, DirectTlsOnce);
     result := res <> soClose;
     if (res = soContinue) and
        (connection.fWr.Len <> 0) then
@@ -8558,7 +8566,7 @@ begin
   if not HasFlagFast(fRelayActive) and
      (fHttp.State = hrsSendBody) and
      (hosNonBlocking in fHttp.ContentStreamOptions) then
-    result := fOwner.fSockets.ResumeWrite(self)
+    result := fOwner.fSockets.ResumeWrite(self, fSecure <> nil)
   else
     result := inherited ProcessResume(Sender);
 end;
