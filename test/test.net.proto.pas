@@ -14660,6 +14660,32 @@ var
     end;
   end;
 
+  function ReadAffinityRequest(peer: TNetSocket;
+    const Target, Body: RawByteString): boolean;
+  var
+    part, req: RawByteString;
+    deadline: Int64;
+    n: PtrInt;
+  begin
+    result := false;
+    req := '';
+    deadline := GetTickCount64 + 5000;
+    repeat
+      if not Check(peer.RecvWait(5000, part) = nrOk, 'affinity origin read') then
+        exit;
+      Append(req, part);
+      n := PosEx(#13#10#13#10, req);
+      if (n > 0) and
+         (length(req) >= n + 3 + length(Body)) then
+        break;
+      if not Check((length(req) < 65536) and
+                   (GetTickCount64 < deadline), 'affinity request framing') then
+        exit;
+    until false;
+    result := Check(PosEx(Target + ' HTTP/1.1', req) = 1, 'affinity target');
+    CheckEqual(copy(req, n + 4, MaxInt), Body, 'affinity request payload');
+  end;
+
   procedure CheckAffinity(Mode: integer);
   const
     FIRST: RawByteString = 'GET /wire-affinity/one HTTP/1.1'#13#10 +
@@ -14672,32 +14698,8 @@ var
     c: THttpSocket;
     peer: TNetSocket;
     remote: TNetAddr;
-    part, req: RawByteString;
+    part: RawByteString;
     status: RawUtf8;
-    deadline: Int64;
-    n: PtrInt;
-
-    function ReadRequest(const Target, Body: RawByteString): boolean;
-    begin
-      result := false;
-      req := '';
-      deadline := GetTickCount64 + 5000;
-      repeat
-        if not Check(peer.RecvWait(5000, part) = nrOk, 'affinity origin read') then
-          exit;
-        Append(req, part);
-        n := PosEx(#13#10#13#10, req);
-        if (n > 0) and
-           (length(req) >= n + 3 + length(Body)) then
-          break;
-        if not Check((length(req) < 65536) and
-                     (GetTickCount64 < deadline), 'affinity request framing') then
-          exit;
-      until false;
-      result := Check(PosEx(Target + ' HTTP/1.1', req) = 1, 'affinity target');
-      CheckEqual(copy(req, n + 4, MaxInt), Body, 'affinity request payload');
-    end;
-
   begin
     peer := nil;
     c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
@@ -14709,7 +14711,7 @@ var
       if not Check(neRead in listener.Sock.WaitFor(5000, [neRead])) or
          not Check(listener.Sock.Accept(peer, remote, false) = nrOk) then
         exit;
-      if not ReadRequest('GET /one', '') or
+      if not ReadAffinityRequest(peer, 'GET /one', '') or
          not Check(peer.SendAll(pointer(REPLY), length(REPLY)) = nrOk) then
         exit;
       c.SockRecvLn(status);
@@ -14730,7 +14732,7 @@ var
                not Check(c.GetHeader(true)) then
               exit;
             c.SndLow('a');
-            if not ReadRequest('POST /two', 'a') then
+            if not ReadAffinityRequest(peer, 'POST /two', 'a') then
               exit;
             c.SndLow('b');
             SetLength(part, 1);
@@ -14757,9 +14759,14 @@ var
           begin
             peer.ShutdownAndClose(true);
             peer := nil;
-            c.SndLow(FIRST);
-            c.SockRecvLn(status);
-            Check(PosEx(' 502 ', status) > 0, 'closed origin not replaced');
+            try
+              c.SndLow(FIRST);
+              c.SockRecvLn(status);
+              Check(PosEx(' 502 ', status) > 0, 'closed origin not replaced');
+            except
+              on E: ENetSock do
+                Check(E.LastError = nrClosed, 'idle teardown won the race');
+            end;
           end;
         3:
           begin
@@ -14779,6 +14786,79 @@ var
       if peer <> nil then
         peer.ShutdownAndClose(true);
       c.Free;
+    end;
+  end;
+
+  procedure CheckAffinityIdle;
+  const
+    REPLY: RawByteString = 'HTTP/1.1 200 OK'#13#10 +
+      'Content-Length: 2'#13#10#13#10'ab';
+  var
+    front: array[0..2] of THttpSocket;
+    peer: array[0..2] of TNetSocket;
+    remote: TNetAddr;
+    part: RawByteString;
+    status: RawUtf8;
+    i: integer;
+    savedKeepAlive: cardinal;
+  begin
+    FillChar(front, SizeOf(front), 0);
+    FillChar(peer, SizeOf(peer), 0);
+    savedKeepAlive := proxy.Server.ServerKeepAliveTimeOut;
+    try
+      // Establish all three scenarios before waiting for the idle events:
+      // one idle affinity origin closes, two origins stall before any response.
+      for i := 0 to high(front) do
+      begin
+        if i = 1 then
+          // the first frontend was established with the normal keep-alive
+          proxy.Server.ServerKeepAliveTimeOut := 1000;
+        front[i] := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port,
+          nlTcp, 5000);
+        if not Check(front[i] <> nil) then
+          exit;
+        front[i].CreateSockIn;
+        if i = 2 then
+          front[i].SndLow('GET /wire-buffered/one HTTP/1.1'#13#10 +
+            'Host: localhost'#13#10#13#10)
+        else
+          front[i].SndLow('GET /wire-affinity/one HTTP/1.1'#13#10 +
+            'Host: localhost'#13#10#13#10);
+        if not Check(neRead in listener.Sock.WaitFor(5000, [neRead])) or
+           not Check(listener.Sock.Accept(peer[i], remote, false) = nrOk) or
+           not ReadAffinityRequest(peer[i], 'GET /one', '') then
+          exit;
+        if i = 0 then
+        begin
+          if not Check(peer[i].SendAll(pointer(REPLY), length(REPLY)) = nrOk) then
+            exit;
+          front[i].SockRecvLn(status);
+          if not Check(PosEx(' 200 ', status) > 0) or
+             not Check(front[i].GetHeader(true)) then
+            exit;
+          Check(not (hfConnectionClose in front[i].Http.HeaderFlags), 'affinity keep alive');
+          front[i].GetBody;
+          CheckEqual(front[i].Http.Content, 'ab');
+          peer[i].ShutdownAndClose(true);
+          peer[i] := nil;
+        end;
+      end;
+      Check(front[0].Sock.RecvWait(5000, part) = nrClosed, 'idle origin closes frontend');
+      for i := 1 to high(front) do
+      begin
+        front[i].SockRecvLn(status);
+        Check(PosEx(' 504 ', status) > 0, 'idle upstream before response');
+        Check(peer[i].RecvWait(5000, part) = nrClosed, 'timed out upstream closed');
+      end;
+      Check(not (neRead in listener.Sock.WaitFor(0, [neRead])), 'no second origin dial');
+    finally
+      proxy.Server.ServerKeepAliveTimeOut := savedKeepAlive;
+      for i := 0 to high(front) do
+      begin
+        if peer[i] <> nil then
+          peer[i].ShutdownAndClose(true);
+        front[i].Free;
+      end;
     end;
   end;
 
@@ -15212,6 +15292,8 @@ begin
     CheckAffinity(2);
     CheckAffinity(3);
     CheckAffinity(4);
+    if not fOwner.MultiThread then
+      CheckAffinityIdle;
     CheckWebSocket(0);
     CheckWebSocket(1);
     CheckWebSocket(2);

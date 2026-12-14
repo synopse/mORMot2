@@ -2859,6 +2859,8 @@ type
     Owner: TAsyncConnections;
     Handle: TConnectionAsyncHandle;
     Origin: RawUtf8;
+    function OnIdle(Connection: TAsyncConnection;
+      nowsec: TAsyncConnectionSec): boolean;
     destructor Destroy; override;
   end;
 
@@ -2875,6 +2877,10 @@ type
     PendingBody: RawByteString;
     PendingLength: Int64;
     WebSocketAccept: TShort31;
+    Progress: Int64;
+    ProgressSec: TAsyncConnectionSec;
+    function OnIdle(Connection: TAsyncConnection;
+      nowsec: TAsyncConnectionSec): boolean;
     procedure Reuse(Connection: THttpAsyncClientConnection);
     procedure SendResponse(const Content, ContentType: RawUtf8;
       Status: cardinal; const Headers: RawUtf8; Close: boolean);
@@ -3174,6 +3180,34 @@ end;
 
 { THttpProxyAffinity }
 
+function THttpProxyAffinity.OnIdle(Connection: TAsyncConnection;
+  nowsec: TAsyncConnectionSec): boolean;
+var
+  front: THttpAsyncServerConnection absolute Connection;
+  upstream: TAsyncConnection;
+  client: THttpAsyncClientConnection absolute upstream;
+begin
+  result := false;
+  if (Handle = 0) or
+     (front.Http.State <> hrsGetCommand) or
+     (front.PendingWrite <> 0) then
+    exit;
+  case Owner.ConnectionFindAndTryLock(Handle, upstream, false, false) of
+    nrOk:
+      try
+        result := client.IsClosed or
+                  ((client.Http.State = hrsResponseDone) and
+                   (client.Socket.WaitFor(0, [neRead, neError]) <> []));
+      finally
+        client.UnLock(false);
+      end;
+    nrNotFound:
+      result := true; // and close
+  end; // nrRetry: leave the busy endpoint alone until the next idle check
+  if result then
+    Owner.RequestClose(front.Handle);
+end;
+
 destructor THttpProxyAffinity.Destroy;
 begin
   if Handle <> 0 then
@@ -3184,6 +3218,45 @@ end;
 
 
 { THttpProxyUpstream }
+
+function THttpProxyUpstream.OnIdle(Connection: TAsyncConnection;
+  nowsec: TAsyncConnectionSec): boolean;
+var
+  front: TAsyncConnection;
+  bytes: Int64;
+  timeout: cardinal;
+begin
+  result := false;
+  case Connection.Owner.ConnectionFindAndTryLock(Handle, front, false, false) of
+    nrOk:
+      try
+        bytes := front.TransferredBytes + Connection.TransferredBytes;
+      finally
+        front.UnLock(false);
+      end;
+    nrNotFound:
+      begin
+        Connection.Owner.RequestClose(Connection.Handle);
+        result := true;
+        exit;
+      end;
+  else
+    exit; // busy: never wait for the other endpoint while holding this one
+  end;
+  if Progress <> bytes then
+  begin
+    Progress := bytes;
+    ProgressSec := nowsec;
+    exit;
+  end;
+  timeout := Server.ServerKeepAliveTimeOut;
+  if timeout = 0 then
+    timeout := 30
+  else
+    timeout := MaxPtrUInt(1, timeout div 1000);
+  if cardinal(nowsec - ProgressSec) >= timeout then
+    result := THttpAsyncClientConnection(Connection).RequestTimeout;
+end;
 
 destructor THttpProxyUpstream.Destroy;
 begin
@@ -3217,7 +3290,7 @@ begin
           hcsAfterSendHeaders, hcsHeadersReceived, hcsFinished, hcsFailed],
           PendingBody, PendingType, true, PendingHost, RequestPipe,
           PendingLength, [hosNonBlocking], PendingUpgrade,
-          true, Connection.Handle) = nrOk;
+          true, Connection.Handle, OnIdle) = nrOk;
       if accepted then
       begin
         PendingBody := '';
@@ -3433,6 +3506,9 @@ begin
                 Connection.KeepAlive then
                result := soContinue;
            end
+           else if Connection.TimedOut then
+             SendResponse('Upstream timeout', TEXT_CONTENT_TYPE,
+               HTTP_GATEWAYTIMEOUT, Policy.ErrorHeaders, true)
            else
              SendResponse('Upstream request failed', TEXT_CONTENT_TYPE,
                HTTP_BADGATEWAY, Policy.ErrorHeaders, Affinity);
@@ -3582,6 +3658,7 @@ begin
       affinity.Owner := Server.Async;
       affinity.Origin := origin;
       front.ConnectionObject := affinity;
+      front.OnIdle := affinity.OnIdle;
     end
     else if affinity.Origin <> origin then
     begin
@@ -3601,6 +3678,7 @@ begin
     exchange.Limit := Limit;
     exchange.StreamResponse := Settings <> nil;
     exchange.Affinity := keep;
+    exchange.Progress := -1;
     if upgrade <> '' then
     begin
       ComputeChallenge(key, keylen, digest);
@@ -3639,7 +3717,8 @@ begin
         Head.Headers, '', nil, exchange.OnState, @client, [hcsBeforeSendHeaders,
         hcsAfterSendHeaders, hcsHeadersReceived, hcsFinished, hcsFailed],
         Ctxt.InContent, contenttype, true, Head.UpstreamHost,
-        exchange.RequestPipe, bodylen, [hosNonBlocking], upgrade, keep) = nrOk;
+        exchange.RequestPipe, bodylen, [hosNonBlocking], upgrade, keep,
+        0, exchange.OnIdle) = nrOk;
       if started and
          keep then
         affinity.Handle := client.Handle;

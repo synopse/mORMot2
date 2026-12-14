@@ -242,7 +242,7 @@ type
     /// acquire an exclusive R/W access to this connection
     // - returns true if connection has been acquired, setting the wasactive flag
     // - returns false if it is used by another thread
-    function TryLock(writer: boolean): boolean;
+    function TryLock(writer: boolean; MarkActive: boolean = true): boolean;
     /// try to acquire an exclusive R/W access to this connection
     // - returns true if connection has been acquired
     // - returns false if it is used by another thread, after the timeoutMS period
@@ -259,6 +259,9 @@ type
     /// receive some buffer from the connection, using TLS if possible
     // - you should have acquired the instance lock via TryLock/WaitLock(false)
     function Recv(buf: pointer; var len: integer): TNetResult;
+    /// total socket payload bytes, to be read under the endpoint lock
+    function TransferredBytes: Int64;
+      {$ifdef HASINLINE} inline; {$endif}
     /// read-only access to the socket number associated with this connection
     property Socket: TNetSocket
       read fSocket;
@@ -540,6 +543,10 @@ type
   // - as used e.g. by TAsyncConnection.fLastOperation
   TAsyncConnectionSec = type cardinal;
 
+  /// optional periodic callback executed with the endpoint locked
+  TOnAsyncConnectionIdle = function(Connection: TAsyncConnection;
+    nowsec: TAsyncConnectionSec): boolean of object;
+
   /// the two independent byte flows of one transport relay
   TAsyncRelayDirection = (
     ardForward,
@@ -660,6 +667,7 @@ type
     fOwner: TAsyncConnections;
     fRelay: TAsyncConnectionRelay; // retained, guarded by fOwner.fRelayWorkSafe
     fRelayOnUnlock: TAsyncRelayWork; // guarded by the same lock
+    fOnIdle: TOnAsyncConnectionIdle;
     // called during owner-controlled setup with both endpoint locks held
     // - both endpoints must be live and tracked; tls requires close on eof
     // - this only binds lifetime; dispatch must be installed before takeover
@@ -701,6 +709,10 @@ type
     /// read-only access to the associated connections list
     property Owner: TAsyncConnections
       read fOwner;
+    /// optional non-blocking check once a second, even during socket activity
+    // - assign/clear under the endpoint lock before releasing the callback owner
+    property OnIdle: TOnAsyncConnectionIdle
+      read fOnIdle write fOnIdle;
   published
     /// the associated remote IPv4/IPv6, as text
     property RemoteIP: RawUtf8
@@ -1003,12 +1015,20 @@ type
     // - this method won't keep the main Lock, but this class will ensure that
     // the returned pointer will last for at least 100ms until Free is called
     function ConnectionFind(Handle: TConnectionAsyncHandle): TAsyncConnection;
+    /// find a connection and try to acquire its endpoint lock once
+    // - nrNotFound if no live connection matches the handle; nrRetry if busy
+    // - nrOk returns the locked Connection, to be released with UnLock(LockWriter)
+    // - Connection is nil on failure; MarkActive=false for idle checks
+    function ConnectionFindAndTryLock(Handle: TConnectionAsyncHandle;
+      out Connection: TAsyncConnection; LockWriter: boolean = false;
+      MarkActive: boolean = true): TNetResult;
     /// high-level access to a connection instance, from its handle
     // - use efficient O(log(n)) binary search of a TAsyncConnection instance
     // - will also thread-safely attempt to acquire one of the connection's lock
-    // - returns nil if the handle was not found and acquired within WaitTimeoutMS
+    // - returns nil if the handle was not found or acquired within WaitTimeoutMS
     function ConnectionFindAndWaitLock(Handle: TConnectionAsyncHandle;
-      LockWriter: boolean = false; WaitTimeoutMS: cardinal = 0): pointer;
+      LockWriter: boolean = false; WaitTimeoutMS: cardinal = 0;
+      MarkActive: boolean = true): pointer;
     /// low-level access to a connection instance, from its handle
     // - use efficient O(log(n)) binary search, since handles are increasing
     // - caller should have called Lock before this method is done
@@ -1386,6 +1406,7 @@ type
     fResponseStatus: integer;
     fOnStateChange: TOnHttpClientStates; // 8-bit
     fTerminal: boolean;     // hcsFinished or hcsFailed, even if not subscribed
+    fTimedOut: boolean;
     fStartFailed: boolean;  // hcsFailed reported inline by StartRequest
     fProxyHeaders: boolean; // already filtered end-to-end request headers
     fUpgradeRequested: boolean;
@@ -1411,12 +1432,17 @@ type
       aStartFailed: boolean = false): TPollAsyncSocketOnReadWrite;
       {$ifdef HASINLINE} inline; {$endif}
   public
+    /// expire the current request under its lock, using normal worker closure
+    function RequestTimeout: boolean;
     /// access to the associated progress event callback
     property OnStateChanged: TOnHttpClientAsync
       read fOnStateChanged;
     /// server response HTTP status code (e.g. 200)
     property ResponseStatus: integer
       read fResponseStatus;
+    /// true on hcsFailed if RequestTimeout expired this request
+    property TimedOut: boolean
+      read fTimedOut;
     /// during hcsFinished, true if soContinue will keep the connection reusable
     property KeepAlive: boolean
       read fKeepAlive;
@@ -1621,6 +1647,7 @@ type
     // - aReuseHandle must identify that idle connection to the same origin
     // - nrRetry means busy; a stale handle never causes a new connection
     // - release an unused idle handle with Owner.ConnectionRemove
+    // - aOnIdle is cleared before the terminal state callback
     function StartRequest(aSender: TObject; var aUrl: TUri;
       const aMethod, aHeaders: RawUtf8; const aDestFileName: TFileName;
       aTls: PNetTlsContext = nil; const aOnStateChanged: TOnHttpClientAsync = nil;
@@ -1632,7 +1659,8 @@ type
       aBodyStream: TStream = nil; aBodyLength: Int64 = -1;
       aBodyOptions: THttpOutStreamOptions = [hosNonBlocking];
       const aUpgrade: RawUtf8 = ''; aKeepAlive: boolean = false;
-      aReuseHandle: TConnectionAsyncHandle = 0): TNetResult;
+      aReuseHandle: TConnectionAsyncHandle = 0;
+      const aOnIdle: TOnAsyncConnectionIdle = nil): TNetResult;
     /// schedule one request preparation after an explicitly retained client is idle
     // - a true result transfers the callback until invoked once, even on close
     // - the callback may call StartRequest with the same handle
@@ -1882,6 +1910,11 @@ begin
   result := (LockedSet32(fFlags, 0, mask) and mask) <> 0;
 end;
 
+function TPollAsyncConnection.TransferredBytes: Int64;
+begin
+  result := fBytesRecv + fBytesSend;
+end;
+
 function TPollAsyncConnection.ConsumeActivity(out aMemClean: boolean): boolean;
 const
   ACTIVE = cardinal(1) shl ord(fWasActive);
@@ -1988,12 +2021,13 @@ begin
             HasFlagFast(fClosed);
 end;
 
-function TPollAsyncConnection.TryLock(writer: boolean): boolean;
+function TPollAsyncConnection.TryLock(writer, MarkActive: boolean): boolean;
 begin
   if (fSocket <> nil) and
      fRWSafe[ord(writer and HasFlagFast(fSeparateWLock))].TryLock then
   begin
-    if not HasFlagFast(fWasActive) then // CAS update only if needed
+    if MarkActive and
+       not HasFlagFast(fWasActive) then // CAS update only if needed
       SetFlag(fWasActive);
     result := true;
   end
@@ -4273,6 +4307,7 @@ begin
   {$ifdef USE_WINIOCP}
   fIocpSub := nil;
   {$endif USE_WINIOCP}
+  fOnIdle := nil;
   fRemoteIP4 := aRemoteIP.IP4;
   aRemoteIP.IP(fRemoteIP, RemoteIPLocalHostAsVoidInServers);
 end;
@@ -6038,33 +6073,52 @@ begin
   end;
 end;
 
-function TAsyncConnections.ConnectionFindAndWaitLock(Handle: TConnectionAsyncHandle;
-  LockWriter: boolean; WaitTimeoutMS: cardinal): pointer;
+function TAsyncConnections.ConnectionFindAndTryLock(Handle: TConnectionAsyncHandle;
+  out Connection: TAsyncConnection; LockWriter, MarkActive: boolean): TNetResult;
 var
+  c: TAsyncConnection;
+begin
+  Connection := nil;
+  result := nrNotFound;
+  if (self = nil) or
+     Terminated or
+     (Handle <= 0) or
+     (acoNoConnectionTrack in fOptions) then
+    exit;
+  fConnectionLock.ReadOnlyLock;
+  try
+    c := LockedConnectionSearch(Handle); // O(log(n)) binary search
+    if c = nil then
+      exit;
+    if c.TryLock(LockWriter, MarkActive) then
+    begin
+      Connection := c;
+      result := nrOk;
+    end
+    else
+      result := nrRetry;
+  finally
+    fConnectionLock.ReadOnlyUnLock;
+  end;
+end;
+
+function TAsyncConnections.ConnectionFindAndWaitLock(Handle: TConnectionAsyncHandle;
+  LockWriter: boolean; WaitTimeoutMS: cardinal; MarkActive: boolean): pointer;
+var
+  c: TAsyncConnection;
   endtix, tix: Int64;
   ms: integer;
 begin
   result := nil;
-  if (self = nil) or
-     (Handle <= 0) or
-     (acoNoConnectionTrack in fOptions) then
-    exit;
   ms := 0;
   endtix := 0;
-  while not Terminated do
-  begin
-    fConnectionLock.ReadOnlyLock;
-    try
-      result := LockedConnectionSearch(Handle); // O(log(n)) binary search
-      if result = nil then
-        exit; // too late, or invalid handle
-      if TAsyncConnection(result).TryLock(LockWriter) then
-        exit; // found and locked within main ReadOnlyLock
-    finally
-      fConnectionLock.ReadOnlyUnLock;
+  repeat
+    if ConnectionFindAndTryLock(Handle, c, LockWriter, MarkActive) <> nrRetry then
+    begin
+      result := c; // locked or not found
+      exit;
     end;
     // impossible to lock this connection: retry ASAP (same algo than WaitLock)
-    result := nil;
     if WaitTimeoutMS = 0 then
       exit;
     tix := mormot.core.os.GetTickCount64;
@@ -6074,7 +6128,7 @@ begin
       exit;
     SleepHiRes(ms);
     ms := ms xor 1; // 0,1,0,1,0,1,0,1,0,1,
-  end;
+  until false;
 end;
 
 function TAsyncConnections.ConnectionRemove(
@@ -6303,11 +6357,11 @@ end;
 procedure TAsyncConnections.IdleEverySecond;
 var
   i, notified, gced: PtrInt;
-  idle: array of TAsyncConnection;
+  idle: TIntegerDynArray;
   idles: integer;
   sec, allowed, gc: cardinal;
   c: TAsyncConnection;
-  memclean: boolean;
+  memclean, active: boolean;
   start: Int64;
 begin
   if Terminated or
@@ -6339,21 +6393,18 @@ begin
     for i := 0 to fConnectionCount - 1 do
     begin
       c := fConnection[i];
-      if c.ConsumeActivity(memclean) then
-        // update activity flags once per second on each connection
+      active := c.ConsumeActivity(memclean);
+      if active then
         c.fLastOperation := sec
-      else // inactive connection
-      begin
-        // check if some working memory could be released
-        if (gc <> 0) and
-           (c.fLastOperation < gc) and
-           not memclean then
-          inc(gced, c.ReleaseMemoryOnIdle);
-        // check if OnLastOperationIdle events should be triggerred
-        if (allowed <> 0) and
-           (c.fLastOperation <= allowed) then
-          ObjArrayAddCount(idle, c, idles); // calls below, outside the lock
-      end;
+      else if (gc <> 0) and
+              (c.fLastOperation < gc) and
+              not memclean then
+        inc(gced, c.ReleaseMemoryOnIdle);
+      if Assigned(c.fOnIdle) or
+         (not active and
+          (allowed <> 0) and
+          (c.fLastOperation <= allowed)) then
+        AddInteger(idle, idles, c.Handle); // notify outside the registry lock
       if Terminated then
         break;
     end;
@@ -6366,7 +6417,20 @@ begin
     try
       if Terminated then
         break;
-      c := idle[i];
+      if ConnectionFindAndTryLock(idle[i], c, false, {MarkActive=}false) <> nrOk then
+        continue;
+      try
+        if c.IsClosed then
+          continue;
+        if Assigned(c.fOnIdle) then
+        begin
+          if c.fOnIdle(c, sec) then
+            inc(notified);
+          continue;
+        end;
+      finally
+        c.UnLock(false);
+      end;
       if c.OnLastOperationIdle(sec) then
         inc(notified); // e.g. a TWebSocketAsyncConnection ping was sent
     except
@@ -7875,14 +7939,33 @@ begin
     result := inherited ProcessResume(Sender);
 end;
 
+function THttpAsyncClientConnection.RequestTimeout: boolean;
+begin
+  result := not fTerminal and
+            not fTimedOut and
+            not HasFlagFast(fCloseRequested);
+  if result then
+  begin
+    fTimedOut := true;
+    fOwner.RequestClose(fHandle);
+  end;
+end;
+
 function THttpAsyncClientConnection.NotifyStateChange(
   state: TOnHttpClientState; aStartFailed: boolean): TPollAsyncSocketOnReadWrite;
 begin
   result := soContinue;
   if fTerminal then
     exit;
+  if fTimedOut and
+     (state <> hcsFailed) then
+  begin
+    result := soClose;
+    exit;
+  end;
   if state in [hcsFinished, hcsFailed] then
   begin
+    fOnIdle := nil; // the terminal callback may free its owner
     fTerminal := true; // before calling user code, even if not subscribed
     fStartFailed := aStartFailed;
     if state = hcsFailed then
@@ -7917,7 +8000,8 @@ function THttpAsyncClientConnections.StartRequest(aSender: TObject;
   const aContentType: RawUtf8; aProxyHeaders: boolean;
   const aHost: RawUtf8; aBodyStream: TStream; aBodyLength: Int64;
   aBodyOptions: THttpOutStreamOptions; const aUpgrade: RawUtf8;
-  aKeepAlive: boolean; aReuseHandle: TConnectionAsyncHandle): TNetResult;
+  aKeepAlive: boolean; aReuseHandle: TConnectionAsyncHandle;
+  const aOnIdle: TOnAsyncConnectionIdle): TNetResult;
 var
   addr: TNetAddr;
   sock: TNetSocket;
@@ -8015,7 +8099,7 @@ begin
   else if (aMethod = '') or
           (aUrl.Server = '') then
     result := nrNotFound
-  else if aKeepAlive and
+  else if (aKeepAlive or Assigned(aOnIdle)) and
           (acoNoConnectionTrack in fOwner.fOptions) then
     result := nrNotImplemented
   else if aReuseHandle <> 0 then
@@ -8070,7 +8154,9 @@ begin
       c.fOnStateChanged := aOnStateChanged;
       c.fResponseStatus := 0;
       c.fStartFailed := false;
+      c.fTimedOut := false;
       c.fTerminal := false;
+      c.fOnIdle := aOnIdle;
       c.fHttp.State := hrsNoStateMachine;
       fOwner.ResumeConnection(c.Handle);
       if aConnection <> nil then
@@ -8097,6 +8183,8 @@ begin
   end;
   // create a new HttpAsyncClientConnection instance (and its socket)
   c := THttpAsyncClientConnection.Create(fOwner, addr){%H-};
+  if Assigned(aOnIdle) then
+    c.fRWSafe[0].Lock; // publish the callback with the connect subscription
   try
     c.fSender := aSender;
     c.fOnStateChange := aOnStateChange;
@@ -8145,9 +8233,20 @@ begin
         exit;
       c.fSecureHost := aUrl.Server; // no port involved in SNI
     end;
+    if Assigned(aOnIdle) then
+    begin
+      c.SetFlag(fRelayUnlock);
+      c.fOnIdle := aOnIdle;
+    end;
     // publish only after the request and its callbacks are initialized
     result := fOwner.fSockets.StartConnect(c, addr);
   finally
+    if Assigned(aOnIdle) then
+    begin
+      if result <> nrOk then
+        c.fOnIdle := nil;
+      c.UnLock(false);
+    end;
     if result <> nrOk then
       HandleCleanup
     else if aConnection <> nil then
@@ -8387,6 +8486,7 @@ end;
 
 procedure THttpAsyncServerConnection.OnClose;
 begin
+  fOnIdle := nil;
   inherited OnClose; // set fClosed flag
   if Assigned(fOnStreamDone) then
     StreamDone(false);
