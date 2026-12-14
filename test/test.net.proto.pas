@@ -13840,6 +13840,8 @@ begin
     Ctxt.OutContent := 'leaked connection option';
   if Ctxt.Url = '/base/slow' then
     Ctxt.OutContent := RawUtf8OfChar('s', 4 shl 20);
+  if Ctxt.Url = '/base/large' then
+    Ctxt.OutContent := RawUtf8OfChar('l', 9 shl 20);
   if Ctxt.Url = '/base/range' then
   begin
     Ctxt.OutContent := 'abc';
@@ -14359,7 +14361,7 @@ var
           'GET /base/' + copy(PATH[i], PosEx('/', PATH[i], 2) + 1, MaxInt));
         c.GetBody;
         if i = 1 then
-          CheckEqual(length(c.Http.Content), 4 shl 20, 'large buffered pipelined response')
+          CheckEqual(length(c.Http.Content), 4 shl 20, 'large streamed pipelined response')
         else
           CheckEqual(length(c.Http.Content), 0);
       end;
@@ -14368,14 +14370,27 @@ var
     end;
   end;
 
-  procedure CheckFragmentedPipeline;
-  const
-    REPLY: RawByteString = 'HTTP/1.1 200 OK'#13#10'Content-Length: 4'#13#10#13#10'hold';
+  procedure CheckRejectedStream;
+  var
+    pipe: TAsyncPipeStream;
+  begin
+    pipe := TAsyncPipeStream.Create(nil, 0, 0);
+    try
+      pipe.Retain;
+      Check(not proxy.Server.AsyncResponseStream(0, pipe, BINARY_CONTENT_TYPE,
+        -1, HTTP_SUCCESS, '', [hosNonBlocking], pipe.ReaderDone));
+      Check(pipe.Closed, 'rejected response aborts and releases its reader');
+    finally
+      pipe.Release;
+    end;
+  end;
+
+  procedure CheckFragmentedPipeline(Chunked, Truncated: boolean);
   var
     c: THttpSocket;
     peer: TNetSocket;
     remote: TNetAddr;
-    request: RawByteString;
+    request, reply: RawByteString;
     status: RawUtf8;
   begin
     peer := nil;
@@ -14394,14 +14409,48 @@ var
          not Check(listener.Sock.Accept(peer, remote, false) = nrOk) or
          not Check(peer.RecvWait(5000, request) = nrOk) then
         exit;
-      // The ordinary async request is now waiting for an origin response. Neither
-      // of the following fragments is a new request to parse before it drains.
+      // keep the pipelined suffix until the streamed response completes
       c.SndLow('GET /api/after HTTP/1.1'#13#10'Host: local');
       c.SndLow('host'#13#10#13#10'GET /api/last HTTP/1.1'#13#10'Host: localhost'#13#10#13#10);
-      if not Check(peer.SendAll(@REPLY[1], length(REPLY)) = nrOk) then
+      reply := 'HTTP/1.1 200 OK'#13#10;
+      if Chunked then
+        reply := reply + 'Transfer-Encoding: chunked'#13#10#13#10
+      else
+        reply := reply + 'Content-Length: 4'#13#10#13#10;
+      if not Check(peer.SendAll(pointer(reply), length(reply)) = nrOk) then
         exit;
       c.SockRecvLn(status);
       if not Check(PosEx(' 200 ', status) > 0) or not Check(c.GetHeader(true)) then
+        exit;
+      // the frontend must send headers before receiving the body
+      CheckEqual(ord(hfTransferChunked in c.Http.HeaderFlags), ord(Chunked), 'chunked');
+      if not Chunked then
+        CheckEqual(c.Http.ContentLength, 4);
+      if Truncated then
+      begin
+        if Chunked then
+          reply := '2'#13#10'ho'#13#10
+        else
+          reply := 'ho';
+        Check(peer.SendAll(pointer(reply), length(reply)) = nrOk);
+        peer.ShutdownAndClose(true);
+        peer := nil;
+        try
+          c.GetBody;
+          Check(false, 'truncated response must not complete');
+        except
+          on E: ENetSock do
+            Check(E.LastError <> nrTimeout, 'truncated response closed');
+          on EHttpSocket do
+            Check(true, 'truncated chunked response rejected');
+        end;
+        exit;
+      end;
+      if Chunked then
+        reply := '2'#13#10'ho'#13#10'2'#13#10'ld'#13#10'0'#13#10#13#10
+      else
+        reply := 'hold';
+      if not Check(peer.SendAll(pointer(reply), length(reply)) = nrOk) then
         exit;
       c.GetBody;
       CheckEqual(c.Http.Content, 'hold');
@@ -14660,8 +14709,16 @@ begin
     CheckForwardHeaders('/api/get', '127.0.0.1:' + env.Second.Async.Server.Port, '/api');
     CheckEqual(client.Get('/buffered/big-in', 5000), HTTP_BADREQUEST);
     CheckEqual(client.Get('/api/big-out', 5000), HTTP_BADGATEWAY);
+    CheckEqual(client.Get('/api/large', 5000), HTTP_SUCCESS);
+    CheckEqual(length(client.Content), 9 shl 20, 'above old buffered response limit');
+    CheckEqual(crc32cHash(client.Content),
+      crc32cHash(RawUtf8OfChar('l', 9 shl 20)), 'large streamed response');
+    CheckRejectedStream;
     CheckPipeline;
-    CheckFragmentedPipeline;
+    CheckFragmentedPipeline(false, false);
+    CheckFragmentedPipeline(true, false);
+    CheckFragmentedPipeline(false, true);
+    CheckFragmentedPipeline(true, true);
     raw := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
     try
       if not Check(raw <> nil) then
@@ -14671,10 +14728,10 @@ begin
       raw.SockRecvLn(line);
       if Check(PosEx(' 200 ', line) > 0) and Check(raw.GetHeader(true)) then
       begin
-        // Leave this response unread while another frontend needs the writer.
+        // another response should complete while this consumer is slow
         CheckEqual(client.Get('/api/parallel', 5000), HTTP_SUCCESS);
         raw.GetBody;
-        CheckEqual(length(raw.Http.Content), 4 shl 20, 'buffered slow consumer resumed');
+        CheckEqual(length(raw.Http.Content), 4 shl 20, 'streamed slow consumer resumed');
       end;
     finally
       raw.Free;

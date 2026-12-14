@@ -1280,17 +1280,25 @@ type
   // and Position must track bytes read, not bytes written
   // - use SetInStream() with hosNonBlocking and the matching writer handle
   // for ordinary asynchronous HTTP body reception
-  // - the caller owns this pipe and must keep it alive until both endpoints
-  // are done; call Abort before releasing its TAsyncConnections owner
+  // - the caller owns this pipe until both endpoints are done, or may use
+  // Retain/Release for independent lifetimes; do not mix with Free
+  // - call Abort and release all references before freeing its owner
   TAsyncPipeStream = class(TPipeStreamAbstract)
   protected
     fOwner: TAsyncConnections;
     fEndpoint: array[boolean] of TConnectionAsyncHandle;
+    fRefCount: integer;
     procedure Notify(wr: boolean); override;
   public
     constructor Create(aOwner: TAsyncConnections;
       aReader, aWriter: TConnectionAsyncHandle;
       aBufSize: cardinal = 65536); reintroduce;
+    /// retain an additional reference before publishing the pipe
+    procedure Retain;
+    /// release one reference, destroying the pipe when the last is released
+    procedure Release;
+    /// release the reader reference, aborting on premature termination
+    procedure ReaderDone(Completed: boolean);
   end;
 
   /// abstract HTTP server or client connection to our non-blocking THttpAsyncServer
@@ -1411,6 +1419,11 @@ type
   // - the callback runs synchronously and must not wait for another service
   TOnHttpAsyncSimpleRequest = procedure(var Http: THttpRequestContext) of object;
 
+  /// a delayed response has permanently released its output stream
+  // - Completed is false on rejection, discarded body or premature close
+  // - may run inline or under the connection lock; do not raise or wait
+  TOnHttpStreamDone = procedure(Completed: boolean) of object;
+
   /// handle one HTTP server connection to our non-blocking THttpAsyncServer
   THttpAsyncServerConnection = class(THttpAsyncConnection)
   protected
@@ -1420,6 +1433,7 @@ type
     fPipelineState: set of (pEnabled, pWrite);
     fRespStatus: cardinal;
     fRequest: THttpServerRequest;   // recycled between calls
+    fOnResponseStreamDone: TOnHttpStreamDone;
     fConnectionOpaque: THttpServerConnectionOpaque; // two PtrUInt tags
     fConnectionID: THttpServerConnectionID; // may be <> fHandle behind nginx
     fAfterResponseStart: Int64;
@@ -1445,6 +1459,7 @@ type
     function AfterWrite: TPollAsyncSocketOnReadWrite; override;
     // DoRequest gathered all output in fWr buffer to be sent at once
     function FlushPipelinedWrite: TPollAsyncSocketOnReadWrite;
+    procedure ResponseStreamDone(Completed: boolean);
     // handle fProcessing flag
     procedure OnClose; override;
     // quickly reject incorrect requests (payload/timeout/OnBeforeBody)
@@ -1602,6 +1617,10 @@ type
     function GetBanned: THttpAcceptBan; override;
     function LockChunkConnection(Handle: TConnectionAsyncHandle;
       State: THttpRequestState; out Conn: THttpAsyncServerConnection): THttpAsyncChunkResult;
+    function DoAsyncResponse(Handle: TConnectionAsyncHandle;
+      const Content, ContentType: RawUtf8; Status: cardinal;
+      const CustomHeaders: RawUtf8; var aStream: TStream; aLength: Int64;
+      aOptions: THttpOutStreamOptions; var aOnDone: TOnHttpStreamDone): boolean;
     procedure AppendHttpDate(var Dest: TRawByteStringBuffer); override;
     procedure AsyncHandleRetrieved(Request: THttpServerRequest); override;
     // the main thread will Send output packets in the background
@@ -1638,6 +1657,17 @@ type
     procedure AsyncResponse(Handle: TConnectionAsyncHandle;
       const Content, ContentType: RawUtf8; Status: cardinal = HTTP_SUCCESS;
       const CustomHeaders: RawUtf8 = ''); override;
+    /// send a delayed response via the ordinary SetOutStream() path
+    // - same locking and keep-alive semantics as AsyncResponse()
+    // - hosOwned transfers ownership even if the connection is unavailable
+    // - false means the response could not start or the connection closed
+    // - aOnDone is called exactly once, including rejection, after detachment
+    // - keep the callback target alive; a pipe callback requires a borrowed stream
+    function AsyncResponseStream(Handle: TConnectionAsyncHandle;
+      aStream: TStream; const ContentType: RawUtf8; aLength: Int64;
+      Status: cardinal = HTTP_SUCCESS; const CustomHeaders: RawUtf8 = '';
+      aOptions: THttpOutStreamOptions = [hosNonBlocking];
+      aOnDone: TOnHttpStreamDone = nil): boolean;
     /// start a streamed response after Request() returned HTTP_ASYNCRESPONSE
     // - call from a producer outside Request(), using the request's AsyncHandle
     // - HTTP/1.1 uses chunked encoding; HTTP/1.0 uses connection close
@@ -7034,10 +7064,32 @@ constructor TAsyncPipeStream.Create(aOwner: TAsyncConnections;
   aReader, aWriter: TConnectionAsyncHandle; aBufSize: cardinal);
 begin
   inherited Create(aBufSize);
+  fRefCount := 1;
   fOwner := aOwner;
   fEndpoint[false] := aReader;
   fEndpoint[true] := aWriter;
   fOptions := [psoReadNonBlocking, psoWriteNonBlocking];
+end;
+
+procedure TAsyncPipeStream.Retain;
+begin
+  InterlockedIncrement(fRefCount);
+end;
+
+procedure TAsyncPipeStream.Release;
+begin
+  if InterlockedDecrement(fRefCount) = 0 then
+    Free;
+end;
+
+procedure TAsyncPipeStream.ReaderDone(Completed: boolean);
+begin
+  try
+    if not Completed then
+      Abort;
+  finally
+    Release;
+  end;
 end;
 
 procedure TAsyncPipeStream.Notify(wr: boolean);
@@ -7745,7 +7797,10 @@ end;
 
 procedure THttpAsyncServerConnection.BeforeDestroy;
 begin
-  fHttp.ProcessDone; // ContentStream.Free - before THttpPartials.Remove()
+  if Assigned(fOnResponseStreamDone) then
+    ResponseStreamDone(false)
+  else
+    fHttp.ProcessDone; // ContentStream.Free - before THttpPartials.Remove()
   if Assigned(fServer) and
      Assigned(fServer.fProgressiveRequests) and
      (rfProgressiveStatic in fHttp.ResponseFlags) then
@@ -7774,9 +7829,29 @@ begin
   fWr.Reset; // we could reuse the buffer
 end;
 
+procedure THttpAsyncServerConnection.ResponseStreamDone(Completed: boolean);
+var
+  done: TOnHttpStreamDone;
+begin
+  done := fOnResponseStreamDone;
+  fOnResponseStreamDone := nil;
+  // detach both possible stream locations before notifying its owner
+  if fRequest <> nil then
+    fRequest.OutContentStreamDiscard;
+  fHttp.ProcessDone;
+  fHttp.ContentStream := nil;
+  try
+    done(Completed);
+  except
+    // a producer callback must not prevent closing the connection
+  end;
+end;
+
 procedure THttpAsyncServerConnection.OnClose;
 begin
   inherited OnClose; // set fClosed flag
+  if Assigned(fOnResponseStreamDone) then
+    ResponseStreamDone(false);
   if ClearFlag(fProcessing) then // if not properly done in AfterWrite
     if Assigned(fServer) then
       LockedDec32(@fServer.fCurrentProcess);
@@ -8028,7 +8103,13 @@ begin
   if Assigned(fServer.fProgressiveRequests) and
      (rfProgressiveStatic in fHttp.ResponseFlags) then
     fServer.DoProgressiveRequestFree(fHttp);
-  fHttp.ProcessDone;   // ContentStream.Free
+  if Assigned(fOnResponseStreamDone) then
+    ResponseStreamDone((fHttp.State = hrsResponseDone) and
+                       (fHttp.ContentStream <> nil) and
+                       (fHttp.ContentLength = 0) and
+                       not IsHead(fHttp.CommandMethod))
+  else
+    fHttp.ProcessDone;   // ContentStream.Free
   fHttp.Process.Reset; // keep storage until reuse or ReleaseReadMemoryOnIdle
   if ClearFlag(fProcessing) then
     LockedDec32(@fServer.fCurrentProcess);
@@ -9035,9 +9116,48 @@ procedure THttpAsyncServer.AsyncResponse(Handle: TConnectionAsyncHandle;
   const Content, ContentType: RawUtf8; Status: cardinal;
   const CustomHeaders: RawUtf8);
 var
+  stream: TStream;
+  done: TOnHttpStreamDone;
+begin
+  stream := nil;
+  done := nil;
+  DoAsyncResponse(Handle, Content, ContentType, Status, CustomHeaders,
+    stream, 0, [], done);
+end;
+
+function THttpAsyncServer.AsyncResponseStream(Handle: TConnectionAsyncHandle;
+  aStream: TStream; const ContentType: RawUtf8; aLength: Int64;
+  Status: cardinal; const CustomHeaders: RawUtf8;
+  aOptions: THttpOutStreamOptions; aOnDone: TOnHttpStreamDone): boolean;
+begin
+  result := false;
+  try
+    if aStream <> nil then
+      result := DoAsyncResponse(Handle, '', ContentType, Status, CustomHeaders,
+        aStream, aLength, aOptions, aOnDone);
+  finally
+    try
+      if hosOwned in aOptions then
+        aStream.Free; // no matching connection or request
+    finally
+      if Assigned(aOnDone) then
+        aOnDone(false); // not transferred to the connection
+    end;
+  end;
+end;
+
+function THttpAsyncServer.DoAsyncResponse(Handle: TConnectionAsyncHandle;
+  const Content, ContentType: RawUtf8; Status: cardinal;
+  const CustomHeaders: RawUtf8; var aStream: TStream; aLength: Int64;
+  aOptions: THttpOutStreamOptions; var aOnDone: TOnHttpStreamDone): boolean;
+var
   c: THttpAsyncServerConnection;
   tix, endtix: cardinal;
+  stream: TStream;
+  accepted: boolean;
 begin
+  result := false;
+  stream := nil;
   // thread-safe locate the connection using O(log(n)) Handle binary search
   endtix := 0;
   repeat
@@ -9072,6 +9192,22 @@ begin
     c.fRequest.OutContentStreamDiscard; // delayed Content replace any OutStream
     c.fRequest.OutContent := Content;
     c.fRequest.OutContentType := ContentType;
+    accepted := true;
+    if aStream <> nil then
+    begin
+      stream := aStream;
+      aStream := nil; // ownership is now handled by SetOutStream
+      c.fOnResponseStreamDone := aOnDone;
+      aOnDone := nil;
+      accepted := c.fRequest.SetOutStream(stream, aOptions,
+        ContentType, aLength) = HTTP_SUCCESS;
+      if not accepted then
+      begin
+        c.fRequest.RespStatus := HTTP_SERVERERROR;
+        if Assigned(c.fOnResponseStreamDone) then
+          c.ResponseStreamDone(false);
+      end;
+    end;
     if CustomHeaders <> '' then
       c.fRequest.OutCustomHeaders := CustomHeaders;
     if c.DoResponse(soContinue) = soClose then // don't involve hfConnectionClose
@@ -9079,8 +9215,16 @@ begin
       if acoVerboseLog in fAsync.fOptions then
         fAsync.DoLog(sllTrace, 'final AsyncResponse: closing #%', [Handle], self);
       fAsync.fSockets.CloseConnection(TPollAsyncConnection(c), 'AsyncResponse');
-    end;
+    end
+    else
+      result := accepted;
   finally
+    if not result and
+       (stream <> nil) and
+       (c <> nil) and
+       Assigned(c.fOnResponseStreamDone) then
+      // an exception after handover must not orphan the reader reference
+      fAsync.fSockets.CloseConnection(TPollAsyncConnection(c), 'AsyncResponse');
     c.UnLock({LockWrite=}false); // unless CloseConnection set c := nil
   end;
 end;

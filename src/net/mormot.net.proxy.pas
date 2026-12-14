@@ -2839,11 +2839,15 @@ type
       const OnRequest: TOnHttpProxyRequestHeaders = nil): boolean;
   end;
 
-  THttpBufferedProxyExchange = class
+  THttpProxyUpstream = class
     Policy: TProxyHeaderContext;
     Server: THttpAsyncServer;
     Handle: TConnectionAsyncHandle;
     Limit: integer;
+    StreamResponse: boolean;
+    Pipe: TAsyncPipeStream;
+    destructor Destroy; override;
+    function StartResponse(Connection: THttpAsyncClientConnection): boolean;
     function OnState(Sender: TObject; State: TOnHttpClientState;
       Connection: THttpAsyncClientConnection): TPollAsyncSocketOnReadWrite;
   end;
@@ -3133,9 +3137,51 @@ begin
 end;
 
 
-{ THttpBufferedProxyExchange }
+{ THttpProxyUpstream }
 
-function THttpBufferedProxyExchange.OnState(Sender: TObject; State: TOnHttpClientState;
+destructor THttpProxyUpstream.Destroy;
+begin
+  if Pipe <> nil then
+    Pipe.Release;
+  inherited Destroy;
+end;
+
+function THttpProxyUpstream.StartResponse(
+  Connection: THttpAsyncClientConnection): boolean;
+var
+  http: PHttpRequestContext;
+  len: Int64;
+  p: TAsyncPipeStream;
+begin
+  result := false;
+  http := @Connection.Http;
+  Policy.Status := Connection.ResponseStatus;
+  Policy.MaxHeaderBytes := Server.HeadersMaximumSize;
+  if (Policy.Status < HTTP_SUCCESS) or
+     ((http^.ContentType <> '') and
+      (http^.ContentType[1] = '!')) or
+     not Policy.Route(http^.Headers, []) then
+    exit;
+  len := http^.ContentLength;
+  if hfTransferChunked in http^.HeaderFlags then
+    len := -1;
+  p := TAsyncPipeStream.Create(Connection.Owner, Handle, Connection.Handle);
+  try
+    p.ExpectedSize := len;
+    if not Connection.SetInStream(p, [hosNonBlocking]) then
+      exit;
+    Pipe := p;
+    p := nil;
+    http^.ContentMaxSize := 0; // the response no longer needs a memory limit
+    Pipe.Retain; // the http reader releases its reference even on rejection
+    result := Server.AsyncResponseStream(Handle, Pipe, http^.ContentType,
+      len, Policy.Status, Policy.Headers, [hosNonBlocking], Pipe.ReaderDone);
+  finally
+    p.Free; // not installed
+  end;
+end;
+
+function THttpProxyUpstream.OnState(Sender: TObject; State: TOnHttpClientState;
   Connection: THttpAsyncClientConnection): TPollAsyncSocketOnReadWrite;
 var
   http: PHttpRequestContext;
@@ -3149,6 +3195,17 @@ begin
       if (Connection.ResponseStatus = HTTP_NOCONTENT) or
          (Connection.ResponseStatus = HTTP_NOTMODIFIED) then
         http^.State := hrsWaitProcessing // no payload, even with a length on 304
+      else if StreamResponse and
+              not IsHead(http^.CommandMethod) and
+              (Connection.ResponseStatus <> HTTP_RESETCONTENT) and
+              not ((Connection.ResponseStatus = HTTP_PARTIALCONTENT) and
+                   (hfTransferChunked in http^.HeaderFlags)) and
+              (http^.State in [hrsGetBodyChunkedHexFirst,
+                               hrsGetBodyContentLengthFirst]) then
+      begin
+        if not StartResponse(Connection) then
+          result := soClose;
+      end
       else if (http^.ContentLength > Limit) or
               ((http^.ContentLength < 0) and
                not (hfTransferChunked in http^.HeaderFlags) and
@@ -3161,6 +3218,16 @@ begin
         if Connection.StartFailed then
           exit; // the synchronous caller owns setup failure and the exchange
         try
+          if Pipe <> nil then
+          begin
+            http^.ContentStream := nil;
+            http^.ContentStreamOptions := [];
+            if State = hcsFinished then
+              Pipe.Finish
+            else
+              Pipe.Abort;
+            exit; // the response headers have already been handed over
+          end;
           if Server.Async.Terminated then
             exit; // the frontend registry is being released
           Policy.Status := Connection.ResponseStatus;
@@ -3188,7 +3255,7 @@ end;
 function TAsyncProxyRequest.StartBuffered(var Upstream: TUri;
   const UpstreamHeaders: RawUtf8): cardinal;
 var
-  exchange: THttpBufferedProxyExchange;
+  exchange: THttpProxyUpstream;
 begin
   result := HTTP_BADREQUEST;
   if (Ctxt = nil) or
@@ -3231,7 +3298,7 @@ begin
   else if hroHeadersUnfiltered in Ctxt.ConnectionHttp^.Options then
     if not Head.Parse(Ctxt.InHeaders, [phRequest, phStripIdentity]) then
       exit;
-  exchange := THttpBufferedProxyExchange.Create;
+  exchange := THttpProxyUpstream.Create;
   try
     if Settings <> nil then
       exchange.Policy.InitEvent(Ctxt, Settings.OnDownstreamResponseHeaders,
@@ -3239,6 +3306,7 @@ begin
     exchange.Server := Server;
     exchange.Handle := Ctxt.AsyncHandle;
     exchange.Limit := Limit;
+    exchange.StreamResponse := Settings <> nil;
     result := HTTP_BADGATEWAY;
     if Server.Clients.StartRequest(nil, Upstream, Ctxt.Method, Head.Headers, '',
          nil, exchange.OnState, nil, [hcsBeforeSendHeaders, hcsHeadersReceived, hcsFinished, hcsFailed],
@@ -6714,8 +6782,7 @@ begin
     exit;
   if ProxyPolicyFind(one.fResponsePolicy, 'Server', 6) >= 0 then
     include(Http.HeadCustom, hhServer); // don't reinsert Server after removal
-  // the buffered exchange already applied its policy before the legacy callback:
-  // do not apply it twice; only suppress an automatically generated Server field
+  // the upstream callback already applied its response policy
   if (one.Source = hpsAsyncProxy) and
      (rfAsynchronous in Http.ResponseFlags) then
     exit;
