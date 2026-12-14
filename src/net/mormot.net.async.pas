@@ -1368,6 +1368,7 @@ type
     procedure BeforeDestroy; override;
     function OnRead: TPollAsyncSocketOnReadWrite; override;
     function AfterWrite: TPollAsyncSocketOnReadWrite; override;
+    function ProcessResume(Sender: TSynThread): boolean; override;
     function PrepareRequestHeaders: TPollAsyncSocketOnReadWrite;
     function NotifyStateChange(state: TOnHttpClientState;
       aStartFailed: boolean = false): TPollAsyncSocketOnReadWrite;
@@ -1543,6 +1544,12 @@ type
       aConnectionTimeoutSec: integer); reintroduce;
     /// start an async connection to a remote HTTP server using a callback
     // - aBody is retained until sent; supply aContentType for an empty entity
+    // - aBodyStream replaces aBody with a non-blocking request body
+    // - aBodyLength=-1 uses chunked encoding, otherwise length is explicit
+    // - the producer must notify ResumeConnection() on readiness or completion
+    // - hosOwned transfers stream ownership only on nrOk
+    // - aDestFileName is incompatible with aBodyStream: use SetInStream() instead
+    // - response reception starts after the request body has been sent
     // - the aOnStateChanged event will be called after each http.State change
     // - aProxyHeaders accepts already validated headers:
     //   no PurgeHeaders or default User-Agent
@@ -1554,7 +1561,9 @@ type
       aOnStateChange: TOnHttpClientStates =
         [low(TOnHttpClientState) .. high(TOnHttpClientState)];
       const aBody: RawByteString = ''; const aContentType: RawUtf8 = '';
-      aProxyHeaders: boolean = false; const aHost: RawUtf8 = ''): TNetResult;
+      aProxyHeaders: boolean = false; const aHost: RawUtf8 = '';
+      aBodyStream: TStream = nil; aBodyLength: Int64 = -1;
+      aBodyOptions: THttpOutStreamOptions = [hosNonBlocking]): TNetResult;
     /// called to notify that the main process is about to finish
     procedure Shutdown;
     /// allow to customize the User-Agent used by each client connection
@@ -7277,7 +7286,16 @@ begin
     fHttp.Head.Append([fHttp.Headers, #13#10]);
   if not fProxyHeaders then
     fHttp.Head.Append(['User-Agent: ', fHttp.UserAgent, #13#10]);
-  if (fRequestBody <> '') or
+  if hosNonBlocking in fHttp.ContentStreamOptions then
+    if fHttp.ContentLength < 0 then
+      fHttp.Head.AppendShort('Transfer-Encoding: chunked'#13#10)
+    else
+    begin
+      fHttp.Head.AppendShort('Content-Length: ');
+      fHttp.Head.Append(fHttp.ContentLength);
+      fHttp.Head.AppendCRLF;
+    end
+  else if (fRequestBody <> '') or
      (fHttp.ContentType <> '') then
   begin
     fHttp.Head.AppendShort('Content-Length: ');
@@ -7338,8 +7356,9 @@ begin
             exit;
           end;
         end;
-      hrsSendHeaders:
-        ; // ProcessWrite drained the pending request header
+      hrsSendHeaders,
+      hrsSendBody:
+        ; // pending request output was sent
     else
       break;
     end;
@@ -7359,22 +7378,62 @@ begin
         exit;
       end;
     end;
+    if hosNonBlocking in fHttp.ContentStreamOptions then
+    begin
+      if fHttp.State <> hrsSendBody then
+      begin
+        if not PauseHttpRead then
+          break;
+        fHttp.State := hrsSendBody;
+      end;
+      if fHttp.ContentLength <> 0 then
+        case fHttp.ProcessBody(fWr, fOwner.fSockets.fSendBufferSize) of
+          hrpSend:
+            begin
+              result := soContinue;
+              exit;
+            end;
+          hrpWait:
+            begin
+              result := soDone;
+              exit;
+            end;
+          hrpAbort:
+            break;
+        end;
+      fHttp.ProcessDone;
+      fHttp.ContentStream := nil;
+      fHttp.ContentLength := -1;
+    end;
     fHttp.Headers := '';
     fHttp.Options := [hroHeadersUnfiltered];
     fHttp.State := hrsGetCommand;
     result := NotifyStateChange(hcsAfterSendHeaders);
-    if (result = soContinue) and
-       fOwner.fSockets.SubscribeClientRead(self) then
+    if result <> soContinue then
+      break;
+    if HasFlagFast(fHttpReadOnce) then
     begin
-      result := soDone;
-      exit;
-    end;
-    break;
+      if not ResumeHttpRead(false) then
+        break;
+    end
+    else if not fOwner.fSockets.SubscribeClientRead(self) then
+      break;
+    result := soDone;
+    exit;
   until true;
   fOwner.DoLog(sllWarning, 'AfterWrite=%: state=%',
     [ToText(result)^, HTTP_STATE[fHttp.State]], self);
   NotifyStateChange(hcsFailed);
   result := soClose; // mandatory: let ProcessWrite close the connection
+end;
+
+function THttpAsyncClientConnection.ProcessResume(Sender: TSynThread): boolean;
+begin
+  if (fHttp.State = hrsSendBody) and
+     (hosNonBlocking in fHttp.ContentStreamOptions) then
+    result := fOwner.fSockets.ResumeWrite(self)
+  else
+    result := inherited ProcessResume(Sender);
 end;
 
 function THttpAsyncClientConnection.NotifyStateChange(
@@ -7415,7 +7474,8 @@ function THttpAsyncClientConnections.StartRequest(aSender: TObject;
   aConnection: PHttpAsyncClientConnection;
   aOnStateChange: TOnHttpClientStates; const aBody: RawByteString;
   const aContentType: RawUtf8; aProxyHeaders: boolean;
-  const aHost: RawUtf8): TNetResult;
+  const aHost: RawUtf8; aBodyStream: TStream; aBodyLength: Int64;
+  aBodyOptions: THttpOutStreamOptions): TNetResult;
 var
   addr: TNetAddr;
   sock: TNetSocket;
@@ -7426,6 +7486,12 @@ var
   procedure HandleCleanup; // sub-function for FPC Win64-aarch64 compilation
   begin
     try
+      if aBodyStream <> nil then
+      begin
+        c.fHttp.ContentStream := nil;
+        c.fHttp.ContentStreamOptions := [];
+        exclude(c.fHttp.ResponseFlags, rfContentStreamNeedFree);
+      end;
       c.NotifyStateChange(hcsFailed, {aStartFailed=}true);
       fOwner.DoLog(sllDebug, 'StartRequest(% %/%)=%',
         [aMethod, aUrl.Server, aUrl.Address, ToText(result)^], self);
@@ -7445,7 +7511,12 @@ begin
   if (length(aBody) > MaxHttpInMemSize) or
      HasControlChars(pointer(aContentType), length(aContentType)) or
      HasControlChars(pointer(aHost), length(aHost)) or
-     (PosExChar(' ', aHost) <> 0) then
+     (PosExChar(' ', aHost) <> 0) or
+     ((aBodyStream <> nil) and
+      ((aBody <> '') or
+       (aDestFileName <> '') or
+       (aBodyLength < -1) or
+       not (hosNonBlocking in aBodyOptions))) then
   begin
     result := nrInvalidParameter;
     exit;
@@ -7525,6 +7596,14 @@ begin
       if c.fSecure = nil then
         exit;
       c.fSecureHost := aUrl.Server; // no port involved in SNI
+    end;
+    if aBodyStream <> nil then
+    begin
+      c.fHttp.ContentStream := aBodyStream;
+      c.fHttp.ContentLength := aBodyLength;
+      c.fHttp.ContentStreamOptions := aBodyOptions;
+      if hosOwned in aBodyOptions then
+        include(c.fHttp.ResponseFlags, rfContentStreamNeedFree);
     end;
     // publish only after the request and its callbacks are initialized
     result := fOwner.fSockets.StartConnect(c, addr);

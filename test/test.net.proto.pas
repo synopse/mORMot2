@@ -14979,6 +14979,53 @@ begin
   end;
 end;
 
+type
+  THttpAsyncClientPipeTest = class(TAsyncPipeReadStream)
+  public
+    Waiting: TSynEvent;
+    Detached: boolean;
+    constructor Create;
+    destructor Destroy; override;
+    function Read(var Buffer; Count: Longint): Longint; override;
+    function StateChanged(Sender: TObject; State: TOnHttpClientState;
+      Connection: THttpAsyncClientConnection): TPollAsyncSocketOnReadWrite;
+  end;
+
+constructor THttpAsyncClientPipeTest.Create;
+begin
+  inherited Create;
+  Waiting := TSynEvent.Create;
+end;
+
+destructor THttpAsyncClientPipeTest.Destroy;
+begin
+  Pipe.Free;
+  Waiting.Free;
+  inherited Destroy;
+end;
+
+function THttpAsyncClientPipeTest.Read(var Buffer; Count: Longint): Longint;
+begin
+  result := inherited Read(Buffer, Count);
+  if result = 0 then
+    Waiting.SetEvent;
+end;
+
+function THttpAsyncClientPipeTest.StateChanged(Sender: TObject;
+  State: TOnHttpClientState;
+  Connection: THttpAsyncClientConnection): TPollAsyncSocketOnReadWrite;
+begin
+  if State = hcsBeforeSendHeaders then
+    Pipe := TAsyncPipeStream.Create(Connection.Owner, Connection.Handle, 0, 512)
+  else if State = hcsAfterSendHeaders then
+    Detached := (Connection.Http.ContentStream = nil) and
+                (Connection.Http.ContentStreamOptions = []) and
+                (Connection.Http.ContentLength = -1);
+  result := TNetworkProtocols(Sender).DoHttpAsyncClientState(
+    Sender, State, Connection);
+end;
+
+
 procedure TNetworkProtocols.DoHttpAsyncClient(Sender: TObject);
 var
   origin: THttpServer;
@@ -15114,6 +15161,103 @@ var
     end;
   end;
 
+  function CheckStream(Mode: integer): boolean;
+  var
+    reader: THttpAsyncClientPipeTest;
+    other: THttpClientSocket;
+    body: RawByteString;
+    len: Int64;
+    pos, n: integer;
+    deadline: Int64;
+  begin
+    result := false;
+    ResetSt;
+    reader := THttpAsyncClientPipeTest.Create;
+    try
+      body := RandomIdentifier(4095) + #0;
+      len := length(body);
+      case Mode of
+        1, 4:
+          len := -1;
+        5:
+          len := 0;
+      end;
+      if not Check(uri.From('http://127.0.0.1:8876/x')) or
+         not Check(async.Clients.StartRequest(self, uri, 'POST', '', '', nil,
+           reader.StateChanged, nil,
+           [low(TOnHttpClientState) .. high(TOnHttpClientState)],
+           '', BINARY_CONTENT_TYPE, false, '', reader, len) = nrOk,
+           'start streamed request') then
+        exit;
+      if Mode <> 5 then
+      begin
+        if not Check(reader.Waiting.WaitFor(5000), 'empty source waits') then
+          exit;
+        if Mode = 0 then
+        begin
+          other := THttpClientSocket.Open('127.0.0.1', '8877');
+          try
+            if not Check(other <> nil) then
+              exit;
+            CheckEqual(other.Get('/x', 5000), HTTP_SUCCESS, 'parallel request');
+            CheckEqual(other.Content, 'async client');
+          finally
+            other.Free;
+          end;
+        end;
+        if Mode <= 1 then
+        begin
+          pos := 0;
+          deadline := GetTickCount64 + 5000;
+          repeat
+            n := reader.Pipe.Write(body[pos + 1], length(body) - pos);
+            if n < 0 then
+              break;
+            inc(pos, n);
+            if n = 0 then
+              SleepHiRes(1);
+          until (pos = length(body)) or
+                (GetTickCount64 >= deadline);
+          if not CheckEqual(pos, length(body), 'request pipe produced') then
+            exit;
+          if Mode = 1 then
+            reader.Pipe.Finish;
+        end
+        else if Mode = 2 then
+          reader.Pipe.Abort
+        else
+          reader.Pipe.Finish;
+      end;
+      if not SetSt then
+        exit;
+      if Mode in [2, 3] then
+      begin
+        CheckEqual(asyncfailed, 1, 'one upload failure');
+        CheckEqual(asyncfinished, 0, 'no successful response');
+        Check(not (hcsAfterSendHeaders in st), 'upload not completed');
+      end
+      else
+      begin
+        Check(reader.Detached, 'request stream detached before response');
+        CheckEqual(asyncfinished, 1, 'one upload success');
+        CheckEqual(asyncfailed, 0, 'no upload failure');
+        CheckEqual(asyncstatus, HTTP_SUCCESS, 'streamed request status');
+        if Mode <= 1 then
+          CheckEqual(asyncbody, body, 'streamed request payload')
+        else
+          CheckEqual(asyncbody, '', 'empty streamed request');
+      end;
+      result := true;
+    finally
+      if async.Async.ConnectionCount <> 0 then
+      begin
+        async.Shutdown;
+        async.Async.Shutdown;
+      end;
+      reader.Free;
+    end;
+  end;
+
 begin
   // THttpAsyncServer.Clients.StartRequest() to a THttpServer on the same host
   origin := THttpServer.Create('8876', nil, nil, 'origin', 2);
@@ -15178,6 +15322,11 @@ begin
     finally
       client.Free;
     end;
+    if not SetSt then
+      exit;
+    for i := 0 to 5 do
+      if not CheckStream(i) then
+        exit;
   finally
     async.Free;
     origin.Free;
