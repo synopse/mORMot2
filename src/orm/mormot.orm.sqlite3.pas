@@ -2343,6 +2343,8 @@ begin
   inherited RollBack(SessionID); // reset TRestOrmServerDB.fTransactionActive flag
   try
     DB.RollBack; // will call DB.Lock
+    // Add/Update may have cached uncommitted rows from several tables
+    fCache.Flush; // keep the per-table and per-ID cache settings
   except
     on ESqlite3Exception do
       ; // just catch exception
