@@ -115,6 +115,7 @@ uses
   {$ifdef TEST_DBRAD}
   fmtbcd,
   mormot.db.rad,
+  mormot.db.rad.ui,
   {$endif TEST_DBRAD}
   mormot.orm.base,
   mormot.orm.core,
@@ -235,6 +236,8 @@ type
     {$ifdef TEST_DBRAD}
     /// our TBcd wrapper functions
     procedure _TBcd;
+    /// read-only TDataSet over ragged and reordered TDocVariant rows
+    procedure _TDocVariantArrayDataSet;
     {$endif TEST_DBRAD}
     /// low-level TDecimal128 decimal value process (as used in BSON)
     procedure _TDecimal128;
@@ -6695,6 +6698,140 @@ begin
     BcdToUtf8(b2, u2);
     Check(u2 <> '');
     CheckEqual(u, u2, 'with spaces');
+  end;
+end;
+
+procedure TTestCoreProcess._TDocVariantArrayDataSet;
+var
+  rows: TVariantDynArray;
+  ds: TDocVariantArrayDataSet;
+  id: Int64;
+
+  procedure CheckInvalidCount(count: integer);
+  var
+    bad: TDocVariantArrayDataSet;
+    rejected: boolean;
+  begin
+    bad := nil;
+    rejected := false;
+    try
+      try
+        bad := TDocVariantArrayDataSet.Create(nil, rows, count, ['id'],
+          [mormot.db.core.ftInt64]);
+      except
+        on E: EVirtualDataSet do
+          rejected := true;
+      end;
+      Check(rejected, 'invalid logical row count');
+    finally
+      bad.Free;
+    end;
+  end;
+
+begin
+  SetLength(rows, 7);
+  rows[0] := _JsonFast('{"id":9007199254740993,"name":"a","n":10,"late":null,"d":1}');
+  rows[1] := _JsonFast('{"id":2}'); // missing trailing properties
+  rows[2] := _JsonFast('{"late":123,"n":30,"name":"c","id":3,"d":3}');
+  rows[3] := _JsonFast('{}');
+  rows[4] := _JsonFast('{"id":null,"n":null,"late":456}');
+  rows[5] := _JsonFast('{"name":"f","n":6.5,"id":6}'); // late currency
+  rows[6] := _JsonFastFloat('{"d":7.1256789,"id":7}'); // late double
+  ds := VariantsToDataSet(nil, rows);
+  try
+    CheckEqual(ds.RecordCount, 7);
+    CheckEqual(ds.Fields.Count, 5);
+    ds.First;
+    CheckEqual(VarType(ds.Fields[0].Value), varInt64, 'null does not widen');
+    if Check(VariantToInt64(ds.Fields[0].Value, id)) then
+      CheckEqual(id, Int64(9007199254740993), 'no integer precision loss');
+    CheckEqual(VarType(ds.Fields[2].Value), varDouble, 'late currency');
+    CheckEqual(VarType(ds.Fields[4].Value), varDouble, 'late double');
+    Check(ds.Fields[3].IsNull);
+    ds.Next;
+    CheckEqual(ds.Fields[0].AsInteger, 2);
+    Check(ds.Fields[1].IsNull);
+    Check(ds.Fields[2].IsNull);
+    Check(ds.Fields[3].IsNull);
+    Check(ds.Fields[4].IsNull);
+    ds.Next;
+    Check(ds.Fields[1].AsString = 'c');
+    CheckEqual(ds.Fields[2].AsInteger, 30);
+    CheckEqual(VarType(ds.Fields[3].Value), varInt64);
+    CheckEqual(ds.Fields[3].AsInteger, 123, 'first null, then integer');
+    ds.Next;
+    Check(ds.Fields[0].IsNull);
+    Check(ds.Fields[1].IsNull);
+    ds.Next;
+    Check(ds.Fields[0].IsNull);
+    Check(ds.Fields[2].IsNull);
+    CheckEqual(ds.Fields[3].AsInteger, 456);
+    ds.Next;
+    CheckSame(ds.Fields[2].AsFloat, 6.5);
+    ds.Next;
+    CheckSame(ds.Fields[4].AsFloat, 7.1256789);
+    Check(ds.Locate('id', 6, []));
+    CheckEqual(ds.Fields[0].AsInteger, 6);
+  finally
+    ds.Free;
+  end;
+  // the backing array may have more elements than the logical row count
+  ds := VariantsToDataSet(nil, rows, 5, [], []);
+  try
+    CheckEqual(ds.RecordCount, 5);
+    ds.First;
+    CheckEqual(VarType(ds.Fields[2].Value), varInt64);
+    CheckEqual(VarType(ds.Fields[4].Value), varInt64);
+  finally
+    ds.Free;
+  end;
+  // explicit column names/order/types must bypass inference
+  ds := VariantsToDataSet(nil, rows, length(rows), ['n', 'late'],
+    [mormot.db.core.ftInt64, mormot.db.core.ftInt64]);
+  try
+    ds.First;
+    CheckEqual(VarType(ds.Fields[0].Value), varInt64);
+    CheckEqual(ds.Fields[0].AsInteger, 10);
+    Check(ds.Fields[1].IsNull);
+    ds.Next;
+    ds.Next;
+    CheckEqual(ds.Fields[1].AsInteger, 123);
+  finally
+    ds.Free;
+  end;
+  // the positional hint and name fallback must agree on case sensitivity
+  rows[0] := _Json('{"Id":1,"name":"a"}', JSON_FAST + [dvoNameCaseSensitive]);
+  rows[1] := _Json('{"id":2,"name":"b"}', JSON_FAST + [dvoNameCaseSensitive]);
+  rows[2] := _Json('{"name":"c","Id":3}', JSON_FAST + [dvoNameCaseSensitive]);
+  rows[3] := 17; // non-object row
+  ds := VariantsToDataSet(nil, rows, 4, [], []);
+  try
+    ds.First;
+    CheckEqual(ds.Fields[0].AsInteger, 1);
+    ds.Next;
+    Check(ds.Fields[0].IsNull);
+    ds.Next;
+    CheckEqual(ds.Fields[0].AsInteger, 3);
+    ds.Next;
+    Check(ds.Fields[0].IsNull);
+    Check(ds.Locate('Id', 3, []));
+    CheckEqual(ds.Fields[0].AsInteger, 3);
+  finally
+    ds.Free;
+  end;
+  rows[0] := 17; // allocated but no logical row
+  ds := TDocVariantArrayDataSet.Create(nil, rows, 0, [], []);
+  try
+    CheckEqual(ds.RecordCount, 0);
+  finally
+    ds.Free;
+  end;
+  TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+  try
+    CheckInvalidCount(-1);
+    CheckInvalidCount(length(rows) + 1);
+  finally
+    TSynLog.Family.ExceptionIgnoreCurrentThread := false;
   end;
 end;
 {$endif TEST_DBRAD}

@@ -190,7 +190,8 @@ type
     /// initialize the virtual TDataSet from a dynamic array of TDocVariant
     // - you can set the expected column names and types matching the results
     // document layout; if no column information is specified, the first
-    // TDocVariant object will be used as reference
+    // TDocVariant object defines column names, and subsequent rows refine
+    // unknown/null and integer column types
     constructor Create(Owner: TComponent;
       const Data: TVariantDynArray; DataCount: integer;
       const ColumnNames: array of RawUtf8;
@@ -218,7 +219,8 @@ function DocVariantToDataSet(aOwner: TComponent;
 
 /// convert a TDocVariant array into a LCL/VCL TDataSet
 // - return nil if the supplied DocVariant is not a dvArray
-// - field types are guessed from the first TDocVariant array item
+// - column names are taken from the first TDocVariant array item;
+// types may be refined by subsequent rows
 function DocVariantToDataSet(aOwner: TComponent;
   const DocVariant: variant): TDocVariantArrayDataSet; overload;
 
@@ -849,15 +851,35 @@ end;
 
 { TDocVariantArrayDataSet }
 
+function DocVariantColumnIndex(dv: PDocVariantData; hint: PtrInt;
+  const name: RawUtf8): PtrInt;
+begin
+  result := hint; // optimistic match for columns with a common layout
+  if PtrUInt(hint) < PtrUInt(dv^.Count) then
+    if dvoNameCaseSensitive in dv^.Options then
+    begin
+      if dv^.Names[hint] = name then
+        exit;
+    end
+    else if PropNameEquals(dv^.Names[hint], name) then
+      exit;
+  result := dv^.GetValueIndex(name);
+end;
+
 constructor TDocVariantArrayDataSet.Create(Owner: TComponent;
   const Data: TVariantDynArray; DataCount: integer;
   const ColumnNames: array of RawUtf8;
   const ColumnTypes: array of TSqlDBFieldType);
 var
-  n, ndx, j: PtrInt;
-  first: PDocVariantData;
+  n, ndx, j, v, pending: PtrInt;
+  first, dv: PDocVariantData;
   col: PDocVariantArrayDataSetColumn;
+  typ: TSqlDBFieldType;
 begin
+  inherited Create(Owner); // before any validation which may raise
+  if (DataCount < 0) or
+     (DataCount > length(Data)) then
+    EVirtualDataSet.RaiseUtf8('%.Create(DataCount=%)', [self, DataCount]);
   fValues := Data;
   fValuesCount := DataCount;
   n := Length(ColumnNames);
@@ -875,45 +897,70 @@ begin
       inc(col);
     end;
   end
-  else if fValues <> nil then
+  else if fValuesCount > 0 then
   begin
-    // guess columns name/type from the first supplied TDocVariant
+    // guess column names from the first supplied TDocVariant
     first := _Safe(fValues[0], dvObject);
-    SetLength(fColumns, first^.Count);
+    n := first^.Count;
+    SetLength(fColumns, n);
+    pending := 0;
     col := pointer(fColumns);
-    for ndx := 0 to first^.Count - 1 do
+    for ndx := 0 to n - 1 do
     begin
       col^.Name := first^.Names[ndx];
       col^.FieldType := VariantTypeToSqlDBFieldType(first^.Values[ndx]);
       case col^.FieldType of
-        mormot.db.core.ftNull:
-          col^.FieldType := mormot.db.core.ftBlob;
         mormot.db.core.ftCurrency:
-          // TCurrencyField is a TFloatField
-          col^.FieldType := mormot.db.core.ftDouble;
+          col^.FieldType := mormot.db.core.ftDouble; // TFloatField
+        mormot.db.core.ftUnknown,
+        mormot.db.core.ftNull,
         mormot.db.core.ftInt64:
-          // ensure type coherency of whole column
-          for j := 1 to first^.Count - 1 do
-            if j >= fValuesCount then
-              break
-            else
-              // ensure objects are consistent and no float valule appears
-              with _Safe(fValues[j], dvObject)^ do
-                if (ndx < Length(Names)) and
-                   PropNameEquals(Names[ndx], col^.Name) and
-                   (VariantTypeToSqlDBFieldType(Values[ndx]) in
-                     [mormot.db.core.ftNull,
-                      mormot.db.core.ftDouble,
-                      mormot.db.core.ftCurrency]) then
-                  begin
-                    col^.FieldType := mormot.db.core.ftDouble;
-                    break;
-                  end;
+          inc(pending);
       end;
       inc(col);
     end;
+    // inspect each row only once and stop checking resolved columns
+    for j := 1 to fValuesCount - 1 do
+    begin
+      if pending = 0 then
+        break;
+      if not _SafeObject(fValues[j], dv) then
+        continue;
+      col := pointer(fColumns);
+      for ndx := 0 to n - 1 do
+      begin
+        if col^.FieldType in [mormot.db.core.ftUnknown,
+                             mormot.db.core.ftNull,
+                             mormot.db.core.ftInt64] then
+        begin
+          v := DocVariantColumnIndex(dv, ndx, col^.Name);
+          if v >= 0 then
+          begin
+            typ := VariantTypeToSqlDBFieldType(dv^.Values[v]);
+            if typ = mormot.db.core.ftCurrency then
+              typ := mormot.db.core.ftDouble;
+            if not (typ in [mormot.db.core.ftUnknown, mormot.db.core.ftNull]) then
+              if (col^.FieldType <> mormot.db.core.ftInt64) or
+                 (typ = mormot.db.core.ftDouble) then
+              begin
+                col^.FieldType := typ;
+                if typ <> mormot.db.core.ftInt64 then
+                  dec(pending);
+              end;
+          end;
+        end;
+        inc(col);
+      end;
+    end;
+    // preserve the legacy BLOB fallback for a wholly null column
+    col := pointer(fColumns);
+    for ndx := 0 to n - 1 do
+    begin
+      if col^.FieldType = mormot.db.core.ftNull then
+        col^.FieldType := mormot.db.core.ftBlob;
+      inc(col);
+    end;
   end;
-  inherited Create(Owner);
 end;
 
 function TDocVariantArrayDataSet.GetRecordCount: integer;
@@ -941,17 +988,11 @@ begin
             mormot.db.core.ftUnknown,
             mormot.db.core.ftCurrency] then
     exit;
-  if not _SafeObject(fValues[RowIndex], dv) or
-     (dv^.Count = 0) then
+  if not _SafeObject(fValues[RowIndex], dv) then
     exit;
-  if PropNameEquals(col^.Name, dv^.Names[f]) then
-    ndx := f // optimistic match when fields are in-order (most common case)
-  else
-  begin
-    ndx := dv^.GetValueIndex(col^.Name);
-    if ndx < 0 then
-      exit;
-  end;
+  ndx := DocVariantColumnIndex(dv, f, col^.Name);
+  if ndx < 0 then
+    exit;
   v := @dv^.Values[ndx];
   if VarIsEmptyOrNull(v^) then
     exit
@@ -1027,9 +1068,7 @@ begin
     if _SafeObject(fValues[result - 1], v) and
        (v^.Count > 0) then
     begin
-      if (cardinal(f) >= cardinal(v^.Count)) or
-         not PropNameEquals(aLookupFieldName, v^.Names[f]) then
-        f := v^.GetValueIndex(aLookupFieldName);
+      f := DocVariantColumnIndex(v, f, aLookupFieldName);
       if f >= 0 then
         if SortDynArrayVariantComp(TVarData(v^.Values[f]), TVarData(aLookupValue),
            loCaseInsensitive in aOptions) = 0 then
