@@ -14626,6 +14626,112 @@ var
     end;
   end;
 
+  procedure CheckWebSocket(Mode: integer; aTls: PNetTlsContext = nil);
+  const
+    REQUEST: RawByteString = 'GET /wire-buffered/ws HTTP/1.1'#13#10 +
+      'Host: localhost'#13#10'Connection: Upgrade'#13#10'Upgrade: websocket'#13#10 +
+      'Sec-WebSocket-Version: 13'#13#10 +
+      'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=='#13#10;
+    SWITCH: RawByteString = 'HTTP/1.1 101 Switching Protocols'#13#10 +
+      'Connection: Upgrade'#13#10'Upgrade: websocket'#13#10;
+    ACCEPT: RawByteString = 'Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo='#13#10;
+  var
+    c: THttpSocket;
+    peer: TNetSocket;
+    remote: TNetAddr;
+    req, part, reply: RawByteString;
+    CLIENTFRAME, SERVERFRAME: RawByteString;
+    status: RawUtf8;
+    n: PtrInt;
+    deadline: Int64;
+  begin
+    CLIENTFRAME := mormot.core.text.HexToBin('81810102030460');
+    SERVERFRAME := mormot.core.text.HexToBin('810162');
+    peer := nil;
+    c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port,
+      nlTcp, 5000, aTls <> nil, aTls);
+    try
+      if not Check(c <> nil) then
+        exit;
+      c.CreateSockIn;
+      if Mode = 4 then
+      begin
+        c.SndLow(Join([REQUEST, 'Content-Length: 1'#13#10#13#10]));
+        c.SockRecvLn(status);
+        Check(PosEx(' 400 ', status) > 0, 'upgrade with body rejected');
+        Check(not (neRead in listener.Sock.WaitFor(50, [neRead])), 'no upstream dial');
+        exit;
+      end;
+      // deliberately retain a frame in the same receive buffer as the request
+      c.SndLow(Join([REQUEST, #13#10, CLIENTFRAME]));
+      if not Check(neRead in listener.Sock.WaitFor(5000, [neRead])) or
+         not Check(listener.Sock.Accept(peer, remote, false) = nrOk) then
+        exit;
+      deadline := GetTickCount64 + 5000;
+      repeat
+        if not Check(peer.RecvWait(5000, part) = nrOk) then
+          exit;
+        Append(req, part);
+        n := PosEx(#13#10#13#10, req);
+        if n <> 0 then
+          break;
+        if not Check((length(req) < 65536) and
+                     (GetTickCount64 < deadline)) then
+          exit;
+      until false;
+      Check(PosEx('GET /ws HTTP/1.1', req) = 1, 'rewritten target');
+      Check(PosEx('Connection: Upgrade'#13#10, req) > 0, 'upstream connection');
+      Check(PosEx('Upgrade: websocket'#13#10, req) > 0, 'upstream protocol');
+      CheckEqual(length(req), n + 3, 'no frame sent before upstream 101');
+      case Mode of
+        0:
+          reply := SWITCH + ACCEPT + #13#10 + SERVERFRAME;
+        1:
+          reply := 'HTTP/1.1 403 Forbidden'#13#10'Content-Length: 0'#13#10#13#10;
+        2:
+          reply := SWITCH + 'Sec-WebSocket-Accept: invalid'#13#10#13#10;
+      else
+        reply := SWITCH + ACCEPT + 'Upgrade: websocket'#13#10#13#10;
+      end;
+      if not Check(peer.SendAll(pointer(reply), length(reply)) = nrOk) then
+        exit;
+      c.SockRecvLn(status);
+      if Mode <> 0 then
+      begin
+        if Mode = 1 then
+          Check(PosEx(' 403 ', status) > 0, 'origin refused upgrade')
+        else
+          Check(PosEx(' 502 ', status) > 0, 'invalid 101 rejected');
+        if Check(c.GetHeader(true)) then
+          Check(hfConnectionClose in c.Http.HeaderFlags, 'failed handshake closes');
+        exit;
+      end;
+      if not Check(PosEx(' 101 ', status) > 0) or
+         not Check(c.GetHeader(true)) then
+        exit;
+      Check(hfConnectionUpgrade in c.Http.HeaderFlags);
+      CheckEqual(c.Http.HeaderGetValue('SEC-WEBSOCKET-ACCEPT'),
+        's3pPLMBiTxaQ9kYGzzhZRbK+xOo=');
+      CheckEqual(c.SockInRead(length(SERVERFRAME)), SERVERFRAME, 'upstream buffered frame');
+      SetLength(part, length(CLIENTFRAME));
+      if not Check(peer.RecvAll(5000, pointer(part), length(part)) = nrOk) then
+        exit;
+      CheckEqual(part, CLIENTFRAME, 'frontend buffered frame');
+      c.SndLow(CLIENTFRAME);
+      Check(peer.RecvAll(5000, pointer(part), length(part)) = nrOk);
+      CheckEqual(part, CLIENTFRAME, 'relay forward');
+      Check(peer.SendAll(pointer(SERVERFRAME), length(SERVERFRAME)) = nrOk);
+      CheckEqual(c.SockInRead(length(SERVERFRAME)), SERVERFRAME, 'relay reverse');
+      FreeAndNil(c);
+      Check(peer.RecvWait(5000, part) = nrClosed, 'relay closes peer');
+    finally
+      if peer <> nil then
+        peer.ShutdownAndClose(true);
+      c.Free;
+    end;
+  end;
+
+
 begin
   env := TAsyncHttpProxyTest.Create;
   client := nil;
@@ -14883,6 +14989,11 @@ begin
     CheckStreamedRequest(false, false, HTTP_SUCCESS);
     CheckStreamedRequest(true, false, HTTP_NOCONTENT);
     CheckFailedUpload;
+    CheckWebSocket(0);
+    CheckWebSocket(1);
+    CheckWebSocket(2);
+    CheckWebSocket(3);
+    CheckWebSocket(4);
     CheckRejectedStream;
     CheckPipeline;
     CheckFragmentedPipeline(false, false);
@@ -14933,6 +15044,7 @@ begin
       payload := RandomWinAnsi(128 shl 10) + #0;
       CheckEqual(client.Post('/api/tls', payload, BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
       CheckEqual(client.Content, payload, 'multiple TLS records');
+      CheckWebSocket(0, @tls);
     end;
     {$endif USE_OPENSSL}
   finally

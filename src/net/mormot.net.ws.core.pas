@@ -131,7 +131,11 @@ procedure FrameSendEncode(const Frame: TWebSocketFrame;
   MaskSentFrames: cardinal; var ToSend: TSynTempBuffer);
 
 /// compute the SHA-1 signature of the given WebSockets upgrade challenge
-procedure ComputeChallenge(const Base64: RawByteString; out Digest: TSha1Digest);
+procedure ComputeChallenge(const Base64: RawByteString; out Digest: TSha1Digest); overload;
+
+/// compute the challenge directly from a borrowed base64 buffer
+procedure ComputeChallenge(Base64: PUtf8Char; Base64Len: PtrInt;
+  out Digest: TSha1Digest); overload;
 
 
 
@@ -1488,6 +1492,12 @@ begin
 end;
 
 procedure ComputeChallenge(const Base64: RawByteString; out Digest: TSha1Digest);
+begin
+  ComputeChallenge(pointer(Base64), length(Base64), Digest);
+end;
+
+procedure ComputeChallenge(Base64: PUtf8Char; Base64Len: PtrInt;
+  out Digest: TSha1Digest);
 const
   // see https://datatracker.ietf.org/doc/html/rfc6455#section-1.3
   SALT: PAnsiChar = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
@@ -1495,7 +1505,7 @@ var
   sha1: TSha1;
 begin
   sha1.Init;
-  sha1.Update(pointer(Base64), length(Base64));
+  sha1.Update(Base64, Base64Len);
   sha1.Update(SALT, 36);
   sha1.Final(Digest);
 end;

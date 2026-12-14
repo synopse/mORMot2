@@ -6002,7 +6002,6 @@ begin
     last := 0;
     lastcount := fPoll[0].Count;
     {$else}
-    lastcount := 0; // avoid recent Delphi W1036
     last := -1;
     // manual check of all fPoll[] for subscriptions or modifications
     if (fCount + fSubscription.SubscribeCount = 0) and

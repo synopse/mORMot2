@@ -582,6 +582,7 @@ type
     fWork: TAsyncRelayWork;           // 8-bit
     fWorkQueued: boolean;             // 8-bit
     fAborted: boolean;                // 8-bit
+    fCloseOnEof: boolean; // upgraded connections do not need a tcp half-close
     procedure Retain;
     procedure Release;
     // called by the existing writer, without pair or registry locks
@@ -656,15 +657,17 @@ type
     fRelay: TAsyncConnectionRelay; // retained, guarded by fOwner.fRelayWorkSafe
     fRelayOnUnlock: TAsyncRelayWork; // guarded by the same lock
     // called during owner-controlled setup with both endpoint locks held
-    // - both endpoints must be live, tracked plain TCP connections
+    // - both endpoints must be live and tracked; tls requires close on eof
     // - this only binds lifetime; dispatch must be installed before takeover
-    function AttachRelay(aPeer: TAsyncConnection): boolean;
+    function AttachRelay(aPeer: TAsyncConnection;
+      aCloseOnEof: boolean = false): boolean;
     // start a relay on two connected sockets registered with ConnectionNew
-    // but not yet passed to Start or otherwise published to the socket polls
+    // - normally not yet published to the socket polls
     // - caller holds both endpoint locks and owns initial socket setup
     // - aPeerDialed permits the connect subscription from FinishConnect
+    // - aReply takes over two paused http endpoints and prefixes peer input
     function StartRelay(aPeer: TAsyncConnection;
-      aPeerDialed: boolean = false): boolean;
+      aPeerDialed: boolean = false; const aReply: RawUtf8 = ''): boolean;
     function QueueRelayRead(events: TPollSocketEvents): boolean;
     function QueueRelayClose: boolean;
     // caller releases the returned reference after using it
@@ -1374,6 +1377,7 @@ type
     fTerminal: boolean;     // hcsFinished or hcsFailed, even if not subscribed
     fStartFailed: boolean;  // hcsFailed reported inline by StartRequest
     fProxyHeaders: boolean; // already filtered end-to-end request headers
+    fUpgradeRequested: boolean;
     fTls: TNetTlsContext;
     fSecureHost: RawUtf8;
     fRequestBody: RawByteString;
@@ -1587,6 +1591,7 @@ type
     // - aProxyHeaders accepts already validated headers:
     //   no PurgeHeaders or default User-Agent
     // - aHost overrides the generated HTTP authority (not the dial address/SNI)
+    // - aUpgrade requests a bodyless protocol switch via hcsHeadersReceived
     function StartRequest(aSender: TObject; var aUrl: TUri;
       const aMethod, aHeaders: RawUtf8; const aDestFileName: TFileName;
       aTls: PNetTlsContext = nil; const aOnStateChanged: TOnHttpClientAsync = nil;
@@ -1596,7 +1601,8 @@ type
       const aBody: RawByteString = ''; const aContentType: RawUtf8 = '';
       aProxyHeaders: boolean = false; const aHost: RawUtf8 = '';
       aBodyStream: TStream = nil; aBodyLength: Int64 = -1;
-      aBodyOptions: THttpOutStreamOptions = [hosNonBlocking]): TNetResult;
+      aBodyOptions: THttpOutStreamOptions = [hosNonBlocking];
+      const aUpgrade: RawUtf8 = ''): TNetResult;
     /// called to notify that the main process is about to finish
     procedure Shutdown;
     /// allow to customize the User-Agent used by each client connection
@@ -1688,6 +1694,12 @@ type
       Status: cardinal = HTTP_SUCCESS; const CustomHeaders: RawUtf8 = '';
       aOptions: THttpOutStreamOptions = [hosNonBlocking];
       aOnDone: TOnHttpStreamDone = nil): boolean;
+    /// switch a delayed HTTP request to a validated upstream protocol
+    // - call from hcsHeadersReceived on the locked upstream after a 101
+    // - aHeaders are filtered end-to-end response headers without framing
+    // - on success both connections are owned by the existing relay
+    function AsyncUpgrade(Handle: TConnectionAsyncHandle;
+      aPeer: THttpAsyncClientConnection; const aHeaders: RawUtf8): boolean;
     /// start a streamed response after Request() returned HTTP_ASYNCRESPONSE
     // - call from a producer outside Request(), using the request's AsyncHandle
     // - HTTP/1.1 uses chunked encoding; HTTP/1.0 uses connection close
@@ -3473,33 +3485,9 @@ begin
   end;
   try
     sockets := aOwner.fSockets;
-    if aReadReady then
-    begin
-      if not ReadSocket(aDirection, source, res, count) then
-        exit; // credit is already held by a pending send
-      if count <> 0 then
-      begin
-        // TAsyncConnection.Recv() already updates fBytesRecv, including TLS
-        // accounting; only the poller-wide counters are updated here
-        inc(sockets.fReadCount);
-        inc(sockets.fReadBytes, count);
-      end;
-      case res of
-        nrOk, nrClosed:
-          begin
-            if not Aborted and
-               not aOwner.QueueRelayWork(self, RELAY_WRITE_WORK[aDirection]) then
-              Abort;
-            exit;
-          end;
-        nrRetry:
-          ; // readiness consumed without copying bytes: arm again
-      else
-        Abort;
-        exit;
-      end;
-    end
-    else if source.fRd.Len <> 0 then
+    if source.HasFlagFast(fHttpReadArmed) then
+      exit;
+    if source.fRd.Len <> 0 then
     begin
       count := ReadBuffered(aDirection, source.fRd.Buffer, source.fRd.Len);
       if count <> 0 then
@@ -3510,6 +3498,36 @@ begin
       end;
       exit;
     end;
+    if aReadReady or
+       ((source.fSecure <> nil) and
+        (source.fSecure.ReceivePending > 0)) then
+    begin
+      if not ReadSocket(aDirection, source, res, count) then
+        exit; // credit is already held by a pending send
+      if count <> 0 then
+      begin
+        // connection.recv already updated the per-connection counters
+        inc(sockets.fReadCount);
+        inc(sockets.fReadBytes, count);
+      end;
+      case res of
+        nrOk, nrClosed:
+          begin
+            if (res = nrClosed) and
+               fCloseOnEof then
+              Abort
+            else if not Aborted and
+                    not aOwner.QueueRelayWork(self, RELAY_WRITE_WORK[aDirection]) then
+              Abort;
+            exit;
+          end;
+        nrRetry:
+          ; // readiness consumed without copying bytes
+      else
+        Abort;
+        exit;
+      end;
+    end;
     mode := psmReadOnce;
     {$ifdef USE_WINIOCP}
     if source.fIocpSub <> nil then
@@ -3517,8 +3535,13 @@ begin
     if source.HasFlagFast(fSubRead) then
     {$endif USE_WINIOCP}
       mode := psmReadRearm;
+    if source.HasFlagFast(fHttpReadOnce) then
+      source.SetFlag(fHttpReadArmed);
     if not sockets.SetReadInterest('relay read', source, mode) then
+    begin
+      source.ClearFlag(fHttpReadArmed);
       Abort;
+    end;
   finally
     source.UnLock(false);
   end;
@@ -3913,7 +3936,8 @@ begin
   inherited Destroy;
 end;
 
-function TAsyncConnection.AttachRelay(aPeer: TAsyncConnection): boolean;
+function TAsyncConnection.AttachRelay(aPeer: TAsyncConnection;
+  aCloseOnEof: boolean): boolean;
 var
   relay: TAsyncConnectionRelay;
 begin
@@ -3938,9 +3962,12 @@ begin
           not aPeer.HasFlag(fRegistered)) or
          HasAnyFlag([fClosed, fWriteWait, fSeparateWLock]) or
          aPeer.HasAnyFlag([fClosed, fWriteWait, fSeparateWLock]) or
-         // TLS half-close/close_notify is not implemented by INetTls yet
-         (fSecure <> nil) or
-         (aPeer.fSecure <> nil) or
+         // upgraded protocols close both endpoints instead of tls half-close
+         (not aCloseOnEof and
+          ((fSecure <> nil) or
+           (aPeer.fSecure <> nil))) or
+         HasFlagFast(fTlsPending) or
+         aPeer.HasFlagFast(fTlsPending) or
          (fWr.Len <> 0) or
          (aPeer.fWr.Len <> 0) or
          (fRelay <> nil) or
@@ -3949,6 +3976,7 @@ begin
       relay.fEndpoint[ardForward] := fHandle;
       relay.fEndpoint[ardReverse] := aPeer.fHandle;
       relay.fWorkOwner := fOwner;
+      relay.fCloseOnEof := aCloseOnEof;
       relay.Retain;
       relay.Retain;
       fRelay := relay;
@@ -3967,24 +3995,43 @@ begin
 end;
 
 function TAsyncConnection.StartRelay(aPeer: TAsyncConnection;
-  aPeerDialed: boolean): boolean;
+  aPeerDialed: boolean; const aReply: RawUtf8): boolean;
 var
   relay: TAsyncConnectionRelay;
+  n, pending: PtrInt;
 begin
   result := false;
-  if (aPeer = nil) or
-     (aPeerDialed and
-      not aPeer.HasFlagFast(fFirstRead)) or
-     {$ifdef USE_WINIOCP}
-     (fIocpSub <> nil) or
-     ((aPeer.fIocpSub <> nil) and
-      not aPeerDialed) or
-     {$else}
-     HasAnyFlag([fSubRead, fSubWrite, fReadPending]) or
-     aPeer.HasAnyFlag([fSubRead, fReadPending]) or
-     (not aPeerDialed and aPeer.HasFlag(fSubWrite)) or
-     {$endif USE_WINIOCP}
-     not AttachRelay(aPeer) then
+  if aPeer = nil then
+    exit;
+  if aReply <> '' then
+  begin
+    if not HasFlagFast(fHttpReadOnce) or
+       not aPeer.HasFlagFast(fHttpReadOnce) or
+       HasFlagFast(fHttpReadArmed) or
+       aPeer.HasFlagFast(fHttpReadArmed) then
+      exit;
+    // send the handshake before any already received upstream payload
+    n := length(aReply);
+    pending := aPeer.fRd.Len;
+    aPeer.fRd.Append(pointer(aReply), n);
+    if pending <> 0 then
+      MoveFast(aPeer.fRd.Buffer^, PByteArray(aPeer.fRd.Buffer)[n], pending);
+    MoveFast(pointer(aReply)^, aPeer.fRd.Buffer^, n);
+  end
+  else if (aPeerDialed and
+           not aPeer.HasFlagFast(fFirstRead)) or
+          {$ifdef USE_WINIOCP}
+          (fIocpSub <> nil) or
+          ((aPeer.fIocpSub <> nil) and
+           not aPeerDialed) then
+          {$else}
+          HasAnyFlag([fSubRead, fSubWrite, fReadPending]) or
+          aPeer.HasAnyFlag([fSubRead, fReadPending]) or
+          (not aPeerDialed and
+           aPeer.HasFlag(fSubWrite)) then
+          {$endif USE_WINIOCP}
+    exit;
+  if not AttachRelay(aPeer, aReply <> '') then
     exit;
   SetFlag(fRelayActive);
   aPeer.SetFlag(fRelayActive);
@@ -4001,8 +4048,11 @@ begin
     aPeer.ClearFlag(fRelayActive);
     DetachRelay;
     aPeer.DetachRelay;
-    ClearFlag(fRelayUnlock);
-    aPeer.ClearFlag(fRelayUnlock);
+    if aReply = '' then
+    begin
+      ClearFlag(fRelayUnlock);
+      aPeer.ClearFlag(fRelayUnlock);
+    end;
   end;
 end;
 
@@ -4020,6 +4070,12 @@ begin
   relay := AcquireRelay;
   if relay <> nil then
     try
+      if HasFlagFast(fHttpReadOnce) and
+         not ClearFlag(fHttpReadArmed) then
+      begin
+        result := true; // ignore a stale pre-upgrade read notification
+        exit;
+      end;
       direction := ardForward;
       if fHandle = relay.fEndpoint[ardReverse] then
         direction := ardReverse;
@@ -4131,24 +4187,19 @@ end;
 procedure TAsyncConnection.DeferHttpRead(events: TPollSocketEvents);
 var
   owner: TAsyncConnections;
-  relay: TAsyncConnectionRelay;
-  wake: boolean;
+  active, wake: boolean;
 begin
   // called for a one-shot HTTP frontend after a failed TryLock:
   // transfer the consumed notification to the relay or the next reader,
   // never post a second IOCP read
   owner := fOwner;
-  relay := nil;
   wake := false;
   owner.fRelayWorkSafe.Lock;
   try
-    if HasFlagFast(fRelayActive) then
-    begin
-      relay := fRelay;
-      if relay <> nil then
-        relay.Retain;
-    end
-    else if not IsClosed and ClearFlag(fHttpReadArmed) then
+    active := HasFlagFast(fRelayActive);
+    if not active and
+       not IsClosed and
+       ClearFlag(fHttpReadArmed) then
     begin
       SetFlag(fHttpResumeRead);
       if fRWSafe[0].IsLocked then
@@ -4161,15 +4212,8 @@ begin
   end;
   if wake then
     owner.WakeupHttpResume;
-  if relay <> nil then
-    try
-      if pseError in events then
-        relay.EndpointClosed(self)
-      else if not owner.QueueRelayWork(relay, [arwForwardRead]) then
-        relay.Abort;
-    finally
-      relay.Release;
-    end;
+  if active then
+    QueueRelayRead(events);
 end;
 
 procedure TAsyncConnection.Recycle(const aRemoteIP: TNetAddr);
@@ -7136,7 +7180,7 @@ end;
 
 procedure TAsyncPipeStream.ReaderDone(Completed: boolean);
 begin
-  fEndpoint[false] := 0;
+  fEndpoint[false] := 0; // reset TConnectionAsyncHandle for reading
   try
     if not Completed then
       Abort;
@@ -7147,7 +7191,7 @@ end;
 
 procedure TAsyncPipeStream.WriterDone(Completed: boolean);
 begin
-  fEndpoint[true] := 0;
+  fEndpoint[true] := 0; // reset TConnectionAsyncHandle for writing
   try
     if Completed then
       Finish
@@ -7413,11 +7457,33 @@ begin
           result := soClose;
           if not fHttp.ParseResponse(fResponseStatus, 100) then
             break;
+          if fResponseStatus = 101 then
+          begin
+            if not fUpgradeRequested or
+               (fHttp.State <> hrsWaitProcessing) or
+               (fHttp.ContentLength >= 0) or
+               not IdemPChar(pointer(fHttp.CommandUri), 'HTTP/1.1 ') or
+               not (hfConnectionUpgrade in fHttp.HeaderFlags) or
+               (hfConnectionClose in fHttp.HeaderFlags) or
+               (fHttp.Upgrade = '') then
+              break;
+            fHttp.ParseHeaderFinalize;
+            fRd.Remove(fRd.Len - st.Len); // leave only upgraded protocol bytes
+            result := NotifyStateChange(hcsHeadersReceived);
+            if (result = soContinue) and
+               HasFlagFast(fRelayActive) then
+              result := NotifyStateChange(hcsFinished)
+            else
+            begin
+              NotifyStateChange(hcsFailed);
+              result := soClose;
+            end;
+            exit;
+          end;
           if fResponseStatus < HTTP_SUCCESS then
           begin
             // informational responses have no body and do not end the upload
-            if (fResponseStatus = 101) or
-               (fHttp.State <> hrsWaitProcessing) then
+            if fHttp.State <> hrsWaitProcessing then
               break;
             limit := fHttp.ContentMaxSize;
             stream := fHttp.ContentStream;
@@ -7482,7 +7548,13 @@ begin
   fHttp.Head.Append([
     fHttp.CommandMethod, ' /', fHttp.CommandUri, ' HTTP/1.1'#13#10 +
     'Host: ', fHttp.Host, #13#10]);
-  fHttp.Head.AppendShort('Connection: Keep-Alive'#13#10);
+  if fUpgradeRequested then
+  begin
+    fHttp.Head.Append(['Connection: Upgrade'#13#10'Upgrade: ', fHttp.Upgrade, #13#10]);
+    fHttp.Upgrade := '';
+  end
+  else
+    fHttp.Head.AppendShort('Connection: Keep-Alive'#13#10);
   if fHttp.Headers <> '' then
     fHttp.Head.Append([fHttp.Headers, #13#10]);
   if not fProxyHeaders then
@@ -7519,6 +7591,7 @@ var
   data: PByte;
   datalen: integer; // warning: datalen should be defined as integer, not PtrInt
 begin
+  result := soClose;
   repeat // just to avoid a goto
     if HasFlagFast(fHttpUpload) then
     begin
@@ -7527,7 +7600,6 @@ begin
         exit;
       break;
     end;
-    result := soClose; // e.g. unexpected state
     case fHttp.State of
       hrsConnect:
         begin
@@ -7566,7 +7638,7 @@ begin
         end;
       hrsSendHeaders,
       hrsSendBody:
-        ; // pending request output was sent
+        result := soClose; // pending request output was sent
     else
       break;
     end;
@@ -7614,6 +7686,12 @@ begin
     fHttp.Headers := '';
     fHttp.Options := [hroHeadersUnfiltered];
     fHttp.State := hrsGetCommand;
+    if fUpgradeRequested then
+    begin
+      include(fHttp.Options, hroStrictFramingHeaders);
+      if not PauseHttpRead then
+        break;
+    end;
     result := NotifyStateChange(hcsAfterSendHeaders);
     if result <> soContinue then
       break;
@@ -7688,7 +7766,7 @@ function THttpAsyncClientConnections.StartRequest(aSender: TObject;
   aOnStateChange: TOnHttpClientStates; const aBody: RawByteString;
   const aContentType: RawUtf8; aProxyHeaders: boolean;
   const aHost: RawUtf8; aBodyStream: TStream; aBodyLength: Int64;
-  aBodyOptions: THttpOutStreamOptions): TNetResult;
+  aBodyOptions: THttpOutStreamOptions; const aUpgrade: RawUtf8): TNetResult;
 var
   addr: TNetAddr;
   sock: TNetSocket;
@@ -7725,6 +7803,12 @@ begin
      HasControlChars(pointer(aContentType), length(aContentType)) or
      HasControlChars(pointer(aHost), length(aHost)) or
      (PosExChar(' ', aHost) <> 0) or
+     ((aUpgrade <> '') and
+      (not HttpTokenValid(pointer(aUpgrade), length(aUpgrade)) or
+       (aBody <> '') or
+       (aBodyStream <> nil) or
+       (aContentType <> '') or
+       (aDestFileName <> ''))) or
      ((aBodyStream <> nil) and
       ((aBody <> '') or
        (aDestFileName <> '') or
@@ -7787,6 +7871,8 @@ begin
     c.fHttp.CommandUri := aUrl.Address;
     c.fHttp.UserAgent := fUserAgent;
     c.fProxyHeaders := aProxyHeaders;
+    c.fUpgradeRequested := aUpgrade <> '';
+    c.fHttp.Upgrade := aUpgrade;
     if c.fProxyHeaders then
       c.fHttp.Headers := aHeaders // already filtered by the proxy, no lossy purge
     else if aHeaders <> '' then
@@ -9340,6 +9426,53 @@ begin
     end;
   end;
 end;
+
+function THttpAsyncServer.AsyncUpgrade(Handle: TConnectionAsyncHandle;
+  aPeer: THttpAsyncClientConnection; const aHeaders: RawUtf8): boolean;
+var
+  c: THttpAsyncServerConnection;
+  reply: RawUtf8;
+begin
+  result := false;
+  if (aPeer = nil) or
+     (aPeer.Owner <> fAsync) or
+     (aPeer.ResponseStatus <> 101) then
+    exit;
+  c := fAsync.ConnectionFindAndWaitLock(Handle, false, 5000);
+  if c <> nil then
+  try
+    if (c.fHttp.State <> hrsWaitAsyncProcessing) or
+       not (rfAsynchronous in c.fHttp.ResponseFlags) or
+       not (hfConnectionUpgrade in c.fHttp.HeaderFlags) or
+       Assigned(c.fOnStreamDone) or
+       (c.fHttp.Upgrade = '') or
+       not PropNameEquals(c.fHttp.Upgrade, aPeer.fHttp.Upgrade) then
+      exit;
+    reply := 'HTTP/1.1 101 Switching Protocols'#13#10 +
+             'Connection: Upgrade'#13#10'Upgrade: ' + aPeer.fHttp.Upgrade;
+    if aHeaders <> '' then
+      AppendLine(reply, [aHeaders], #13#10);
+    if c.fHttp.ResponseHeaders <> '' then
+      AppendLine(reply, [c.fHttp.ResponseHeaders], #13#10);
+    reply := TrimU(reply) + #13#10#13#10;
+    if length(reply) > HeadersMaximumSize then
+      exit;
+    result := c.StartRelay(aPeer, false, reply);
+    if result then
+    begin
+      c.fHttp.State := hrsUpgraded;
+      aPeer.fHttp.State := hrsUpgraded;
+      c.fRespStatus := 101;
+      if c.ClearFlag(mormot.net.async.fProcessing) then
+        LockedDec32(@fCurrentProcess);
+      if Assigned(fOnAfterResponse) then
+        c.DoAfterResponse;
+    end;
+  finally
+    c.UnLock(false);
+  end;
+end;
+
 
 function THttpAsyncServer.DoAsyncResponse(Handle: TConnectionAsyncHandle;
   const Content, ContentType: RawUtf8; Status: cardinal;

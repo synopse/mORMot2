@@ -2381,6 +2381,11 @@ function FindNameValue(const NameValuePairs: RawUtf8; UpperName: PAnsiChar;
 function FindNameValuePointer(NameValuePairs: PUtf8Char; UpperName: PAnsiChar;
   out FoundLen: PtrInt; UpperNameSeparator: AnsiChar = #0): PUtf8Char;
 
+/// return the trimmed value of exactly one named entry without allocation
+// - nil and FoundLen=0 on missing or duplicate entries
+function FindNameValuePointerUnique(NameValuePairs: PUtf8Char; UpperName: PAnsiChar;
+  out FoundLen: PtrInt): PUtf8Char;
+
 /// compute the line length from source array of chars
 // - if PEnd = nil, end counting at either #0, #13 or #10
 // - otherwise, end counting at either #13 or #10
@@ -9752,6 +9757,19 @@ begin
       break;
     until false;
   result := p;
+end;
+
+function FindNameValuePointerUnique(NameValuePairs: PUtf8Char; UpperName: PAnsiChar;
+  out FoundLen: PtrInt): PUtf8Char;
+begin
+  FoundLen := 0;
+  result := FindNameValuePointer(NameValuePairs, UpperName, FoundLen);
+  if (result <> nil) and
+     (FindNameValue(result + FoundLen, UpperName) <> nil) then
+  begin
+    result := nil;
+    FoundLen := 0;
+  end;
 end;
 
 function FindNameValue(const NameValuePairs: RawUtf8; UpperName: PAnsiChar;

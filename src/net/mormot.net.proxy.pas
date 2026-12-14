@@ -1279,7 +1279,7 @@ type
     // - reuses THttpAsyncServer.Clients and its existing sockets/thread pool
     // - streams framed request and response bodies when possible
     // - request bodies and buffered responses are limited to 8 MiB
-    // - upgrades are not handled yet
+    // - supports bodyless WebSocket upgrades through the existing relay
     function AddAsyncProxy(const remoteuri: RawUtf8;
       const localuri: RawUtf8 = ''): THttpProxyUrlSettings;
     /// create a THttpProxyUrlSettings definition as FastCGI application
@@ -1603,6 +1603,8 @@ function ToText(hps: THttpProxySource): PShortString; overload;
 
 
 implementation
+uses
+  mormot.net.ws.core;
 
 
 { ******************** FastCGI Asynchronous Client Connections }
@@ -2848,6 +2850,8 @@ type
     Limit: integer;
     StreamResponse: boolean;
     RequestPipe, Pipe: TAsyncPipeStream;
+    WebSocketAccept: TShort31;
+    function StartUpgrade(Connection: THttpAsyncClientConnection): boolean;
     destructor Destroy; override;
     function StartResponse(Connection: THttpAsyncClientConnection): boolean;
     function OnState(Sender: TObject; State: TOnHttpClientState;
@@ -3152,6 +3156,55 @@ begin
   inherited Destroy;
 end;
 
+// validate the key and version without copying header values
+function ProxyWebSocketKey(const Headers: RawUtf8; out KeyLen: PtrInt): PUtf8Char;
+var
+  version: PUtf8Char;
+  len: PtrInt;
+begin
+  result := FindNameValuePointerUnique(pointer(Headers), 'SEC-WEBSOCKET-KEY:', KeyLen);
+  if result = nil then
+    exit;
+  version := FindNameValuePointerUnique(pointer(Headers), 'SEC-WEBSOCKET-VERSION:', len);
+  if (Base64ToBinLengthSafe(pointer(result), KeyLen) <> 16) or
+     (len <> 2) or
+     not IdemPChar(version, '13') then
+  begin
+    result := nil;
+    KeyLen := 0;
+  end;
+end;
+
+function THttpProxyUpstream.StartUpgrade(
+  Connection: THttpAsyncClientConnection): boolean;
+var
+  p: PUtf8Char;
+  len: PtrInt;
+begin
+  result := false;
+  if WebSocketAccept = '' then
+    exit;
+  p := FindNameValuePointerUnique(pointer(Connection.Http.Headers), 'UPGRADE:', len);
+  if (len <> 9) or
+     not IdemPChar(p, 'WEBSOCKET') then
+    exit;
+  p := FindNameValuePointerUnique(pointer(Connection.Http.Headers),
+    'SEC-WEBSOCKET-ACCEPT:', len);
+  if (len <> length(WebSocketAccept)) or
+     not CompareMem(p, @WebSocketAccept[1], len) then
+    exit;
+  Policy.Status := 101;
+  Policy.MaxHeaderBytes := Server.HeadersMaximumSize;
+  if not Policy.Route(Connection.Http.Headers, []) then
+    exit;
+  p := FindNameValuePointerUnique(pointer(Policy.Headers), 'SEC-WEBSOCKET-ACCEPT:', len);
+  if (len <> length(WebSocketAccept)) or
+     not CompareMem(p, @WebSocketAccept[1], len) then
+    exit;
+  result := Server.AsyncUpgrade(Handle, Connection, Policy.Headers);
+end;
+
+
 function THttpProxyUpstream.StartResponse(
   Connection: THttpAsyncClientConnection): boolean;
 var
@@ -3209,6 +3262,12 @@ begin
       end;
     hcsHeadersReceived:
       begin
+        if Connection.ResponseStatus = 101 then
+        begin
+          if not StartUpgrade(Connection) then
+            result := soClose;
+          exit;
+        end;
         if RequestPipe <> nil then
           RequestPipe.SetReader(0); // the final response detached the upload reader
         if (Connection.ResponseStatus = HTTP_NOCONTENT) or
@@ -3238,6 +3297,11 @@ begin
         if Connection.StartFailed then
           exit; // the synchronous caller owns setup failure and the exchange
         try
+          if http^.State = hrsUpgraded then
+          begin
+            result := soContinue; // the relay now owns both endpoints
+            exit;
+          end;
           if (RequestPipe <> nil) and
              (http^.ContentStream = RequestPipe) then
           begin
@@ -3288,6 +3352,10 @@ var
   exchange: THttpProxyUpstream;
   http: PHttpRequestContext;
   bodylen: Int64;
+  upgrade, requestheaders, contenttype: RawUtf8;
+  key, p: PUtf8Char;
+  keylen, len: PtrInt;
+  digest: TSha1Digest;
 begin
   result := HTTP_BADREQUEST;
   if (Ctxt = nil) or
@@ -3301,9 +3369,37 @@ begin
   http := Ctxt.ConnectionHttp;
   if aFront <> nil then
     http := @aFront.Http;
-  if (http = nil) or
-     (hfConnectionUpgrade in http^.HeaderFlags) then
+  if http = nil then
     exit;
+  key := nil;
+  keylen := 0;
+  if (hfConnectionUpgrade in http^.HeaderFlags) or
+     (http^.Upgrade <> '') then
+  begin
+    if (Settings = nil) or
+       not (acoRelayWork in THttpAsyncServer(Ctxt.Server).Async.Options) then
+      exit;
+    result := HTTP_BADREQUEST;
+    if (aFront <> nil) or
+       not IsGet(Ctxt.Method) or
+       (http^.ContentLength > 0) or
+       (hfTransferChunked in http^.HeaderFlags) or
+       (rfHttp10 in http^.ResponseFlags) or
+       (hfConnectionClose in http^.HeaderFlags) or
+       not (hfConnectionUpgrade in http^.HeaderFlags) then
+      exit;
+    requestheaders := Ctxt.InHeaders; // retain the key across header callbacks
+    p := FindNameValuePointerUnique(pointer(requestheaders), 'UPGRADE:', len);
+    if (len <> 9) or
+       not IdemPChar(p, 'WEBSOCKET') then
+      exit;
+    key := ProxyWebSocketKey(requestheaders, keylen);
+    if key = nil then
+      exit;
+    upgrade := 'websocket';
+    // an unsuccessful handshake must not reuse retained protocol bytes as http
+    include(http^.HeaderFlags, hfConnectionClose);
+  end;
   result := HTTP_UNSUPPORTEDMEDIATYPE;
   if FindNameValue(pointer(Ctxt.InHeaders), 'CONTENT-ENCODING:') <> nil then
     exit; // a still-encoded entity requires an explicit upstream encoding policy
@@ -3333,6 +3429,16 @@ begin
   else if hroHeadersUnfiltered in http^.Options then
     if not Head.Parse(Ctxt.InHeaders, [phRequest, phStripIdentity]) then
       exit;
+  contenttype := Ctxt.InContentType;
+  if upgrade <> '' then
+  begin
+    p := ProxyWebSocketKey(Head.Headers, len);
+    if (p = nil) or
+       (len <> keylen) or
+       not CompareMem(p, key, len) then
+      exit;
+    contenttype := '';
+  end;
   exchange := THttpProxyUpstream.Create;
   try
     if Settings <> nil then
@@ -3342,6 +3448,11 @@ begin
     exchange.Handle := Ctxt.AsyncHandle;
     exchange.Limit := Limit;
     exchange.StreamResponse := Settings <> nil;
+    if upgrade <> '' then
+    begin
+      ComputeChallenge(key, keylen, digest);
+      exchange.WebSocketAccept := BinToBase64Short(@digest, SizeOf(digest));
+    end;
     bodylen := -1;
     if aFront <> nil then
     begin
@@ -3359,8 +3470,8 @@ begin
     if Server.Clients.StartRequest(nil, Upstream, Ctxt.Method, Head.Headers, '',
          nil, exchange.OnState, nil, [hcsBeforeSendHeaders, hcsAfterSendHeaders,
           hcsHeadersReceived, hcsFinished, hcsFailed], Ctxt.InContent,
-         Ctxt.InContentType, {aProxyHeaders=}true, Head.UpstreamHost,
-         exchange.RequestPipe, bodylen) = nrOk then
+         contenttype, {aProxyHeaders=}true, Head.UpstreamHost,
+         exchange.RequestPipe, bodylen, [hosNonBlocking], upgrade) = nrOk then
     begin
       exchange := nil; // terminal callback owns the exchange, possibly already freed
       result := HTTP_ASYNCRESPONSE;
@@ -5867,6 +5978,7 @@ begin
     if s.fAsyncProxy then
     begin
       include(hso, hsoHeadersUnfiltered);
+      include(hso, hsoRelayWork);
       early := true; // also bound the buffered request before reading its body
     end;
   end;
@@ -6979,6 +7091,15 @@ begin
   end;
   if Early then
   begin
+    if (one.Source = hpsAsyncProxy) and
+       (http <> nil) and
+       (http^.State in [hrsGetBodyChunkedHexFirst, hrsGetBodyContentLengthFirst]) and
+       ((hfConnectionUpgrade in http^.HeaderFlags) or
+        (http^.Upgrade <> '')) then
+    begin
+      result := HTTP_BADREQUEST;
+      exit;
+    end;
     // preserve buffered dispatch for callbacks which may inspect the body
     if (one.Source = hpsAsyncProxy) and
        (http <> nil) and

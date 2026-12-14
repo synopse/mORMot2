@@ -1077,6 +1077,7 @@ var
   Si, Ni, Vi, i, j: integer;
   fs, fd, f2: TFileName;
   P: PUtf8Char;
+  Len: PtrInt;
 const
   VUP: array[0..3] of PAnsiChar = ('VALUE', 'value', 'value2', nil);
 
@@ -1261,6 +1262,31 @@ begin
   Check(P <> nil);
   CheckEqual(GetNextLine(P, P, true), 'token');
   Check(FindNameValuePrefix(pointer(Content), 'AUTHORIZATION:', 'DIGEST ') = nil);
+  Content := 'X-Test:'#9'one'#9'two '#9#13#10;
+  P := FindNameValuePointerUnique(pointer(Content), 'X-TEST:', Len);
+  Check(P = PUtf8Char(pointer(Content)) + 8);
+  CheckEqual(Len, 7);
+  Content := 'X-Test:'#9' '#13#10'X-Next: next';
+  P := FindNameValuePointerUnique(pointer(Content), 'X-TEST:', Len);
+  Check((P <> nil) and
+        (Len = 0));
+  Check(FindNameValuePointerUnique(pointer(Content), 'X-MISSING:', Len) = nil);
+  CheckEqual(Len, 0);
+  Content := 'X-Test: first'#13#10'x-test: second';
+  Check(FindNameValuePointerUnique(pointer(Content), 'X-TEST:', Len) = nil);
+  CheckEqual(Len, 0);
+  Content := 'X-Test: '#10'X-Test: second';
+  Check(FindNameValuePointerUnique(pointer(Content), 'X-TEST:', Len) = nil);
+  CheckEqual(Len, 0);
+  Content := 'X-Test: first'#13'x-test:';
+  Check(FindNameValuePointerUnique(pointer(Content), 'X-TEST:', Len) = nil);
+  CheckEqual(Len, 0);
+  Content := 'X-Test-Other: ignored'#13#10'x-test: last';
+  P := FindNameValuePointerUnique(pointer(Content), 'X-TEST:', Len);
+  Check((Len = 4) and
+        IdemPChar(P, 'LAST'));
+  Check(FindNameValuePointerUnique(nil, 'X-TEST:', Len) = nil);
+  CheckEqual(Len, 0);
   // relaxed INI syntax: update only the value, never duplicate the key
   Content := '[Test]'#13#10'; keep me = yes'#13#10 +
     #9'Name'#9'= old '#13#10'Other: old'#13#10'Blank = '#13#10 +
