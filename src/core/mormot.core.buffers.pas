@@ -10876,7 +10876,7 @@ begin
     end;
     pointer(Values[0].Value) := tmp; // absolute compaction ;)
     if Count > 255 then
-      Values := nil; // not too many void pointers
+      SetLength(Values, 1); // keep the compacted value
     Count := 1;
     LastFind := 0;
   end;
