@@ -203,7 +203,9 @@ type
     /// validate THttpServerGeneric.OnBodyDownload streamed body upload
     procedure DoHttpBodyDownload(Sender: TObject);
     /// validate strict framing headers and bounded fixed-length body spans
-    procedure DoHttpBodySpans(Sender: TObject);
+    procedure DoHttpBodyFraming(Sender: TObject);
+    /// receive streamed HTTP bodies through the ordinary asynchronous pool
+    procedure DoHttpAsyncInputStream(Sender: TObject);
     /// validate chunked bodies with trailer fields and pipelined requests
     procedure DoHttpChunkTrailers(Sender: TObject);
     /// validate THttpAsyncServer "Expect: 100-continue" interim response
@@ -815,7 +817,8 @@ begin
     Run(DoTlsGroups,           self, 'TlsGroups',             true, false);
   {$endif USE_OPENSSL}
   Run(DoHttpBodyDownload,      self, 'HttpBodyDownload',      true, false);
-  Run(DoHttpBodySpans,         self, 'HttpBodySpans',         true, false);
+  Run(DoHttpBodyFraming,       self, 'HttpBodyFraming',       true, false);
+  Run(DoHttpAsyncInputStream,  self, 'HttpAsyncInputStream',  true, false);
   Run(DoHttpChunkTrailers,     self, 'HttpChunkTrailers',     true, false);
   Run(DoHttpExpect100,         self, 'HttpExpect100',         true, false);
   Run(DoHttpUnauthorized,      self, 'HttpUnauthorized',      true, false);
@@ -13893,16 +13896,14 @@ var
         AllowedIPs := LOOPBACK;
         ResponseHeaders := _Json(POLICY);
       end;
-      with cfg.AddAsyncProxy(target, '/stream') do
+      with cfg.AddAsyncProxy(target, '/alternate') do
       begin
-        StreamFixedLength := true;
         AllowedIPs := LOOPBACK;
         ResponseHeaders := _Json(POLICY);
       end;
       cfg.AddAsyncProxy(target, '/denied').AllowedIPs := '198.51.100.42';
       with cfg.AddAsyncProxy(target, '/tls-auth') do
       begin
-        StreamFixedLength := true;
         Authentication := _Json('{"mode":"basic","realm":"tls",' +
           '"users":{"reader":"secret"}}');
       end;
@@ -13916,29 +13917,29 @@ var
       // The untrusted prefix must not be used, even behind two trusted hops.
       Expect('/buffered/get', XFF + '192.0.2.1, 198.51.100.42, 10.10.0.10',
         '198.51.100.42', '198.51.100.42, 10.10.0.10, ' + LOOPBACK);
-      Expect('/stream/get', XFF + '192.0.2.1, 2001:db8:abcd::1, ' +
+      Expect('/alternate/get', XFF + '192.0.2.1, 2001:db8:abcd::1, ' +
         '2001:db8:feed::5, 10.10.0.10'#13#10'X-Forwarded-Proto: https',
         '2001:db8:abcd::1', '2001:db8:abcd::1, 2001:db8:feed::5, 10.10.0.10, ' + LOOPBACK);
       // Keep the original IP spelling, but normalize comma/space separators.
-      Expect('/stream/get', XFF + #9'192.0.2.1 , 198.51.100.42'#9',' +
+      Expect('/alternate/get', XFF + #9'192.0.2.1 , 198.51.100.42'#9',' +
         #9'2001:DB8:FEED::5  ,10.10.0.10'#9,
         '198.51.100.42', '198.51.100.42, 2001:DB8:FEED::5, 10.10.0.10, ' + LOOPBACK);
       // All hops trusted: retain the leftmost address and the complete suffix.
       Expect('/buffered/get', XFF + '10.10.0.1,2001:db8:feed::5',
         '10.10.0.1', '10.10.0.1, 2001:db8:feed::5, ' + LOOPBACK);
-      Expect('/stream/get', XFF + CsvOfValue('10.10.0.1', 32, ','),
+      Expect('/alternate/get', XFF + CsvOfValue('10.10.0.1', 32, ','),
         '10.10.0.1', CsvOfValue('10.10.0.1', 32, ', ') + ', ' + LOOPBACK);
       Expect('/buffered/get', XFF + CsvOfValue('10.10.0.1', 33, ','),
         LOOPBACK, LOOPBACK);
       // Even discarded hops must be syntactically valid, with no empty entries.
-      Expect('/stream/get', XFF + 'bad, 198.51.100.42, 10.10.0.10', LOOPBACK, LOOPBACK);
+      Expect('/alternate/get', XFF + 'bad, 198.51.100.42, 10.10.0.10', LOOPBACK, LOOPBACK);
       Expect('/buffered/get', XFF + ',198.51.100.42,10.10.0.10', LOOPBACK, LOOPBACK);
-      Expect('/stream/get', XFF + '198.51.100.42,,10.10.0.10', LOOPBACK, LOOPBACK);
-      // No inherited chain on the same connection, across both dispatch paths.
+      Expect('/alternate/get', XFF + '198.51.100.42,,10.10.0.10', LOOPBACK, LOOPBACK);
+      // No inherited chain on the same connection, across both routes.
       Expect('/buffered/get', '', LOOPBACK, LOOPBACK);
-      Expect('/stream/get', XFF + 'bad, 10.10.0.10', LOOPBACK, LOOPBACK);
+      Expect('/alternate/get', XFF + 'bad, 10.10.0.10', LOOPBACK, LOOPBACK);
       Expect('/buffered/get', XFF + '198.51.100.42,', LOOPBACK, LOOPBACK);
-      Expect('/stream/get', XFF + '198.51.100.42'#13#10 + XFF + '10.10.0.10',
+      Expect('/alternate/get', XFF + '198.51.100.42'#13#10 + XFF + '10.10.0.10',
         LOOPBACK, LOOPBACK);
       Expect('/buffered/get', 'X_Forwarded_For: 198.51.100.42', LOOPBACK, LOOPBACK);
       CheckEqual(srv.Server.Async.Accepted, 1, 'trusted chain keep-alive');
@@ -13947,7 +13948,7 @@ var
       if Check(sock <> nil) then
       try
         sock.CreateSockIn;
-        sock.SndLow('GET /stream/get HTTP/1.1'#13#10'Host: localhost'#13#10 +
+        sock.SndLow('GET /alternate/get HTTP/1.1'#13#10'Host: localhost'#13#10 +
           'Connection: keep-alive'#13#10 + XFF + '198.51.100.42'#13#10 +
           'Connection: x-custom, x-FoRwArDeD-fOr'#13#10#13#10);
         sock.SockRecvLn(reply);
@@ -13973,7 +13974,7 @@ var
       if not Open then
         exit;
       srv.Server.RemoteIPHeader := 'X-Real-IP'; // native resolver must take precedence
-      Expect('/stream/get', XFF + '198.51.100.42, 10.10.0.10'#13#10 +
+      Expect('/alternate/get', XFF + '198.51.100.42, 10.10.0.10'#13#10 +
         'X-Real-IP: 198.51.100.42', LOOPBACK, LOOPBACK);
       FreeAndNil(c);
       FreeAndNil(srv);
@@ -14022,7 +14023,7 @@ var
         exit;
       srv.Server.RemoteIPHeader := 'X-Real-IP';
       Expect('/buffered/get', 'X-Real-IP: 198.51.100.42', '198.51.100.42', '198.51.100.42');
-      Expect('/stream/get', '', LOOPBACK, LOOPBACK);
+      Expect('/alternate/get', '', LOOPBACK, LOOPBACK);
       CheckEqual(srv.Server.Async.Accepted, 1, 'legacy RemoteIPHeader keep-alive');
     finally
       c.Free;
@@ -14119,13 +14120,9 @@ var
     accepted: Int64;
   begin
     CheckRequestLimit('/limit-buffered/x', FIXED4 + CLOSE, 'abcd', HTTP_SUCCESS, 'abcd');
-    CheckRequestLimit('/limit-stream/x', FIXED4 + CLOSE, 'abcd', HTTP_SUCCESS, 'abcd');
     CheckRequestLimit('/limit-buffered/x', FIXED5 + EXPECT100 + CLOSE, '', HTTP_PAYLOADTOOLARGE);
-    CheckRequestLimit('/limit-stream/x', FIXED5 + EXPECT100 + CLOSE, '', HTTP_PAYLOADTOOLARGE);
     CheckRequestLimit('/limit-buffered/x', CHUNKED + CLOSE, CHUNKS4, HTTP_SUCCESS, 'abcd');
-    CheckRequestLimit('/limit-stream/x', CHUNKED + CLOSE, CHUNKS4, HTTP_SUCCESS, 'abcd');
     CheckRequestLimit('/limit-buffered/x', CHUNKED + CLOSE, CHUNKS5, HTTP_PAYLOADTOOLARGE);
-    CheckRequestLimit('/limit-stream/x', CHUNKED + CLOSE, CHUNKS5, HTTP_PAYLOADTOOLARGE);
     // A configured limit is never allowed to enlarge the buffered transport cap.
     CheckRequestLimit('/limit-large/x', 'Content-Length: 8388609'#13#10 + EXPECT100 + CLOSE,
       '', HTTP_PAYLOADTOOLARGE);
@@ -14134,20 +14131,17 @@ var
     oldlimit := proxy.Server.MaximumAllowedContentLength;
     proxy.Server.MaximumAllowedContentLength := 3;
     try
-      CheckRequestLimit('/limit-stream/x', FIXED4 + EXPECT100 + CLOSE, '', HTTP_PAYLOADTOOLARGE);
+      CheckRequestLimit('/limit-buffered/x', FIXED4 + EXPECT100 + CLOSE, '', HTTP_PAYLOADTOOLARGE);
       CheckRequestLimit('/limit-buffered/x', CHUNKED + CLOSE, '2'#13#10'ab'#13#10'2'#13#10,
         HTTP_PAYLOADTOOLARGE);
     finally
       proxy.Server.MaximumAllowedContentLength := oldlimit;
     end;
     // Check route-local state is cleared on a reused connection.
-    CheckEqual(client.Post('/limit-stream/x', 'abcd', BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
+    CheckEqual(client.Post('/limit-buffered/x', 'abcd', BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
     CheckEqual(client.Content, 'abcd');
     accepted := proxy.Server.Async.Accepted;
     CheckEqual(client.Post('/api/after-limit', 'abcde', BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
-    CheckEqual(client.Content, 'abcde');
-    CheckEqual(client.Post('/limit-buffered/x', 'abcd', BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
-    CheckEqual(client.Post('/buffered/after-limit', 'abcde', BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
     CheckEqual(client.Content, 'abcde');
     CheckEqual(proxy.Server.Async.Accepted, accepted, 'body limits preserve keep-alive');
   end;
@@ -14241,6 +14235,8 @@ var
   begin
     c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
     try
+      if not Check(c <> nil) then
+        exit;
       c.CreateSockIn;
       for i := 0 to high(PATH) do
         requests := requests + 'GET ' + PATH[i] + ' HTTP/1.1'#13#10'Host: localhost'#13#10#13#10;
@@ -14254,7 +14250,7 @@ var
           'GET /base/' + copy(PATH[i], PosEx('/', PATH[i], 2) + 1, MaxInt));
         c.GetBody;
         if i = 1 then
-          CheckEqual(length(c.Http.Content), 4 shl 20, 'large buffered response after exchange')
+          CheckEqual(length(c.Http.Content), 4 shl 20, 'large buffered pipelined response')
         else
           CheckEqual(length(c.Http.Content), 0);
       end;
@@ -14289,7 +14285,7 @@ var
          not Check(listener.Sock.Accept(peer, remote, false) = nrOk) or
          not Check(peer.RecvWait(5000, request) = nrOk) then
         exit;
-      // The buffered exchange is now waiting for an origin response. Neither
+      // The ordinary async request is now waiting for an origin response. Neither
       // of the following fragments is a new request to parse before it drains.
       c.SndLow('GET /api/after HTTP/1.1'#13#10'Host: local');
       c.SndLow('host'#13#10#13#10'GET /api/last HTTP/1.1'#13#10'Host: localhost'#13#10#13#10);
@@ -14311,177 +14307,9 @@ var
       CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-REQUEST'), 'GET /base/last');
       c.GetBody;
     finally
-      peer.ShutdownAndClose(true);
+      if peer <> nil then
+        peer.ShutdownAndClose(true);
       c.Free;
-    end;
-  end;
-
-  procedure CheckUpgrade(UseTls: boolean; TlsContext: PNetTlsContext;
-    MatchProtocol: boolean);
-  const
-    REQUEST_ = 'GET /wire/ws HTTP/1.1'#13#10'Host: localhost'#13#10 +
-      'Connection: keep-alive, Upgrade'#13#10'Upgrade: websocket'#13#10 +
-      'Sec-WebSocket-Version: 13'#13#10 +
-      'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=='#13#10#13#10;
-    HEAD = 'HTTP/1.1 101 Switching Protocols'#13#10'Connection: Upgrade'#13#10;
-    ACCEPT = 'Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=';
-  var
-    c: THttpSocket;
-    peer: TNetSocket;
-    remote: TNetAddr;
-    part, request, reply: RawByteString;
-    line, SERVER_FRAME, CLIENT_FRAME: RawUtf8;
-  begin
-    peer := nil;
-    SERVER_FRAME := mormot.core.text.HexToBin('81026869');
-    CLIENT_FRAME := mormot.core.text.HexToBin('818201020304696B');
-    c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port,
-      nlTcp, 5000, UseTls, TlsContext);
-    try
-      if not Check(c <> nil) then
-        exit;
-      c.CreateSockIn;
-      c.SndLow(REQUEST_);
-      if not Check(neRead in listener.Sock.WaitFor(5000, [neRead])) or
-         not Check(listener.Sock.Accept(peer, remote, false) = nrOk) then
-        exit;
-      repeat
-        if not Check(peer.RecvWait(5000, part) = nrOk) then
-          exit;
-        Append(request, part);
-      until PosEx(#13#10#13#10, request) <> 0;
-      Check(PosEx('Connection: Upgrade'#13#10'Upgrade: websocket'#13#10, request) <> 0);
-      if MatchProtocol then
-      begin
-        reply := HEAD + 'Upgrade: websocket'#13#10 + ACCEPT + #13#10#13#10;
-        Append(reply, SERVER_FRAME);
-        CheckEqualHex(SERVER_FRAME, '81026869', 'source frame');
-        CheckEqualHex(copy(reply, PosEx(#13#10#13#10, reply) + 4, MaxInt),
-          '81026869', 'outgoing frame');
-      end
-      else
-        reply := HEAD + 'Upgrade: other'#13#10#13#10;
-      if not Check(peer.SendAll(pointer(reply), length(reply)) = nrOk) then
-        exit;
-      c.SockRecvLn(line);
-      if not MatchProtocol then
-      begin
-        Check(PosEx(' 502 ', line) > 0, 'mismatched upgrade rejected');
-        exit;
-      end;
-      if not Check(PosEx(' 101 ', line) > 0) or not Check(c.GetHeader(true)) then
-        exit;
-      CheckEqual(c.Http.HeaderGetValue('SEC-WEBSOCKET-ACCEPT'),
-        's3pPLMBiTxaQ9kYGzzhZRbK+xOo=');
-      // GetHeader may already have read the first frame into SockIn.
-      reply := c.SockInRead(length(SERVER_FRAME));
-      CheckEqualHex(reply, '81026869', 'frame following response headers');
-      c.SndLow(CLIENT_FRAME);
-      request := '';
-      repeat
-        if not Check(peer.RecvWait(5000, part) = nrOk) then
-          exit;
-        Append(request, part);
-      until length(request) >= length(CLIENT_FRAME);
-      CheckEqual(request, CLIENT_FRAME, 'client frame reaches origin');
-    finally
-      peer.ShutdownAndClose(true);
-      c.Free;
-    end;
-  end;
-
-  procedure CheckOrigin(Timeout: boolean; const Method: RawUtf8 = 'GET';
-    const MetadataReply: RawUtf8 = ''; ExpectedLength: integer = -1;
-    StallAfterHead: boolean = false; Chunked: boolean = false);
-  const
-    HEAD: RawByteString = 'HTTP/1.1 200 OK'#13#10'Content-Length: 100'#13#10#13#10'abc';
-  var
-    c, peer: TNetSocket;
-    remote: TNetAddr;
-    part, reply, request: RawByteString;
-    res: TNetResult;
-  begin
-    c := nil;
-    peer := nil;
-    request := Method + ' /wire/x HTTP/1.1'#13#10'Host: localhost'#13#10#13#10;
-    try
-      if not Check(NewTcpClientSocket('127.0.0.1', proxy.Server.Async.Server.Port,
-          5000, c) = nrOk) or not Check(c.SendAll(pointer(request), length(request)) = nrOk) or
-         not Check(neRead in listener.Sock.WaitFor(5000, [neRead])) or
-         not Check(listener.Sock.Accept(peer, remote, false) = nrOk) or
-         not Check(peer.RecvWait(5000, part) = nrOk) then
-        exit;
-      if Chunked then
-      begin
-        part := 'HTTP/1.1 200 OK'#13#10'Transfer-Encoding: chunked'#13#10#13#10 +
-                '1;hello=world'#13#10'a'#13#10;
-        if not Check(peer.SendAll(pointer(part), length(part)) = nrOk) then
-          exit;
-        repeat
-          if not Check(c.RecvWait(5000, part) = nrOk) then
-            exit;
-          reply := reply + part;
-        until PosEx('0001'#13#10'a'#13#10, reply) <> 0;
-        Check(PosEx('Transfer-Encoding: chunked'#13#10, reply) <> 0);
-        Check(PosEx('Content-Length:', reply) = 0);
-        if MetadataReply <> '' then
-        begin
-          Check(peer.SendAll(pointer(MetadataReply), length(MetadataReply)) = nrOk);
-          peer.ShutdownAndClose(true);
-          Check(c.RecvWait(5000, part) = nrClosed, 'unfinished chunked response');
-          exit;
-        end;
-        part := '0'#13#10'X-End: yes'#13#10#13#10;
-        Check(peer.SendAll(pointer(part), length(part)) = nrOk);
-        repeat
-          if not Check(c.RecvWait(5000, part) = nrOk) then
-            exit;
-          reply := reply + part;
-        until PosEx(#13#10'0'#13#10#13#10, reply) <> 0;
-        Check(PosEx('X-End:', reply) = 0);
-        exit;
-      end;
-      if MetadataReply <> '' then
-      begin
-        Check(peer.SendAll(pointer(MetadataReply), length(MetadataReply)) = nrOk);
-        repeat
-          if not Check(c.RecvWait(5000, part) = nrOk, 'complete bodyless reply') then
-            exit;
-          reply := reply + part;
-        until PosEx(#13#10#13#10, reply) <> 0;
-        Check((PosEx('Content-Length:', reply) <> 0) = (ExpectedLength >= 0));
-        if ExpectedLength >= 0 then
-          Check(PosEx('Content-Length: ' + Int32ToUtf8(ExpectedLength) + #13#10, reply) <> 0);
-        exit;
-      end;
-      if not Timeout or StallAfterHead then
-      begin
-        Check(peer.SendAll(@HEAD[1], length(HEAD)) = nrOk);
-        repeat
-          res := c.RecvWait(5000, part);
-          if not Check(res = nrOk, 'response started before backend EOF') then
-            exit;
-          reply := reply + part;
-        until PosEx(#13#10#13#10'abc', reply) <> 0;
-        if not StallAfterHead then
-          peer.ShutdownAndClose(true);
-      end
-      else
-      begin
-        // Before final commitment the upstream inactivity is an HTTP error.
-        repeat
-          if not Check(c.RecvWait(5000, part) = nrOk, '504 before final response') then
-            exit;
-          reply := reply + part;
-        until PosEx(#13#10#13#10, reply) <> 0;
-        CheckUtf8(PosEx('HTTP/1.1 504 ', reply) = 1,
-          'gateway timeout: received %', [EscapeToShort(reply)]);
-        Check(PosEx('Content-Length: 0'#13#10, reply) <> 0);
-      end;
-      Check(c.RecvWait(5000, part) = nrClosed, 'unfinished exchange closed');
-    finally
-      c.ShutdownAndClose(true);
-      peer.ShutdownAndClose(true);
     end;
   end;
 
@@ -14533,7 +14361,6 @@ begin
     with settings.AddAsyncProxy(uri, 'api') do
     begin
       RewriteHost := true; // explicit nginx-like origin authority
-      StreamFixedLength := true;
       OnDownstreamResponseHeaders := env.EditHeaders;
     end;
     with settings.AddAsyncProxy(uri, 'limit-buffered') do
@@ -14542,38 +14369,8 @@ begin
       MaxRequestBytes := 16 shl 20;
     with settings.AddAsyncProxy(uri) do
     begin
-      Path := '/limit-stream/*';
-      StripPrefix := '/limit-stream';
-      StreamFixedLength := true;
-      MaxRequestBytes := 4;
-    end;
-    with settings.AddAsyncProxy(uri) do
-    begin
       Path := '/policy-buffered/*';
       StripPrefix := '/policy-buffered';
-      RequestHeaders := _Json('{"X-Policy-URI":"$request_uri","Referer":null,' +
-        '"X-Policy-Info":"$remote_addr|$realip_remote_addr|$http_host|$scheme|' +
-        '$request_path|$request_method|$strip_prefix",' +
-        '"X-Policy-Copy":"$http_x_policy_uri",' +
-        '"+X-Policy-Append":"appended","?X-Policy-Default":"default"}');
-      ResponseHeaders := _Json('{"X-Policy-Replace":"new","X-Policy-Remove":null,' +
-        '"+Set-Cookie":["a=1","b=2"],"X-Policy-Multi":["one","two"],' +
-        '"?X-Policy-Default":"proxy","?X-Policy-Missing":"added",' +
-        '"X-Response-URI":"$request_uri","X-Original-Header":"$http_x_policy_uri",' +
-        '"X-Variable-Boundary":"${request_method}suffix:$$${http_x_token}",' +
-        '"X-Literal-Braces":"{literal}-$${request_uri}",' +
-        '"X-Capture-Slots":"$http_X_POLICY_URI|$http_x_policy_uri|' +
-        '$http_x_extra|$http_x_absent|$http_x_empty|$http_x_token|' +
-        '$scheme|$request_uri|$request_path",' +
-        '"Server":null}');
-      OnUpstreamRequest := env.ReplaceInputHeaders;
-      OnDownstreamResponseHeaders := env.EditHeaders;
-    end;
-    with settings.AddAsyncProxy(uri) do
-    begin
-      Path := '/policy-stream/*';
-      StripPrefix := '/policy-stream';
-      StreamFixedLength := true;
       RequestHeaders := _Json('{"X-Policy-URI":"$request_uri","Referer":null,' +
         '"X-Policy-Info":"$remote_addr|$realip_remote_addr|$http_host|$scheme|' +
         '$request_path|$request_method|$strip_prefix",' +
@@ -14605,18 +14402,6 @@ begin
     end;
     with settings.AddAsyncProxy(uri) do
     begin
-      Path := '/auth-stream/*';
-      StripPrefix := '/auth-stream';
-      StreamFixedLength := true;
-      Authentication := _Json('{"mode":"basic","realm":"stream",' +
-        '"users":{"reader":"secret"}}');
-      AllowInsecureBasic := true;
-      RequestHeaders := _Json('{"X-Policy-URI":"$remote_user|$auth_scheme|' +
-        '$http_authorization|$http_x_remote_user"}');
-      ResponseHeaders := _Json('{"X-Auth-Test":"$remote_user|$auth_scheme"}');
-    end;
-    with settings.AddAsyncProxy(uri) do
-    begin
       Path := '/negotiate-buffered/*';
       StripPrefix := '/negotiate-buffered';
       Authentication := _Json('{"mode":"negotiate-test"}');
@@ -14627,9 +14412,8 @@ begin
     end;
     with settings.AddAsyncProxy(uri) do
     begin
-      Path := '/negotiate-stream/*';
-      StripPrefix := '/negotiate-stream';
-      StreamFixedLength := true;
+      Path := '/negotiate-alternative/*';
+      StripPrefix := '/negotiate-alternative';
       Authentication := _Json('[{"mode":"negotiate-test"},' +
         '{"mode":"basic","realm":"alternative","users":{"reader":"secret"}}]');
       AllowInsecureBasic := true;
@@ -14642,24 +14426,15 @@ begin
     begin
       Path := '(?i)/mounted/*';
       StripPrefix := '/mounted';
-      StreamFixedLength := true;
     end;
     with settings.AddAsyncProxy(uri) do
     begin
       Path := '/preserved/*';
-      StreamFixedLength := true;
     end;
     listener := TCrtSocket.Bind('127.0.0.1:0');
-    settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire').StreamFixedLength := true;
+    if not Check(listener <> nil, 'buffered origin listener') then
+      exit;
     settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire-buffered');
-    {$ifdef OSPOSIX}
-    settings.AddAsyncProxy('http://unix:/tmp/mormot-unused.sock:/', 'unix').StreamFixedLength := true;
-    {$endif OSPOSIX}
-    with settings.AddAsyncProxy('http://127.0.0.1:' + env.RefusedPort, 'down') do
-    begin
-      StreamFixedLength := true;
-      ResponseHeaders := _Json('{"X-Policy-Error":"$request_uri","Server":null}');
-    end;
     with settings.AddAsyncProxy('http://127.0.0.1:' + env.RefusedPort, 'down-buffered') do
       ResponseHeaders := _Json('{"X-Policy-Error":"$request_uri","Server":null}');
     proxy := THttpProxyServer.Create(settings);
@@ -14674,13 +14449,6 @@ begin
       HTTP_SUCCESS);
     CheckEqual(client.HeaderGetValue('X-ORIGIN-POLICY-URI'), 'reader|Basic||');
     CheckEqual(client.HeaderGetValue('X-AUTH-TEST'), 'reader|Basic');
-    CheckEqual(client.Get('/auth-stream/get', 5000), HTTP_UNAUTHORIZED);
-    CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), 'Basic realm="stream"');
-    CheckEqual(client.Get('/auth-stream/get', 5000,
-      'Authorization: Basic cmVhZGVyOnNlY3JldA=='#13#10'X-Remote-User: forged'),
-      HTTP_SUCCESS);
-    CheckEqual(client.HeaderGetValue('X-ORIGIN-POLICY-URI'), 'reader|Basic||');
-    CheckEqual(client.HeaderGetValue('X-AUTH-TEST'), 'reader|Basic');
     CheckEqual(client.Get('/negotiate-buffered/get', 5000), HTTP_UNAUTHORIZED);
     CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), 'Negotiate');
     CheckEqual(client.Get('/negotiate-buffered/get', 5000,
@@ -14691,22 +14459,22 @@ begin
     CheckEqual(client.HeaderGetValue('X-AUTH-TEST'), 'machine$@EXAMPLE.COM|Negotiate');
     CheckEqual(client.HeaderGetValue('X-EDITED'), 'yes');
     CheckEqual(TestNegotiateAuthCalls, 1, 'one buffered authentication');
-    CheckEqual(client.Get('/negotiate-stream/get', 5000), HTTP_UNAUTHORIZED);
+    CheckEqual(client.Get('/negotiate-alternative/get', 5000), HTTP_UNAUTHORIZED);
     Check(PosEx('WWW-Authenticate: Negotiate'#13#10, client.Headers) > 0);
     Check(PosEx('WWW-Authenticate: Basic realm="alternative"', client.Headers) >
       PosEx('WWW-Authenticate: Negotiate'#13#10, client.Headers));
-    CheckEqual(client.Get('/negotiate-stream/get', 5000,
+    CheckEqual(client.Get('/negotiate-alternative/get', 5000,
       'Authorization: Negotiate ZmFrZQ=='), HTTP_SUCCESS);
     CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), 'Negotiate ZmluYWw=');
     CheckEqual(client.HeaderGetValue('X-ORIGIN-POLICY-URI'),
       'machine$@EXAMPLE.COM|Negotiate||');
     CheckEqual(client.HeaderGetValue('X-AUTH-TEST'), 'machine$@EXAMPLE.COM|Negotiate');
     CheckEqual(client.HeaderGetValue('X-EDITED'), 'yes');
-    CheckEqual(TestNegotiateAuthCalls, 2, 'one streaming authentication');
-    CheckEqual(client.Get('/negotiate-stream/get', 5000,
+    CheckEqual(TestNegotiateAuthCalls, 2, 'one alternative authentication');
+    CheckEqual(client.Get('/negotiate-alternative/get', 5000,
       'Authorization: Negotiate invalid'), HTTP_UNAUTHORIZED);
     CheckEqual(TestNegotiateAuthCalls, 3);
-    CheckEqual(client.Get('/negotiate-stream/get', 5000,
+    CheckEqual(client.Get('/negotiate-alternative/get', 5000,
       'Authorization: Basic cmVhZGVyOnNlY3JldA=='), HTTP_SUCCESS);
     CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), '', 'no stale final token');
     CheckEqual(client.HeaderGetValue('X-AUTH-TEST'), 'reader|Basic');
@@ -14720,20 +14488,11 @@ begin
     CheckEqual(client.HeaderGetValue('X-LEAKED-REFERER'), '');
     CheckEqual(client.HeaderGetValue('SERVER'), '');
     CheckEqual(client.HeaderGetValue('X-EDITED'), 'yes');
-    CheckEqual(client.Get('/policy-stream/a%62?q=2', 5000,
-      'Referer: forged'#13#10'X-Policy-URI: forged'), HTTP_SUCCESS);
-    CheckEqual(client.HeaderGetValue('X-ORIGIN-POLICY-URI'), '/policy-stream/a%62?q=2');
-    CheckEqual(client.HeaderGetValue('X-RESPONSE-URI'), '/policy-stream/a%62?q=2');
-    CheckEqual(client.HeaderGetValue('X-POLICY-REPLACE'), 'new');
-    CheckEqual(client.HeaderGetValue('X-POLICY-REMOVE'), '');
-    CheckEqual(client.HeaderGetValue('X-LEAKED-REFERER'), '');
-    CheckEqual(client.HeaderGetValue('SERVER'), '');
-    CheckEqual(client.HeaderGetValue('X-EDITED'), 'yes');
     CheckEqual(client.Get('/buffered/get', 5000), HTTP_SUCCESS);
     CheckEqual(client.HeaderGetValue('X-ORIGIN-ROUTE'), 'injected');
     CheckEqual(client.HeaderGetValue('X-EDITED'), 'yes');
     CheckEqual(client.Get('/api/get?key=one', 5000, 'X-Route: forwarded'), HTTP_SUCCESS);
-    CheckEqual(client.HeaderGetValue('X-EDITED'), 'yes', 'streamed response hook');
+    CheckEqual(client.HeaderGetValue('X-EDITED'), 'yes', 'response hook');
     CheckEqual(client.Content, '', 'routed GET empty body');
     CheckEqual(client.HeaderGetValue('X-ORIGIN-REQUEST'),
       'GET /base/get?key=one', 'routed request line');
@@ -14747,11 +14506,6 @@ begin
     CheckEqual(client.Get('/preserved/g%65t?key=two', 5000), HTTP_SUCCESS);
     CheckEqual(client.HeaderGetValue('X-ORIGIN-REQUEST'),
       'GET /base/preserved/g%65t?key=two', 'preserve encoded path and query');
-    // More than the old 8 MB buffered proxy limit, in both directions.
-    payload := RandomWinAnsi(9 shl 20) + #0;
-    CheckEqual(client.Post('/api/large', payload, BINARY_CONTENT_TYPE, 30000),
-      HTTP_SUCCESS);
-    CheckEqual(client.Content, payload, 'large fixed-length upload and download');
     CheckEqual(client.Get('/api/range', 5000), HTTP_PARTIALCONTENT);
     CheckEqual(client.HeaderGetValue('CONTENT-RANGE'), 'bytes 1-3/7');
     CheckEqual(client.Content, 'abc');
@@ -14785,14 +14539,10 @@ begin
     CheckEqual(client.Content, '', 'routed HEAD has no body');
     CheckEqual(client.HeaderGetValue('X-ORIGIN-REQUEST'),
       'HEAD /base/head?q=six', 'routed HEAD method/path');
-    CheckEqual(client.Get('/down/failure', 5000), HTTP_BADGATEWAY,
-      'routed upstream failure');
-    CheckEqual(client.HeaderGetValue('X-POLICY-ERROR'), '/down/failure');
     CheckEqual(proxy.Server.Async.Accepted, 1, 'one frontend keep-alive connection');
     CheckEqual(client.Get('/down-buffered/failure', 5000), HTTP_BADGATEWAY);
     CheckEqual(client.HeaderGetValue('X-POLICY-ERROR'), '/down-buffered/failure');
     CheckHeaderPolicies('/policy-buffered');
-    CheckHeaderPolicies('/policy-stream');
     CheckRequestLimits;
     CheckPeerAddressCache;
     CheckTrustedProxyChains;
@@ -14805,72 +14555,24 @@ begin
     CheckFragmentedPipeline;
     raw := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
     try
+      if not Check(raw <> nil) then
+        exit;
       raw.CreateSockIn;
-      raw.SndLow('GET /api/slow HTTP/1.1'#13#10'Host: localhost'#13#10#13#10);
+      raw.SndLow('GET /buffered/slow HTTP/1.1'#13#10'Host: localhost'#13#10#13#10);
       raw.SockRecvLn(line);
       if Check(PosEx(' 200 ', line) > 0) and Check(raw.GetHeader(true)) then
       begin
         // Leave this response unread while another frontend needs the writer.
         CheckEqual(client.Get('/api/parallel', 5000), HTTP_SUCCESS);
         raw.GetBody;
-        CheckEqual(length(raw.Http.Content), 4 shl 20, 'slow consumer resumed');
+        CheckEqual(length(raw.Http.Content), 4 shl 20, 'buffered slow consumer resumed');
       end;
     finally
       raw.Free;
     end;
-    CheckUpgrade(false, nil, true);
-    CheckUpgrade(false, nil, false);
-    CheckOrigin(false, 'HEAD', 'HTTP/1.1 200 OK'#13#10'Content-Length: 37'#13#10#13#10, 37);
-    CheckOrigin(false, 'HEAD', 'HTTP/1.1 200 OK'#13#10'Transfer-Encoding: chunked'#13#10#13#10);
-    CheckOrigin(false, 'GET', 'HTTP/1.1 304 Not Modified'#13#10#13#10);
-    CheckOrigin(false, 'GET', 'HTTP/1.1 304 Not Modified'#13#10'Content-Length: 37'#13#10#13#10, 37);
-    CheckOrigin(false, 'GET', '', -1, false, true);
-    CheckOrigin(false, 'GET', 'bad-size!'#13#10, -1, false, true);
-    CheckOrigin(false, 'GET', '3'#13, -1, false, true);
-    CheckOrigin(false);
-    if not fOwner.MultiThread then
-    begin
-      // one idle tick per stalled exchange, on the sequential test runner
-      proxy.Server.ServerKeepAliveTimeOut := 1000;
-      try
-        CheckOrigin(true);
-        CheckOrigin(true, 'GET', '', -1, true); // no second final status
-      finally
-        proxy.Server.ServerKeepAliveTimeOut := 30000;
-      end;
-    end;
-    {$ifdef OSPOSIX}
     raw := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
     try
       raw.CreateSockIn;
-      raw.SndLow('POST /unix/x HTTP/1.1'#13#10'Host: localhost'#13#10 +
-        'Transfer-Encoding: chunked'#13#10#13#10'0'#13#10#13#10);
-      raw.SockRecvLn(line);
-      Check(PosEx(' 501 ', line) > 0, 'Unix chunked upload declined before dial');
-    finally
-      raw.Free;
-    end;
-    {$endif OSPOSIX}
-    // Raw binary representation bytes, deliberately NOT a valid gzip entity.
-    // The proxy has registered gzip; it must claim before UncompressData.
-    raw := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
-    try
-      raw.CreateSockIn;
-      raw.SndLow('POST /api/encoded HTTP/1.1'#13#10'Host: localhost'#13#10 +
-        'Content-Length: 7'#13#10'Content-Encoding: gzip'#13#10 +
-        'X-Forwarded-For: 192.0.2.1'#13#10'Connection: X-Local'#13#10 +
-        'X-Local: secret'#13#10#13#10#31#8#0'abc'#127);
-      line := '';
-      raw.SockRecvLn(line);
-      Check(PosEx(' 200 ', line) > 0, 'opaque encoded request');
-      if Check(raw.GetHeader(true)) then
-      begin
-        CheckEqual(raw.Http.HeaderGetValue('CONTENT-ENCODING'), 'gzip');
-        Check(not raw.Http.HeaderHasValue('X-LEAKED-IDENTITY:'));
-        CheckEqual(raw.Http.HeaderGetValue('X-ORIGIN-X-FORWARDED-FOR'), '127.0.0.1');
-        raw.GetBody;
-        CheckEqual(raw.Http.Content, #31#8#0'abc'#127, 'opaque encoded response');
-      end;
       // malformed framing must be rejected before starting a backend request
       raw.SndLow('POST /api/invalid HTTP/1.1'#13#10'Host: localhost'#13#10 +
         'Content-Length: 0'#13#10'Transfer-Encoding: chunked'#13#10#13#10);
@@ -14879,20 +14581,6 @@ begin
       Check(PosEx(' 400 ', line) > 0, 'ambiguous framing rejected');
     finally
       raw.Free;
-    end;
-    // An origin can reject at header time, without waiting for the upload.
-    env.Second.MaximumAllowedContentLength := 1;
-    raw := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
-    try
-      raw.CreateSockIn;
-      raw.SndLow('POST /api/early HTTP/1.1'#13#10'Host: localhost'#13#10 +
-        'Content-Length: 100'#13#10#13#10);
-      line := '';
-      raw.SockRecvLn(line);
-      Check(PosEx(' 413 ', line) > 0, 'upstream response before request body');
-    finally
-      raw.Free;
-      env.Second.MaximumAllowedContentLength := 0;
     end;
     {$ifdef USE_OPENSSL}
     if OpenSslIsAvailable then
@@ -14909,7 +14597,6 @@ begin
       payload := RandomWinAnsi(128 shl 10) + #0;
       CheckEqual(client.Post('/api/tls', payload, BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
       CheckEqual(client.Content, payload, 'multiple TLS records');
-      CheckUpgrade(true, @tls, true);
     end;
     {$endif USE_OPENSSL}
   finally
@@ -15049,7 +14736,6 @@ begin
       OnUpstreamRequest := env.ForwardIdentity;
     with settings.AddAsyncProxy(target, '/protected') do
     begin
-      StreamFixedLength := true;
       RequireClientCertificate := true;
       OnUpstreamRequest := env.ForwardIdentity;
     end;
@@ -15135,7 +14821,7 @@ begin
       exit;
     CheckEqual(c.Get('/protected/test', 5000, FORGED), HTTP_SUCCESS);
     CheckEqual(c.Content, Sha1(clientCert.Save(cccCertOnly, '', ccfBinary)),
-      'exact certificate identity on streaming route');
+       'exact certificate identity on protected route');
     CheckEqual(c.HeaderGetValue('X-ORIGIN-DN'), 'CN=proxy ACL agent');
     Check(env.LocalCertificate = serverCert.Save(cccCertOnly, '', ccfBinary),
       'local server certificate must not be the authenticated client leaf');
@@ -15445,7 +15131,7 @@ begin
   end;
 end;
 
-procedure TNetworkProtocols.DoHttpBodySpans(Sender: TObject);
+procedure TNetworkProtocols.DoHttpBodyFraming(Sender: TObject);
 const
   FIRST = 'POST /first HTTP/1.1'#13#10'Host: localhost'#13#10;
   HEAD = FIRST + 'Content-Length:7'#13#10'Content-Encoding: gzip'#13#10#13#10;
@@ -15469,10 +15155,8 @@ const
 var
   ctx: THttpRequestContext;
   st: TProcessParseLine;
-  input, output, part: RawUtf8;
-  saved: PUtf8Char;
-  split, extra, remaining, credit, step, i: PtrInt;
-  progress: THttpBodyReadResult;
+  input: RawUtf8;
+  split, extra, i: PtrInt;
   status: integer;
   stream: TMemoryStream;
 
@@ -15508,43 +15192,13 @@ begin
       ctx.ParseHeaderFinalize;
       CheckEqual(ctx.ContentLength, length(BODY));
       CheckEqual(ctx.HeaderGetValue('CONTENT-ENCODING'), 'gzip');
-      saved := st.P;
-      remaining := st.Len;
-      progress := ctx.ProcessReadBodySpan(st, 0);
-      Check(progress in [hbrNeedInput, hbrNeedOutput], 'zero credit');
-      Check((st.P = saved) and (st.Line = nil) and (st.LineLen = 0));
-      CheckEqual(st.Len, remaining);
-      output := '';
-      credit := 1 + split mod 5;
-      for step := 0 to length(BODY) + 1 do
+      if not ctx.ProcessRead(st, false) then
       begin
-        saved := st.P;
-        remaining := st.Len;
-        progress := ctx.ProcessReadBodySpan(st, credit);
-        Check((st.LineLen >= 0) and (st.LineLen <= credit));
-        CheckEqual(remaining - st.Len, st.LineLen);
-        if st.LineLen <> 0 then
-        begin
-          Check(st.Line = saved);
-          FastSetString(part, st.Line, st.LineLen);
-          Append(output, part);
-        end;
-        if progress = hbrComplete then
-          break;
-        if progress = hbrNeedInput then
-        begin
-          if not Check(extra <> 0, 'remaining input') then
-            break;
-          inc(st.Len, extra);
-          extra := 0;
-        end
-        else if not Check(progress = hbrNeedOutput, 'bounded progress') then
-          break;
+        inc(st.Len, extra);
+        extra := 0;
+        Check(ctx.ProcessRead(st, false), 'fragmented body');
       end;
-      Check(progress = hbrComplete, 'body complete');
-      CheckEqual(output, BODY, 'opaque bytes');
-      Check(ctx.Content = '', 'no whole-body allocation');
-      Check(ctx.ContentStream = nil);
+      CheckEqual(RawUtf8(ctx.Content), BODY, 'opaque bytes');
       inc(st.Len, extra);
       CheckEqual(st.Len, length(NEXT), 'next message length');
       if st.Len = length(NEXT) then
@@ -15563,16 +15217,14 @@ begin
     Init(FIRST + 'Content-Length: 0'#13#10#13#10 + NEXT, true);
     Check(ctx.ProcessRead(st, false) and (ctx.State = hrsWaitProcessing));
     ctx.ParseHeaderFinalize;
-    Check(ctx.ProcessReadBodySpan(st, 0) = hbrComplete);
     CheckEqual(st.Len, length(NEXT));
     Init(FIRST + 'Content-Length: 9223372036854775807'#13#10#13#10 + BODY, true);
     Check(ctx.ProcessRead(st, false));
     CheckEqual(ctx.ContentLength, High(Int64), 'large declared body');
     ctx.ParseHeaderFinalize;
-    Check(ctx.ProcessReadBodySpan(st, length(BODY)) = hbrNeedInput,
-      'incomplete large body is not complete at EOF');
+    Check(ctx.ProcessRead(st, false) and (ctx.State = hrsErrorPayloadTooLarge),
+      'large declared body cannot be allocated in memory');
     Check(ctx.Content = '');
-    CheckEqual(st.Len, 0);
     Init('HTTP/1.1 206 Partial Content'#13#10'Content-Length: 7'#13#10 +
       'Content-Encoding: br'#13#10#13#10 + BODY + NEXT, true);
     Check(ctx.ProcessRead(st, false));
@@ -15580,23 +15232,16 @@ begin
     CheckEqual(status, HTTP_PARTIALCONTENT);
     ctx.ParseHeaderFinalize;
     CheckEqual(ctx.HeaderGetValue('CONTENT-ENCODING'), 'br');
-    Check(ctx.ProcessReadBodySpan(st, length(BODY)) = hbrComplete);
-    CheckEqual(st.LineLen, length(BODY));
-    if st.LineLen = length(BODY) then
-      CheckEqual(CompareBuf(BODY, st.Line, st.LineLen), 0);
+    Check(ctx.ProcessRead(st, false) and (ctx.State = hrsWaitProcessing));
+    CheckEqual(RawUtf8(ctx.Content), BODY);
     CheckEqual(st.Len, length(NEXT));
     Init(FIRST + 'Transfer-Encoding:'#9'ChUnKeD'#13#10#13#10 +
       '3;ext=ok'#13#10'abc'#13#10'0'#13#10'X-End: yes'#13#10#13#10 + NEXT, true);
     Check(ctx.ProcessRead(st, false) and (ctx.State = hrsGetBodyChunkedHexFirst));
     ctx.ParseHeaderFinalize;
-    output := '';
-    repeat
-      progress := ctx.ProcessReadBodySpan(st, 1);
-      if st.LineLen > 0 then
-        Append(output, st.Line, st.LineLen);
-    until progress in [hbrComplete, hbrInvalid];
-    Check(progress = hbrComplete, 'chunked body complete');
-    CheckEqual(output, 'abc', 'decoded chunk payload');
+    Check(ctx.ProcessRead(st, false) and (ctx.State = hrsWaitProcessing),
+      'chunked body complete');
+    CheckEqual(RawUtf8(ctx.Content), 'abc', 'decoded chunk payload');
     CheckEqual(st.Len, length(NEXT), 'chunk trailers and pipelined suffix');
     if st.Len = length(NEXT) then
       CheckEqual(CompareBuf(NEXT, st.P, st.Len), 0);
@@ -15605,9 +15250,9 @@ begin
       '100000000'#13#10, true);
     Check(ctx.ProcessRead(st, false));
     ctx.ParseHeaderFinalize;
-    Check(ctx.ProcessReadBodySpan(st, 1) = hbrInvalid, 'oversized chunk');
+    Check(ctx.ProcessRead(st, false), 'oversized chunk');
     Check(ctx.State = hrsErrorPayloadTooLarge, 'chunk size overflow');
-    // legacy memory and stream paths still receive the same bytes and suffix
+    // normal memory and stream paths receive the same bytes and suffix
     Init(FIRST + 'Content-Length: 7'#13#10#13#10 + BODY + NEXT, false);
     Check(ctx.ProcessRead(st, false));
     Check(ctx.ProcessRead(st, false) and (ctx.State = hrsWaitProcessing));
@@ -15629,6 +15274,314 @@ begin
     end;
   finally
     ctx.Reset;
+  end;
+end;
+
+type
+  THttpInputStreamTest = class
+  public
+    Pipe: TAsyncPipeStream; // borrowed by HTTP
+    Writer: TConnectionAsyncHandle;
+    Ready, Done: TSynEvent;
+    Terminal: TOnHttpClientState;
+    constructor Create;
+    destructor Destroy; override;
+    function Install(Connection: THttpAsyncConnection): boolean;
+    function Early(Ctxt: THttpServerRequestAbstract): cardinal;
+    function Request(Ctxt: THttpServerRequestAbstract): cardinal;
+    function ClientState(Sender: TObject; State: TOnHttpClientState;
+      Connection: THttpAsyncClientConnection): TPollAsyncSocketOnReadWrite;
+  end;
+
+constructor THttpInputStreamTest.Create;
+begin
+  inherited Create;
+  Ready := TSynEvent.Create;
+  Done := TSynEvent.Create;
+end;
+
+destructor THttpInputStreamTest.Destroy;
+begin
+  Pipe.Free;
+  Done.Free;
+  Ready.Free;
+  inherited Destroy;
+end;
+
+function THttpInputStreamTest.Install(Connection: THttpAsyncConnection): boolean;
+begin
+  result := false;
+  if Pipe <> nil then
+    exit;
+  Writer := Connection.Handle;
+  Pipe := TAsyncPipeStream.Create(Connection.Owner, 0, Writer, 512);
+  result := Connection.SetInStream(Pipe, [hosNonBlocking]);
+  if result then
+    Ready.SetEvent;
+end;
+
+function THttpInputStreamTest.Early(Ctxt: THttpServerRequestAbstract): cardinal;
+begin
+  result := 0;
+  if Ctxt.Url = '/pipe' then
+    if not Install(THttpAsyncConnection(THttpServerRequest(Ctxt).Connection)) then
+      result := HTTP_SERVERERROR;
+end;
+
+function THttpInputStreamTest.Request(Ctxt: THttpServerRequestAbstract): cardinal;
+var
+  c: THttpAsyncConnection;
+begin
+  c := THttpAsyncConnection(THttpServerRequest(Ctxt).Connection);
+  if (c.Http.ContentStream <> nil) or
+     (c.Http.ContentStreamOptions <> []) then
+  begin
+    result := HTTP_SERVERERROR; // input must be detached before the response
+    exit;
+  end;
+  Ctxt.OutContent := Ctxt.Url;
+  Ctxt.OutContentType := TEXT_CONTENT_TYPE;
+  result := HTTP_SUCCESS;
+end;
+
+function THttpInputStreamTest.ClientState(Sender: TObject; State: TOnHttpClientState;
+  Connection: THttpAsyncClientConnection): TPollAsyncSocketOnReadWrite;
+begin
+  result := soContinue;
+  if State = hcsHeadersReceived then
+  begin
+    if not Install(Connection) then
+      result := soClose;
+  end
+  else if State in [hcsFinished, hcsFailed] then
+  begin
+    Terminal := State;
+    Done.SetEvent;
+    result := soClose;
+  end;
+end;
+
+procedure TNetworkProtocols.DoHttpAsyncInputStream(Sender: TObject);
+const
+  FIRST = 'POST /pipe HTTP/1.1'#13#10'Host: localhost'#13#10;
+  NEXT = 'GET /after HTTP/1.1'#13#10'Host: localhost'#13#10#13#10;
+  SMALL = 'ab'#0'cdef';
+var
+  env: THttpInputStreamTest;
+  srv: THttpAsyncServer;
+  raw: THttpSocket;
+  other: THttpClientSocket;
+  origin: TCrtSocket;
+  peer: TNetSocket;
+  addr: TNetAddr;
+  uri: TUri;
+  mode: integer;
+  body, frame, reply: RawUtf8;
+  request: RawByteString;
+
+  procedure CheckParser(chunked: boolean);
+  var
+    ctx: THttpRequestContext;
+    st: TProcessParseLine;
+    pipe: TAsyncPipeStream;
+    input, data: RawUtf8;
+    saved: PUtf8Char;
+    remaining: PtrInt;
+  begin
+    FillCharFast(ctx, SizeOf(ctx), 0);
+    ctx.ResetZero;
+    pipe := TAsyncPipeStream.Create(nil, 0, 0, 4);
+    try
+      ctx.State := hrsGetCommand;
+      if chunked then
+        input := FIRST + 'Transfer-Encoding: chunked'#13#10#13#10'7'#13#10 +
+          SMALL + #13#10'0'#13#10'X-End: yes'#13#10#13#10 + NEXT
+      else
+        input := FIRST + 'Content-Length: 7'#13#10#13#10 + SMALL + NEXT;
+      st.P := UniqueRawUtf8(input);
+      st.Len := length(input);
+      if not Check(ctx.ProcessRead(st, false), 'stream headers') then
+        exit;
+      ctx.ParseHeaderFinalize;
+      ctx.ContentStream := pipe;
+      ctx.ContentStreamOptions := [hosNonBlocking];
+      if not Check(not ctx.ProcessRead(st, false) and
+                   (ctx.State = hrsGetBodyStreamWait), 'stream wait state') then
+        exit;
+      Check(CompareBuf('def', st.P, 3) = 0, 'only accepted bytes removed');
+      saved := st.P;
+      remaining := st.Len;
+      Check(not ctx.ProcessRead(st, false) and (ctx.State = hrsGetBodyStreamWait));
+      Check((st.P = saved) and (st.Len = remaining), 'zero write retains input');
+      SetLength(data, length(SMALL));
+      if not CheckEqual(pipe.Read(data[1], 4), 4, 'drain before resume') then
+        exit;
+      Check(ctx.ProcessRead(st, false) and (ctx.State = hrsWaitProcessing));
+      CheckEqual(pipe.Read(data[5], 3), 3);
+      CheckEqual(data, SMALL, 'HTTP body bytes');
+      CheckEqual(st.Len, length(NEXT), 'pipelined suffix length');
+      if st.Len = length(NEXT) then
+        CheckEqual(CompareBuf(NEXT, st.P, st.Len), 0, 'pipelined suffix bytes');
+      ctx.ContentInputDone;
+      Check((ctx.ContentStream = nil) and (ctx.ContentStreamOptions = []));
+    finally
+      ctx.Reset;
+      pipe.Free;
+    end;
+  end;
+
+  function WaitPaused: boolean;
+  var
+    c: THttpAsyncConnection;
+    deadline: Int64;
+    paused: boolean;
+  begin
+    result := false;
+    if not Check(env.Ready.WaitFor(5000), 'input stream installed') then
+      exit;
+    deadline := GetTickCount64 + 5000;
+    repeat
+      paused := false;
+      c := THttpAsyncConnection(srv.Async.ConnectionFindAndWaitLock(env.Writer, false, 50));
+      if c <> nil then
+        try
+          paused := c.Http.State = hrsGetBodyStreamWait;
+        finally
+          c.UnLock(false);
+        end;
+      if paused then
+        break;
+      SleepHiRes(1);
+    until GetTickCount64 >= deadline;
+    result := Check(paused, 'HTTP reader suspended on stream readiness');
+  end;
+
+  function Drain: boolean;
+  var
+    received: RawUtf8;
+    pos, n: integer;
+    deadline: Int64;
+  begin
+    SetLength(received, length(body));
+    pos := 0;
+    deadline := GetTickCount64 + 5000;
+    repeat
+      n := env.Pipe.Read(received[pos + 1], length(body) - pos);
+      if n < 0 then
+        break;
+      inc(pos, n);
+      if n = 0 then
+        SleepHiRes(1);
+    until (pos = length(body)) or (GetTickCount64 >= deadline);
+    result := CheckEqual(pos, length(body), 'body resumed without another peer send');
+    if result then
+      result := CheckEqual(received, body, 'received body bytes');
+  end;
+
+  procedure ReadReply(const expected: RawUtf8);
+  var
+    line: RawUtf8;
+  begin
+    raw.SockRecvLn(line);
+    if Check(PosEx(' 200 ', line) > 0) and Check(raw.GetHeader(true)) then
+    begin
+      raw.GetBody;
+      CheckEqual(raw.Http.Content, expected);
+    end;
+  end;
+
+begin
+  CheckParser(false);
+  CheckParser(true);
+  body := RandomIdentifier(4095) + #0;
+  // fixed/chunked request, fixed/chunked response, then aborted response sink
+  for mode := 0 to 4 do
+  begin
+    env := THttpInputStreamTest.Create;
+    srv := nil;
+    raw := nil;
+    other := nil;
+    origin := nil;
+    peer := nil;
+    try
+      srv := THttpAsyncServer.Create('127.0.0.1:0', nil, nil, 'inputstream', 2);
+      srv.OnEarlyRequest := env.Early;
+      srv.OnRequest := env.Request;
+      srv.WaitStarted;
+      if (mode and 1) = 0 then
+        frame := 'Content-Length: 4096'#13#10#13#10 + body
+      else
+        frame := 'Transfer-Encoding: chunked'#13#10#13#10'1000'#13#10 +
+          body + #13#10'0'#13#10'X-End: yes'#13#10#13#10;
+      if mode < 2 then
+      begin
+        raw := THttpSocket.Open('127.0.0.1', srv.Async.Server.Port, nlTcp, 5000);
+        if not Check(raw <> nil) then
+          exit;
+        raw.CreateSockIn;
+        raw.SndLow(FIRST + frame + NEXT);
+        if not WaitPaused then
+          exit;
+        other := THttpClientSocket.Open('127.0.0.1', srv.Async.Server.Port);
+        if not Check(other <> nil) then
+          exit;
+        CheckEqual(other.Get('/parallel', 5000), HTTP_SUCCESS);
+        CheckEqual(other.Content, '/parallel');
+        if not Drain then
+          exit;
+        ReadReply('/pipe');
+        ReadReply('/after');
+      end
+      else
+      begin
+        origin := TCrtSocket.Bind('127.0.0.1:0');
+        if not Check(origin <> nil) or
+           not Check(uri.From('http://127.0.0.1:' + origin.Port + '/x')) or
+           not Check(srv.Clients.StartRequest(env, uri, 'GET', '', '', nil,
+             env.ClientState) = nrOk) or
+           not Check(neRead in origin.Sock.WaitFor(5000, [neRead])) or
+           not Check(origin.Sock.Accept(peer, addr, false) = nrOk) or
+           not Check(peer.RecvWait(5000, request) = nrOk) then
+          exit;
+        reply := 'HTTP/1.1 200 OK'#13#10 + frame;
+        if not Check(peer.SendAll(pointer(reply), length(reply)) = nrOk) or
+           not WaitPaused then
+          exit;
+        if mode = 4 then
+          env.Pipe.Abort // a negative Write() must fail through normal HTTP state
+        else
+        begin
+          if mode = 3 then // complete response followed by EOF while paused
+          begin
+            peer.ShutdownAndClose(true);
+            peer := nil;
+          end;
+          if not Drain then
+            exit;
+        end;
+        if not Check(env.Done.WaitFor(5000), 'async client completion') then
+          exit;
+        if mode = 4 then
+          Check(env.Terminal = hcsFailed, 'aborted sink failed')
+        else
+          Check(env.Terminal = hcsFinished, 'streamed response completed');
+      end;
+    finally
+      if peer <> nil then
+        peer.ShutdownAndClose(true);
+      origin.Free;
+      other.Free;
+      raw.Free;
+      if srv <> nil then
+      begin
+        srv.Shutdown;
+        srv.Async.Shutdown; // no callbacks can access the borrowed pipe now
+        if env.Pipe <> nil then
+          env.Pipe.Abort; // notification owner is still alive
+        srv.Free;
+      end;
+      env.Free;
+    end;
   end;
 end;
 

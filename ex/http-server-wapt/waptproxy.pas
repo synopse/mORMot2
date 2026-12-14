@@ -179,15 +179,10 @@ constructor TWaptRouteSettings.Create;
 begin
   inherited Create;
   RequireClientCertificate := true; // public WAPT locations must opt out explicitly
-  ConnectionAffinity := true; // do not share or silently replace an agent session
 end;
 
 procedure TWaptRouteSettings.Configure;
-var
-  uri: TUri;
 begin
-  if not ReverseProxy then
-    ConnectionAffinity := false;
   if (ReturnStatus <> 0) or (Redirect <> '') then
   begin
     if fServeFile then
@@ -199,15 +194,9 @@ begin
     if Source = '' then
       EHttpProxyServer.RaiseUtf8('Missing WAPT source for %', [Path]);
     if ReverseProxy then
-    begin
-      // A configured backend is independent of the client-supplied Host header.
-      if fServeFile or not uri.From(Source) or uri.Https or (uri.Layer <> nlTcp) or
-         (uri.User <> '') or (uri.Password <> '') then
-        EHttpProxyServer.RaiseUtf8('Invalid WAPT HTTP origin for %', [Path]);
-      StreamFixedLength := true;
-      if fForwardSslAuth then
-        OnUpstreamRequest := ForwardIdentity;
-    end
+      // The old HTTP exchange was removed; do not silently buffer sessions.
+      EHttpProxyServer.RaiseUtf8('WAPT reverse proxy temporarily unavailable for %',
+        [Path])
     else if fServeFile then
       OnRequest := SpecialRequest;
   end;

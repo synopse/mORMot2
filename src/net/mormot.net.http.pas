@@ -314,6 +314,7 @@ type
     hrsGetBodyChunkedDataLastLine,
     hrsGetBodyContentLengthFirst,
     hrsGetBodyContentLengthNext,
+    hrsGetBodyStreamWait, // non-blocking Write() accepted no bytes
     hrsWaitProcessing,
     hrsWaitAsyncProcessing,
     hrsSendChunked,
@@ -346,17 +347,6 @@ type
     hroDiscardBody,
     hroStrictFramingHeaders,
     hroStrictRequestHost); // with strict framing: validate one request authority
-
-  /// progress of bounded fixed-length body consumption
-  // - hbrNeedInput: more source bytes are needed
-  // - hbrNeedOutput: input remains but the supplied output credit is exhausted
-  // - hbrComplete: the message body ended, possibly with an input suffix
-  // - hbrInvalid: invalid arguments, state or unsupported body framing
-  THttpBodyReadResult = (
-    hbrNeedInput,
-    hbrNeedOutput,
-    hbrComplete,
-    hbrInvalid);
 
   /// map the presence of some HTTP headers for THttpRequestContext.HeaderFlags
   // - separated from THttpRequestResponseFlags so that they would both be stored
@@ -398,6 +388,8 @@ type
   // must not block, 0 means no data yet, and a negative result means failure
   // (including premature EOF) - the producer must notify the async server
   // when data or failure becomes available, even after an empty Read()
+  // - on input, hosNonBlocking in ContentStreamOptions similarly allows a
+  // short Write(), 0 means wait for sink readiness, negative means failure
   THttpOutStreamOption = (
     hosOwned,
     hosNoRange,
@@ -449,8 +441,6 @@ type
       {$ifdef HASINLINE} inline; {$endif}
     procedure AdvanceReadBody(var st: TProcessParseLine);
       {$ifdef HASINLINE} inline; {$endif}
-    function FinishFixedBody: boolean;
-      {$ifdef HASINLINE} inline; {$endif}
     function DoProcessReadBody(var st: TProcessParseLine): boolean;
     function ParseHttp(P: PUtf8Char): boolean;
       {$ifdef HASINLINE} inline; {$endif}
@@ -468,7 +458,7 @@ type
     ResponseFlags: THttpRequestResponseFlags;    { 8-bit }
     /// customize the HTTP process
     Options: THttpRequestOptions;                { 8-bit }
-    /// output stream options transferred by ContentFromStream()
+    /// stream options for the current input or output ContentStream
     ContentStreamOptions: THttpOutStreamOptions; { 8-bit }
     /// most used output headers as recognized by HeadAddCustom()
     HeadCustom: THttpHeaders;                    { 32-bit }
@@ -645,24 +635,10 @@ type
     /// receiving socket entry point of our asynchronous HTTP Server
     // - to be called with the incoming bytes from the socket receive buffer
     // - caller should have checked that current State is in HTTP_REQUEST_READ
-    // - returns true if a new State was reached, or false if some more
-    // input is needed
+    // - returns true if a new State was reached, or false if some more input
+    // is needed or State = hrsGetBodyStreamWait (retry on sink readiness)
     function ProcessRead(var st: TProcessParseLine;
       returnOnStateChange: boolean): boolean;
-    /// consume at most MaxSize payload bytes of a fixed-length or chunked body without copying
-    // - call after ProcessRead stopped at the header boundary and after
-    // ParseHeaderFinalize, with hroStrictFramingHeaders set before header intake
-    // - caller reserves output credit before calling and must consume/copy the
-    // returned st.Line/st.LineLen span before changing the underlying input buffer
-    // - st.P/st.Len advance by exactly st.LineLen; zero credit consumes nothing
-    // - a non-empty span is valid also on hbrComplete or hbrNeedOutput
-    // - after selecting this mode, do not call the ordinary body ProcessRead
-    // path for this message; no Content or ContentStream is populated here
-    // - caller determines no-body response semantics (HEAD/204/304) and must
-    // treat EOF before hbrComplete as failure; EOF-delimited/chunked bodies
-    // are not supported by this method
-    function ProcessReadBodySpan(var st: TProcessParseLine;
-      MaxSize: PtrInt): THttpBodyReadResult;
     /// read up to MaxSize bytes from ContentStream or fContentPos into Dest
     function ProcessBody(var Dest: TRawByteStringBuffer;
       MaxSize: PtrInt): THttpRequestProcessBody; overload;
@@ -685,9 +661,9 @@ type
     /// set ContentInputName from a TOnHttpServerBodyDownload spool stream
     // - and rfContentFileNameNeedDelete, unless the stream deletes it by itself
     procedure SetContentInputName(aStream: TFileStreamEx);
-    /// move a received TOnHttpServerBodyDownload body into ContentInputStream
-    // - to be called once the body has been fully received, because the
-    // response process will reuse the ContentStream field for its own output
+    /// finish receiving a streamed body before preparing the response
+    // - move an owned stream into ContentInputStream, detach a borrowed stream
+    // - the response process will reuse ContentStream and ContentStreamOptions
     procedure ContentInputDone;
     /// should be done when the HTTP Server state machine is done
     // - will check and process hfContentStreamNeedFree flag
@@ -707,6 +683,7 @@ const
      hrsGetBodyChunkedDataLastLine,
      hrsGetBodyContentLengthFirst,
      hrsGetBodyContentLengthNext,
+     hrsGetBodyStreamWait,
      hrsConnect];
 
   /// when THttpRequestContext.State is expected some ProcessWrite() data
@@ -3237,8 +3214,12 @@ end;
 
 procedure THttpRequestContext.ContentInputDone;
 begin
+  ContentStreamOptions := []; // input options must not affect response output
   if not (rfContentStreamNeedFree in ResponseFlags) then
-    exit; // not a server-owned TOnHttpServerBodyDownload input stream
+  begin
+    ContentStream := nil; // borrowed input remains with its owner
+    exit;
+  end;
   ContentInputStream := ContentStream; // released by ProcessDone
   exclude(ResponseFlags, rfContentStreamNeedFree);
   ContentStream := nil; // input only: don't interfere with the response
@@ -4137,16 +4118,9 @@ begin
   dec(fContentLeft, st.LineLen);
 end;
 
-function THttpRequestContext.FinishFixedBody: boolean;
-begin
-  result := fContentLeft = 0;
-  if result then
-    State := hrsWaitProcessing // notice: st.Len<>0 if pipelining
-  else
-    State := hrsGetBodyContentLengthNext;
-end;
-
 function THttpRequestContext.DoProcessReadBody(var st: TProcessParseLine): boolean;
+var
+  written: integer;
 begin
   st.LineLen := ReadBodySize(st);
   if ContentStream = nil then
@@ -4165,8 +4139,30 @@ begin
     inc(fContentPos, st.LineLen);
   end
   else
-    try // sub funct?
-      ContentStream.WriteBuffer(st.P^, st.LineLen);
+    try
+      if hosNonBlocking in ContentStreamOptions then
+      begin
+        if st.LineLen <> 0 then
+        begin
+          written := ContentStream.Write(st.P^, st.LineLen);
+          if (written < 0) or
+             (written > st.LineLen) then
+          begin
+            State := hrsErrorContentStreamWrite;
+            result := false;
+            exit;
+          end;
+          st.LineLen := written;
+          if written = 0 then
+          begin
+            State := hrsGetBodyStreamWait;
+            result := false;
+            exit; // retain all unconsumed input
+          end;
+        end;
+      end
+      else
+        ContentStream.WriteBuffer(st.P^, st.LineLen);
     except
       on EStreamError do
       begin
@@ -4179,110 +4175,13 @@ begin
   result := true;
 end;
 
-function THttpRequestContext.ProcessReadBodySpan(var st: TProcessParseLine;
-  MaxSize: PtrInt): THttpBodyReadResult;
-begin
-  st.Line := nil;
-  st.LineLen := 0;
-  result := hbrInvalid;
-  if (MaxSize < 0) or
-     (st.Len < 0) or
-     ((st.Len <> 0) and
-      (st.P = nil)) or
-     (not (hroStrictFramingHeaders in Options)) or
-     (not (nfHeadersParsed in HeaderFlags)) or
-     (ContentStream <> nil) or
-     (Content <> '') then
-    exit;
-  if State = hrsWaitProcessing then
-  begin
-    // the caller already established that this message has no further body
-    result := hbrComplete;
-    exit;
-  end;
-  if hfTransferChunked in HeaderFlags then
-  begin
-    while State <> hrsGetBodyChunkedData do
-    begin
-      case State of
-        hrsGetBodyChunkedHexFirst,
-        hrsGetBodyChunkedHexNext:
-          begin
-            if not ProcessParseLine(st) then
-            begin
-              if State <> hrsErrorRejected then
-                result := hbrNeedInput;
-              exit;
-            end;
-            if not ReadChunkSize(st) then
-              exit;
-            if fContentLeft = 0 then
-              State := hrsGetBodyChunkedDataLastLine
-            else
-              State := hrsGetBodyChunkedData;
-          end;
-        hrsGetBodyChunkedDataVoidLine,
-        hrsGetBodyChunkedDataLastLine:
-          begin
-            // reuse ordinary CRLF and trailer processing up to its next state
-            ProcessRead(st, true);
-            st.LineLen := 0;
-            case State of
-              hrsWaitProcessing:
-                result := hbrComplete;
-              hrsGetBodyChunkedHexNext:
-                continue;
-              hrsGetBodyChunkedDataVoidLine,
-              hrsGetBodyChunkedDataLastLine:
-                result := hbrNeedInput;
-            end;
-            exit;
-          end;
-      else
-        exit;
-      end;
-      st.LineLen := 0;
-    end;
-  end
-  else
-  begin
-    if not (State in [hrsGetBodyContentLengthFirst, hrsGetBodyContentLengthNext]) or
-       (ContentLength <= 0) then
-      exit;
-    if State = hrsGetBodyContentLengthFirst then
-      fContentLeft := ContentLength;
-  end;
-  if fContentLeft <= 0 then
-    exit;
-  result := hbrNeedInput;
-  if st.Len = 0 then
-    exit;
-  result := hbrNeedOutput;
-  if MaxSize = 0 then
-    exit;
-  st.Line := st.P;
-  st.LineLen := ReadBodySize(st);
-  if st.LineLen > MaxSize then
-    st.LineLen := MaxSize;
-  AdvanceReadBody(st);
-  if State = hrsGetBodyChunkedData then
-  begin
-    if fContentLeft = 0 then
-      State := hrsGetBodyChunkedDataVoidLine;
-  end
-  else if FinishFixedBody then
-    result := hbrComplete
-  else if st.Len = 0 then
-    result := hbrNeedInput;
-end;
-
 function THttpRequestContext.ProcessRead(
   var st: TProcessParseLine; returnOnStateChange: boolean): boolean;
 var
   previous: THttpRequestState;
   bytes: Int64;
 begin
-  result := false; // not enough input
+  result := false; // not enough input or sink temporarily full
   if st.Len = 0 then
     exit;
   previous := State;
@@ -4356,14 +4255,37 @@ begin
           break // notify the rejection now, not on the next input
         else
           exit; // not enough input
-      hrsGetBodyChunkedData:
+      hrsGetBodyStreamWait:
         begin
-          if not DoProcessReadBody(st) then
-            break; // hrsErrorPayloadTooLarge or hrsErrorContentStreamWrite
-          if fContentLeft = 0 then
-            State := hrsGetBodyChunkedDataVoidLine
+          if hfTransferChunked in HeaderFlags then
+            State := hrsGetBodyChunkedData
           else
-            exit; // not enough input
+            State := hrsGetBodyContentLengthNext;
+          previous := State; // resume the same body offset, not a new parser event
+        end;
+      hrsGetBodyChunkedData,
+      hrsGetBodyContentLengthFirst,
+      hrsGetBodyContentLengthNext:
+        begin
+          if State = hrsGetBodyContentLengthFirst then
+            fContentLeft := ContentLength;
+          if not DoProcessReadBody(st) then
+            if State = hrsGetBodyStreamWait then
+              exit // false: wait for the sink, not the socket
+            else
+              break; // notify the error state
+          if fContentLeft = 0 then
+            if State = hrsGetBodyChunkedData then
+              State := hrsGetBodyChunkedDataVoidLine
+            else
+              State := hrsWaitProcessing // possibly pipelined input remains
+          else
+          begin
+            if State = hrsGetBodyContentLengthFirst then
+              State := hrsGetBodyContentLengthNext;
+            if st.Len = 0 then
+              exit; // need input; otherwise continue after a positive short write
+          end;
         end;
       hrsGetBodyChunkedDataVoidLine:
         if ProcessParseLine(st) then
@@ -4391,16 +4313,6 @@ begin
           break // notify the rejection now, not on the next input
         else
           exit; // not enough input
-      hrsGetBodyContentLengthFirst,
-      hrsGetBodyContentLengthNext:
-        begin
-          if fContentLeft = 0 then
-            fContentLeft := ContentLength;
-          if not DoProcessReadBody(st) then
-            break; // hrsErrorPayloadTooLarge or hrsErrorContentStreamWrite
-          if not FinishFixedBody then
-            exit; // not enough input
-        end;
     else
       State := hrsErrorMisuse; // out of context State for input
     end;

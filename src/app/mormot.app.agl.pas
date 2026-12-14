@@ -763,7 +763,8 @@ function TSynAngelizeRunner.OnRedirect(
 var
   i, textstart, textlen: PtrInt;
 begin
-  result := fAbortRequested or Terminated; // return true to quit RunRedirect
+  result := fAbortRequested or
+            Terminated; // return true to quit RunRedirect
   if not result and
      (fNotifyStableTix <> 0) and
      (GetTickCount64 > fNotifyStableTix) and

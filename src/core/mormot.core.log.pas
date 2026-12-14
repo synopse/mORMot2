@@ -4757,11 +4757,13 @@ begin
       tix32 := GetTickSec;
       if lasttix32 = tix32 then
         continue;
-      if Terminated or SynLogFileFreeing then
+      if Terminated or
+         SynLogFileFreeing then
         break;
       SynLogFiles.ReadLock;
       try
-        if Terminated or SynLogFileFreeing then
+        if Terminated or
+           SynLogFileFreeing then
           files := nil
         else
           files := copy(SynLogFile);
@@ -4770,7 +4772,8 @@ begin
       end;
       for i := 0 to high(files) do
       begin
-        if Terminated or SynLogFileFreeing then
+        if Terminated or
+           SynLogFileFreeing then
           break;
         files[i].AutoFlush(tix32);
       end;
