@@ -5,6 +5,11 @@ host to local files, a WAPT HTTP origin, or both. It can verify WAPT agent
 certificates, authenticate individual HTTP routes, and manage server
 certificates with ACME HTTP-01.
 
+`waptproxy.pas` adds WAPT route defaults and verified certificate identity
+headers to the native mORMot proxy. HTTP body streaming, backpressure,
+connection affinity and the WebSocket relay are implemented by the framework,
+not by the sample. See [streaming and limits](proxy-configuration.md#reverse-proxy-streaming-and-limits).
+
 ## Start here
 
 Build from the mORMot checkout with FPC and the usual mORMot static files.
@@ -136,8 +141,11 @@ python3 test_connection_affinity.py ./waptserver
 
 The affinity regression uses a persistent HTTP/1.1 origin and checks TCP
 accept counts, separate frontend identities, chunked requests and responses,
-local responses between origin requests, and closure in either direction.
-Run it also on Windows with `--schannel`.
+local responses between origin requests, body limits, and closure in either
+direction, including idle origin loss. Run it also on Windows with `--schannel`.
+The native tests in `test.net.proto.pas` exercise the underlying streaming,
+framing, backpressure, affinity, timeout and WebSocket relay independently
+of the WAPT executable.
 
 The preprocessing regression checks strict offline validation and starts a
 TLS listener using shared route fragments and repeated CLI definitions. On

@@ -15268,8 +15268,7 @@ begin
     CheckEqual(client.Get('/api/big-out', 5000), HTTP_BADGATEWAY);
     CheckEqual(client.Get('/api/large', 5000), HTTP_SUCCESS);
     CheckEqual(length(client.Content), 9 shl 20, 'above old buffered response limit');
-    CheckEqual(crc32cHash(client.Content),
-      crc32cHash(RawUtf8OfChar('l', 9 shl 20)), 'large streamed response');
+    CheckEqual(client.Content, RawUtf8OfChar('l', 9 shl 20), 'large streamed response');
     payload := RandomWinAnsi(2 shl 20);
     Append(payload, #0);
     CheckEqual(client.Post('/api/upload', payload, BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);

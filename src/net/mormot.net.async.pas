@@ -1022,13 +1022,19 @@ type
     function ConnectionFindAndTryLock(Handle: TConnectionAsyncHandle;
       out Connection: TAsyncConnection; LockWriter: boolean = false;
       MarkActive: boolean = true): TNetResult;
+    /// find a connection and try to lock it within WaitTimeoutMS milliseconds
+    // - same result as ConnectionFindAndTryLock, with nrRetry on lock timeout
+    // - nrNotFound is returned immediately if the connection is gone
+    function ConnectionFindAndWaitLock(Handle: TConnectionAsyncHandle;
+      out Connection: TAsyncConnection; LockWriter: boolean = false;
+      WaitTimeoutMS: cardinal = 0; MarkActive: boolean = true): TNetResult; overload;
     /// high-level access to a connection instance, from its handle
     // - use efficient O(log(n)) binary search of a TAsyncConnection instance
     // - will also thread-safely attempt to acquire one of the connection's lock
     // - returns nil if the handle was not found or acquired within WaitTimeoutMS
     function ConnectionFindAndWaitLock(Handle: TConnectionAsyncHandle;
       LockWriter: boolean = false; WaitTimeoutMS: cardinal = 0;
-      MarkActive: boolean = true): pointer;
+      MarkActive: boolean = true): pointer; overload;
     /// low-level access to a connection instance, from its handle
     // - use efficient O(log(n)) binary search, since handles are increasing
     // - caller should have called Lock before this method is done
@@ -6103,21 +6109,18 @@ begin
 end;
 
 function TAsyncConnections.ConnectionFindAndWaitLock(Handle: TConnectionAsyncHandle;
-  LockWriter: boolean; WaitTimeoutMS: cardinal; MarkActive: boolean): pointer;
+  out Connection: TAsyncConnection; LockWriter: boolean; WaitTimeoutMS: cardinal;
+  MarkActive: boolean): TNetResult;
 var
-  c: TAsyncConnection;
   endtix, tix: Int64;
   ms: integer;
 begin
-  result := nil;
   ms := 0;
   endtix := 0;
   repeat
-    if ConnectionFindAndTryLock(Handle, c, LockWriter, MarkActive) <> nrRetry then
-    begin
-      result := c; // locked or not found
+    result := ConnectionFindAndTryLock(Handle, Connection, LockWriter, MarkActive);
+    if result <> nrRetry then
       exit;
-    end;
     // impossible to lock this connection: retry ASAP (same algo than WaitLock)
     if WaitTimeoutMS = 0 then
       exit;
@@ -6129,6 +6132,15 @@ begin
     SleepHiRes(ms);
     ms := ms xor 1; // 0,1,0,1,0,1,0,1,0,1,
   until false;
+end;
+
+function TAsyncConnections.ConnectionFindAndWaitLock(Handle: TConnectionAsyncHandle;
+  LockWriter: boolean; WaitTimeoutMS: cardinal; MarkActive: boolean): pointer;
+var
+  c: TAsyncConnection;
+begin
+  ConnectionFindAndWaitLock(Handle, c, LockWriter, WaitTimeoutMS, MarkActive);
+  result := c;
 end;
 
 function TAsyncConnections.ConnectionRemove(
@@ -8114,13 +8126,11 @@ begin
   end;
   if aReuseHandle <> 0 then
   begin
-    c := fOwner.ConnectionFindAndWaitLock(aReuseHandle);
-    if c = nil then
+    result := fOwner.ConnectionFindAndTryLock(aReuseHandle, TAsyncConnection(c));
+    if result <> nrOk then
     begin
-      if fOwner.ConnectionFind(aReuseHandle) = nil then
-        result := nrClosed
-      else
-        result := nrRetry;
+      if result = nrNotFound then
+        result := nrClosed;
       exit;
     end;
     retire := false;
@@ -9887,16 +9897,18 @@ begin
   // thread-safe locate the connection using O(log(n)) Handle binary search
   endtix := 0;
   repeat
-    c := fAsync.ConnectionFindAndWaitLock(Handle, {LockWrite=}false, {ms=}40);
-    if c <> nil then
-      break;
+    case fAsync.ConnectionFindAndWaitLock(Handle, TAsyncConnection(c),
+           {LockWriter=}false, {WaitTimeoutMS=}40) of
+      nrOk:
+        break;
+      nrNotFound:
+        begin
+          fAsync.DoLog(sllWarning, 'AsyncResponse on closed #%', [Handle], self);
+          exit;
+        end;
+    end;
     if acoVerboseLog in fAsync.fOptions then
       fAsync.DoLog(sllTrace, 'AsyncResponse on locked #%', [Handle], self);
-    if fAsync.ConnectionFind(Handle) = nil then
-    begin
-      fAsync.DoLog(sllWarning, 'AsyncResponse on closed #%', [Handle], self);
-      exit;
-    end;
     tix := GetTickSec;
     if endtix = 0 then
       endtix := tix + 5 // never retry forever
@@ -9995,12 +10007,14 @@ begin
      fShutdownInProgress then
     exit;
   // same read lock as AsyncResponse(): serializes HTTP processing and writes
-  Conn := fAsync.ConnectionFindAndWaitLock(Handle);
-  if Conn = nil then
-  begin
-    if fAsync.ConnectionFind(Handle) <> nil then
-      result := acrBackpressure; // busy, not necessarily closed
-    exit;
+  case fAsync.ConnectionFindAndTryLock(Handle, TAsyncConnection(Conn)) of
+    nrRetry:
+      begin
+        result := acrBackpressure; // busy, not necessarily closed
+        exit;
+      end;
+    nrNotFound:
+      exit;
   end;
   // outbound HTTP connections may also be tracked by fAsync
   if not Conn.InheritsFrom(THttpAsyncServerConnection) or

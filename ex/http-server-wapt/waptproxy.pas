@@ -253,7 +253,7 @@ begin
   if (telemetry <> nil) and (telemetry.DestFolder <> '') and
      (Server.Analyzer <> nil) then
     Server.Analyzer.DestFolder := telemetry.DestFolder;
-  // Archive routes use a 60-second inactivity window, including Socket.IO.
+  // HTTP keep-alive and reverse-proxy exchange inactivity timeout, not the relay
   Server.ServerKeepAliveTimeOut := 60000;
 end;
 

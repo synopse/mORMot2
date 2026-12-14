@@ -730,31 +730,57 @@ The files rotate daily and can be collected by a log agent.
 | `source` | Local folder, a single file with `serve-file`, an HTTP(S) resource, CGI, or FastCGI. Required for source-based handlers. |
 | `serve-file` | Default `false`. With a fixed filename in `source`, serves that file on GET/HEAD. |
 | `reverse-proxy`, `rewrite-host`, `forward-ssl-auth` | All default `false`. Enable WAPT forwarding, override outbound Host, and export verified WAPT TLS identity, respectively. |
-| `websocket`, `allow-range` | Default `false` on WAPT reverse routes. Set `websocket: true` for WebSocket upgrades and `allow-range: true` to let the origin answer Range requests. Disallowed upgrades receive `400`. Disallowed Range requests receive `501`. |
+| `websocket`, `allow-range` | Default `false` on WAPT reverse routes. Set `websocket: true` for WebSocket upgrades and `allow-range: true` to forward Range requests to the origin. Disallowed upgrades receive `400`. Disallowed Range requests receive `501`. |
 | `max-request-bytes` | Default `0`. Sets a route body limit in bytes. Zero or negative removes the route-specific limit. Greater limits cannot override a lower native limit. |
-| `stream-fixed-length` | The WAPT sample enables streaming for every reverse route. Chunked uploads stream with affinity enabled and otherwise use buffered forwarding; both retain the native 8 MiB chunked-request limit. WebSocket upgrades require streaming. |
 | `connection-affinity` | Default `true` for WAPT reverse routes (`false` in the generic native proxy). Dedicate one HTTP/1.1 origin socket to each frontend connection. Never share it with another client. |
 | `return-status`, `redirect` | Terminal handlers use no `source`. Use a status from 400 to 599 for a local error, or use `redirect` with an optional 301, 302, 303, 307, or 308 status. Redirect defaults to 302. ACLs and methods still apply. |
 | `request-headers`, `response-headers` | Optional header policy objects. See below. |
 
 With affinity, every reverse route used on the same frontend connection must
-select the same configured TCP origin, resolved address, and outgoing Host.
-A different origin or a non-affine reverse route receives 421; local routes
-may run between origin requests. The origin must support HTTP/1.1 persistence.
-If it closes, the frontend also closes; the proxy does not replay a request or
-silently replace connection-bound authentication state. Set `connection-affinity`
-to `false` on all reverse routes of a host to retain the previous per-request
-upstream behavior, e.g. for an origin that always closes or mixed origins.
-Chunked requests are decoded and re-chunked (trailers are not forwarded). The
-body cap still applies; an oversized later chunk may be rejected after earlier
-bytes have reached the origin.
+select the same configured origin host, port, and outgoing Host. Reuse does
+not resolve the origin again. A different origin or a non-affine reverse
+route receives 421; local routes may run between origin requests. The origin
+must support HTTP/1.1 persistence. If it closes, the frontend also closes;
+the proxy does not replay a request or silently replace connection-bound
+authentication state. Set `connection-affinity` to `false` on all reverse
+routes of a host to use a new upstream connection per request, e.g. for an
+origin that always closes or mixed origins.
 
-The WAPT sample sets a 60-second inactivity window. Route limits count
-HTTP body bytes, excluding chunk framing and later WebSocket messages.
-Large declared requests can be rejected before the body is read.
-Buffered reverse routes also have an independent response limit. The
-sample's config has no per-route spool, response size, or timeout fields
-from the older WAPT archive.
+### Reverse proxy streaming and limits
+
+The native asynchronous HTTP engine automatically streams eligible request
+and response bodies with Content-Length or chunked transfer encoding,
+independently of connection affinity. The former `stream-fixed-length`
+setting is no longer needed or supported. WAPT declares its authorization
+and upstream-request callbacks as headers-only, so they do not prevent
+streaming. Body-dependent callbacks in applications embedding the native
+proxy can still require buffered request processing.
+
+The transport uses bounded in-memory pipes (64 KiB by default) with
+backpressure, without per-transfer threads or temporary spool files. The
+pipe capacity is not a body size limit. `max-request-bytes` limits cumulative
+request body bytes, excluding chunk framing and later WebSocket messages.
+The listener and parser limits still apply (the native default maximum
+individual HTTP chunk is 256 MiB). A large declared request can be rejected
+before the body is read; an oversized later chunk may be rejected after
+earlier bytes have reached the origin. Chunked bodies are decoded and
+re-chunked as needed; trailers are not forwarded.
+
+Buffered proxy request and response bodies have an independent 8 MiB limit;
+streamed bodies are not subject to that buffered limit. For example, the
+native proxy buffers chunked 206 Partial Content responses. EOF-delimited
+origin response bodies are not generally supported; configure the origin
+to send Content-Length or chunked framing.
+
+The WAPT sample sets `ServerKeepAliveTimeOut` to 60 seconds. Active reverse
+proxy HTTP exchanges use it as an inactivity timeout based on transferred
+bytes on both endpoints. A timeout before the final response headers yields
+504; after headers have been sent, it aborts the transfer instead. Ordinary
+HTTP keep-alive uses the native connection deadline, not a sliding inactivity
+window. Successful WebSocket upgrades switch to the native bidirectional
+relay; this HTTP exchange timeout does not govern the upgraded tunnel.
+There are no per-route spool, response size, or timeout fields from the
+older WAPT archive.
 
 ### Header policies and redirects
 
@@ -873,8 +899,8 @@ and whether the response came from the proxy or the origin.
 | `403` | Source path restriction, IP ACL, reject pattern, explicit deny, or a provider that cannot satisfy its security requirements. |
 | `404` / `405` | No matching route or file, or the selected route or handler disallows the method. Check declaration order. |
 | `413` / `501` | Body too large, or an unsupported operation such as a Range request on the default reverse route. |
-| `421` | A request's Host disagrees with the DNS name negotiated by SNI. |
-| `502` / `503` / `504` | Origin failure, an admission limit, or a timeout. Check origin reachability and handler logs. |
+| `421` | Host disagrees with the DNS name negotiated by SNI, or the reverse route is incompatible with the existing connection affinity. |
+| `502` / `503` / `504` | Origin failure, an admission limit, or a timeout before the response headers. Check origin reachability and handler logs. |
 
 For ACME, verify that public TCP port 80 reaches the challenge listener
 and that the domain JSON, host names, PEM destinations, and keystore
