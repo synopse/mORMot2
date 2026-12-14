@@ -1078,14 +1078,13 @@ begin
       else
         max := 1000;
     BatchBegin := 0;
-    BatchEnd := fBatchCount - 1;
     repeat
+      BatchEnd := fBatchCount - 1;
       case fBatchMethod of
         mPost,
         mPut:
           begin
             assert(fBatchIDs <> nil);
-            BatchEnd := fBatchCount - 1;
             for i := BatchBegin to BatchEnd do
             begin
               tmp.Init(fBatchValues[i]); // Decode() modify the buffer in-place
@@ -1148,7 +1147,7 @@ begin
               SQL := 'delete from % where %=?';
             SQL := FormatUtf8(SQL, [fTableName, fStoredClassMapping^.RowIDFieldName]);
             n := BatchEnd - BatchBegin + 1;
-            if n + 1 >= max then
+            if n > max then
             begin
               // do not send too much items at once, for better speed
               n := max;
@@ -1197,9 +1196,9 @@ begin
         Owner.FlushInternalDBCache;
         // force deletion coherency
         if fBatchMethod = mDelete then
-          for i := 0 to high(Values) do
+          for i := BatchBegin to BatchEnd do
             Owner.AfterDeleteForceCoherency(
-              fStoredClassProps.TableIndex, GetInt64(pointer(Values[i])));
+              fStoredClassProps.TableIndex, fBatchIDs[i]);
       end;
       Fields := nil; // force new sending block
       BatchBegin := BatchEnd + 1;
