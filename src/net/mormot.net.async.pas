@@ -1378,6 +1378,8 @@ type
     fStartFailed: boolean;  // hcsFailed reported inline by StartRequest
     fProxyHeaders: boolean; // already filtered end-to-end request headers
     fUpgradeRequested: boolean;
+    fKeepAlive: boolean;
+    fReuseServer, fReusePort: RawUtf8;
     fTls: TNetTlsContext;
     fSecureHost: RawUtf8;
     fRequestBody: RawByteString;
@@ -1402,6 +1404,9 @@ type
     /// server response HTTP status code (e.g. 200)
     property ResponseStatus: integer
       read fResponseStatus;
+    /// during hcsFinished, true if soContinue will keep the connection reusable
+    property KeepAlive: boolean
+      read fKeepAlive;
     /// true for hcsFailed reported inline during StartRequest setup
     // - the caller should handle the returned TNetResult, not complete an
     // asynchronous response from within this callback
@@ -1592,6 +1597,12 @@ type
     //   no PurgeHeaders or default User-Agent
     // - aHost overrides the generated HTTP authority (not the dial address/SNI)
     // - aUpgrade requests a bodyless protocol switch via hcsHeadersReceived
+    // - aKeepAlive allows explicit reuse of a plain HTTP/1.1 TCP connection
+    // - return soContinue from hcsFinished when KeepAlive is true to retain it
+    // - response data is reset after this callback; the caller owns the idle handle
+    // - aReuseHandle must identify that idle connection to the same origin
+    // - nrRetry means busy; a stale handle never causes a new connection
+    // - release an unused idle handle with Owner.ConnectionRemove
     function StartRequest(aSender: TObject; var aUrl: TUri;
       const aMethod, aHeaders: RawUtf8; const aDestFileName: TFileName;
       aTls: PNetTlsContext = nil; const aOnStateChanged: TOnHttpClientAsync = nil;
@@ -1602,7 +1613,8 @@ type
       aProxyHeaders: boolean = false; const aHost: RawUtf8 = '';
       aBodyStream: TStream = nil; aBodyLength: Int64 = -1;
       aBodyOptions: THttpOutStreamOptions = [hosNonBlocking];
-      const aUpgrade: RawUtf8 = ''): TNetResult;
+      const aUpgrade: RawUtf8 = ''; aKeepAlive: boolean = false;
+      aReuseHandle: TConnectionAsyncHandle = 0): TNetResult;
     /// called to notify that the main process is about to finish
     procedure Shutdown;
     /// allow to customize the User-Agent used by each client connection
@@ -7373,6 +7385,7 @@ begin
     exit;
   if Cancel then
   begin
+    fKeepAlive := false; // an unfinished upload cannot be reused
     // iocp owns a private copy of any already posted send
     fWr.Reset;
     {$ifndef USE_WINIOCP}
@@ -7459,6 +7472,7 @@ begin
             break;
           if fResponseStatus = 101 then
           begin
+            fKeepAlive := false;
             if not fUpgradeRequested or
                (fHttp.State <> hrsWaitProcessing) or
                (fHttp.ContentLength >= 0) or
@@ -7525,8 +7539,33 @@ begin
   if result = soContinue then
     if fHttp.State = hrsWaitProcessing then
     begin
+      if fReuseServer <> '' then
+        fKeepAlive := fKeepAlive and
+          not fUpgradeRequested and
+          (fHttp.HeaderFlags * [hfConnectionClose, hfConnectionUpgrade] = []) and
+          not (rfHttp10 in fHttp.ResponseFlags) and
+          (fRd.Len = 0) and
+          (fWr.Len = 0) and
+          ((fHttp.ContentLength >= 0) or
+           (hfTransferChunked in fHttp.HeaderFlags) or
+           IsHead(fHttp.CommandMethod) or
+           (fResponseStatus = HTTP_NOCONTENT) or
+           (fResponseStatus = HTTP_NOTMODIFIED));
       result := NotifyStateChange(hcsFinished);
-      if result <> soContinue then
+      if fReuseServer <> '' then
+        if (result = soContinue) and
+           fKeepAlive then
+        begin
+          fHttp.Reset;
+          fUpload.Reset;
+          fHttp.State := hrsResponseDone; // no read outstanding while idle
+          fOnStateChanged := nil;
+          fOnStateChange := [];
+          fSender := nil;
+        end
+        else
+          result := soClose
+      else if result <> soContinue then
         result := soClose;
       exit; // the consumer may close a successfully completed request
     end
@@ -7601,25 +7640,29 @@ begin
       break;
     end;
     case fHttp.State of
-      hrsConnect:
+      hrsConnect,
+      hrsNoStateMachine: // a reused socket has already connected
         begin
-          if not fOwner.fSockets.FinishConnect(self) then
-            break; // report a refused connection before sending any HTTP header
-          // setup any TLS communication once connected (if needed)
-          if Assigned(fSecure) then
-            try
-              result := NotifyStateChange(hcsBeforeTlsHandshake);
-              if result <> soContinue then
-                break;
-              fSocket.MakeBlocking;
-              fSecure.AfterConnection(fSocket, fTls, fSecureHost);
-              fSocket.MakeAsync;
-              result := NotifyStateChange(hcsAfterTlsHandshake);
-              if result <> soContinue then
-                break;
-            except
-              break; // e.g. TLS handshake failure
-            end;
+          if fHttp.State = hrsConnect then
+          begin
+            if not fOwner.fSockets.FinishConnect(self) then
+              break; // report a refused connection before sending any HTTP header
+            // setup any TLS communication once connected (if needed)
+            if Assigned(fSecure) then
+              try
+                result := NotifyStateChange(hcsBeforeTlsHandshake);
+                if result <> soContinue then
+                  break;
+                fSocket.MakeBlocking;
+                fSecure.AfterConnection(fSocket, fTls, fSecureHost);
+                fSocket.MakeAsync;
+                result := NotifyStateChange(hcsAfterTlsHandshake);
+                if result <> soContinue then
+                  break;
+              except
+                break; // e.g. TLS handshake failure
+              end;
+          end;
           result := PrepareRequestHeaders;
           if result <> soContinue then
             break;
@@ -7674,6 +7717,8 @@ begin
       fHttp.ContentLength := -1;
       fHttp.Headers := '';
       fHttp.Options := [hroHeadersUnfiltered];
+      if fKeepAlive then
+        include(fHttp.Options, hroStrictFramingHeaders);
       fHttp.State := hrsGetCommand;
       SetFlag(fHttpUpload);
       if not ResumeHttpRead(false) then
@@ -7686,7 +7731,8 @@ begin
     fHttp.Headers := '';
     fHttp.Options := [hroHeadersUnfiltered];
     fHttp.State := hrsGetCommand;
-    if fUpgradeRequested then
+    if fUpgradeRequested or
+       fKeepAlive then
     begin
       include(fHttp.Options, hroStrictFramingHeaders);
       if not PauseHttpRead then
@@ -7714,7 +7760,12 @@ end;
 
 function THttpAsyncClientConnection.ProcessResume(Sender: TSynThread): boolean;
 begin
-  if HasFlagFast(fHttpUpload) then
+  if fHttp.State = hrsNoStateMachine then
+    result := fOwner.fSockets.ResumeWrite(self)
+  else if (fReuseServer <> '') and
+          (fHttp.State in [hrsConnect, hrsSendHeaders, hrsSendBody]) then
+    result := true // a pending write owns the request continuation
+  else if HasFlagFast(fHttpUpload) then
   begin
     result := true;
     if not HasFlagFast(fHttpReadArmed) then
@@ -7737,6 +7788,8 @@ begin
   begin
     fTerminal := true; // before calling user code, even if not subscribed
     fStartFailed := aStartFailed;
+    if state = hcsFailed then
+      fKeepAlive := false;
   end;
   if Assigned(fOnStateChanged) and
      (state in fOnStateChange) then
@@ -7766,13 +7819,45 @@ function THttpAsyncClientConnections.StartRequest(aSender: TObject;
   aOnStateChange: TOnHttpClientStates; const aBody: RawByteString;
   const aContentType: RawUtf8; aProxyHeaders: boolean;
   const aHost: RawUtf8; aBodyStream: TStream; aBodyLength: Int64;
-  aBodyOptions: THttpOutStreamOptions; const aUpgrade: RawUtf8): TNetResult;
+  aBodyOptions: THttpOutStreamOptions; const aUpgrade: RawUtf8;
+  aKeepAlive: boolean; aReuseHandle: TConnectionAsyncHandle): TNetResult;
 var
   addr: TNetAddr;
   sock: TNetSocket;
   h: THandle;
   c: THttpAsyncClientConnection;
-  tls: boolean;
+  tls, retire: boolean;
+
+  procedure PrepareRequest;
+  begin
+    c.fRequestBody := aBody;
+    c.fHttp.ContentType := aContentType;
+    c.fHttp.CommandMethod := aMethod;
+    c.fHttp.CommandUri := aUrl.Address;
+    c.fHttp.UserAgent := fUserAgent;
+    c.fProxyHeaders := aProxyHeaders;
+    c.fUpgradeRequested := aUpgrade <> '';
+    c.fHttp.Upgrade := aUpgrade;
+    if c.fProxyHeaders then
+      c.fHttp.Headers := aHeaders // already filtered by the proxy, no lossy purge
+    else if aHeaders <> '' then
+      c.fHttp.Headers := PurgeHeaders(aHeaders, {trim=}true);
+    c.fHttp.Head.Reserve(2048); // prepare for 2KB headers
+    if aHost <> '' then
+      c.fHttp.Host := aHost // already parsed and validated by the caller
+    else if aUrl.Port = DEFAULT_PORT[tls] then
+      c.fHttp.Host := aUrl.Server
+    else
+      Join([aUrl.Server, ':', aUrl.Port], c.fHttp.Host);
+    if aBodyStream <> nil then
+    begin
+      c.fHttp.ContentStream := aBodyStream;
+      c.fHttp.ContentLength := aBodyLength;
+      c.fHttp.ContentStreamOptions := aBodyOptions;
+      if hosOwned in aBodyOptions then
+        include(c.fHttp.ResponseFlags, rfContentStreamNeedFree);
+    end;
+  end;
 
   procedure HandleCleanup; // sub-function for FPC Win64-aarch64 compilation
   begin
@@ -7799,7 +7884,14 @@ var
 begin
   if aConnection <> nil then
     aConnection^ := nil;
-  if (length(aBody) > MaxHttpInMemSize) or
+  tls := (aTls <> nil) or aUrl.Https;
+  if ((aReuseHandle <> 0) and
+      not aKeepAlive) or
+     (aKeepAlive and
+      (tls or
+       (aDestFileName <> '') or
+       (aUrl.Layer <> nlTcp))) or
+     (length(aBody) > MaxHttpInMemSize) or
      HasControlChars(pointer(aContentType), length(aContentType)) or
      HasControlChars(pointer(aHost), length(aHost)) or
      (PosExChar(' ', aHost) <> 0) or
@@ -7826,12 +7918,83 @@ begin
   else if (aMethod = '') or
           (aUrl.Server = '') then
     result := nrNotFound
+  else if aKeepAlive and
+          (acoNoConnectionTrack in fOwner.fOptions) then
+    result := nrNotImplemented
+  else if aReuseHandle <> 0 then
+    result := nrOk
   else
     result := addr.SetFrom(aUrl.Server, aUrl.Port, nlTcp);
   if result <> nrOk then
   begin
     fOwner.DoLog(sllDebug, 'StartRequest(% %/%)=%',
       [aMethod, aUrl.Server, aUrl.Address, ToText(result)^], self);
+    exit;
+  end;
+  if aReuseHandle <> 0 then
+  begin
+    c := fOwner.ConnectionFindAndWaitLock(aReuseHandle);
+    if c = nil then
+    begin
+      if fOwner.ConnectionFind(aReuseHandle) = nil then
+        result := nrClosed
+      else
+        result := nrRetry;
+      exit;
+    end;
+    retire := false;
+    try
+      result := nrInvalidParameter;
+      if not (c is THttpAsyncClientConnection) or
+         (c.fReuseServer <> aUrl.Server) or
+         (c.fReusePort <> aUrl.Port) then
+        exit;
+      if not c.fTerminal then
+      begin
+        result := nrRetry;
+        exit;
+      end;
+      result := nrClosed;
+      if c.IsClosed or
+         not c.fKeepAlive or
+         (c.fHttp.State <> hrsResponseDone) then
+        exit;
+      retire := true;
+      if c.HasAnyFlag([fHttpReadArmed, fHttpResumeRead, fHttpUpload, fRelayActive]) or
+         (c.fRd.Len <> 0) or
+         (c.fWr.Len <> 0) or
+         (c.fSecure <> nil) or
+         (c.fSocket.WaitFor(0, [neRead, neError]) <> []) then
+        exit; // idle EOF or unsolicited input, never silently reconnect
+      PrepareRequest;
+      c.fSender := aSender;
+      c.fOnStateChange := aOnStateChange;
+      c.fOnStateChanged := aOnStateChanged;
+      c.fResponseStatus := 0;
+      c.fStartFailed := false;
+      c.fTerminal := false;
+      c.fHttp.State := hrsNoStateMachine;
+      fOwner.ResumeConnection(c.Handle);
+      if aConnection <> nil then
+        aConnection^ := c;
+      result := nrOk;
+      retire := false;
+    finally
+      if retire then
+      begin
+        c.fKeepAlive := false;
+        c.fTerminal := true;
+        c.fHttp.State := hrsResponseDone;
+        c.fHttp.ContentStream := nil; // ownership was not transferred
+        c.fHttp.ContentStreamOptions := [];
+        exclude(c.fHttp.ResponseFlags, rfContentStreamNeedFree);
+        c.fOnStateChanged := nil;
+        c.fSender := nil;
+      end;
+      c.UnLock(false);
+      if retire then
+        fOwner.ConnectionRemove(aReuseHandle);
+    end;
     exit;
   end;
   // create a new HttpAsyncClientConnection instance (and its socket)
@@ -7865,26 +8028,13 @@ begin
         TFileStreamEx.CreateFromHandle(h, aDestFileName);
       include(c.fHttp.ResponseFlags, rfContentStreamNeedFree);
     end;
-    c.fRequestBody := aBody;
-    c.fHttp.ContentType := aContentType;
-    c.fHttp.CommandMethod := aMethod;
-    c.fHttp.CommandUri := aUrl.Address;
-    c.fHttp.UserAgent := fUserAgent;
-    c.fProxyHeaders := aProxyHeaders;
-    c.fUpgradeRequested := aUpgrade <> '';
-    c.fHttp.Upgrade := aUpgrade;
-    if c.fProxyHeaders then
-      c.fHttp.Headers := aHeaders // already filtered by the proxy, no lossy purge
-    else if aHeaders <> '' then
-      c.fHttp.Headers := PurgeHeaders(aHeaders, {trim=}true);
-    c.fHttp.Head.Reserve(2048); // prepare for 2KB headers
-    tls := (aTls <> nil) or aUrl.Https;
-    if aHost <> '' then
-      c.fHttp.Host := aHost // already parsed and validated by the caller
-    else if aUrl.Port = DEFAULT_PORT[tls] then
-      c.fHttp.Host := aUrl.Server
-    else
-      Join([aUrl.Server, ':', aUrl.Port], c.fHttp.Host);
+    PrepareRequest;
+    if aKeepAlive then
+    begin
+      c.fKeepAlive := true;
+      c.fReuseServer := aUrl.Server;
+      c.fReusePort := aUrl.Port;
+    end;
     // optionally prepare for TLS
     result := nrNotImplemented;
     if tls then
@@ -7895,14 +8045,6 @@ begin
       if c.fSecure = nil then
         exit;
       c.fSecureHost := aUrl.Server; // no port involved in SNI
-    end;
-    if aBodyStream <> nil then
-    begin
-      c.fHttp.ContentStream := aBodyStream;
-      c.fHttp.ContentLength := aBodyLength;
-      c.fHttp.ContentStreamOptions := aBodyOptions;
-      if hosOwned in aBodyOptions then
-        include(c.fHttp.ResponseFlags, rfContentStreamNeedFree);
     end;
     // publish only after the request and its callbacks are initialized
     result := fOwner.fSockets.StartConnect(c, addr);

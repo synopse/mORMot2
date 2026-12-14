@@ -884,7 +884,7 @@ type
   protected
     fUrl, fSource, fPath, fStripPrefix, fAllowedIPs, fHost, fRedirect: RawUtf8;
     fDisabled, fAsyncProxy, fRequireClientCertificate: boolean;
-    fRewriteHost, fAllowInsecureBasic: boolean;
+    fRewriteHost, fAllowInsecureBasic, fRequestCallbacksHeadersOnly: boolean;
     fOptions: THttpProxyUrlOptions;
     fMethods: TUriRouterMethods;
     fReturnStatus, fCacheControlMaxAgeSec: integer;
@@ -921,6 +921,11 @@ type
     // - a buffered request can be checked again at dispatch; keep it side-effect free
     property OnAuthorize: TOnHttpServerRequest
       read fOnAuthorize write fOnAuthorize;
+    /// opt in to streaming with OnAuthorize and OnUpstreamRequest callbacks
+    // - both callbacks must only inspect headers and connection metadata, not the body
+    // - set before Start; false preserves buffered dispatch for existing callbacks
+    property RequestCallbacksHeadersOnly: boolean
+      read fRequestCallbacksHeadersOnly write fRequestCallbacksHeadersOnly;
     /// optional trusted upstream header customization using the frontend request
     property OnUpstreamRequest: TOnHttpProxyRequestHeaders
       read fOnUpstreamRequest write fOnUpstreamRequest;
@@ -7108,8 +7113,9 @@ begin
        (http^.ContentEncoding = nil) and
        (FindNameValue(pointer(Ctxt.InHeaders), 'CONTENT-ENCODING:') = nil) and
        not PropNameEquals(Ctxt.InContentType, STATICFILE_CONTENT_TYPE) and
-       not Assigned(one.Settings.OnAuthorize) and
-       not Assigned(one.Settings.OnUpstreamRequest) and
+       (one.Settings.RequestCallbacksHeadersOnly or
+        (not Assigned(one.Settings.OnAuthorize) and
+         not Assigned(one.Settings.OnUpstreamRequest))) and
        not Assigned(fServer.OnBodyDownload) then
       result := OnAsyncProxy(THttpServerRequest(Ctxt), one,
         THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection))

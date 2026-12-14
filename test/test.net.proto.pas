@@ -12471,7 +12471,8 @@ begin
     inc(asyncfailed);
   include(asyncstates, State); // last, since the test thread waits for it
   safe.UnLock;
-  if State = hcsFinished then
+  if (State = hcsFinished) and
+     not Connection.KeepAlive then
     result := soClose // a successful consumer may close its connection
   else
     result := soContinue;
@@ -13731,6 +13732,8 @@ type
     procedure EditHeaders(const Method, Url: RawUtf8; Status: integer;
       var Headers: RawUtf8);
     procedure ReplaceInputHeaders(Ctxt: THttpServerRequest; var Headers: RawUtf8);
+    function AuthorizeStream(Ctxt: THttpServerRequestAbstract): cardinal;
+    procedure ForwardStream(Ctxt: THttpServerRequest; var Headers: RawUtf8);
     function Request(Ctxt: THttpServerRequestAbstract): cardinal;
   end;
 
@@ -13754,6 +13757,20 @@ begin
   // after capture, discard the request context's original reference; the
   // response policy must still expand the original values, not this field
   Ctxt.InHeaders := 'X-Policy-URI: changed by callback';
+end;
+
+function TAsyncHttpProxyTest.AuthorizeStream(Ctxt: THttpServerRequestAbstract): cardinal;
+begin
+  if FindNameValue(pointer(Ctxt.InHeaders), 'X-STREAM-ALLOW:') <> nil then
+    result := HTTP_SUCCESS
+  else
+    result := HTTP_FORBIDDEN;
+end;
+
+procedure TAsyncHttpProxyTest.ForwardStream(Ctxt: THttpServerRequest;
+  var Headers: RawUtf8);
+begin
+  AppendLine(Headers, ['X-Stream-Callback: yes'], #13#10);
 end;
 
 function TAsyncHttpProxyTest.Request(Ctxt: THttpServerRequestAbstract): cardinal;
@@ -14471,7 +14488,8 @@ var
     end;
   end;
 
-  procedure CheckStreamedRequest(Chunked, Aborted: boolean; EarlyStatus: integer);
+  procedure CheckStreamedRequest(Chunked, Aborted: boolean; EarlyStatus: integer;
+    HeaderCallbacks: boolean = false);
   const
     REPLY: RawByteString = 'HTTP/1.1 200 OK'#13#10'Content-Length: 2'#13#10#13#10'ab';
     NEXT: RawByteString = 'GET /api/after HTTP/1.1'#13#10'Host: localhost'#13#10#13#10;
@@ -14480,7 +14498,7 @@ var
     peer: TNetSocket;
     remote: TNetAddr;
     req, part, first, last, earlyreply: RawByteString;
-    status, framing: RawUtf8;
+    status, framing, route: RawUtf8;
     n: PtrInt;
     deadline: Int64;
   begin
@@ -14502,9 +14520,13 @@ var
         first := 'a';
         last := 'b';
       end;
-      c.SndLow('POST /wire-buffered/upload HTTP/1.1'#13#10'Host: localhost'#13#10 +
-        'Content-Type: application/octet-stream'#13#10 + framing +
-        'Expect: 100-continue'#13#10#13#10);
+      if HeaderCallbacks then
+        route := '/wire-callbacks/upload'
+      else
+        route := '/wire-buffered/upload';
+      c.SndLow('POST ' + route + ' HTTP/1.1'#13#10'Host: localhost'#13#10 +
+        'X-Stream-Allow: yes'#13#10'Content-Type: application/octet-stream'#13#10 +
+        framing + 'Expect: 100-continue'#13#10#13#10);
       c.SockRecvLn(status);
       if not Check(PosEx(' 100 ', status) > 0) or not Check(c.GetHeader(true)) then
         exit;
@@ -14530,6 +14552,9 @@ var
           exit;
       until false;
       Check(PosEx('POST /upload HTTP/1.1', req) = 1, 'upstream target');
+      if HeaderCallbacks then
+        Check(PosEx(#13#10'X-Stream-Callback: yes'#13#10, req) > 0,
+          'header callback before upload completion');
       CheckEqual(copy(req, n + 4, MaxInt), first, 'first payload before completion');
       if Aborted then
       begin
@@ -14854,6 +14879,12 @@ begin
     if not Check(listener <> nil, 'buffered origin listener') then
       exit;
     settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire-buffered');
+    with settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire-callbacks') do
+    begin
+      RequestCallbacksHeadersOnly := true;
+      OnAuthorize := env.AuthorizeStream;
+      OnUpstreamRequest := env.ForwardStream;
+    end;
     with settings.AddAsyncProxy('http://127.0.0.1:' + env.RefusedPort, 'down-buffered') do
       ResponseHeaders := _Json('{"X-Policy-Error":"$request_uri","Server":null}');
     proxy := THttpProxyServer.Create(settings);
@@ -14980,6 +15011,8 @@ begin
     CheckEqual(client.Content, payload, 'request larger than the pipe');
     CheckStreamedRequest(false, false, 0);
     CheckStreamedRequest(true, false, 0);
+    CheckStreamedRequest(false, false, 0, true);
+    CheckStreamedRequest(true, false, 0, true);
     CheckStreamedRequest(false, true, 0);
     CheckStreamedRequest(true, true, 0);
     CheckStreamedRequest(false, false, 103);
@@ -15385,20 +15418,160 @@ var
     st := [];
   end;
 
-  function SetSt: boolean;
+  function SetSt(KeepAlive: boolean = false): boolean;
   var
     endtix: Int64;
   begin
-    // OnClose() runs before the connection is removed from the registry.
-    // Wait for that boundary to detect even a late duplicate notification.
     endtix := GetTickCount64 + 5000;
-    while (async.Async.ConnectionCount <> 0) and
-          (GetTickCount64 < endtix) do
-      SleepHiRes(1);
-    result := Check(async.Async.ConnectionCount = 0, 'client closed');
-    safe.Lock;
-    st := asyncstates;
-    safe.UnLock;
+    if KeepAlive then
+    begin
+      repeat
+        safe.Lock;
+        st := asyncstates;
+        safe.UnLock;
+        if st * [hcsFinished, hcsFailed] <> [] then
+          break;
+        SleepHiRes(1);
+      until GetTickCount64 >= endtix;
+      result := Check(hcsFinished in st, 'client finished') and
+                Check(async.Async.ConnectionCount = 1, 'client retained');
+    end
+    else
+    begin
+      while (async.Async.ConnectionCount <> 0) and
+            (GetTickCount64 < endtix) do
+        SleepHiRes(1);
+      safe.Lock;
+      st := asyncstates;
+      safe.UnLock;
+      result := CheckUtf8(async.Async.ConnectionCount = 0,
+        'client closed: count=% status=% finished=% failed=%',
+        [async.Async.ConnectionCount, asyncstatus,
+         asyncfinished, asyncfailed]);
+    end;
+  end;
+
+  function CheckReuse: boolean;
+  var
+    raw: TCrtSocket;
+    peer: TNetSocket;
+    addr: TNetAddr;
+    c: THttpAsyncClientConnection;
+    handle: TConnectionAsyncHandle;
+    req, part, reply, expected, body: RawByteString;
+    met, ctype: RawUtf8;
+    res: TNetResult;
+    j: integer;
+    n: PtrInt;
+    deadline: Int64;
+  begin
+    result := false;
+    handle := 0;
+    peer := nil;
+    raw := TCrtSocket.Bind('127.0.0.1:0');
+    try
+      if not Check(raw <> nil) then
+        exit;
+      for j := 0 to 2 do
+      begin
+        ResetSt;
+        CheckUtf8(uri.From('http://127.0.0.1:' + raw.Port + '/x' +
+          UInt32ToUtf8(j)), 'reuse uri');
+        met := 'GET';
+        body := '';
+        ctype := '';
+        if j = 1 then
+        begin
+          met := 'POST';
+          body := 'reuse'#0'body';
+          ctype := BINARY_CONTENT_TYPE;
+        end;
+        deadline := GetTickCount64 + 5000;
+        repeat
+          res := async.Clients.StartRequest(self, uri, met, '', '', nil,
+            DoHttpAsyncClientState, @c, [low(TOnHttpClientState) ..
+            high(TOnHttpClientState)], body, ctype, false, '', nil, -1,
+            [hosNonBlocking], '', true, handle);
+          if (handle = 0) or
+             (res <> nrRetry) then
+            break;
+          SleepHiRes(1); // only the test waits for the terminal callback to unlock
+        until GetTickCount64 >= deadline;
+        if not Check(res = nrOk, 'start or reuse client') then
+          exit;
+        if handle = 0 then
+        begin
+          handle := c.Handle;
+          if not Check(neRead in raw.Sock.WaitFor(5000, [neRead]), 'origin ready') or
+             not Check(raw.Sock.Accept(peer, addr, false) = nrOk, 'origin accept') then
+            exit;
+        end
+        else
+          CheckEqual(c.Handle, handle, 'same connection handle');
+        req := '';
+        deadline := GetTickCount64 + 5000;
+        repeat
+          if not Check(peer.RecvWait(5000, part) = nrOk, 'request on original socket') then
+            exit;
+          Append(req, part);
+          n := PosEx(#13#10#13#10, req);
+          if (n <> 0) and
+             (length(req) >= n + 3 + length(body)) then
+            break;
+          if not Check((length(req) < 65536) and
+                       (GetTickCount64 < deadline), 'complete request') then
+            exit;
+        until false;
+        Check(PosEx(met + ' /x' + UInt32ToUtf8(j) + ' HTTP/1.1', req) = 1);
+        CheckEqual(copy(req, n + 4, MaxInt), body, 'exact reused request body');
+        Check(not (neRead in raw.Sock.WaitFor(0, [neRead])), 'no second dial');
+        case j of
+          0:
+            begin
+              expected := 'one';
+              reply := 'HTTP/1.1 200 OK'#13#10'Content-Length: 3'#13#10#13#10'one';
+            end;
+          1:
+            begin
+              expected := 'two';
+              reply := 'HTTP/1.1 200 OK'#13#10'Transfer-Encoding: chunked'#13#10#13#10 +
+                '3'#13#10'two'#13#10'0'#13#10#13#10;
+            end;
+        else
+          expected := 'end';
+          reply := 'HTTP/1.1 200 OK'#13#10'Connection: close'#13#10 +
+            'Content-Length: 3'#13#10#13#10'end';
+        end;
+        if not Check(peer.SendAll(pointer(reply), length(reply)) = nrOk) or
+           not SetSt(j < 2) then
+          exit;
+        CheckEqual(asyncstatus, HTTP_SUCCESS);
+        CheckEqual(asyncbody, expected, 'reused response body');
+        CheckEqual(asyncfinished, 1, 'one completion per request');
+        CheckEqual(asyncfailed, 0, 'no spurious failure');
+      end;
+      if not Check(peer.RecvWait(5000, part) = nrClosed, 'connection close honored') then
+        exit;
+      deadline := GetTickCount64 + 5000;
+      repeat
+        res := async.Clients.StartRequest(self, uri, 'GET', '', '', nil,
+          DoHttpAsyncClientState, nil, [low(TOnHttpClientState) ..
+          high(TOnHttpClientState)], '', '', false, '', nil, -1,
+          [hosNonBlocking], '', true, handle);
+        if res <> nrRetry then
+          break;
+        SleepHiRes(1);
+      until GetTickCount64 >= deadline;
+      Check(res = nrClosed, 'no replacement after close');
+      Check(not (neRead in raw.Sock.WaitFor(0, [neRead])), 'no silent redial');
+      result := true;
+    finally
+      if handle <> 0 then
+        async.Async.ConnectionRemove(handle);
+      if peer <> nil then
+        peer.ShutdownAndClose(true);
+      raw.Free;
+    end;
   end;
 
   function CheckOriginClose(const Reply: RawByteString): boolean;
@@ -15647,7 +15820,9 @@ begin
     if not CheckOriginClose('') then
       exit;
     if not CheckOriginClose('HTTP/1.1 200 OK'#13#10 +
-         'Content-Length: 12'#13#10#13#10'abc') then // truncated body
+         'Content-Length: 12'#13#10#13#10'abc') then
+      exit;
+    if not CheckReuse then
       exit;
     if not CheckRawDial then
       exit;
