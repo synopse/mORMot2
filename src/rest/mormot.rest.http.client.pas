@@ -713,6 +713,7 @@ procedure TRestHttpClientGeneric.InternalUri(var Call: TRestUriParams);
 var
   Head, Content, ContentType: RawUtf8;
   P, PBeg, bak: PUtf8Char;
+  mime: TMimeType;
   res: Int64Rec;
   log: ISynLog;
 begin
@@ -739,8 +740,15 @@ begin
         end;
         P := GotoNextLineSmall(P);
       until P^ = #0;
-    if Content <> '' then // always favor content type from binary
-      GetMimeContentTypeFromBuffer(Content, ContentType);
+    if Content <> '' then
+    begin
+      mime := GetMimeContentTypeFromMemory(pointer(Content), length(Content));
+      // A RawBlob holding a JSON file is not a JSON argument list.
+      if (mime <> mtUnknown) and
+         ((mime <> mtJson) or
+          not IdemPropNameU(ContentType, BINARY_CONTENT_TYPE)) then
+        ContentType := MIME_TYPE[mime];
+    end;
     if fUriPrefix <> '' then
       Call.Url := fUriPrefix + Call.Url;
     if fCustomHeader <> '' then
