@@ -1277,8 +1277,9 @@ type
     function AddProxy(const remoteuri: RawUtf8; const localuri: RawUtf8 = ''): THttpProxyUrlSettings;
     /// route HTTP requests to a remote server through the main async server
     // - reuses THttpAsyncServer.Clients and its existing sockets/thread pool
-    // - supports GET/HEAD/POST/PUT/DELETE/OPTIONS/PATCH with buffered bodies
-    // - request/response bodies are limited to 8 MiB; upgrades are not handled
+    // - streams framed request and response bodies when possible
+    // - request bodies and buffered responses are limited to 8 MiB
+    // - upgrades are not handled yet
     function AddAsyncProxy(const remoteuri: RawUtf8;
       const localuri: RawUtf8 = ''): THttpProxyUrlSettings;
     /// create a THttpProxyUrlSettings definition as FastCGI application
@@ -1555,7 +1556,8 @@ type
     function ExecuteRoute(Ctxt: THttpServerRequestAbstract; Early: boolean): cardinal;
     function OnGetHeadLocalFolder(Ctxt: THttpServerRequest; const Uri: TUriMatchName): cardinal;
     function OnGetHeadRemoteUri(Ctxt: THttpServerRequest; var Uri: TUriMatchName): cardinal;
-    function OnAsyncProxy(Ctxt: THttpServerRequest; One: THttpProxyUrl): cardinal;
+    function OnAsyncProxy(Ctxt: THttpServerRequest; One: THttpProxyUrl;
+      aFront: THttpAsyncServerConnection = nil): cardinal;
     function OnFastCgi(Ctxt: THttpServerRequest; const Uri: TUriMatchName): cardinal;
     function OnFastCgiIndex(Ctxt: THttpServerRequest; const Uri: TUriMatchName;
       One: THttpProxyUrl; var Path: TSynTempAdder): cardinal;
@@ -2845,7 +2847,7 @@ type
     Handle: TConnectionAsyncHandle;
     Limit: integer;
     StreamResponse: boolean;
-    Pipe: TAsyncPipeStream;
+    RequestPipe, Pipe: TAsyncPipeStream;
     destructor Destroy; override;
     function StartResponse(Connection: THttpAsyncClientConnection): boolean;
     function OnState(Sender: TObject; State: TOnHttpClientState;
@@ -2867,8 +2869,10 @@ type
     Limit: integer;
     Remote: TUri;
     Head: TProxyHeaderContext;
-    function StartBuffered(var Upstream: TUri; const UpstreamHeaders: RawUtf8): cardinal;
-    function StartRoute(One: THttpProxyUrl): cardinal;
+    function Start(var Upstream: TUri; const UpstreamHeaders: RawUtf8;
+      aFront: THttpAsyncServerConnection = nil): cardinal;
+    function StartRoute(One: THttpProxyUrl;
+      aFront: THttpAsyncServerConnection): cardinal;
   end;
 
 
@@ -3141,6 +3145,8 @@ end;
 
 destructor THttpProxyUpstream.Destroy;
 begin
+  if RequestPipe <> nil then
+    RequestPipe.Release;
   if Pipe <> nil then
     Pipe.Release;
   inherited Destroy;
@@ -3190,7 +3196,17 @@ begin
   result := soContinue;
   case State of
     hcsBeforeSendHeaders:
-      http^.ContentMaxSize := Limit;
+      begin
+        http^.ContentMaxSize := Limit;
+        if RequestPipe <> nil then
+          RequestPipe.SetReader(Connection.Handle);
+      end;
+    hcsAfterSendHeaders:
+      if RequestPipe <> nil then
+      begin
+        RequestPipe.ReaderDone(true);
+        RequestPipe := nil;
+      end;
     hcsHeadersReceived:
       if (Connection.ResponseStatus = HTTP_NOCONTENT) or
          (Connection.ResponseStatus = HTTP_NOTMODIFIED) then
@@ -3218,6 +3234,12 @@ begin
         if Connection.StartFailed then
           exit; // the synchronous caller owns setup failure and the exchange
         try
+          if (RequestPipe <> nil) and
+             (http^.ContentStream = RequestPipe) then
+          begin
+            http^.ContentStream := nil;
+            http^.ContentStreamOptions := [];
+          end;
           if Pipe <> nil then
           begin
             http^.ContentStream := nil;
@@ -3244,6 +3266,10 @@ begin
             Server.AsyncResponse(Handle, 'Upstream request failed', TEXT_CONTENT_TYPE,
               HTTP_BADGATEWAY, Policy.ErrorHeaders);
         finally
+          // let the normal error response detach an incomplete frontend body
+          if (State = hcsFailed) and
+             (RequestPipe <> nil) then
+            RequestPipe.Abort;
           Free;
         end;
       end;
@@ -3252,10 +3278,12 @@ end;
 
 { TAsyncProxyRequest }
 
-function TAsyncProxyRequest.StartBuffered(var Upstream: TUri;
-  const UpstreamHeaders: RawUtf8): cardinal;
+function TAsyncProxyRequest.Start(var Upstream: TUri;
+  const UpstreamHeaders: RawUtf8; aFront: THttpAsyncServerConnection): cardinal;
 var
   exchange: THttpProxyUpstream;
+  http: PHttpRequestContext;
+  bodylen: Int64;
 begin
   result := HTTP_BADREQUEST;
   if (Ctxt = nil) or
@@ -3266,8 +3294,11 @@ begin
      (PosExChar(' ', Upstream.Address) <> 0) then
     exit;
   result := HTTP_NOTIMPLEMENTED;
-  if (Ctxt.ConnectionHttp = nil) or
-     (hfConnectionUpgrade in Ctxt.ConnectionHttp^.HeaderFlags) then
+  http := Ctxt.ConnectionHttp;
+  if aFront <> nil then
+    http := @aFront.Http;
+  if (http = nil) or
+     (hfConnectionUpgrade in http^.HeaderFlags) then
     exit;
   result := HTTP_UNSUPPORTEDMEDIATYPE;
   if FindNameValue(pointer(Ctxt.InHeaders), 'CONTENT-ENCODING:') <> nil then
@@ -3295,7 +3326,7 @@ begin
     if not Head.Parse(UpstreamHeaders, [phRequest]) then
       exit;
   end
-  else if hroHeadersUnfiltered in Ctxt.ConnectionHttp^.Options then
+  else if hroHeadersUnfiltered in http^.Options then
     if not Head.Parse(Ctxt.InHeaders, [phRequest, phStripIdentity]) then
       exit;
   exchange := THttpProxyUpstream.Create;
@@ -3307,11 +3338,25 @@ begin
     exchange.Handle := Ctxt.AsyncHandle;
     exchange.Limit := Limit;
     exchange.StreamResponse := Settings <> nil;
+    bodylen := -1;
+    if aFront <> nil then
+    begin
+      if not (hfTransferChunked in http^.HeaderFlags) then
+        bodylen := http^.ContentLength;
+      exchange.RequestPipe := TAsyncPipeStream.Create(Server.Async, 0, exchange.Handle);
+      exchange.RequestPipe.ExpectedSize := bodylen;
+      result := HTTP_SERVERERROR;
+      if not aFront.SetAsyncRequestStream(exchange.RequestPipe,
+          exchange.RequestPipe.WriterDone) then
+        exit;
+      exchange.RequestPipe.Retain; // still under the frontend lock
+    end;
     result := HTTP_BADGATEWAY;
     if Server.Clients.StartRequest(nil, Upstream, Ctxt.Method, Head.Headers, '',
-         nil, exchange.OnState, nil, [hcsBeforeSendHeaders, hcsHeadersReceived, hcsFinished, hcsFailed],
-         Ctxt.InContent, Ctxt.InContentType,
-         {aProxyHeaders=}true, Head.UpstreamHost) = nrOk then
+         nil, exchange.OnState, nil, [hcsBeforeSendHeaders, hcsAfterSendHeaders,
+          hcsHeadersReceived, hcsFinished, hcsFailed], Ctxt.InContent,
+         Ctxt.InContentType, {aProxyHeaders=}true, Head.UpstreamHost,
+         exchange.RequestPipe, bodylen) = nrOk then
     begin
       exchange := nil; // terminal callback owns the exchange, possibly already freed
       result := HTTP_ASYNCRESPONSE;
@@ -3347,7 +3392,8 @@ end;
 const
   PROXY_BUFFERED_MAX = 8 shl 20; // per buffered request or response body
 
-function TAsyncProxyRequest.StartRoute(One: THttpProxyUrl): cardinal;
+function TAsyncProxyRequest.StartRoute(One: THttpProxyUrl;
+  aFront: THttpAsyncServerConnection): cardinal;
 var
   p, q, e: PUtf8Char;
   prefixlen: PtrInt;
@@ -3389,7 +3435,7 @@ begin
   if One.fResponseCapture <> nil then
     CaptureProxyHeaderValues(Ctxt, One.fResponseCapture, ResponseValues);
   Limit := PROXY_BUFFERED_MAX;
-  result := StartBuffered(Remote, '');
+  result := Start(Remote, '', aFront);
 end;
 
 
@@ -3401,7 +3447,7 @@ begin
   req.Ctxt := Ctxt;
   req.Settings := nil;
   req.Limit := MaxBytes;
-  result := req.StartBuffered(Upstream, UpstreamHeaders);
+  result := req.Start(Upstream, UpstreamHeaders);
 end;
 
 
@@ -6752,13 +6798,13 @@ begin
 end;
 
 function THttpProxyServer.OnAsyncProxy(Ctxt: THttpServerRequest;
-  One: THttpProxyUrl): cardinal;
+  One: THttpProxyUrl; aFront: THttpAsyncServerConnection): cardinal;
 var
   req: TAsyncProxyRequest;
 begin
   req.Ctxt := Ctxt;
   req.Server := fServer;
-  result := req.StartRoute(One);
+  result := req.StartRoute(One, aFront);
   if (acoAuditLog in fServer.Async.Options) and
      (result >= 400) and
      (result <= 599) then
@@ -6929,8 +6975,21 @@ begin
   end;
   if Early then
   begin
-    // routing, ACL, authentication and size checks are already done
-    result := 0; // let the normal path receive the body and dispatch
+    // preserve buffered dispatch for callbacks which may inspect the body
+    if (one.Source = hpsAsyncProxy) and
+       (http <> nil) and
+       (http^.State in [hrsGetBodyChunkedHexFirst, hrsGetBodyContentLengthFirst]) and
+       not (hfConnectionUpgrade in http^.HeaderFlags) and
+       (http^.ContentEncoding = nil) and
+       (FindNameValue(pointer(Ctxt.InHeaders), 'CONTENT-ENCODING:') = nil) and
+       not PropNameEquals(Ctxt.InContentType, STATICFILE_CONTENT_TYPE) and
+       not Assigned(one.Settings.OnAuthorize) and
+       not Assigned(one.Settings.OnUpstreamRequest) and
+       not Assigned(fServer.OnBodyDownload) then
+      result := OnAsyncProxy(THttpServerRequest(Ctxt), one,
+        THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection))
+    else
+      result := 0; // let the normal path receive the body and dispatch
     exit;
   end;
   // actual request processing

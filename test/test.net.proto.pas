@@ -14471,6 +14471,118 @@ var
     end;
   end;
 
+  procedure CheckStreamedRequest(Chunked, Aborted: boolean);
+  const
+    REPLY: RawByteString = 'HTTP/1.1 200 OK'#13#10'Content-Length: 2'#13#10#13#10'ab';
+    NEXT: RawByteString = 'GET /api/after HTTP/1.1'#13#10'Host: localhost'#13#10#13#10;
+  var
+    c: THttpSocket;
+    peer: TNetSocket;
+    remote: TNetAddr;
+    req, part, first, last: RawByteString;
+    status, framing: RawUtf8;
+    n: PtrInt;
+    deadline: Int64;
+  begin
+    peer := nil;
+    c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
+    try
+      if not Check(c <> nil) then
+        exit;
+      c.CreateSockIn;
+      if Chunked then
+      begin
+        framing := 'Transfer-Encoding: chunked'#13#10;
+        first := '00000001'#13#10'a'#13#10;
+        last := '00000001'#13#10'b'#13#10'0'#13#10#13#10;
+      end
+      else
+      begin
+        framing := 'Content-Length: 2'#13#10;
+        first := 'a';
+        last := 'b';
+      end;
+      c.SndLow('POST /wire-buffered/upload HTTP/1.1'#13#10'Host: localhost'#13#10 +
+        'Content-Type: application/octet-stream'#13#10 + framing +
+        'Expect: 100-continue'#13#10#13#10);
+      c.SockRecvLn(status);
+      if not Check(PosEx(' 100 ', status) > 0) or not Check(c.GetHeader(true)) then
+        exit;
+      if Chunked then
+        c.SndLow('1'#13#10'a'#13#10)
+      else
+        c.SndLow('a');
+      // the origin must receive payload before the frontend finishes its body
+      if not Check(neRead in listener.Sock.WaitFor(5000, [neRead]), 'early dial') or
+         not Check(listener.Sock.Accept(peer, remote, false) = nrOk) then
+        exit;
+      deadline := GetTickCount64 + 5000;
+      repeat
+        if not Check(peer.RecvWait(5000, part) = nrOk, 'streamed request bytes') then
+          exit;
+        Append(req, part);
+        n := PosEx(#13#10#13#10, req);
+        if (n <> 0) and
+           (length(req) >= n + 3 + length(first)) then
+          break;
+        if not Check((length(req) < 65536) and
+                     (GetTickCount64 < deadline), 'streamed request headers') then
+          exit;
+      until false;
+      Check(PosEx('POST /upload HTTP/1.1', req) = 1, 'upstream target');
+      CheckEqual(copy(req, n + 4, MaxInt), first, 'first payload before completion');
+      if Aborted then
+      begin
+        FreeAndNil(c);
+        Check(peer.RecvWait(5000, part) = nrClosed, 'aborted upload closes origin');
+        exit;
+      end;
+      if Chunked then
+        c.SndLow('1'#13#10'b'#13#10'0'#13#10'X-Upload-Trailer: ignored'#13#10#13#10 + NEXT)
+      else
+        c.SndLow('b' + NEXT);
+      SetLength(part, length(last));
+      if not Check(peer.RecvAll(5000, pointer(part), length(part)) = nrOk) then
+        exit;
+      CheckEqual(part, last, 'exact remaining payload and framing');
+      if not Check(peer.SendAll(pointer(REPLY), length(REPLY)) = nrOk) then
+        exit;
+      c.SockRecvLn(status);
+      if not Check(PosEx(' 200 ', status) > 0) or not Check(c.GetHeader(true)) then
+        exit;
+      c.GetBody;
+      CheckEqual(c.Http.Content, 'ab');
+      c.SockRecvLn(status);
+      if not Check(PosEx(' 200 ', status) > 0) or not Check(c.GetHeader(true)) then
+        exit;
+      CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-REQUEST'), 'GET /base/after');
+      c.GetBody;
+    finally
+      if peer <> nil then
+        peer.ShutdownAndClose(true);
+      c.Free;
+    end;
+  end;
+
+  procedure CheckFailedUpload;
+  var
+    c: THttpSocket;
+    status: RawUtf8;
+  begin
+    c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
+    try
+      if not Check(c <> nil) then
+        exit;
+      c.CreateSockIn;
+      c.SndLow('POST /down-buffered/failure HTTP/1.1'#13#10'Host: localhost'#13#10 +
+        'Content-Length: 100000'#13#10#13#10);
+      c.SockRecvLn(status);
+      Check(PosEx(' 502 ', status) > 0, 'upstream refusal before upload completion');
+    finally
+      c.Free;
+    end;
+  end;
+
 begin
   env := TAsyncHttpProxyTest.Create;
   client := nil;
@@ -14713,6 +14825,15 @@ begin
     CheckEqual(length(client.Content), 9 shl 20, 'above old buffered response limit');
     CheckEqual(crc32cHash(client.Content),
       crc32cHash(RawUtf8OfChar('l', 9 shl 20)), 'large streamed response');
+    payload := RandomWinAnsi(2 shl 20);
+    Append(payload, #0);
+    CheckEqual(client.Post('/api/upload', payload, BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
+    CheckEqual(client.Content, payload, 'request larger than the pipe');
+    CheckStreamedRequest(false, false);
+    CheckStreamedRequest(true, false);
+    CheckStreamedRequest(false, true);
+    CheckStreamedRequest(true, true);
+    CheckFailedUpload;
     CheckRejectedStream;
     CheckPipeline;
     CheckFragmentedPipeline(false, false);
