@@ -10688,21 +10688,24 @@ var
   reader: TAsyncPipeReadStream;
 begin
   result := HTTP_SUCCESS;
-  if Ctxt.Url = '/pipe' then
+  if (Ctxt.Url = '/pipe') or
+     (Ctxt.Url = '/chunkpipe') then
   begin
     req := Ctxt as THttpServerRequest;
-    if not (req.Server is THttpAsyncServer) or (outpipe <> nil) then
+    if not (req.Server is THttpAsyncServer) or
+       (outpipe <> nil) then
     begin
       result := HTTP_SERVERERROR;
       exit;
     end;
     outpipe := TAsyncPipeStream.Create(THttpAsyncServer(req.Server).Async,
       req.AsyncHandle, 0, 512); // eight bufferfuls: enough readiness edges
-    outpipe.ExpectedSize := 4096;
+    if Ctxt.Url = '/pipe' then
+      outpipe.ExpectedSize := 4096;
     reader := TAsyncPipeReadStream.Create;
     reader.Pipe := outpipe;
     result := req.SetOutStream(reader, [hosOwned, hosNonBlocking],
-      BINARY_CONTENT_TYPE, 4096);
+      BINARY_CONTENT_TYPE, outpipe.ExpectedSize);
   end
   else if Ctxt.Url = '/nonblocking' then
     result := Ctxt.SetOutStream(TRawByteStringStream.Create('123'),
@@ -10831,10 +10834,10 @@ var
     end;
   end;
 
-  procedure CheckAsyncPipe;
+  procedure CheckAsyncPipe(Chunked: boolean);
   var
     raw: TCrtSocket;
-    line, headers, value: RawUtf8;
+    line, headers, value, url: RawUtf8;
     data: RawByteString;
     pos, n: integer;
     deadline: Int64;
@@ -10843,7 +10846,8 @@ var
     begin
       raw.SockSend(['GET ', url, ' HTTP/1.1']);
       raw.SockSend(hosthead);
-      if url = '/pipe' then
+      if (url = '/pipe') or
+         (url = '/chunkpipe') then
         raw.SockSend('Range: bytes=0-9') // non-blocking is always sequential
       else
         raw.SockSend('Range: bytes=0-63'); // ordinary range after pipe completion
@@ -10874,23 +10878,38 @@ var
       until line = '';
       value := '';
       FindNameValue(headers, 'CONTENT-LENGTH:', value);
-      result := GetInteger(pointer(value));
+      if value = '' then
+        result := -1
+      else
+        result := GetInteger(pointer(value));
     end;
 
   begin
     raw := TCrtSocket.Open('127.0.0.1', srv.SockPort, nlTcp, 5000);
     try
       raw.CreateSockIn;
-      SendGet('/pipe', 'keep-alive');
-      if not CheckEqual(ReadHeader('/pipe', ' 200 '), 4096, 'pipe length') then
+      if Chunked then
+        url := '/chunkpipe'
+      else
+        url := '/pipe';
+      SendGet(url, 'keep-alive');
+      n := ReadHeader(url, ' 200 ');
+      if Chunked then
+      begin
+        CheckEqual(n, -1, 'no content length');
+        value := '';
+        FindNameValue(headers, 'TRANSFER-ENCODING:', value);
+        CheckEqual(value, 'chunked', 'chunked stream header');
+      end
+      else if not CheckEqual(n, 4096, 'pipe length') then
         exit;
       value := '';
       FindNameValue(headers, 'ACCEPT-RANGES:', value);
       CheckEqual(value, 'none', 'pipe no range');
       if not Check(outpipe <> nil, 'pipe created') then
         exit;
-      // the header was sent with an empty pipe: the producer now repeatedly
-      // fills its tiny buffer, without occupying an async worker or a timer
+      if Chunked then
+        SendGet('/ram', 'close'); // pipeline before the stream is complete
       pos := 0;
       deadline := GetTickCount64 + 5000;
       repeat
@@ -10900,18 +10919,101 @@ var
         inc(pos, n);
         if n = 0 then
           SleepHiRes(1);
-      until (pos = 4096) or (GetTickCount64 >= deadline);
+      until (pos = 4096) or
+            (GetTickCount64 >= deadline);
       if not CheckEqual(pos, 4096, 'pipe produced') then
         exit;
-      data := raw.SockInRead(4096);
+      if Chunked then
+      begin
+        data := '';
+        pos := 0;
+        repeat
+          line := '';
+          raw.SockRecvLn(line);
+          n := ParseHex0x(pointer(line), true);
+          if not Check((n > 0) and
+                       (n <= 4096 - pos), 'chunk size') then
+            exit;
+          data := data + raw.SockInRead(n);
+          inc(pos, n);
+          line := '';
+          raw.SockRecvLn(line);
+          CheckEqual(line, '', 'chunk crlf');
+        until pos = 4096;
+        outpipe.Finish; // wake the reader even if no payload remains
+        line := '';
+        raw.SockRecvLn(line);
+        CheckEqual(line, '0', 'last chunk');
+        line := '';
+        raw.SockRecvLn(line);
+        CheckEqual(line, '', 'last chunk crlf');
+      end
+      else
+        data := raw.SockInRead(4096);
       CheckEqual(data, copy(outdata, 1, 4096), 'pipe content');
-      // the pipe response used the normal completion/rearm path: on POSIX
-      // the first read subscription may be installed by the background writer
-      SendGet('/ram', 'close');
+      if not Chunked then
+        SendGet('/ram', 'close');
       if CheckEqual(ReadHeader('/ram after pipe', ' 206 '), 64, 'after pipe length') then
+      begin
         CheckEqual(raw.SockInRead(64), copy(outdata, 1, 64), 'after pipe content');
+        FreeAndNil(outpipe); // the following response confirms stream completion
+      end;
     finally
       raw.Free;
+    end;
+  end;
+
+  procedure CheckChunkBody(Http10, Aborted: boolean);
+  var
+    ctx: THttpRequestContext;
+    pipe: TAsyncPipeStream;
+    data: RawUtf8;
+  begin
+    FillCharFast(ctx, SizeOf(ctx), 0);
+    ctx.Reset;
+    ctx.CommandMethod := 'GET';
+    pipe := TAsyncPipeStream.Create(nil, 0, 0, 4);
+    try
+      if Http10 then
+        include(ctx.ResponseFlags, rfHttp10);
+      CheckEqual(ctx.ContentFromStream(pipe, 0, -1, [hosNonBlocking]),
+        HTTP_SUCCESS, 'unknown stream');
+      Check(ctx.ProcessBody(ctx.Head, 4) = hrpWait, 'empty stream waits');
+      CheckEqual(ctx.ContentLength, -1);
+      if Aborted then
+      begin
+        pipe.Abort;
+        Check(ctx.ProcessBody(ctx.Head, 4) = hrpAbort, 'abort is not eof');
+        CheckEqual(ctx.Head.Len, 0, 'abort has no terminator');
+        exit;
+      end;
+      data := 'ab'#0'c';
+      CheckEqual(pipe.Write(pointer(data)^, 4), 4);
+      pipe.Finish; // buffered bytes must still be readable
+      CheckEqual(pipe.Write(pointer(data)^, 1), -1, 'write after finish');
+      Check(ctx.ProcessBody(ctx.Head, 4) = hrpSend, 'drain finished pipe');
+      ctx.Head.AsText(data);
+      if Http10 then
+        CheckEqual(data, 'ab'#0'c', 'http/1.0 raw body')
+      else
+        CheckEqual(data, '00000004'#13#10'ab'#0'c'#13#10, 'chunk frame');
+      ctx.Head.Reset;
+      if Http10 then
+      begin
+        Check(ctx.ProcessBody(ctx.Head, 4) = hrpDone, 'http/1.0 eof');
+        Check(ctx.State = hrsResponseDone);
+        CheckEqual(ctx.Head.Len, 0);
+      end
+      else
+      begin
+        Check(ctx.ProcessBody(ctx.Head, 4) = hrpSend, 'chunked eof');
+        ctx.Head.AsText(data);
+        CheckEqual(data, '0'#13#10#13#10, 'last frame');
+      end;
+      CheckEqual(ctx.ContentLength, 0, 'stream completed');
+    finally
+      ctx.Reset;
+      pipe.Free;
     end;
   end;
 
@@ -10946,7 +11048,10 @@ begin
   TSynLog.Family.ExceptionIgnore.AddSeveral([EHttpServer, EStreamError]);
   outdata := RandomWinAnsi(3 shl 20); // 3MB, way above any socket buffer
   CheckEqual(length(outdata), 3 shl 20, 'outdata');
-  // two SetOutStream() guards which need no server at all
+  CheckChunkBody(false, false);
+  CheckChunkBody(true, false);
+  CheckChunkBody(false, true);
+  // validate stream guards without a server
   req := THttpServerRequest.Create(nil, 0, nil, 0, [], nil);
   try
     // a stream raising in Read() should be reported, not let escape: the
@@ -10957,15 +11062,15 @@ begin
     CheckEqual(req.OutContent, '', 'buffer raise void');
     CheckEqual(req.RespStatus, HTTP_SERVERERROR, 'buffer raise status');
     Check(req.OutContentStream = nil, 'buffer raise freed');
-    // a stream with no measurable size and no supplied length is refused,
-    // since the send loop always emits a Content-Length: header
+    // ordinary streams still require a known length
     CheckEqual(req.SetOutStream(TRaiseSeekStream.Create('123'), [hosOwned]),
       HTTP_SERVERERROR, 'no length refused');
     Check(req.OutContentStream = nil, 'no length freed');
-    // even a measurable Size is not a promised length for a growing stream
     CheckEqual(req.SetOutStream(TRawByteStringStream.Create('123'),
-      [hosOwned, hosNonBlocking]), HTTP_SERVERERROR, 'non-blocking length');
-    Check(req.OutContentStream = nil, 'non-blocking length freed');
+      [hosOwned, hosNonBlocking]), HTTP_SUCCESS, 'unknown non-blocking length');
+    Check(not req.OutContentStreamToBuffer, 'unknown stream not bufferable');
+    Check(req.OutContentStream = nil, 'unknown stream freed');
+    req.RespStatus := HTTP_SUCCESS;
     CheckEqual(req.SetOutStream(TRawByteStringStream.Create('123'),
       [hosOwned, hosNonBlocking], BINARY_CONTENT_TYPE, 3), HTTP_SUCCESS,
       'non-blocking explicit length');
@@ -11039,7 +11144,8 @@ begin
           WaitFreed(1, 'ram freed'); // aOwned=true: released once sent
           if fam = 2 then
           begin
-            CheckAsyncPipe; // also exercise the non-blocking/direct write path
+            CheckAsyncPipe(false);
+            CheckAsyncPipe(true);
             continue; // the other range/header/ownership cases were tested above
           end;
           // a Range: request should be served like a static file does
@@ -11175,7 +11281,10 @@ begin
         CheckEqual(body, copy(outdata, 1001, 100), 'offset 206 body');
         WaitFreed(11, 'raw freed'); // 2 x /ram + /notfound + /routed owned one
         if fam <> 0 then
-          CheckAsyncPipe
+        begin
+          CheckAsyncPipe(false);
+          CheckAsyncPipe(true);
+        end
         else
         begin
           status := RawGet('/nonblocking', '', headers, @body);

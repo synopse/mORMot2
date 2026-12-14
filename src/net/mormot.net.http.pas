@@ -384,10 +384,9 @@ type
   // return an 'Accept-Ranges: none' header instead - note that a
   // TStreamWithNoSeek, or a stream raising on Position/Size, is detected as
   // such by itself, so this option is only needed for other classes
-  // - hosNonBlocking requires a known length and implies hosNoRange: Read()
-  // must not block, 0 means no data yet, and a negative result means failure
-  // (including premature EOF) - the producer must notify the async server
-  // when data or failure becomes available, even after an empty Read()
+  // - hosNonBlocking implies hosNoRange and requires producer notifications
+  // - read returns 0 on wait, STREAM_READ_EOF on unknown-length completion
+  // - any other negative result aborts the response
   // - on input, hosNonBlocking in ContentStreamOptions similarly allows a
   // short Write(), 0 means wait for sink readiness, negative means failure
   THttpOutStreamOption = (
@@ -613,7 +612,7 @@ type
     // by ProcessDone once the response has been sent
     // - hosNoRange or hosNonBlocking serves no range: an 'Accept-Ranges: none'
     // header is returned instead, and any Range: request is ignored
-    // - hosNonBlocking makes ProcessBody() return hrpWait on an empty Read()
+    // - hosNonBlocking allows aLength=-1 and returns hrpWait on empty Read()
     // - returns HTTP_SUCCESS or HTTP_RANGENOTSATISFIABLE
     function ContentFromStream(aStream: TStream; aStart, aLength: Int64;
       aOptions: THttpOutStreamOptions): integer;
@@ -1163,15 +1162,12 @@ type
     // - a stream supplying less bytes than announced aborts the response and
     // closes the connection, once the headers have been sent
     // - a handler stream should report a Read() failure without raising
-    // - hosNonBlocking is for THttpAsyncServer only: aContentLength must be
-    // supplied explicitly, no Position/Size/Seek is attempted, and a positive
-    // Read() result supplies bytes, 0 means not ready yet, <0 aborts the response
-    // - with hosNonBlocking, the producer must schedule ResumeConnection()
-    // on the corresponding async owner/handle when data or failure is ready,
-    // e.g. via TAsyncPipeStream.Notify(); no progressive-file timer is used
-    // - the length is mandatory: a stream with no Size and no aContentLength
-    // is rejected with HTTP_SERVERERROR, since the send loop always emits a
-    // Content-Length: and has no chunked response encoding
+    // - hosNonBlocking is for THttpAsyncServer only, with no Position/Size/Seek
+    // - read returns 0 on wait, STREAM_READ_EOF on unknown-length completion
+    // - aContentLength=-1 with hosNonBlocking uses chunked HTTP/1.1 output
+    // - for HTTP/1.0, unknown-length output ends with connection close
+    // - the producer must schedule ResumeConnection() on readiness or completion
+    // - other streams still require a known or measurable length
     // - calling it twice does release any previously owned stream
     function SetOutStream(aStream: TStream;
       aOptions: THttpOutStreamOptions = []; const aContentType: RawUtf8 = '';
@@ -4379,7 +4375,10 @@ begin
   if Chunked then
   begin
     // unknown length: HTTP/1.1 chunks it, HTTP/1.0 closes the connection
-    ContentLength := 0;
+    if ContentStream = nil then
+      ContentLength := 0
+    else
+      result^.AppendShort('Accept-Ranges: none'#13#10);
     if rfHttp10 in ResponseFlags then
       include(HeaderFlags, hfConnectionClose)
     else
@@ -4491,41 +4490,84 @@ end;
 
 function THttpRequestContext.ProcessBody(var Dest: TRawByteStringBuffer;
   MaxSize: PtrInt): THttpRequestProcessBody;
+const
+  CHUNK_PREFIX = 10; // eight hex digits and crlf
 var
   buf: PRawByteStringBuffer;
+  framed: boolean;
 begin
   result := hrpAbort;
   // send in the background up to MaxSize (128/256KB typical) content
-  if ContentLength < MaxSize then
-    MaxSize := ContentLength;
+  if ContentLength >= 0 then
+  begin
+    if ContentLength < MaxSize then
+      MaxSize := ContentLength;
+  end
+  else if (ContentStream = nil) or
+          not (hosNonBlocking in ContentStreamOptions) then
+    exit;
   if MaxSize <= 0 then
     exit; // paranoid abort on server logic failure
   if ContentStream <> nil then
   begin
+    framed := (ContentLength < 0) and
+              not (rfHttp10 in ResponseFlags);
     // read straight into the reusable sending buffer when it is empty
     buf := @Dest;
     if Dest.Len <> 0 then
       buf := @Process; // preserve any pending output
-    buf^.Reserve(MaxSize + 32);
-    MaxSize := ContentStream.Read(buf^.Buffer^, MaxSize);
+    if framed then
+    begin
+      buf^.Reserve(MaxSize + CHUNK_PREFIX + 32);
+      MaxSize := ContentStream.Read(PByteArray(buf^.Buffer)[CHUNK_PREFIX], MaxSize);
+    end
+    else
+    begin
+      buf^.Reserve(MaxSize + 32);
+      MaxSize := ContentStream.Read(buf^.Buffer^, MaxSize);
+    end;
     if MaxSize <= 0 then
     begin
       if (MaxSize = 0) and
          (hosNonBlocking in ContentStreamOptions) then
-        result := hrpWait; // the producer will notify when data or failure is ready
-      exit; // otherwise unexpected EOF or error: abort, don't loop on hrpSend
+        result := hrpWait
+      else if (MaxSize = STREAM_READ_EOF) and
+              (ContentLength < 0) then
+      begin
+        ContentLength := 0;
+        if framed then
+        begin
+          Dest.AppendShort('0'#13#10#13#10);
+          result := hrpSend;
+        end
+        else
+        begin
+          State := hrsResponseDone;
+          result := hrpDone;
+        end;
+      end;
+      exit;
     end;
-    if buf = @Dest then
-      Dest.Len := MaxSize
+    if framed then
+    begin
+      // fixed-width hex allows direct read into the frame
+      buf^.AppendShort(CardinalToHexShort(MaxSize));
+      buf^.AppendCRLF;
+      inc(buf^.Len, MaxSize);
+      buf^.AppendCRLF;
+    end
     else
-      Dest.Append(buf^.Buffer, MaxSize);
+      buf^.Len := MaxSize;
+    if buf <> @Dest then
+      Dest.Append(buf^.Buffer, buf^.Len);
   end
   else
   begin
     Dest.Append(fContentPos, MaxSize);
     inc(fContentPos, MaxSize);
   end;
-  dec(ContentLength, MaxSize);
+  if ContentLength >= 0 then
+    dec(ContentLength, MaxSize);
   result := hrpSend;
 end;
 
@@ -5366,11 +5408,11 @@ begin
       fOutContentStreamPos := 0;
     end;
   end;
-  if aContentLength < 0 then
+  if (aContentLength < 0) and
+     not ((aContentLength = -1) and
+          (hosNonBlocking in aOptions)) then
   begin
-    // a stream with no Size and no supplied length: the send loop always
-    // emits a Content-Length:, so fail here instead of a silent empty body
-    OutContentStreamDiscard; // release it if we own it
+    OutContentStreamDiscard;
     result := HTTP_SERVERERROR;
     exit;
   end;

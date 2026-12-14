@@ -2412,6 +2412,19 @@ begin
     fErrorMessage := 'Non-blocking output stream requires an async server';
     exit;
   end;
+  if fOutContentStreamLength < 0 then
+    if (fRespStatus < HTTP_SUCCESS) or
+       (fRespStatus = HTTP_NOCONTENT) or
+       (fRespStatus = HTTP_RESETCONTENT) or
+       (fRespStatus = HTTP_NOTMODIFIED) or
+       (fRespStatus = HTTP_PARTIALCONTENT) or
+       (Context.CommandMethod = 'CONNECT') then
+    begin
+      OutContentStreamDiscard;
+      fRespStatus := HTTP_SERVERERROR;
+      fErrorMessage := 'Invalid status or method for unknown-length output';
+      exit;
+    end;
   // hand a SetOutStream() body to the context, as ProcessStaticFile() does
   if not StatusCodeIsSuccess(fRespStatus) then
   begin
@@ -2544,6 +2557,13 @@ begin
     fOutContentType := '';
     fRespStatus := HTTP_SERVERERROR;
     include(Context.HeaderFlags, hfConnectionClose);
+  end;
+  if (Context.ContentStream <> nil) and
+     (Context.ContentLength < 0) then
+  begin
+    Chunked := true;
+    Context.ResponseFlags := Context.ResponseFlags -
+      [rfAcceptRange, rfWantRange, rfRange];
   end;
   // append Command
   h := @Context.Head;

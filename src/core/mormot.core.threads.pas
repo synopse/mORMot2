@@ -1912,6 +1912,7 @@ type
   protected
     fLock: TLightLock;  // protects MoveFast + ResetNotify
     fOptions: TPipeStreamOptions;
+    fFinished: boolean;
     fBuffer: PAnsiChar; // =nil after Close
     fBufferSize, fPending: integer;
     fReadPos, fWritePos: integer;
@@ -1941,11 +1942,17 @@ type
     // method, unless you want to break both Read() and Write() blocking methods
     // - will force Read() and Write() to return -1 from now on or raise exception
     procedure Abort; virtual;
+    /// signal successful end of writing without discarding buffered data
+    // - call from the producer after its last Write()
+    // - non-blocking Read() returns STREAM_READ_EOF once drained
+    // - blocking Read() returns 0 once drained
+    procedure Finish;
     /// read up to Count bytes waiting for data sent on Write()
     // - this method may block when the internal buffer is empty (Pending = 0)
     // - may return less than Count bytes if there is some data in the buffer
     // - return 0 if no data is available in non-blocking mode or on timeout
-    // - return -1 or raise exception if the pipe has been invalidated by Abort
+    // - return STREAM_READ_EOF after Finish in non-blocking mode
+    // - return -1 or raise exception after Abort
     // - by default, TPipeStream.Position/Size reflect the total number of bytes
     // from Read(), unless the psoWritePosition option is set
     function Read(var Buffer; Count: Longint): Longint; override;
@@ -1953,7 +1960,7 @@ type
     // - may block when the internal buffer is full, until Count bytes are sent
     // - may write less than Count bytes in non-blocking mode, on timeout,
     // or if psoWritePartial has been set
-    // - return -1 or raise exception if the pipe has been invalidated by Abort
+    // - return -1 or raise exception after Abort or Finish
     function Write(const Buffer; Count: Longint): Longint; override;
     /// check if Abort has been called and pipe process was stopped
     function Closed: boolean;
@@ -5462,6 +5469,20 @@ begin
   Notify(true);
 end;
 
+procedure TPipeStreamAbstract.Finish;
+begin
+  fLock.Lock;
+  try
+    if Closed or
+       fFinished then
+      exit;
+    fFinished := true;
+  finally
+    fLock.UnLock;
+  end;
+  Notify(false);
+end;
+
 procedure TPipeStreamAbstract.ResetNotify(wr: boolean);
 begin
   // no event to reset in a non-blocking descendant
@@ -5504,7 +5525,8 @@ end;
 
 function TPipeStreamAbstract.DoClose(wr: boolean): integer;
 begin
-  if (fSize >= 0) and
+  if not fFinished and
+     (fSize >= 0) and
      (fPosition = fSize) then
     result := 0   // return 0 if reached ExpectedSize (final Abort)
   else
@@ -5515,7 +5537,7 @@ begin
       exit;
   end else if not (psoReadErrorRaiseException in fOptions) then
     exit;
-  ESynThread.RaiseUtf8('%.% called after Abort', [self, _RW[wr]]);
+  ESynThread.RaiseUtf8('%.% called after Abort or Finish', [self, _RW[wr]]);
 end;
 
 function TPipeStreamAbstract.Read(var Buffer; Count: Longint): Longint;
@@ -5542,10 +5564,16 @@ begin
         result := DoClose(false);
         exit;
       end;
-      if (fPending = 0) and
-         (fSize >= 0) and
-         (fPosition >= fSize) then
-        break; // return with result = 0 if reached expected size
+      if fPending = 0 then
+        if fFinished then
+        begin
+          if psoReadNonBlocking in fOptions then
+            result := STREAM_READ_EOF;
+          exit;
+        end
+        else if (fSize >= 0) and
+                (fPosition >= fSize) then
+          break; // reached expected size
       ResetNotify(false);
       if fPending > 0 then
       begin
@@ -5596,7 +5624,8 @@ begin
   repeat
     fLock.Lock;
     try
-      if Closed then
+      if Closed or
+         fFinished then
       begin
         result := DoClose(true);
         exit;

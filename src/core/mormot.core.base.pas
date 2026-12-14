@@ -4695,6 +4695,11 @@ procedure Exchg(P1, P2: PAnsiChar; count: PtrInt);
 
 { ************ Some Convenient TStream descendants and File access functions }
 
+const
+  /// explicit eof from a non-blocking TStream.Read() which returns 0 on wait
+  // - e.g. TPipeStreamAbstract from mormot.core.threads
+  STREAM_READ_EOF = -2;
+
 type
   /// a dynamic array of TStream instances
   TStreamDynArray = array of TStream;
