@@ -885,6 +885,7 @@ type
     fUrl, fSource, fPath, fStripPrefix, fAllowedIPs, fHost, fRedirect: RawUtf8;
     fDisabled, fAsyncProxy, fRequireClientCertificate: boolean;
     fRewriteHost, fAllowInsecureBasic, fRequestCallbacksHeadersOnly: boolean;
+    fConnectionAffinity: boolean;
     fOptions: THttpProxyUrlOptions;
     fMethods: TUriRouterMethods;
     fReturnStatus, fCacheControlMaxAgeSec: integer;
@@ -960,6 +961,11 @@ type
     /// select the async HTTP reverse proxy for this HTTP(S) source
     property ReverseProxy: boolean
       read fAsyncProxy write fAsyncProxy;
+    /// dedicate a plain HTTP/1.1 upstream socket to each frontend connection
+    // - requires ReverseProxy with a TCP origin; never silently reconnect
+    // - a different origin or authority requires a new frontend connection
+    property ConnectionAffinity: boolean
+      read fConnectionAffinity write fConnectionAffinity;
     /// maximum accepted request body size, in bytes, for this route
     // - <= 0 disables the route limit, but not listener or transport limits
     // - applies before 100 Continue or upstream connect, including chunked
@@ -2848,14 +2854,30 @@ type
       const OnRequest: TOnHttpProxyRequestHeaders = nil): boolean;
   end;
 
+  // owned by the physical frontend, not by an individual request
+  THttpProxyAffinity = class
+    Owner: TAsyncConnections;
+    Handle: TConnectionAsyncHandle;
+    Origin: RawUtf8;
+    destructor Destroy; override;
+  end;
+
   THttpProxyUpstream = class
+  public
     Policy: TProxyHeaderContext;
     Server: THttpAsyncServer;
     Handle: TConnectionAsyncHandle;
     Limit: integer;
-    StreamResponse: boolean;
+    StreamResponse, Affinity: boolean;
     RequestPipe, Pipe: TAsyncPipeStream;
+    PendingUri: TUri;
+    PendingMethod, PendingHeaders, PendingHost, PendingType, PendingUpgrade: RawUtf8;
+    PendingBody: RawByteString;
+    PendingLength: Int64;
     WebSocketAccept: TShort31;
+    procedure Reuse(Connection: THttpAsyncClientConnection);
+    procedure SendResponse(const Content, ContentType: RawUtf8;
+      Status: cardinal; const Headers: RawUtf8; Close: boolean);
     function StartUpgrade(Connection: THttpAsyncClientConnection): boolean;
     destructor Destroy; override;
     function StartResponse(Connection: THttpAsyncClientConnection): boolean;
@@ -3150,6 +3172,17 @@ begin
 end;
 
 
+{ THttpProxyAffinity }
+
+destructor THttpProxyAffinity.Destroy;
+begin
+  if Handle <> 0 then
+    Owner.RequestClose(Handle);
+  inherited Destroy;
+end;
+
+
+
 { THttpProxyUpstream }
 
 destructor THttpProxyUpstream.Destroy;
@@ -3160,6 +3193,56 @@ begin
     Pipe.Release;
   inherited Destroy;
 end;
+
+procedure THttpProxyUpstream.SendResponse(const Content, ContentType: RawUtf8;
+  Status: cardinal; const Headers: RawUtf8; Close: boolean);
+begin
+  if Close then
+    Server.AsyncResponseClose(Handle, Content, ContentType, Status, Headers)
+  else
+    Server.AsyncResponse(Handle, Content, ContentType, Status, Headers);
+end;
+
+procedure THttpProxyUpstream.Reuse(Connection: THttpAsyncClientConnection);
+var
+  accepted: boolean;
+begin
+  accepted := false;
+  try
+    try
+      if (Connection <> nil) and
+         not Server.Async.Terminated then
+        accepted := Server.Clients.StartRequest(nil, PendingUri, PendingMethod,
+          PendingHeaders, '', nil, OnState, nil, [hcsBeforeSendHeaders,
+          hcsAfterSendHeaders, hcsHeadersReceived, hcsFinished, hcsFailed],
+          PendingBody, PendingType, true, PendingHost, RequestPipe,
+          PendingLength, [hosNonBlocking], PendingUpgrade,
+          true, Connection.Handle) = nrOk;
+      if accepted then
+      begin
+        PendingBody := '';
+        PendingHeaders := '';
+        exit; // the terminal callback now owns this exchange
+      end;
+      if Connection <> nil then
+        Connection.Owner.RequestClose(Connection.Handle);
+      if not Server.Async.Terminated then
+        SendResponse('Upstream connection closed', TEXT_CONTENT_TYPE,
+          HTTP_BADGATEWAY, Policy.ErrorHeaders, true);
+    except
+      if not Server.Async.Terminated then
+        Server.Async.RequestClose(Handle);
+    end;
+  finally
+    if not accepted then
+    begin
+      if RequestPipe <> nil then
+        RequestPipe.Abort;
+      Free;
+    end;
+  end;
+end;
+
 
 // validate the key and version without copying header values
 function ProxyWebSocketKey(const Headers: RawUtf8; out KeyLen: PtrInt): PUtf8Char;
@@ -3239,7 +3322,11 @@ begin
     http^.ContentMaxSize := 0; // the response no longer needs a memory limit
     Pipe.Retain; // the http reader releases its reference even on rejection
     result := Server.AsyncResponseStream(Handle, Pipe, http^.ContentType,
-      len, Policy.Status, Policy.Headers, [hosNonBlocking], Pipe.ReaderDone);
+      len, Policy.Status, Policy.Headers, [hosNonBlocking], Pipe.ReaderDone,
+      Affinity and
+      (not Connection.KeepAlive or
+       (hfConnectionClose in http^.HeaderFlags) or
+       (rfHttp10 in http^.ResponseFlags)));
   finally
     p.Free; // not installed
   end;
@@ -3318,7 +3405,12 @@ begin
             http^.ContentStream := nil;
             http^.ContentStreamOptions := [];
             if State = hcsFinished then
-              Pipe.Finish
+            begin
+              if Affinity and
+                 Connection.KeepAlive then
+                result := soContinue;
+              Pipe.Finish;
+            end
             else
               Pipe.Abort;
             exit; // the response headers have already been handed over
@@ -3333,11 +3425,17 @@ begin
              ((http^.ContentType = '') or
               (http^.ContentType[1] <> '!')) and
              Policy.Route(http^.Headers, []) then
-            Server.AsyncResponse(Handle, RawUtf8(http^.Content), http^.ContentType,
-              Connection.ResponseStatus, Policy.Headers)
-          else
-            Server.AsyncResponse(Handle, 'Upstream request failed', TEXT_CONTENT_TYPE,
-              HTTP_BADGATEWAY, Policy.ErrorHeaders);
+           begin
+             SendResponse(RawUtf8(http^.Content), http^.ContentType,
+               Connection.ResponseStatus, Policy.Headers,
+               Affinity and not Connection.KeepAlive);
+             if Affinity and
+                Connection.KeepAlive then
+               result := soContinue;
+           end
+           else
+             SendResponse('Upstream request failed', TEXT_CONTENT_TYPE,
+               HTTP_BADGATEWAY, Policy.ErrorHeaders, Affinity);
         finally
           // let the normal error response detach an incomplete frontend body
           if (State = hcsFailed) and
@@ -3355,6 +3453,11 @@ function TAsyncProxyRequest.Start(var Upstream: TUri;
   const UpstreamHeaders: RawUtf8; aFront: THttpAsyncServerConnection): cardinal;
 var
   exchange: THttpProxyUpstream;
+  affinity: THttpProxyAffinity;
+  front: THttpAsyncServerConnection;
+  client: THttpAsyncClientConnection;
+  origin, host: RawUtf8;
+  keep, started: boolean;
   http: PHttpRequestContext;
   bodylen: Int64;
   upgrade, requestheaders, contenttype: RawUtf8;
@@ -3376,6 +3479,26 @@ begin
     http := @aFront.Http;
   if http = nil then
     exit;
+  keep := (Settings <> nil) and
+          Settings.ConnectionAffinity;
+  front := THttpAsyncServerConnection(Ctxt.Connection);
+  affinity := nil;
+  if front <> nil then
+    if front.ConnectionObject is THttpProxyAffinity then
+      affinity := THttpProxyAffinity(front.ConnectionObject);
+  if (affinity <> nil) and
+     not keep then
+  begin
+    result := HTTP_MISDIRECTED_REQUEST;
+    include(http^.HeaderFlags, hfConnectionClose);
+    exit;
+  end;
+  if keep and
+     ((front = nil) or
+      ((front.ConnectionObject <> nil) and
+       (affinity = nil))) then
+    exit;
+
   key := nil;
   keylen := 0;
   if (hfConnectionUpgrade in http^.HeaderFlags) or
@@ -3444,6 +3567,30 @@ begin
       exit;
     contenttype := '';
   end;
+  if keep then
+  begin
+    host := Head.UpstreamHost;
+    if host = '' then
+      if Upstream.Port = DEFAULT_PORT[false] then
+        host := Upstream.Server
+      else
+        Join([Upstream.Server, ':', Upstream.Port], host);
+    origin := Join([Upstream.Server, #0, Upstream.Port, #0, host]);
+    if affinity = nil then
+    begin
+      affinity := THttpProxyAffinity.Create;
+      affinity.Owner := Server.Async;
+      affinity.Origin := origin;
+      front.ConnectionObject := affinity;
+    end
+    else if affinity.Origin <> origin then
+    begin
+      result := HTTP_MISDIRECTED_REQUEST;
+      include(http^.HeaderFlags, hfConnectionClose);
+      exit;
+    end;
+  end;
+
   exchange := THttpProxyUpstream.Create;
   try
     if Settings <> nil then
@@ -3453,6 +3600,7 @@ begin
     exchange.Handle := Ctxt.AsyncHandle;
     exchange.Limit := Limit;
     exchange.StreamResponse := Settings <> nil;
+    exchange.Affinity := keep;
     if upgrade <> '' then
     begin
       ComputeChallenge(key, keylen, digest);
@@ -3472,15 +3620,37 @@ begin
       exchange.RequestPipe.Retain; // still under the frontend lock
     end;
     result := HTTP_BADGATEWAY;
-    if Server.Clients.StartRequest(nil, Upstream, Ctxt.Method, Head.Headers, '',
-         nil, exchange.OnState, nil, [hcsBeforeSendHeaders, hcsAfterSendHeaders,
-          hcsHeadersReceived, hcsFinished, hcsFailed], Ctxt.InContent,
-         contenttype, {aProxyHeaders=}true, Head.UpstreamHost,
-         exchange.RequestPipe, bodylen, [hosNonBlocking], upgrade) = nrOk then
+    if keep and
+       (affinity.Handle <> 0) then
+    begin
+      exchange.PendingUri := Upstream;
+      exchange.PendingMethod := Ctxt.Method;
+      exchange.PendingHeaders := Head.Headers;
+      exchange.PendingHost := Head.UpstreamHost;
+      exchange.PendingBody := Ctxt.InContent;
+      exchange.PendingType := contenttype;
+      exchange.PendingLength := bodylen;
+      exchange.PendingUpgrade := upgrade;
+      started := Server.Clients.QueueReuse(affinity.Handle, exchange.Reuse);
+    end
+    else
+    begin
+      started := Server.Clients.StartRequest(nil, Upstream, Ctxt.Method,
+        Head.Headers, '', nil, exchange.OnState, @client, [hcsBeforeSendHeaders,
+        hcsAfterSendHeaders, hcsHeadersReceived, hcsFinished, hcsFailed],
+        Ctxt.InContent, contenttype, true, Head.UpstreamHost,
+        exchange.RequestPipe, bodylen, [hosNonBlocking], upgrade, keep) = nrOk;
+      if started and
+         keep then
+        affinity.Handle := client.Handle;
+    end;
+    if started then
     begin
       exchange := nil; // terminal callback owns the exchange, possibly already freed
       result := HTTP_ASYNCRESPONSE;
-    end;
+    end
+    else if keep then
+      include(http^.HeaderFlags, hfConnectionClose);
   finally
     exchange.Free;
   end;
@@ -6305,6 +6475,12 @@ begin
           end;
         end;
       one.fSource := hps;
+       if s.ConnectionAffinity and
+          ((hps <> hpsAsyncProxy) or
+           one.fRemoteUri.Https or
+           (one.fRemoteUri.Layer <> nlTcp)) then
+         EHttpProxyServer.RaiseUtf8(
+           'ConnectionAffinity requires a plain HTTP TCP reverse proxy for %', [s.Path]);
       if hps = hpsUndefined then
       begin
         if CheckOnly then

@@ -473,8 +473,8 @@ type
     // SQL requests (e.g. joined SELECT) will rely on the main SQL engine
     // - if set to false, will use the main SQLite3 engine for all statements
     // (should not to be used normally, because it will add unnecessary overhead)
-    property StaticVirtualTableDirect: boolean read fVirtualTableDirect
-      write fVirtualTableDirect;
+    property StaticVirtualTableDirect: boolean
+      read fVirtualTableDirect write fVirtualTableDirect;
   end;
 
 

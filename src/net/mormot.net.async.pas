@@ -95,6 +95,9 @@ type
   // - fHttpResumeRead records consumed readiness deferred by lock contention
   // - fHttpResumeOnUnlock and fHttpResumeQueued publish buffered input work
   // - fHttp10Port is set for TOnHttpAsyncSimpleRequest (ACME port 80) callbacks
+  // - fTlsPending when initial TLS negotiation owns the reader readiness mask
+  // - fHttpUpload indicates that a client body writer may resume with a read armed
+  // - fCloseRequested to require closing from the resume worker even with a read armed
   // - all flags share an aligned cardinal; keep the number of items <= 32
   TPollAsyncConnectionFlag = (
     fWasActive,
@@ -127,8 +130,9 @@ type
     fHttpResumeOnUnlock,
     fHttpResumeQueued,
     fHttp10Port,
-    fTlsPending, // initial tls negotiation owns the reader readiness mask
-    fHttpUpload); // a client body writer may resume with a read armed
+    fTlsPending,
+    fHttpUpload,
+    fCloseRequested);
   TPollAsyncConnectionFlags = set of TPollAsyncConnectionFlag;
   PPollAsyncConnectionFlags = ^TPollAsyncConnectionFlags;
 
@@ -280,8 +284,8 @@ type
   // - use e.g. by TPollAsyncSockets.ProcessWaitingWrite or to implement
   // generational garbage collector of TAsyncConnection instances
   TPollAsyncConnections = record
-    Safe: TLightLock;
-    Count: integer; // should be integer, not PtrInt
+    Safe: TLightLock; // 32-bit CAS
+    Count: integer;   // should be integer, not PtrInt
     Items: array of TPollAsyncConnection;
   end;
   PPollAsyncConnections = ^TPollAsyncConnections;
@@ -991,6 +995,9 @@ type
     // - no socket readiness is fabricated, and no endpoint lock is waited for
     // - repeated or stale notifications are harmless; the worker checks state
     procedure ResumeConnection(Handle: TConnectionAsyncHandle);
+    /// request closure of a resume-enabled connection on the reader pool
+    // - never waits for the endpoint lock or closes it on the calling thread
+    procedure RequestClose(Handle: TConnectionAsyncHandle);
     /// high-level access to a connection instance, from its handle
     // - use efficient O(log(n)) binary search
     // - this method won't keep the main Lock, but this class will ensure that
@@ -1367,6 +1374,10 @@ type
   TOnHttpClientAsync = function(Sender: TObject; State: TOnHttpClientState;
     Connection: THttpAsyncClientConnection): TPollAsyncSocketOnReadWrite of object;
 
+  /// one-shot callback for a retained upstream connection
+  // - called with its lock held, or nil if it closed before reuse
+  TOnHttpClientReuse = procedure(Connection: THttpAsyncClientConnection) of object;
+
   /// handle one HTTP client connection handled by our non-blocking THttpAsyncServer
   // - used e.g. for efficient reverse proxy support with another server
   THttpAsyncClientConnection = class(THttpAsyncConnection)
@@ -1380,6 +1391,7 @@ type
     fUpgradeRequested: boolean;
     fKeepAlive: boolean;
     fReuseServer, fReusePort: RawUtf8;
+    fOnReuse: TOnHttpClientReuse; // guarded by fOwner.fRelayWorkSafe
     fTls: TNetTlsContext;
     fSecureHost: RawUtf8;
     fRequestBody: RawByteString;
@@ -1391,6 +1403,7 @@ type
     function OnRead: TPollAsyncSocketOnReadWrite; override;
     function AfterWrite: TPollAsyncSocketOnReadWrite; override;
     function ProcessResume(Sender: TSynThread): boolean; override;
+    procedure NotifyReuse(Available: boolean);
     procedure EndRequestBody(Cancel: boolean);
     function WriteRequestBody: TPollAsyncSocketOnReadWrite;
     function PrepareRequestHeaders: TPollAsyncSocketOnReadWrite;
@@ -1454,6 +1467,7 @@ type
     fRequest: THttpServerRequest;   // recycled between calls
     fOnStreamDone: TOnHttpStreamDone;
     fConnectionOpaque: THttpServerConnectionOpaque; // two PtrUInt tags
+    fConnectionObject: TObject;     // proxy object owned during one call
     fConnectionID: THttpServerConnectionID; // may be <> fHandle behind nginx
     fAfterResponseStart: Int64;
     fAuthRejectSec: cardinal;
@@ -1513,6 +1527,10 @@ type
     /// verified forwarding chain supplied by OnResolveRemoteIP for this request
     property ResolvedForwardedFor: RawUtf8
       read fResolvedForwardedFor;
+    /// optional owned application context for this physical connection
+    // - assign once under the endpoint lock; freed on close or recycle
+    property ConnectionObject: TObject
+      read fConnectionObject write fConnectionObject;
     /// initialize this instance from the peer address returned by accept()
     constructor Create(aOwner: TAsyncConnections;
       const aRemoteIP: TNetAddr); override;
@@ -1615,6 +1633,11 @@ type
       aBodyOptions: THttpOutStreamOptions = [hosNonBlocking];
       const aUpgrade: RawUtf8 = ''; aKeepAlive: boolean = false;
       aReuseHandle: TConnectionAsyncHandle = 0): TNetResult;
+    /// schedule one request preparation after an explicitly retained client is idle
+    // - a true result transfers the callback until invoked once, even on close
+    // - the callback may call StartRequest with the same handle
+    function QueueReuse(Handle: TConnectionAsyncHandle;
+      const OnReuse: TOnHttpClientReuse): boolean;
     /// called to notify that the main process is about to finish
     procedure Shutdown;
     /// allow to customize the User-Agent used by each client connection
@@ -1656,7 +1679,8 @@ type
     function DoAsyncResponse(Handle: TConnectionAsyncHandle;
       const Content, ContentType: RawUtf8; Status: cardinal;
       const CustomHeaders: RawUtf8; var aStream: TStream; aLength: Int64;
-      aOptions: THttpOutStreamOptions; var aOnDone: TOnHttpStreamDone): boolean;
+      aOptions: THttpOutStreamOptions; var aOnDone: TOnHttpStreamDone;
+      aClose: boolean = false): boolean;
     procedure AppendHttpDate(var Dest: TRawByteStringBuffer); override;
     procedure AsyncHandleRetrieved(Request: THttpServerRequest); override;
     // the main thread will Send output packets in the background
@@ -1695,6 +1719,10 @@ type
     procedure AsyncResponse(Handle: TConnectionAsyncHandle;
       const Content, ContentType: RawUtf8; Status: cardinal = HTTP_SUCCESS;
       const CustomHeaders: RawUtf8 = ''); override;
+    /// send a delayed response and close the frontend after its output drains
+    procedure AsyncResponseClose(Handle: TConnectionAsyncHandle;
+      const Content, ContentType: RawUtf8; Status: cardinal;
+      const CustomHeaders: RawUtf8 = '');
     /// send a delayed response via the ordinary SetOutStream() path
     // - same locking and keep-alive semantics as AsyncResponse()
     // - hosOwned transfers ownership even if the connection is unavailable
@@ -1705,7 +1733,7 @@ type
       aStream: TStream; const ContentType: RawUtf8; aLength: Int64;
       Status: cardinal = HTTP_SUCCESS; const CustomHeaders: RawUtf8 = '';
       aOptions: THttpOutStreamOptions = [hosNonBlocking];
-      aOnDone: TOnHttpStreamDone = nil): boolean;
+      aOnDone: TOnHttpStreamDone = nil; aClose: boolean = false): boolean;
     /// switch a delayed HTTP request to a validated upstream protocol
     // - call from hcsHeadersReceived on the locked upstream after a 101
     // - aHeaders are filtered end-to-end response headers without framing
@@ -5102,7 +5130,7 @@ begin
      c.IsClosed or
      c.HasAnyFlag([fRelayActive, fHttpResumeQueued]) or
      (c.HasFlagFast(fHttpReadArmed) and
-      not c.HasFlagFast(fHttpUpload)) then
+      not c.HasAnyFlag([fHttpUpload, fCloseRequested])) then
     exit;
   n := fHttpResumeCount;
   if n = length(fHttpResumeQueue) then
@@ -5159,6 +5187,44 @@ begin
   if wake then
     WakeupHttpResume;
 end;
+
+procedure TAsyncConnections.RequestClose(Handle: TConnectionAsyncHandle);
+var
+  c: TAsyncConnection;
+  wake: boolean;
+begin
+  if (self = nil) or
+     Terminated or
+     (Handle <= 0) or
+     (acoNoConnectionTrack in fOptions) then
+    exit;
+  wake := false;
+  fConnectionLock.ReadOnlyLock;
+  try
+    c := LockedConnectionSearch(Handle);
+    if c = nil then
+      exit;
+    fRelayWorkSafe.Lock;
+    try
+      if fRelayWorkClosed or
+         not c.HasFlagFast(fRelayUnlock) or
+         c.HasAnyFlag([fRelayActive, fSeparateWLock]) then
+        exit;
+      c.SetFlag(fCloseRequested);
+      if c.fRWSafe[0].IsLocked then
+        c.SetFlag(fHttpResumeOnUnlock)
+      else
+        wake := QueueHttpResumeLocked(c);
+    finally
+      fRelayWorkSafe.UnLock;
+    end;
+  finally
+    fConnectionLock.ReadOnlyUnLock;
+  end;
+  if wake then
+    WakeupHttpResume;
+end;
+
 
 procedure TAsyncConnections.WakeupHttpResume;
 begin
@@ -5219,7 +5285,7 @@ begin
          fRelayWorkClosed or
          c.HasFlagFast(fRelayActive) or
          (c.HasFlagFast(fHttpReadArmed) and
-          not c.HasFlagFast(fHttpUpload)) then
+          not c.HasAnyFlag([fHttpUpload, fCloseRequested])) then
         exit;
       if not c.TryLock(false) then
       begin
@@ -5239,7 +5305,8 @@ begin
   LockedInc32(@fSockets.fProcessingRead);
   try
     try
-      if not c.ProcessResume(Sender) then
+      if c.HasFlagFast(fCloseRequested) or
+         not c.ProcessResume(Sender) then
         fSockets.CloseConnection(pc, 'http resume')
       else if c.HasFlagFast(fHttpReadArmed) then
         readready := c.ClearFlag(fHttpResumeRead);
@@ -7370,10 +7437,30 @@ begin
   inherited OnClose;
   EndRequestBody(false);
   NotifyStateChange(hcsFailed); // ignored after any terminal state
+  if fReuseServer <> '' then
+    NotifyReuse(false);
 end;
+
+procedure THttpAsyncClientConnection.NotifyReuse(Available: boolean);
+var
+  cb: TOnHttpClientReuse;
+begin
+  fOwner.fRelayWorkSafe.Lock;
+  cb := fOnReuse;
+  fOnReuse := nil;
+  fOwner.fRelayWorkSafe.UnLock;
+  if Assigned(cb) then
+    if Available then
+      cb(self)
+    else
+      cb(nil);
+end;
+
 
 procedure THttpAsyncClientConnection.BeforeDestroy;
 begin
+  if fReuseServer <> '' then
+    NotifyReuse(false);
   fUpload.ProcessDone;
   fHttp.ProcessDone; // ContentStream.Free
   // inherited BeforeDestroy; // void parent method
@@ -7562,6 +7649,10 @@ begin
           fOnStateChanged := nil;
           fOnStateChange := [];
           fSender := nil;
+          fOwner.fRelayWorkSafe.Lock;
+          if Assigned(fOnReuse) then
+            SetFlag(fHttpResumeOnUnlock);
+          fOwner.fRelayWorkSafe.UnLock;
         end
         else
           result := soClose
@@ -7760,7 +7851,13 @@ end;
 
 function THttpAsyncClientConnection.ProcessResume(Sender: TSynThread): boolean;
 begin
-  if fHttp.State = hrsNoStateMachine then
+  if (fReuseServer <> '') and
+     (fHttp.State = hrsResponseDone) then
+  begin
+    result := true;
+    NotifyReuse(true);
+  end
+  else if fHttp.State = hrsNoStateMachine then
     result := fOwner.fSockets.ResumeWrite(self)
   else if (fReuseServer <> '') and
           (fHttp.State in [hrsConnect, hrsSendHeaders, hrsSendBody]) then
@@ -7956,6 +8053,7 @@ begin
       end;
       result := nrClosed;
       if c.IsClosed or
+         c.HasFlagFast(fCloseRequested) or
          not c.fKeepAlive or
          (c.fHttp.State <> hrsResponseDone) then
         exit;
@@ -8034,6 +8132,7 @@ begin
       c.fKeepAlive := true;
       c.fReuseServer := aUrl.Server;
       c.fReusePort := aUrl.Port;
+      c.SetFlag(fRelayUnlock); // allow a close request during connect
     end;
     // optionally prepare for TLS
     result := nrNotImplemented;
@@ -8055,6 +8154,44 @@ begin
       aConnection^ := c;
   end;
 end;
+
+function THttpAsyncClientConnections.QueueReuse(Handle: TConnectionAsyncHandle;
+  const OnReuse: TOnHttpClientReuse): boolean;
+var
+  c: TAsyncConnection;
+  client: THttpAsyncClientConnection;
+begin
+  result := false;
+  if (fOwner = nil) or
+     fOwner.Terminated or
+     not Assigned(OnReuse) then
+    exit;
+  fOwner.fConnectionLock.ReadOnlyLock;
+  try
+    c := fOwner.LockedConnectionSearch(Handle);
+    if not (c is THttpAsyncClientConnection) then
+      exit;
+    client := THttpAsyncClientConnection(c);
+    fOwner.fRelayWorkSafe.Lock;
+    try
+      if client.IsClosed or
+         (client.fReuseServer = '') or
+         client.HasAnyFlag([fCloseRequested, fRelayActive]) or
+         fOwner.fRelayWorkClosed or
+         Assigned(client.fOnReuse) then
+        exit;
+      client.fOnReuse := OnReuse;
+      result := true;
+    finally
+      fOwner.fRelayWorkSafe.UnLock;
+    end;
+  finally
+    fOwner.fConnectionLock.ReadOnlyUnLock;
+  end;
+  if result then
+    fOwner.ResumeConnection(Handle);
+end;
+
 
 procedure THttpAsyncClientConnections.Shutdown;
 begin
@@ -8148,6 +8285,7 @@ end;
 
 procedure THttpAsyncServerConnection.Recycle(const aRemoteIP: TNetAddr);
 begin
+  FreeAndNil(fConnectionObject);
   inherited Recycle(aRemoteIP);
   SavePeerAddress(aRemoteIP); // the instance now belongs to a different socket
   if fRequest <> nil then
@@ -8186,6 +8324,7 @@ end;
 
 procedure THttpAsyncServerConnection.BeforeDestroy;
 begin
+  FreeAndNil(fConnectionObject);
   if Assigned(fOnStreamDone) then
     StreamDone(false)
   else
@@ -8251,6 +8390,7 @@ begin
   inherited OnClose; // set fClosed flag
   if Assigned(fOnStreamDone) then
     StreamDone(false);
+  FreeAndNil(fConnectionObject);
   if ClearFlag(fProcessing) then // if not properly done in AfterWrite
     if Assigned(fServer) then
       LockedDec32(@fServer.fCurrentProcess);
@@ -9548,16 +9688,31 @@ begin
     stream, 0, [], done);
 end;
 
+procedure THttpAsyncServer.AsyncResponseClose(Handle: TConnectionAsyncHandle;
+  const Content, ContentType: RawUtf8; Status: cardinal;
+  const CustomHeaders: RawUtf8);
+var
+  stream: TStream;
+  done: TOnHttpStreamDone;
+begin
+  stream := nil;
+  done := nil;
+  DoAsyncResponse(Handle, Content, ContentType, Status, CustomHeaders,
+    stream, 0, [], done, true);
+end;
+
+
 function THttpAsyncServer.AsyncResponseStream(Handle: TConnectionAsyncHandle;
   aStream: TStream; const ContentType: RawUtf8; aLength: Int64;
   Status: cardinal; const CustomHeaders: RawUtf8;
-  aOptions: THttpOutStreamOptions; aOnDone: TOnHttpStreamDone): boolean;
+  aOptions: THttpOutStreamOptions; aOnDone: TOnHttpStreamDone;
+  aClose: boolean): boolean;
 begin
   result := false;
   try
     if aStream <> nil then
       result := DoAsyncResponse(Handle, '', ContentType, Status, CustomHeaders,
-        aStream, aLength, aOptions, aOnDone);
+        aStream, aLength, aOptions, aOnDone, aClose);
   finally
     try
       if hosOwned in aOptions then
@@ -9619,7 +9774,8 @@ end;
 function THttpAsyncServer.DoAsyncResponse(Handle: TConnectionAsyncHandle;
   const Content, ContentType: RawUtf8; Status: cardinal;
   const CustomHeaders: RawUtf8; var aStream: TStream; aLength: Int64;
-  aOptions: THttpOutStreamOptions; var aOnDone: TOnHttpStreamDone): boolean;
+  aOptions: THttpOutStreamOptions; var aOnDone: TOnHttpStreamDone;
+  aClose: boolean): boolean;
 var
   c: THttpAsyncServerConnection;
   tix, endtix: cardinal;
@@ -9671,6 +9827,8 @@ begin
       c.StreamDone(false);
       c.fRd.Reset; // never reuse a connection with an incomplete request body
     end;
+    if aClose then
+      include(c.fHttp.HeaderFlags, hfConnectionClose);
     // finalize and send the response back to the client
     c.fRequest.RespStatus := Status;
     c.fRequest.OutContentStreamDiscard; // delayed Content replace any OutStream

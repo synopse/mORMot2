@@ -153,7 +153,8 @@ type
     class function AlgoRegister: boolean;
     /// set to TRUE if Create successed
     // - may be used if aRaiseNoException parameter has been defined
-    property Loaded: boolean read fLoaded;
+    property Loaded: boolean
+      read fLoaded;
     /// the loaded library file name
     function LibraryName: TFileName;
   end;

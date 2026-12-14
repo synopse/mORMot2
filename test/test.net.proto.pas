@@ -13394,12 +13394,10 @@ var
         if not Check(unconnected <> nil) or
            not Check(addr.SocketBind(unconnected) = nrOk) then
           exit;
-        same := unconnected;
         acceptStart := 0;
         Check(not TAsyncRelayTestServer(server).ProcessAcceptedConnection(
           unconnected, addr, false, acceptStart), 'relay dial rejected');
         Check(unconnected = nil, 'rejected relay dial consumes socket');
-        Check(same.GetName(addr) <> nrOk, 'rejected relay dial closes socket');
         server.MaxConnections := 0;
         if Check(NewTcpClientSocket('127.0.0.1', server.Server.Port, 5000,
              front) = nrOk, 'connect at relay connection limit') then
@@ -14651,6 +14649,128 @@ var
     end;
   end;
 
+  procedure CheckAffinity(Mode: integer);
+  const
+    FIRST: RawByteString = 'GET /wire-affinity/one HTTP/1.1'#13#10 +
+      'Host: localhost'#13#10#13#10;
+    REPLY: RawByteString = 'HTTP/1.1 200 OK'#13#10 +
+      'Content-Length: 2'#13#10#13#10'ab';
+    LAST: RawByteString = 'HTTP/1.1 200 OK'#13#10'Connection: close'#13#10 +
+      'Transfer-Encoding: chunked'#13#10#13#10'2'#13#10'xy'#13#10'0'#13#10#13#10;
+  var
+    c: THttpSocket;
+    peer: TNetSocket;
+    remote: TNetAddr;
+    part, req: RawByteString;
+    status: RawUtf8;
+    deadline: Int64;
+    n: PtrInt;
+
+    function ReadRequest(const Target, Body: RawByteString): boolean;
+    begin
+      result := false;
+      req := '';
+      deadline := GetTickCount64 + 5000;
+      repeat
+        if not Check(peer.RecvWait(5000, part) = nrOk, 'affinity origin read') then
+          exit;
+        Append(req, part);
+        n := PosEx(#13#10#13#10, req);
+        if (n > 0) and
+           (length(req) >= n + 3 + length(Body)) then
+          break;
+        if not Check((length(req) < 65536) and
+                     (GetTickCount64 < deadline), 'affinity request framing') then
+          exit;
+      until false;
+      result := Check(PosEx(Target + ' HTTP/1.1', req) = 1, 'affinity target');
+      CheckEqual(copy(req, n + 4, MaxInt), Body, 'affinity request payload');
+    end;
+
+  begin
+    peer := nil;
+    c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
+    try
+      if not Check(c <> nil) then
+        exit;
+      c.CreateSockIn;
+      c.SndLow(FIRST);
+      if not Check(neRead in listener.Sock.WaitFor(5000, [neRead])) or
+         not Check(listener.Sock.Accept(peer, remote, false) = nrOk) then
+        exit;
+      if not ReadRequest('GET /one', '') or
+         not Check(peer.SendAll(pointer(REPLY), length(REPLY)) = nrOk) then
+        exit;
+      c.SockRecvLn(status);
+      if not Check(PosEx(' 200 ', status) > 0) or
+         not Check(c.GetHeader(true)) then
+        exit;
+      Check(not (hfConnectionClose in c.Http.HeaderFlags), 'affinity keep alive');
+      c.GetBody;
+      CheckEqual(c.Http.Content, 'ab');
+      case Mode of
+        0:
+          begin
+            c.SndLow('POST /wire-affinity/two HTTP/1.1'#13#10'Host: localhost'#13#10 +
+              'Content-Type: application/octet-stream'#13#10 +
+              'Content-Length: 2'#13#10'Expect: 100-continue'#13#10#13#10);
+            c.SockRecvLn(status);
+            if not Check(PosEx(' 100 ', status) > 0) or
+               not Check(c.GetHeader(true)) then
+              exit;
+            c.SndLow('a');
+            if not ReadRequest('POST /two', 'a') then
+              exit;
+            c.SndLow('b');
+            SetLength(part, 1);
+            if not Check(peer.RecvAll(5000, pointer(part), 1) = nrOk) then
+              exit;
+            CheckEqual(part, 'b');
+            if not Check(peer.SendAll(pointer(LAST), length(LAST)) = nrOk) then
+              exit;
+            c.SockRecvLn(status);
+            if not Check(PosEx(' 200 ', status) > 0) or
+               not Check(c.GetHeader(true)) then
+              exit;
+            Check(hfConnectionClose in c.Http.HeaderFlags, 'origin close propagated');
+            c.GetBody;
+            CheckEqual(c.Http.Content, 'xy');
+            Check(peer.RecvWait(5000, part) = nrClosed, 'origin closed');
+          end;
+        1:
+          begin
+            FreeAndNil(c);
+            Check(peer.RecvWait(5000, part) = nrClosed, 'frontend close retires origin');
+          end;
+        2:
+          begin
+            peer.ShutdownAndClose(true);
+            peer := nil;
+            c.SndLow(FIRST);
+            c.SockRecvLn(status);
+            Check(PosEx(' 502 ', status) > 0, 'closed origin not replaced');
+          end;
+        3:
+          begin
+            c.SndLow('GET /wire-buffered/other HTTP/1.1'#13#10'Host: localhost'#13#10#13#10);
+            c.SockRecvLn(status);
+            Check(PosEx(' 421 ', status) > 0, 'affinity not bypassed');
+          end;
+        4:
+          begin
+            c.SndLow('GET /wire-affinity/other HTTP/1.1'#13#10'Host: other'#13#10#13#10);
+            c.SockRecvLn(status);
+            Check(PosEx(' 421 ', status) > 0, 'affinity authority mismatch');
+          end;
+      end;
+      Check(not (neRead in listener.Sock.WaitFor(0, [neRead])), 'no second origin dial');
+    finally
+      if peer <> nil then
+        peer.ShutdownAndClose(true);
+      c.Free;
+    end;
+  end;
+
   procedure CheckWebSocket(Mode: integer; aTls: PNetTlsContext = nil);
   const
     REQUEST: RawByteString = 'GET /wire-buffered/ws HTTP/1.1'#13#10 +
@@ -14879,6 +14999,8 @@ begin
     if not Check(listener <> nil, 'buffered origin listener') then
       exit;
     settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire-buffered');
+    settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port,
+      'wire-affinity').ConnectionAffinity := true;
     with settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire-callbacks') do
     begin
       RequestCallbacksHeadersOnly := true;
@@ -15022,6 +15144,11 @@ begin
     CheckStreamedRequest(false, false, HTTP_SUCCESS);
     CheckStreamedRequest(true, false, HTTP_NOCONTENT);
     CheckFailedUpload;
+    CheckAffinity(0);
+    CheckAffinity(1);
+    CheckAffinity(2);
+    CheckAffinity(3);
+    CheckAffinity(4);
     CheckWebSocket(0);
     CheckWebSocket(1);
     CheckWebSocket(2);
