@@ -389,6 +389,20 @@ type
     hcrEnded,
     hcrAborted);
 
+  /// the TJsonWriter class returned by THttpServerRequest.TempJsonWriter()
+  // - the JSON is appended to a RawUtf8 as usual, but for SetOutJson() and once
+  // it reaches 256KB, it continues into a TChunkedMemoryStream, with no further
+  // reallocation
+  THttpServerJsonWriter = class(TJsonWriter)
+  protected
+    fHuge: TChunkedMemoryStream;
+    fHugeAllowed: boolean; // set by THttpServerRequest.SetOutJson()
+    procedure WriteToStream(data: pointer; len: PtrUInt); override;
+  public
+    /// finalize this instance
+    destructor Destroy; override;
+  end;
+
   /// a generic input/output structure used for HTTP server requests
   // - URL/Method/InHeaders/InContent properties are input parameters
   // - OutContent/OutContentType/OutCustomHeader are output parameters
@@ -400,8 +414,13 @@ type
     fErrorMessage: string;
     fChunkedSocket: TObject;  // THttpServerSocket set by THttpServer.Process
     fConnection: TObject;     // e.g. THttpAsyncServerConnection
-    fTempWriter: TJsonWriter; // reused between SetOutJson() calls
+    fTempWriter: THttpServerJsonWriter; // reused between SetOutJson() calls
     fAuthenticationOpaque: pointer; // non-owning request-local proof
+    // TempJsonWriter() which may continue into a stream, for SetOutJsonWriter
+    function HugeJsonWriter(var temp: TTextWriterStackBuffer): TJsonWriter;
+      {$ifdef HASINLINE} inline; {$endif}
+    // set fTempWriter content as OutContent, or as SetOutStream() if huge
+    function SetOutJsonWriter: cardinal;
     function GetFullUrl: RawUtf8; virtual;
     procedure DoPurgeHeaders;
     procedure ProcessErrorMessage;
@@ -457,10 +476,15 @@ type
     /// append a "Repr-Digest:" HTTP header to the request output
     procedure SetOutReprDigest(const Hash: THashDigest);
     /// serialize a given value as JSON into OutContent and OutContentType fields
+    // - a huge JSON (>= 256KB) is generated with no reallocation into a
+    // TChunkedMemoryStream, then supplied as SetOutStream() response body - or
+    // copied once into OutContent if Server.RegisterCompress() was called, since
+    // a stream is not compressed
     // - this function returns HTTP_SUCCESS
     function SetOutJson(Value: pointer; TypeInfo: PRttiInfo): cardinal; overload;
       {$ifdef HASINLINE} inline; {$endif}
     /// serialize a given TObject as JSON into OutContent and OutContentType fields
+    // - a huge JSON (>= 256KB) is supplied as SetOutStream() response body
     // - this function returns HTTP_SUCCESS
     function SetOutJson(Value: TObject): cardinal; overload;
       {$ifdef HASINLINE} inline; {$endif}
@@ -2294,6 +2318,34 @@ end;
 
 { ******************** Shared Server-Side HTTP Process }
 
+{ THttpServerJsonWriter }
+
+destructor THttpServerJsonWriter.Destroy;
+begin
+  inherited Destroy;
+  fHuge.Free;
+end;
+
+procedure THttpServerJsonWriter.WriteToStream(data: pointer; len: PtrUInt);
+begin
+  if fHuge = nil then
+  begin
+    if (not fHugeAllowed) or
+       (fWrittenBytes + PtrInt(len) < 256 shl 10) then
+    begin
+      inherited WriteToStream(data, len); // small JSON into a RawUtf8
+      exit;
+    end;
+    // huge JSON: no more RawUtf8 reallocation, but 64KB chunks
+    fHuge := TChunkedMemoryStream.Create;
+    fHuge.Write(fDest^, fWrittenBytes); // fDest is a RawUtf8
+    FastAssignNew(RawUtf8(fDest));
+  end;
+  inc(fWrittenBytes, len);
+  fHuge.Write(data^, len);
+end;
+
+
 { THttpServerRequest }
 
 constructor THttpServerRequest.Create(aServer: THttpServerGeneric;
@@ -2742,32 +2794,59 @@ function THttpServerRequest.TempJsonWriter(
 begin
   if fTempWriter = nil then
   begin
-    fTempWriter := TJsonWriter.CreateOwnedStream(temp);
+    fTempWriter := THttpServerJsonWriter.CreateOwnedStream(temp);
     fTempWriter.FlushToStreamNoAutoResize := true;
   end
   else
+  begin
     fTempWriter.CancelAllWith(temp); // reuse during THttpServerRequest lifetime
+    fTempWriter.fHugeAllowed := false; // only for SetOutJson()
+    if fTempWriter.fHuge <> nil then
+      FreeAndNil(fTempWriter.fHuge); // from a previous unfinished huge JSON
+  end;
   result := fTempWriter;
+end;
+
+function THttpServerRequest.HugeJsonWriter(
+  var temp: TTextWriterStackBuffer): TJsonWriter;
+begin
+  result := TempJsonWriter(temp);
+  fTempWriter.fHugeAllowed := true; // SetOutJsonWriter is to be called
+end;
+
+function THttpServerRequest.SetOutJsonWriter: cardinal;
+begin
+  fTempWriter.SetText(RawUtf8(fOutContent)); // = '' if its flush set fHuge
+  fOutContentType := JSON_CONTENT_TYPE_VAR;
+  result := HTTP_SUCCESS;
+  if fTempWriter.fHuge = nil then
+  begin
+    if fOutContentStream <> nil then
+      OutContentStreamDiscard; // e.g. a previous huge JSON
+    exit;
+  end;
+  SetOutStream(fTempWriter.fHuge, [hosOwned]);
+  fTempWriter.fHuge := nil; // owned by SetOutStream() from now on
+  if (fServer <> nil) and
+     (fServer.fCompressList.Algo <> nil) and
+     not OutContentStreamToBuffer then // a stream would not be compressed
+    result := HTTP_SERVERERROR;
 end;
 
 function THttpServerRequest.SetOutJson(Value: pointer; TypeInfo: PRttiInfo): cardinal;
 var
   temp: TTextWriterStackBuffer; // 8KB work buffer on stack
 begin
-  TempJsonWriter(temp).AddTypedJson(Value, TypeInfo, []);
-  fTempWriter.SetText(RawUtf8(fOutContent));
-  fOutContentType := JSON_CONTENT_TYPE_VAR;
-  result := HTTP_SUCCESS;
+  HugeJsonWriter(temp).AddTypedJson(Value, TypeInfo, []);
+  result := SetOutJsonWriter;
 end;
 
 function THttpServerRequest.SetOutJson(Value: TObject): cardinal;
 var
   temp: TTextWriterStackBuffer;
 begin
-  TempJsonWriter(temp).WriteObject(Value, []);
-  fTempWriter.SetText(RawUtf8(fOutContent));
-  fOutContentType := JSON_CONTENT_TYPE_VAR;
-  result := HTTP_SUCCESS;
+  HugeJsonWriter(temp).WriteObject(Value, []);
+  result := SetOutJsonWriter;
 end;
 
 function THttpServerRequest.RouteOpaque: pointer;

@@ -2497,6 +2497,27 @@ type
     function Write(const Buffer; Count: Longint): Longint; override;
   end;
 
+  /// TStream storing its content in a list of fixed-size memory chunks
+  // - Write() always appends at the end of the content, with no reallocation
+  // nor move of the previous chunks - e.g. for THttpServerRequest.SetOutJson()
+  // to generate a huge response, then supply it to SetOutStream()
+  // - Position and Seek() only affect the next Read()
+  TChunkedMemoryStream = class(TStreamWithPositionAndSize)
+  protected
+    fChunk: TPointerDynArray;
+    fChunkCount, fChunkSize: integer;
+  public
+    /// initialize the stream with a given size of its memory chunks
+    constructor Create(aChunkSize: integer = 64 shl 10); reintroduce;
+    /// release all the memory chunks
+    destructor Destroy; override;
+    /// read some bytes from the current Position
+    function Read(var Buffer; Count: Longint): Longint; override;
+    /// append some bytes at the end of the content
+    // - won't change the current Position, which is used only by Read()
+    function Write(const Buffer; Count: Longint): Longint; override;
+  end;
+
   TNestedStream = record
     Stream: TStream;
     Start, Stop: Int64;
@@ -10341,6 +10362,88 @@ begin
   inc(fPosition, Count);
   inc(fSize, Count);
   result := Count;
+end;
+
+
+{ TChunkedMemoryStream }
+
+constructor TChunkedMemoryStream.Create(aChunkSize: integer);
+begin
+  if aChunkSize <= 0 then
+    aChunkSize := 64 shl 10;
+  fChunkSize := aChunkSize;
+end;
+
+destructor TChunkedMemoryStream.Destroy;
+var
+  i: PtrInt;
+begin
+  for i := 0 to fChunkCount - 1 do
+    FreeMem(fChunk[i]);
+  inherited Destroy;
+end;
+
+function TChunkedMemoryStream.Read(var Buffer; Count: Longint): Longint;
+var
+  dst: PByte;
+  ndx, offs, n, remain: PtrInt;
+begin
+  result := 0;
+  if fPosition >= fSize then
+    exit;
+  remain := fSize - fPosition;
+  if remain > Count then
+    remain := Count;
+  if remain <= 0 then
+    exit;
+  result := remain;
+  dst := @Buffer;
+  ndx := fPosition div fChunkSize;
+  offs := fPosition - Int64(ndx) * fChunkSize;
+  inc(fPosition, remain);
+  repeat
+    n := fChunkSize - offs;
+    if n > remain then
+      n := remain;
+    MoveFast(PByteArray(fChunk[ndx])[offs], dst^, n);
+    inc(dst, n);
+    inc(ndx);
+    offs := 0; // next chunks are read from their beginning
+    dec(remain, n);
+  until remain = 0;
+end;
+
+function TChunkedMemoryStream.Write(const Buffer; Count: Longint): Longint;
+var
+  src: PByte;
+  ndx, offs, n, remain: PtrInt;
+begin
+  result := Count;
+  if Count <= 0 then
+    exit;
+  src := @Buffer;
+  remain := Count;
+  ndx := fSize div fChunkSize;
+  offs := fSize - Int64(ndx) * fChunkSize;
+  inc(fSize, remain);
+  repeat
+    if ndx = fChunkCount then
+    begin
+      // need a new chunk: the previous ones stay where they are
+      if ndx = length(fChunk) then
+        SetLength(fChunk, NextGrow(ndx));
+      GetMem(fChunk[ndx], fChunkSize);
+      inc(fChunkCount);
+    end;
+    n := fChunkSize - offs;
+    if n > remain then
+      n := remain;
+    MoveFast(src^, PByteArray(fChunk[ndx])[offs], n);
+    inc(src, n);
+    inc(ndx);
+    offs := 0;
+    dec(remain, n);
+  until remain = 0;
 end;
 
 

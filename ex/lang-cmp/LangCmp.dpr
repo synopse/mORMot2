@@ -80,7 +80,9 @@ type
     procedure GetStopTimes;
     procedure GetTrips;
     procedure BuildTripResponse(const route: RawUtf8; out result: TTripResponses);
+    {$ifdef LANGCMP_TIMING}
     function BuildTripResponseJson(const route: RawUtf8): RawUtf8;
+    {$endif LANGCMP_TIMING}
     function DoOnRequest(Ctxt: THttpServerRequestAbstract): cardinal;
   public
     procedure LoadCsvData;
@@ -179,24 +181,21 @@ begin
   ConsoleWrite('cleanup: %', [MicroSecFrom(start)]);
 end;
 
-{$else}
-
-function TScheduler.BuildTripResponseJson(const route: RawUtf8): RawUtf8;
-var
-  resp: TTripResponses;
-begin
-  BuildTripResponse(route, resp);
-  result := DynArraySaveJson(resp, TypeInfo(TTripResponses));
-end;
-
 {$endif LANGCMP_TIMING}
 
 function TScheduler.DoOnRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+var
+  resp: TTripResponses;
 begin
   if not IdemPChar(pointer(Ctxt.Url), '/SCHEDULES/') then
     exit(HTTP_NOTFOUND);
-  Ctxt.SetOutJson(BuildTripResponseJson(copy(Ctxt.Url, 12, 100)));
-  result := HTTP_SUCCESS;
+  {$ifdef LANGCMP_TIMING}
+  result := Ctxt.SetOutJson(BuildTripResponseJson(copy(Ctxt.Url, 12, 100)));
+  {$else}
+  BuildTripResponse(copy(Ctxt.Url, 12, 100), resp);
+  // some MB of JSON are generated and sent with no reallocation
+  result := THttpServerRequest(Ctxt).SetOutJson(@resp, TypeInfo(TTripResponses));
+  {$endif LANGCMP_TIMING}
 end;
 
 procedure TScheduler.StartServer;

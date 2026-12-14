@@ -2006,6 +2006,45 @@ begin
   CheckEqual(length(group.AsText), 512);
   group.Add('cd');
   CheckEqual(length(group.AsText), 514);
+  // validate TChunkedMemoryStream
+  for buflen := 0 to 5 do
+  begin
+    n := (1 shl (buflen * 4)) + buflen; // 1, 18, 258, 4099, 65540, 1048581
+    s1 := TChunkedMemoryStream.Create(n);
+    try
+      CheckEqual(s1.Read(tmp, SizeOf(tmp)), 0, 'void');
+      ps := pointer(S);
+      c := length(S);
+      chunk := 1;
+      repeat
+        if chunk > c then
+          chunk := c;
+        CheckEqual(s1.Write(ps^, chunk), chunk);
+        inc(ps, chunk);
+        dec(c, chunk);
+        chunk := chunk * 3 + 1;
+      until c = 0;
+      CheckEqual(s1.Size, length(S));
+      CheckEqual(s1.Position, 0, 'Write does not move the reading position');
+      CheckEqual(StreamToRawByteString(s1), S);
+      CheckEqual(s1.Seek(0, soEnd), length(S));
+      CheckEqual(s1.Read(tmp, 1), 0, 'eof');
+      i := length(S) div 3;
+      CheckEqual(s1.Seek(i, soBeginning), i);
+      CheckEqual(s1.Read(tmp, SizeOf(tmp)), SizeOf(tmp), 'seek');
+      Check(CompareMem(@tmp, PAnsiChar(pointer(S)) + i, SizeOf(tmp)));
+      crc := crc32c(0, @tmp, SizeOf(tmp));
+      CheckEqual(s1.Write(tmp, SizeOf(tmp)), SizeOf(tmp), 'append');
+      CheckEqual(s1.Size, length(S) + SizeOf(tmp));
+      CheckEqual(s1.Position, i + SizeOf(tmp));
+      CheckEqual(s1.Seek(length(S), soBeginning), length(S));
+      FillCharFast(tmp, SizeOf(tmp), 0);
+      CheckEqual(s1.Read(tmp, SizeOf(tmp) * 2), SizeOf(tmp), 'appended');
+      CheckEqual(crc32c(0, @tmp, SizeOf(tmp)), crc);
+    finally
+      s1.Free;
+    end;
+  end;
   // basic integrity from two threads
   P := TPipeStream.Create(512);
   R := TPipeThread.Create({suspended=}true, nil, nil, TSynLog, 'rd');

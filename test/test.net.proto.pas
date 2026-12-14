@@ -8589,6 +8589,26 @@ const
     'Cookie: name 1=value1; name 2 = value 2; name3=value3'#13#10 +
     'cookone: value'#13#10#13#10;
 
+type
+  // its JSON serialization raises after 300KB were written
+  TJsonHugeFail = class(TSynPersistent)
+  protected
+    fBig: RawUtf8;
+    function GetFail: integer;
+  published
+    property Big: RawUtf8
+      read fBig;
+    property Fail: integer
+      read GetFail;
+  end;
+
+function TJsonHugeFail.GetFail: integer;
+begin
+  result := length(fBig);
+  if result <> 0 then
+    raise EHttpServer.Create('TJsonHugeFail');
+end;
+
 procedure TNetworkProtocols.HTTP;
 const
   MODIFIED = 'If-Modified-Since: Thu, 01 Jan 1970 00:00:01 GMT';
@@ -8608,6 +8628,10 @@ var
   ms: TRawByteStringStream;
   req: THttpServerRequest;
   bak: boolean;
+  ints: TIntegerDynArray;
+  temp: TTextWriterStackBuffer;
+  w: TJsonWriter;
+  fail: TJsonHugeFail;
 
   procedure CheckFileStatus(const Headers: RawUtf8; Status: integer);
   var
@@ -9745,6 +9769,63 @@ begin
     Check(not req.OutContentStreamToBuffer, 'buffer too big');
     CheckEqual(req.OutContent, '', 'buffer too big void');
     CheckEqual(req.RespStatus, HTTP_SERVERERROR, 'buffer too big status');
+    // validate SetOutJson() with small and huge content
+    for l := 1 to 6 do
+    begin
+      req.RespStatus := HTTP_SUCCESS;
+      if odd(l) then
+        s := 'small'
+      else
+        s := RawUtf8OfChar('x', HttpContentFromFileSizeInMemory + l * 1000);
+      CheckEqual(req.SetOutJson(@s, TypeInfo(RawUtf8)), HTTP_SUCCESS);
+      Check((req.OutContentStream <> nil) = not odd(l), 'huge as stream');
+      if l = 6 then
+        req.SetOutJson(@s, TypeInfo(RawUtf8)); // twice should release the first
+      Check(req.OutContentStreamToBuffer, 'in-memory stream has no limit');
+      Check(req.OutContentStream = nil);
+      CheckEqual(req.RespStatus, HTTP_SUCCESS);
+      CheckEqual(req.OutContentType, JSON_CONTENT_TYPE_VAR);
+      CheckEqual(req.OutContent, QuotedStrJson(s));
+    end;
+    // around the 256KB limit, which may be reached by the final flush
+    for l := 0 to 24 do
+    begin
+      SetLength(ints, 32600 + l * 60); // 8 bytes per item = 260KB..272KB
+      FillIncreasing(pointer(ints), 1000000, length(ints));
+      CheckEqual(req.SetOutJson(@ints, TypeInfo(TIntegerDynArray)), HTTP_SUCCESS);
+      Check(req.OutContentStreamToBuffer);
+      CheckEqual(req.OutContent,
+        DynArraySaveJson(ints, TypeInfo(TIntegerDynArray)));
+    end;
+    // a small JSON replaces a previous huge one
+    s := RawUtf8OfChar('x', 300 shl 10);
+    CheckEqual(req.SetOutJson(@s, TypeInfo(RawUtf8)), HTTP_SUCCESS);
+    Check(req.OutContentStream <> nil, 'huge');
+    ints := nil;
+    CheckEqual(req.SetOutJson(@ints, TypeInfo(TIntegerDynArray)), HTTP_SUCCESS);
+    Check(req.OutContentStream = nil, 'huge replaced');
+    CheckEqual(req.OutContent, '[]');
+    // TempJsonWriter() itself never switches to a stream, e.g. for SetText()
+    w := req.TempJsonWriter(temp);
+    w.AddString(s);
+    CheckEqual(w.Text, s, 'huge not allowed');
+    // a huge JSON which failed is not part of the next one
+    fail := TJsonHugeFail.Create;
+    try
+      fail.fBig := s;
+      try
+        req.SetOutJson(fail);
+        Check(false, 'huge fail');
+      except
+        on E: Exception do
+          Check(E.ClassType = EHttpServer);
+      end;
+    finally
+      fail.Free;
+    end;
+    CheckEqual(req.SetOutJson(@ints, TypeInfo(TIntegerDynArray)), HTTP_SUCCESS);
+    Check(req.OutContentStream = nil, 'huge discarded');
+    CheckEqual(req.OutContent, '[]');
   finally
     req.Free;
   end;
@@ -10714,6 +10795,10 @@ begin
     // the regular case: a stream owned by the server, released once sent
     Ctxt.SetOutStream(TCountedStringStream.Create(outdata), [hosOwned],
       BINARY_CONTENT_TYPE)
+  else if Ctxt.Url = '/json' then
+    // a huge JSON is generated into a TChunkedMemoryStream response body
+    result := (Ctxt as THttpServerRequest).SetOutJson(
+      @outdata, TypeInfo(RawByteString))
   else if Ctxt.Url = '/keep' then
   begin
     // this stream belongs to the test, and should survive the response
@@ -11037,7 +11122,7 @@ var
   end;
 
 var
-  status, headers: RawUtf8;
+  status, headers, json: RawUtf8;
   res: integer;
   body: RawByteString;
   req: THttpServerRequest;
@@ -11048,6 +11133,7 @@ begin
   TSynLog.Family.ExceptionIgnore.AddSeveral([EHttpServer, EStreamError]);
   outdata := RandomWinAnsi(3 shl 20); // 3MB, way above any socket buffer
   CheckEqual(length(outdata), 3 shl 20, 'outdata');
+  json := SaveJson(outdata, TypeInfo(RawByteString)); // for /json
   CheckChunkBody(false, false);
   CheckChunkBody(true, false);
   CheckChunkBody(false, true);
@@ -11142,6 +11228,11 @@ begin
           CheckEqual(crc32cHash(clt.Content), crc32cHash(outdata), 'ram content');
           CheckEqual(clt.ContentType, BINARY_CONTENT_TYPE, 'ram type');
           WaitFreed(1, 'ram freed'); // aOwned=true: released once sent
+          // a huge SetOutJson() is sent from its in-memory stream
+          CheckEqual(clt.Get('/json'), HTTP_SUCCESS, 'json status');
+          CheckEqual(length(clt.Content), length(json), 'json length');
+          CheckEqual(crc32cHash(clt.Content), crc32cHash(json), 'json content');
+          CheckEqual(clt.ContentType, JSON_CONTENT_TYPE_VAR, 'json type');
           if fam = 2 then
           begin
             CheckAsyncPipe(false);
@@ -11291,6 +11382,14 @@ begin
           CheckUtf8(PosEx(' 500 ', status) > 0, 'blocking server status %',
             [status]);
         end;
+        // a huge SetOutJson() is still compressed, as any RawUtf8 content
+        srv.RegisterCompress(CompressGZip);
+        hosthead := hosthead + #13#10'Accept-Encoding: gzip';
+        status := RawGet('/json', '', headers, @body);
+        CheckUtf8(PosEx(' 200 ', status) > 0, 'json gzip status %', [status]);
+        CheckEqual(HeaderValue(headers, 'CONTENT-ENCODING:'), 'gzip', 'json gzip');
+        CheckEqual(crc32cHash(GZRead(pointer(body), length(body))),
+          crc32cHash(json), 'json gzip body');
       finally
         // the test owns its pipe: cancel before destroying its notification
         // owner, and free it only after the workers have stopped using it

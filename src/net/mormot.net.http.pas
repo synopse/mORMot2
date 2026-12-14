@@ -5442,7 +5442,8 @@ begin
   // this server can not stream a response body: read it as a regular content,
   // but only up to the size we would keep in memory for a static file
   if (hosNonBlocking in fOutContentStreamOpt) or
-     (fOutContentStreamLength > HttpContentFromFileSizeInMemory) then
+     ((fOutContentStreamLength > HttpContentFromFileSizeInMemory) and
+      not fOutContentStream.InheritsFrom(TChunkedMemoryStream)) then // in memory
     result := false // can't wait for notifications or buffer a huge body
   else if fOutContentStreamLength <> 0 then
     try
