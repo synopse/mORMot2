@@ -1249,23 +1249,37 @@ begin
 end;
 
 procedure TSqlDBIbxConnection.Disconnect;
+var
+  commitondisconnect: boolean;
 begin
+  commitondisconnect := false;
   try
     inherited Disconnect; // flush any cached statement
+    commitondisconnect := not RollbackOnDisconnect;
   finally
-    if fTransaction <> nil then
-    begin
-      if fTransaction.InTransaction then
-        fTransaction.Commit;
-      fTransaction := nil;
-    end;
-    if fAttachment<> nil then
-    begin
+    try
+      // inherited Rollback may have failed or the counter may be stale
+      if (fTransaction <> nil) and
+         fTransaction.InTransaction then
+        if commitondisconnect then
+          fTransaction.Commit
+        else
+          fTransaction.Rollback;
+    finally
+      fTransactionCount := 0;
       try
-        fAttachment.Disconnect(true);
-      except
+        if fAttachment <> nil then
+          try
+            fAttachment.Disconnect(true);
+          except
+          end;
+      finally
+        try
+          fTransaction := nil;
+        finally
+          fAttachment := nil;
+        end;
       end;
-      fAttachment := nil;
     end;
   end;
 end;
@@ -1299,13 +1313,15 @@ begin
        fTransaction.InTransaction then
       ESqlDBIbx.RaiseUtf8('Invalid %.StartTransaction: ' +
         'Transaction is Started/InTransactions', [self]);
+    // FBIntf may complete an active transaction on interface release or
+    // attachment disconnect: never implicitly commit an explicit transaction
     if fTransaction <> nil then
-      fTransaction.Start
+      fTransaction.Start(taRollback)
     else
     begin
       if fTPB = nil then
         fTPB := GenerateTPB;
-      fTransaction := fAttachment.StartTransaction(fTPB);
+      fTransaction := fAttachment.StartTransaction(fTPB, taRollback);
     end;
   except
     on E: Exception do
@@ -1332,12 +1348,22 @@ begin
 end;
 
 procedure TSqlDBIbxConnection.Rollback;
+var
+  count: integer;
 begin
-  inherited Rollback;
-  if fTransaction = nil then
-    ESqlDBIbx.RaiseUtf8('Invalid %.Rollback call', [self]);
-  if fTransaction.InTransaction then
-    fTransaction.Rollback;
+  count := fTransactionCount;
+  try
+    inherited Rollback;
+    if fTransaction = nil then
+      ESqlDBIbx.RaiseUtf8('Invalid %.Rollback call', [self]);
+    if fTransaction.InTransaction then
+      fTransaction.Rollback;
+  except
+    if (fTransaction <> nil) and
+       fTransaction.InTransaction then
+      fTransactionCount := count; // still active: allow retry/cleanup
+    raise;
+  end;
 end;
 
 

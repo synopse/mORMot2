@@ -106,7 +106,8 @@ type
     function NewStatement: TSqlDBStatement; override;
     /// begin a Transaction for this connection
     // - raises ESqlDBException if the associated SQLite3 database already
-    // has an active transaction, even if started by another connection
+    // has an active transaction, even if started by another connection,
+    // or if a previous logical transaction has not been finalized
     procedure StartTransaction; override;
     /// commit changes of a Transaction for this connection
     // - StartTransaction method must have been called before
@@ -468,6 +469,10 @@ begin
       if fDB.TransactionActive then
         ESqlDBException.RaiseUtf8(
           '%.StartTransaction: transaction already active', [self]);
+      // inherited has incremented the count, even after an automatic rollback
+      if fTransactionCount <> 1 then
+        ESqlDBException.RaiseUtf8(
+          '%.StartTransaction: previous transaction not finalized', [self]);
       fDB.TransactionBegin;
     finally
       fDB.UnLock;

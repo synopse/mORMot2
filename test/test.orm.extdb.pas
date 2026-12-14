@@ -69,6 +69,10 @@ type
   protected
     fExternalModel: TOrmModel;
     fPeopleData: TOrmTable;
+    {$ifdef USEIBX}
+    procedure FailIbxRollback(Sender: TSqlDBConnection;
+      Event: TOnSqlDBProcessEvent);
+    {$endif USEIBX}
     /// regular Engine*() from another thread during a BATCH of this thread
     procedure BatchFromOtherThread(Sender: TObject);
     /// test an external DuckDB database via direct REST calls
@@ -1468,6 +1472,16 @@ begin
   end;
 end;
 
+{$ifdef USEIBX}
+procedure TTestExternalDatabase.FailIbxRollback(Sender: TSqlDBConnection;
+  Event: TOnSqlDBProcessEvent);
+begin
+  // inherited Rollback has decremented the count before this notification
+  if Event = speRollback then
+    ESqlDBException.RaiseU('forced IBX rollback failure');
+end;
+{$endif USEIBX}
+
 procedure TTestExternalDatabase.SharedTransactionCommitFailure;
 
   procedure CheckStartTransaction(owner: TSqlDBSQLite3Connection);
@@ -1530,6 +1544,35 @@ procedure TTestExternalDatabase.SharedTransactionCommitFailure;
       Check(not db.TransactionActive);
       db.Execute('select count(*) from p', rows);
       CheckEqual(rows, 1, 'second insert rolled back');
+      // SQLite may roll back on its own, leaving the logical count set
+      owner.StartTransaction;
+      db.Execute('INSERT INTO p VALUES (30)');
+      saved := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        try
+          db.Execute('INSERT OR ROLLBACK INTO p VALUES (10)');
+          Check(false, 'OR ROLLBACK should raise');
+        except
+          on ESqlite3Exception do
+            Check(not db.TransactionActive, 'SQLite automatic rollback');
+        end;
+        CheckEqual(owner.TransactionCount, 1, 'stale logical transaction');
+        CheckRejected(owner);
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := saved;
+      end;
+      CheckEqual(owner.TransactionCount, 1);
+      Check(not db.TransactionActive);
+      owner.Rollback; // finalize the logical transaction
+      CheckEqual(owner.TransactionCount, 0);
+      owner.StartTransaction;
+      db.Execute('INSERT INTO p VALUES (30)');
+      owner.Commit;
+      CheckEqual(owner.TransactionCount, 0);
+      Check(not db.TransactionActive);
+      db.Execute('select count(*) from p', rows);
+      CheckEqual(rows, 2, 'BEGIN after logical rollback');
     finally
       other.Free;
     end;
@@ -1556,6 +1599,7 @@ var
     db: TSqlDBIbxConnectionProperties;
     c: TSqlDBIbxConnection;
     fn: TFileName;
+    saved: boolean;
   begin
     fn := TemporaryFileName(GetCurrentDir);
     db := TSqlDBIbxConnectionProperties.Create('', StringToUtf8(fn), '', '');
@@ -1572,6 +1616,51 @@ var
       Check(not c.Transaction.InTransaction, 'IBX rollback');
       c.Disconnect;
       CheckEqual(Count(db, 'items'), 1, 'IBX after reconnect');
+      // a live transaction must not be committed just because its count is 0
+      Check(c.RollbackOnDisconnect);
+      c.StartTransaction;
+      db.ExecuteNoResult('insert into items values (3)', []);
+      TSqlDBConnectionHook(c).fTransactionCount := 0;
+      c.Disconnect;
+      CheckEqual(Count(db, 'items'), 1, 'IBX disconnect rollback');
+      // simulate a failure in inherited Rollback, including on disconnect
+      c.StartTransaction;
+      db.ExecuteNoResult('insert into items values (4)', []);
+      c.OnProcess := FailIbxRollback;
+      saved := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        try
+          c.Rollback;
+          Check(false, 'IBX rollback should raise');
+        except
+          on ESqlDBException do
+            CheckEqual(c.TransactionCount, 1, 'IBX failed rollback counter');
+        end;
+        Check(c.Transaction.InTransaction);
+        try
+          c.Disconnect;
+          Check(false, 'IBX disconnect should raise');
+        except
+          on ESqlDBException do
+            CheckEqual(c.TransactionCount, 0, 'IBX disconnect counter');
+        end;
+      finally
+        c.OnProcess := nil;
+        TSynLog.Family.ExceptionIgnoreCurrentThread := saved;
+      end;
+      Check(not c.IsConnected, 'IBX detached after failed rollback');
+      CheckEqual(Count(db, 'items'), 1, 'IBX failed rollback not committed');
+      // keep explicitly configured commit-on-disconnect behavior
+      c.RollbackOnDisconnect := false;
+      try
+        c.StartTransaction;
+        db.ExecuteNoResult('insert into items values (5)', []);
+        c.Disconnect;
+        CheckEqual(Count(db, 'items'), 2, 'IBX disconnect commit');
+      finally
+        c.RollbackOnDisconnect := true;
+      end;
     finally
       db.Free;
       DeleteFile(fn);
