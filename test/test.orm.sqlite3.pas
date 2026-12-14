@@ -153,6 +153,10 @@ type
     procedure _MaxShardCount;
     /// validate "uhex" BATCH UPDATE over several tables and rejected rows
     procedure BatchUpdate;
+    /// rejected INSERTs with automatic and explicitly assigned IDs
+    procedure InsertFailure;
+    /// persist partial updates and deletions of the last in-memory records
+    procedure StorageTrackChanges;
   end;
 
 
@@ -3031,6 +3035,159 @@ begin
   end;
 end;
 
+procedure TTestSqliteMemory.InsertFailure;
+var
+  db: TRestServerDB;
+  r: TOrmBatchUpdA;
+  b: TRestBatch;
+  res: TIDDynArray;
+begin
+  db := TRestServerDB.CreateWithOwnModel([TOrmBatchUpdA],
+    SQLITE_MEMORY_DATABASE_NAME);
+  try
+    db.Server.CreateMissingTables;
+    db.DB.Execute('CREATE TRIGGER BatchInsertReject BEFORE INSERT ON BatchUpdA ' +
+      'WHEN NEW.X<0 BEGIN SELECT RAISE(ABORT,''rejected''); END');
+    r := TOrmBatchUpdA.Create;
+    try
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        // a rejected INSERT must never return the requested ID
+        r.X := -1;
+        CheckEqual(db.Orm.Add(r, true), 0, 'automatic ID');
+        r.IDValue := 42;
+        CheckEqual(db.Orm.Add(r, true, true), 0, 'forced ID');
+        CheckEqual(db.Orm.TableRowCount(TOrmBatchUpdA), 0);
+        r.IDValue := 42;
+        r.X := 7;
+        CheckEqual(db.Orm.Add(r, true, true), 42, 'successful forced ID');
+        r.IDValue := 42;
+        r.X := 99;
+        CheckEqual(db.Orm.Add(r, true, true), 0, 'duplicate ID');
+        // a single-row POST batch uses MainEngineAdd, not a deferred INSERT
+        b := TRestBatch.Create(db.Orm, TOrmBatchUpdA);
+        try
+          CheckEqual(b.RawAdd('{"ID":43,"X":-1}'), 0);
+          CheckEqual(db.Orm.BatchSend(b, res), HTTP_SUCCESS);
+          if CheckEqual(length(res), 1) then
+            CheckEqual(res[0], 0, 'failed batch INSERT');
+        finally
+          b.Free;
+        end;
+        b := TRestBatch.Create(db.Orm, TOrmBatchUpdA, 1000,
+          [boExtendedJson, boRollbackOnError]);
+        try
+          CheckEqual(b.RawAdd('{"ID":43,"X":-1}'), 0);
+          CheckNotEqual(db.Orm.BatchSend(b, res), HTTP_SUCCESS, 'rollback on error');
+        finally
+          b.Free;
+        end;
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := false;
+      end;
+      CheckEqual(db.Orm.TableRowCount(TOrmBatchUpdA), 1);
+      Check(db.Orm.Retrieve(42, r));
+      CheckEqual(r.X, 7, 'original row unchanged');
+      Check(not db.Orm.Retrieve(43, r));
+    finally
+      r.Free;
+    end;
+  finally
+    db.Free;
+  end;
+end;
+
+type
+  TOrmTracked = class(TOrmBatchUpdA)
+  public
+    TrackedFields: TFieldBits;
+  end;
+
+procedure TTestSqliteMemory.StorageTrackChanges;
+var
+  db: TRestServerDB;
+  mem: TRestServerFullMemory;
+  storage: TRestStorageInMemory;
+  r: TOrmTracked;
+  i, ndx: integer;
+begin
+  db := TRestServerDB.CreateWithOwnModel([TOrmTracked],
+    SQLITE_MEMORY_DATABASE_NAME);
+  try
+    db.Server.CreateMissingTables;
+    mem := TRestServerFullMemory.CreateWithOwnModel([TOrmTracked]);
+    try
+      storage := TRestOrmServerFullMemory(mem.OrmInstance).GetStorage(TOrmTracked);
+      if not Check(storage <> nil) then
+        exit;
+      ndx := mem.Model.GetTableIndexExisting(TOrmTracked);
+      storage.TrackChanges(@TOrmTracked(nil).TrackedFields, db.Orm);
+      r := TOrmTracked.Create;
+      try
+        Check(storage.TrackChangesAndFlush, 'initially empty');
+        CheckEqual(storage.EngineAdd(ndx, '{"ID":42,"X":1,"Y":10}'), 42);
+        Check(storage.TrackChangesAndFlush);
+        CheckEqual(db.Orm.TableRowCount(TOrmTracked), 1);
+        if CheckEqual(storage.Count, 1) then
+        begin
+          // only JSON fields that were supplied must be marked as dirty
+          Check(IsZero(TOrmTracked(storage.Items[0]).TrackedFields));
+          Check(storage.EngineUpdate(ndx, 42, '{"X":2}'));
+          Check(IsEqual(TOrmTracked(storage.Items[0]).TrackedFields,
+            r.OrmProps.FieldBitsFromCsv('X')), 'X only');
+          Check(storage.EngineUpdate(ndx, 42, '{"Y":20}'));
+          Check(IsEqual(TOrmTracked(storage.Items[0]).TrackedFields,
+            r.OrmProps.FieldBitsFromCsv('X,Y')), 'X and Y');
+          Check(storage.EngineUpdate(ndx, 42, '{"X":3}'));
+          Check(IsEqual(TOrmTracked(storage.Items[0]).TrackedFields,
+            r.OrmProps.FieldBitsFromCsv('X,Y')), 'accumulated mask');
+          Check(storage.TrackChangesAndFlush);
+          Check(IsZero(TOrmTracked(storage.Items[0]).TrackedFields));
+          Check(db.Orm.Retrieve(42, r));
+          CheckEqual(r.X, 3);
+          CheckEqual(r.Y, 20);
+        end;
+        Check(storage.EngineDelete(ndx, 42));
+        CheckEqual(storage.Count, 0);
+        Check(storage.TrackChangesAndFlush, 'delete last row');
+        CheckEqual(db.Orm.TableRowCount(TOrmTracked), 0);
+        Check(storage.TrackChangesAndFlush, 'repeated empty flush');
+        for i := 1 to 3 do
+        begin
+          r.IDValue := i;
+          r.X := i;
+          r.Y := i * 10;
+          CheckEqual(mem.Orm.Add(r, true, true), i);
+        end;
+        Check(storage.TrackChangesAndFlush);
+        CheckEqual(db.Orm.TableRowCount(TOrmTracked), 3);
+        for i := 1 to 3 do
+        begin
+          Check(db.Orm.Retrieve(i, r));
+          CheckEqual(r.X, i);
+          CheckEqual(r.Y, i * 10);
+          Check(storage.EngineDelete(ndx, i));
+        end;
+        CheckEqual(storage.Count, 0);
+        Check(storage.TrackChangesAndFlush, 'delete all rows');
+        CheckEqual(db.Orm.TableRowCount(TOrmTracked), 0);
+        Check(storage.TrackChangesAndFlush, 'nothing left to flush');
+        CheckEqual(storage.EngineAdd(ndx, '{"ID":99,"X":4,"Y":40}'), 99);
+        Check(storage.TrackChangesAndFlush, 'repopulate');
+        CheckEqual(db.Orm.TableRowCount(TOrmTracked), 1);
+        Check(db.Orm.Retrieve(99, r));
+        CheckEqual(r.X, 4);
+        CheckEqual(r.Y, 40);
+      finally
+        r.Free;
+      end;
+    finally
+      mem.Free;
+    end;
+  finally
+    db.Free;
+  end;
+end;
 
 
 { TRestServerTest }

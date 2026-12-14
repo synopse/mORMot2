@@ -3063,7 +3063,8 @@ begin
   if (off = 0) or
      fTrackChangesAndFlushRunning or
      (fTrackChangesPersistence = nil) or
-     (fCount = 0) then
+     ((fCount = 0) and
+      (fTrackChangesDeletedCount = 0)) then
     exit;
   fTrackChangesAndFlushRunning := true; // paranoid check if BatchSend is slow
   batch := TRestBatch.Create(fTrackChangesPersistence, fStoredClass);
@@ -3079,7 +3080,8 @@ begin
       fTrackChangesDeletedCount := 0; // flush
       // first loop is for all Add() - to generate multi-insert if possible
       p := pointer(fValue);
-      pEnd := @fValue[Count];
+      pEnd := p;
+      inc(pEnd, fCount); // also safe when fValue is nil or full
       while p <> pEnd do
       begin
         b := pointer(PAnsiChar(p^) + off);
@@ -3113,7 +3115,10 @@ begin
     if batch.Count > 0 then
       if fTrackChangesPersistence.BatchSend(batch) <> HTTP_SUCCESS then
       begin
-        log.Log(sllError, 'TrackChangesAndFlush: SendBatch error', self);
+        if log = nil then // deletion-only batch (or logging disabled)
+          logclass.Add.Log(sllError, 'TrackChangesAndFlush: SendBatch error', self)
+        else
+          log.Log(sllError, 'TrackChangesAndFlush: SendBatch error', self);
         result := false; // notify error
       end;
   finally
@@ -4043,7 +4048,7 @@ begin
     end
     else
       // direct in-place (partial) update
-      fValue[i].FillFrom(SentData);
+      fValue[i].FillFrom(SentData, @modified);
     fModified := true;
     result := true;
     if fOwner <> nil then

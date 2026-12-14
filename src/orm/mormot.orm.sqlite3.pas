@@ -1466,7 +1466,9 @@ begin
     end;
   end;
   if InternalExecute(sql, true, nil, nil, nil, PInt64(@result)) then
-    InternalUpdateEvent(oeAdd, TableModelIndex, result, SentData, nil, nil);
+    InternalUpdateEvent(oeAdd, TableModelIndex, result, SentData, nil, nil)
+  else
+    result := 0;
 end;
 
 procedure InternalRTreeIn(Context: TSqlite3FunctionContext;
