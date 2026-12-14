@@ -7184,6 +7184,7 @@ var
   one: THttpProxyUrl;
   uri: TUriMatchName;
   met: TUriRouterMethod;
+  stream: boolean;
   http: PHttpRequestContext;
   limit: Int64;
   p, e: PUtf8Char;
@@ -7240,12 +7241,27 @@ begin
   result := one.Authenticate(THttpServerRequest(Ctxt), http, Early);
   if result <> HTTP_SUCCESS then
     exit;
+  // preserve buffered dispatch for callbacks which may inspect the body
+  stream := Early and
+            (one.Source = hpsAsyncProxy) and
+            (http <> nil) and
+            (http^.State in [hrsGetBodyChunkedHexFirst, hrsGetBodyContentLengthFirst]) and
+            not (hfConnectionUpgrade in http^.HeaderFlags) and
+            (http^.Upgrade = '') and
+            (http^.ContentEncoding = nil) and
+            (FindNameValue(pointer(Ctxt.InHeaders), 'CONTENT-ENCODING:') = nil) and
+            not PropNameEquals(Ctxt.InContentType, STATICFILE_CONTENT_TYPE) and
+            (one.Settings.RequestCallbacksHeadersOnly or
+             (not Assigned(one.Settings.OnAuthorize) and
+              not Assigned(one.Settings.OnUpstreamRequest))) and
+            not Assigned(fServer.OnBodyDownload);
   limit := one.Settings.MaxRequestBytes;
   if http <> nil then
   begin
     // the listener initializes ContentMaxSize before early route dispatch;
     // only lower it, keeping the parser's accumulated chunk size check
     if (one.Source = hpsAsyncProxy) and
+       not stream and
        ((limit <= 0) or
         (limit > PROXY_BUFFERED_MAX)) then
       limit := PROXY_BUFFERED_MAX;
@@ -7281,18 +7297,7 @@ begin
       result := HTTP_BADREQUEST;
       exit;
     end;
-    // preserve buffered dispatch for callbacks which may inspect the body
-    if (one.Source = hpsAsyncProxy) and
-       (http <> nil) and
-       (http^.State in [hrsGetBodyChunkedHexFirst, hrsGetBodyContentLengthFirst]) and
-       not (hfConnectionUpgrade in http^.HeaderFlags) and
-       (http^.ContentEncoding = nil) and
-       (FindNameValue(pointer(Ctxt.InHeaders), 'CONTENT-ENCODING:') = nil) and
-       not PropNameEquals(Ctxt.InContentType, STATICFILE_CONTENT_TYPE) and
-       (one.Settings.RequestCallbacksHeadersOnly or
-        (not Assigned(one.Settings.OnAuthorize) and
-         not Assigned(one.Settings.OnUpstreamRequest))) and
-       not Assigned(fServer.OnBodyDownload) then
+    if stream then
       result := OnAsyncProxy(THttpServerRequest(Ctxt), one,
         THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection))
     else

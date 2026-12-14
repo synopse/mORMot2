@@ -14244,6 +14244,7 @@ var
   var
     oldlimit: Int64;
     accepted: Int64;
+    big: RawUtf8;
   begin
     CheckRequestLimit('/limit-buffered/x', FIXED4 + CLOSE, 'abcd', HTTP_SUCCESS, 'abcd');
     CheckRequestLimit('/limit-buffered/x', FIXED5 + EXPECT100 + CLOSE, '', HTTP_PAYLOADTOOLARGE);
@@ -14252,7 +14253,17 @@ var
     // A configured limit is never allowed to enlarge the buffered transport cap.
     CheckRequestLimit('/limit-large/x', 'Content-Length: 8388609'#13#10 + EXPECT100 + CLOSE,
       '', HTTP_PAYLOADTOOLARGE);
-    CheckRequestLimit('/api/large', CHUNKED + CLOSE, '800001'#13#10, HTTP_PAYLOADTOOLARGE);
+    CheckRequestLimit('/limit-large/x', CHUNKED + CLOSE, '800001'#13#10, HTTP_PAYLOADTOOLARGE);
+    // streamed requests use the route limit, not the buffered transport cap
+    CheckRequestLimit('/limit-streamed/x', 'Content-Length: 16777217'#13#10 +
+      EXPECT100 + CLOSE, '', HTTP_PAYLOADTOOLARGE);
+    CheckRequestLimit('/limit-streamed/x', CHUNKED + CLOSE, '1000001'#13#10,
+      HTTP_PAYLOADTOOLARGE);
+    big := RawUtf8OfChar('p', 9 shl 20);
+    CheckRequestLimit('/limit-streamed/x', 'Content-Length: 9437184'#13#10 + CLOSE,
+      big, HTTP_SUCCESS, big);
+    CheckRequestLimit('/limit-streamed/x', CHUNKED + CLOSE,
+      '900000'#13#10 + big + #13#10'0'#13#10#13#10, HTTP_SUCCESS, big);
     // A smaller listener limit must also win, including for cumulative chunks.
     oldlimit := proxy.Server.MaximumAllowedContentLength;
     proxy.Server.MaximumAllowedContentLength := 3;
@@ -14771,9 +14782,10 @@ var
     end;
   end;
 
-  procedure CheckWebSocket(Mode: integer; aTls: PNetTlsContext = nil);
+  procedure CheckWebSocket(Mode: integer; aTls: PNetTlsContext = nil;
+    Affinity: boolean = false);
   const
-    REQUEST: RawByteString = 'GET /wire-buffered/ws HTTP/1.1'#13#10 +
+    UPGRADE: RawByteString = ' HTTP/1.1'#13#10 +
       'Host: localhost'#13#10'Connection: Upgrade'#13#10'Upgrade: websocket'#13#10 +
       'Sec-WebSocket-Version: 13'#13#10 +
       'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=='#13#10;
@@ -14784,34 +14796,22 @@ var
     c: THttpSocket;
     peer: TNetSocket;
     remote: TNetAddr;
-    req, part, reply: RawByteString;
+    request, req, part, reply: RawByteString;
     CLIENTFRAME, SERVERFRAME: RawByteString;
     status: RawUtf8;
     n: PtrInt;
     deadline: Int64;
-  begin
-    CLIENTFRAME := mormot.core.text.HexToBin('81810102030460');
-    SERVERFRAME := mormot.core.text.HexToBin('810162');
-    peer := nil;
-    c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port,
-      nlTcp, 5000, aTls <> nil, aTls);
-    try
-      if not Check(c <> nil) then
-        exit;
-      c.CreateSockIn;
-      if Mode = 4 then
-      begin
-        c.SndLow(Join([REQUEST, 'Content-Length: 1'#13#10#13#10]));
-        c.SockRecvLn(status);
-        Check(PosEx(' 400 ', status) > 0, 'upgrade with body rejected');
-        Check(not (neRead in listener.Sock.WaitFor(50, [neRead])), 'no upstream dial');
-        exit;
-      end;
-      // deliberately retain a frame in the same receive buffer as the request
-      c.SndLow(Join([REQUEST, #13#10, CLIENTFRAME]));
-      if not Check(neRead in listener.Sock.WaitFor(5000, [neRead])) or
-         not Check(listener.Sock.Accept(peer, remote, false) = nrOk) then
-        exit;
+
+    function AcceptOrigin: boolean;
+    begin
+      result := Check(neRead in listener.Sock.WaitFor(5000, [neRead])) and
+                Check(listener.Sock.Accept(peer, remote, false) = nrOk);
+    end;
+
+    function ReadOriginHeaders: boolean;
+    begin
+      result := false;
+      req := '';
       deadline := GetTickCount64 + 5000;
       repeat
         if not Check(peer.RecvWait(5000, part) = nrOk) then
@@ -14824,6 +14824,59 @@ var
                      (GetTickCount64 < deadline)) then
           exit;
       until false;
+      result := true;
+    end;
+
+  begin
+    CLIENTFRAME := mormot.core.text.HexToBin('81810102030460');
+    SERVERFRAME := mormot.core.text.HexToBin('810162');
+    peer := nil;
+    c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port,
+      nlTcp, 5000, aTls <> nil, aTls);
+    try
+      if not Check(c <> nil) then
+        exit;
+      c.CreateSockIn;
+      if Affinity then
+        request := 'GET /wire-affinity/ws' + UPGRADE
+      else
+        request := 'GET /wire-buffered/ws' + UPGRADE;
+      if Mode = 4 then
+      begin
+        c.SndLow(Join([request, 'Content-Length: 1'#13#10#13#10]));
+        c.SockRecvLn(status);
+        Check(PosEx(' 400 ', status) > 0, 'upgrade with body rejected');
+        Check(not (neRead in listener.Sock.WaitFor(50, [neRead])), 'no upstream dial');
+        exit;
+      end;
+      if Affinity then
+      begin
+        // first bind an ordinary HTTP request to the upstream socket
+        c.SndLow('GET /wire-affinity/poll HTTP/1.1'#13#10'Host: localhost'#13#10#13#10);
+        if not AcceptOrigin or
+           not ReadOriginHeaders then
+          exit;
+        Check(PosEx('GET /poll HTTP/1.1', req) = 1, 'affinity polling target');
+        reply := 'HTTP/1.1 200 OK'#13#10'Content-Length: 2'#13#10#13#10'ok';
+        if not Check(peer.SendAll(pointer(reply), length(reply)) = nrOk) then
+          exit;
+        c.SockRecvLn(status);
+        if not Check(PosEx(' 200 ', status) > 0) or
+           not Check(c.GetHeader(true)) then
+          exit;
+        Check(not (hfConnectionClose in c.Http.HeaderFlags), 'poll keeps affinity');
+        c.GetBody;
+        CheckEqual(c.Http.Content, 'ok');
+      end;
+      // deliberately retain a frame in the same receive buffer as the request
+      c.SndLow(Join([request, #13#10, CLIENTFRAME]));
+      if not Affinity and
+         not AcceptOrigin then
+        exit;
+      if not ReadOriginHeaders then
+        exit;
+      if Affinity then
+        Check(not (neRead in listener.Sock.WaitFor(0, [neRead])), 'upgrade reuses origin');
       Check(PosEx('GET /ws HTTP/1.1', req) = 1, 'rewritten target');
       Check(PosEx('Connection: Upgrade'#13#10, req) > 0, 'upstream connection');
       Check(PosEx('Upgrade: websocket'#13#10, req) > 0, 'upstream protocol');
@@ -14930,7 +14983,17 @@ begin
     with settings.AddAsyncProxy(uri, 'limit-buffered') do
       MaxRequestBytes := 4;
     with settings.AddAsyncProxy(uri, 'limit-large') do
+    begin
       MaxRequestBytes := 16 shl 20;
+      OnUpstreamRequest := env.ForwardStream; // keep the buffered path
+    end;
+    with settings.AddAsyncProxy(uri, 'limit-streamed') do
+    begin
+      MaxRequestBytes := 16 shl 20;
+      OnUpstreamRequest := env.ForwardStream;
+      RequestCallbacksHeadersOnly := true;
+      ConnectionAffinity := true;
+    end;
     with settings.AddAsyncProxy(uri) do
     begin
       Path := '/policy-buffered/*';
@@ -15154,6 +15217,7 @@ begin
     CheckWebSocket(2);
     CheckWebSocket(3);
     CheckWebSocket(4);
+    CheckWebSocket(0, nil, true);
     CheckRejectedStream;
     CheckPipeline;
     CheckFragmentedPipeline(false, false);
@@ -15205,6 +15269,7 @@ begin
       CheckEqual(client.Post('/api/tls', payload, BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
       CheckEqual(client.Content, payload, 'multiple TLS records');
       CheckWebSocket(0, @tls);
+      CheckWebSocket(0, @tls, true);
     end;
     {$endif USE_OPENSSL}
   finally

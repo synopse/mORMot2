@@ -743,7 +743,7 @@ begin
     if Content <> '' then
     begin
       mime := GetMimeContentTypeFromMemory(pointer(Content), length(Content));
-      // A RawBlob holding a JSON file is not a JSON argument list.
+      // a RawBlob holding a JSON file is not a JSON argument list
       if (mime <> mtUnknown) and
          ((mime <> mtJson) or
           not IdemPropNameU(ContentType, BINARY_CONTENT_TYPE)) then
