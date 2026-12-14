@@ -15066,6 +15066,55 @@ var
     end;
   end;
 
+  {$ifdef USE_OPENSSL}
+  procedure CheckTlsUploadBatch(Chunked: boolean);
+  var
+    c: THttpSocket;
+    body, framing: RawByteString;
+    status: RawUtf8;
+  begin
+    c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port,
+      nlTcp, 5000, true, @tls);
+    try
+      if not Check(c <> nil) then
+        exit;
+      c.CreateSockIn;
+      body := RandomWinAnsi(64 shl 10) + #0;
+      if Chunked then
+        framing := 'Transfer-Encoding: chunked'#13#10
+      else
+        framing := 'Content-Length: ' + UInt32ToUtf8(length(body)) + #13#10;
+      c.SndLow('POST /api/tls HTTP/1.1'#13#10'Host: localhost'#13#10 +
+        'Content-Type: application/octet-stream'#13#10 + framing +
+        'Expect: 100-continue'#13#10#13#10);
+      c.SockRecvLn(status);
+      if not Check(PosEx(' 100 ', status) > 0) or not Check(c.GetHeader(true)) then
+        exit; // ensure the one-shot upload reader has been installed
+      if Chunked then
+        c.SndLow('10001'#13#10); // one 64 KiB + 1 byte HTTP chunk
+      // mix short and full TLS records, including a non-aligned final byte
+      c.SndLow(copy(body, 1, 4096));
+      c.SndLow(copy(body, 4097, 16384));
+      c.SndLow(copy(body, 20481, MaxInt));
+      if Chunked then
+        c.SndLow(#13#10'0'#13#10#13#10);
+      c.SockRecvLn(status);
+      if not Check(PosEx(' 200 ', status) > 0) or not Check(c.GetHeader(true)) then
+        exit;
+      c.GetBody;
+      CheckEqual(c.Http.Content, body, 'TLS upload batch: exact binary payload');
+      c.SndLow('GET /api/after HTTP/1.1'#13#10'Host: localhost'#13#10#13#10);
+      c.SockRecvLn(status);
+      if not Check(PosEx(' 200 ', status) > 0) or not Check(c.GetHeader(true)) then
+        exit;
+      CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-REQUEST'), 'GET /base/after',
+        'TLS upload batch: keep-alive');
+      c.GetBody;
+    finally
+      c.Free;
+    end;
+  end;
+  {$endif USE_OPENSSL}
 
 begin
   env := TAsyncHttpProxyTest.Create;
@@ -15442,6 +15491,8 @@ begin
       payload := RandomWinAnsi(128 shl 10) + #0;
       CheckEqual(client.Post('/api/tls', payload, BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
       CheckEqual(client.Content, payload, 'multiple TLS records');
+      CheckTlsUploadBatch(false);
+      CheckTlsUploadBatch(true);
       CheckWebSocket(0, @tls);
       CheckWebSocket(0, @tls, true);
     end;

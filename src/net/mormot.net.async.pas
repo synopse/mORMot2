@@ -2911,14 +2911,14 @@ function TPollAsyncSockets.ProcessRead(Sender: TSynThread;
 var
   connection: TPollAsyncConnection;
   recved: integer; // should be integer
-  added, retryms: integer;
+  added, retryms, readmax: integer;
   pse: TPollSocketEvents;
   res: TNetResult;
   start: Int64;
   wf: TShort3;
   tlsState, tlsNext: TNetTlsAcceptState;
   tlsEvents: TPollSocketEvents;
-  tlsCompleted: boolean;
+  tlsCompleted, tlsBatch: boolean;
   {$ifdef USE_WINIOCP}
   repost: TWinIocpEvent;
   {$endif USE_WINIOCP}
@@ -3045,11 +3045,17 @@ begin
             exit;
           end;
         end;
+        // only batch established one-shot HTTP TLS reads: ResumeHttpRead()
+        // can schedule pending TLS plaintext without another socket event
+        readmax := fReadMaxBytes;
+        tlsBatch := (connection.fSecure <> nil) and
+                    connection.HasFlagFast(fHttpReadOnce) and
+                    not connection.HasFlagFast(fTlsPending) and
+                    not connection.HasFlagFast(fHttpProbe) and
+                    (readmax >= SizeOf(temp));
         // receive up to fReadMaxBytes of pending data into connection.fRd
-        // - any remaining input is left in the socket buffer and will be
-        // notified again (level-triggered poll or IOCP re-subscription), as
-        // already after any recv() < SizeOf(temp): so a fast client won't
-        // make fRd grow without limit before OnRead can consume it
+        // - keep the existing TCP/handshake path and its short-read heuristic
+        // - TLS may return one record even with more input available
         repeat
           if fTerminated or
              (connection.fSocket = nil) then
@@ -3057,6 +3063,8 @@ begin
           if fDebugLog <> nil then
             QueryPerformanceMicroSeconds(start);
           recved := SizeOf(temp);
+          if tlsBatch then
+            recved := MinPtrInt(recved, readmax - added);
           res := connection.Recv(@temp, recved); // no need of RecvPending()
           if (res = nrRetry) and
              (retryms <> 0) then
@@ -3157,10 +3165,19 @@ begin
             connection.fRd.Reserve(1024); // minimal reusable fRd.Buffer
           connection.fRd.Append(@temp, recved);
           inc(added, recved);
-        until ((recved < SizeOf(temp)) and
-               not tlsCompleted) or
-              connection.HasFlagFast(fHttpProbe) or
-              (added + SizeOf(temp) > fReadMaxBytes);
+          if tlsBatch then
+          begin
+            // skip the optional socket wait after a successful TLS read
+            retryms := 0;
+            if (recved <= 0) or
+               (added >= readmax) then
+              break;
+          end
+          else if ((recved < SizeOf(temp)) and
+                   not tlsCompleted) or
+                  (added + SizeOf(temp) > fReadMaxBytes) then
+            break;
+        until connection.HasFlagFast(fHttpProbe);
         // process the received data by calling connection.OnRead
         if added > 0 then
         begin
