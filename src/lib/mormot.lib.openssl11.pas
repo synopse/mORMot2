@@ -58,10 +58,8 @@ unit mormot.lib.openssl11;
 //     sudo ln -s libcrypto.so.1.1 libcrypto.so
 //     sudo ln -s libssl.so.1.1 libssl.so
 
-{.$define OPENSSLUSERTLMM}
-// define this so that OpenSSL will use pascal RTL GetMem/FreeMem/ReallocMem
-// - note that OpenSSL has no "finalize" API, and is likely to leak memory - so
-// you may try to define it if you don't check memory leaks (at you own risk)
+// OPENSSLUSERTLMM is deprecated: set oioUsePascalMM in OpenSslInitOptions
+// - the old conditional is still recognized as a default startup option
 
 {.$define NOOPENSSL1}
 // define this to disable OpenSSL 1.1 API - safer on any recent system
@@ -69,11 +67,6 @@ unit mormot.lib.openssl11;
 {.$define NOOPENSSL3}
 {.$define NOOPENSSL4}
 // define this to disable OpenSSL 3.x / 4.x API - not a good idea
-
-
-{$ifdef FPCMM_REPORTMEMORYLEAKS}
-  {$undef OPENSSLUSERTLMM} // incompatible for sure
-{$endif FPCMM_REPORTMEMORYLEAKS}
 
 
 interface
@@ -102,6 +95,16 @@ uses
 { ******************** Dynamic or Static OpenSSL Library Loading }
 
 type
+  /// process-wide startup options for OpenSslInitialize/OpenSslIsAvailable
+  // - see OpenSslInitOptions global variable documentation for each usage
+  TOpenSslInitOption = (
+    oioUsePascalMM,
+    oioSafeOnly,
+    oioNoConfig,
+    oioExplicitCleanup);
+  /// OpenSslInitOptions global variable type
+  TOpenSslInitOptions = set of TOpenSslInitOption;
+
   /// exception class raised by this unit
   EOpenSsl = class(ExceptionWithProps)
   protected
@@ -251,6 +254,22 @@ const
   {$endif OSWINDOWS}
 
 var
+  /// optional settings to be supplied before any OpenSSL use in the process
+  // - those options only work before any OpenSSL initialization
+  // - oioUsePascalMM redirects allocation to the current RTL memory manager,
+  // which makes a huge RSS difference for TLS connections - WARNING: OpenSSL
+  // 1.1/3.x always leak memory, but 4.x probably not with explicit cleanup
+  // - oioSafeOnly only accept OpenSslVersionIsSafe() matching versions
+  // - oioNoConfig suppresses automatic openssl.cnf loading (including system
+  // provider/FIPS policy)
+  // - oioExplicitCleanup calls OPENSSL_cleanup at unit finalization: only for
+  // standalone executables owning ALL process-wide OpenSSL use, after all
+  // OpenSSL objects have been freed and worker threads have terminated
+  OpenSslInitOptions: TOpenSslInitOptions;
+  /// read-only snapshot of the options used for successful initialization
+  // - changing OpenSslInitOptions after initialization has no effect
+  OpenSslActiveOptions: TOpenSslInitOptions;
+
   /// optional libcrypto location for OpenSslIsAvailable/OpenSslInitialize
   // - you could also set OpenSslDefaultPath or OPENSSL_LIBPATH environment variable
   OpenSslDefaultCrypto: TFileName;
@@ -336,10 +355,29 @@ const
   {$endif NOOPENSSL1}
   {$endif NOOPENSSL3}
 
+var
+  /// optional minimum numeric OpenSSL version accepted at startup
+  // - can raise but not lower the compiled-in LIB_MIN requirement
+  OpenSslMinVersion: cardinal = LIB_MIN;
+
+/// returns true if the supplied OpenSSL version matches our security policy
+// - expects a hexadecimal version number as returned by OpenSSL_version_num()
+// or stored in the OpenSslVersion global variable
+// - checks both the minimum security patch level of each supported branch
+// and its official end-of-life date against the current UTC time
+// - rejects deprecated, outdated and unknown OpenSSL branches by design
+// - the hard-coded security baseline is updated following upstream advisories:
+// ! https://www.openssl-library.org/news/timeline/
+// ! https://www.openssl-library.org/roadmap/
+// - may reject older distribution packages with backported security fixes
+// - does not guarantee the absence of vulnerabilities in an accepted version
+// - enforced during initialization if oioSafeOnly is in OpenSslInitOptions
+function OpenSslVersionIsSafe(Version: cardinal): boolean;
+
 /// return TRUE if OpenSSL 1.1 / 3.x / 4.x library can be used
 // - will load and initialize it, calling OpenSslInitialize if necessary with
 // the global/default search paths, catching any exception during the process
-// - always return true if OPENSSLFULLAPI or OPENSSLSTATIC conditionals are set
+// - also performs one-time initialization with statically linked OpenSSL
 // - on success, returns true and register OpenSSL for TLS support - but
 // you need to call explicitly RegisterOpenSsl to enable mormot.crypt.openssl
 // algorithms in mORMot high-level wrappers
@@ -354,14 +392,17 @@ function OpenSslIsAvailable: boolean;
 function OpenSslIsLoaded: boolean;
   {$ifdef HASINLINE} inline; {$endif}
 
-/// initialize the OpenSSL 1.1 / 3.x API, accessible via the global functions
-// - will raise EOpenSsl exception on any loading issue
+/// initialize the OpenSSL 1.1 / 3.x / 4.x API, accessible via the global functions
+// - returns false on failure, with details in openssl_initialize_errormsg
 // - you can force the library path names to load as parameters, but by default
 // OpenSSL 4.x / 3.x / 1.1 libraries will be searched from OpenSslDefaultCrypto
 // and OpenSslDefaultSsl global variables or OPENSSL_LIBPATH environment variable,
 // then within the executable folder, and then in the system path
-// - do nothing if the library has already been loaded or if
-// OPENSSLFULLAPI or OPENSSLSTATIC conditionals have been defined
+// - do nothing if already initialized; set OpenSslInitOptions and
+// OpenSslMinVersion before the first call, or before OpenSslIsAvailable
+// - with OPENSSLSTATIC, call explicitly before using any raw OpenSSL API
+// - if allocator or native initialization options have been applied and
+// initialization then fails, retrying in the same process is not supported
 // - on success, returns true and register OpenSSL for TLS support - but
 // you need to call explicitly RegisterOpenSsl to enable mormot.crypt.openssl
 // algorithms in mORMot high-level wrappers
@@ -3069,18 +3110,6 @@ begin
   raise exc;
 end;
 
-{$ifdef OPENSSLSTATIC} // OpenSSL is always available when statically linked
-
-class procedure EOpenSsl.TryNotAvailable(caller: TClass; const method: ShortString);
-begin
-end;
-
-class procedure EOpenSsl.CheckAvailable(caller: TClass; const method: ShortString);
-begin
-end;
-
-{$else}
-
 class procedure EOpenSsl.TryNotAvailable(caller: TClass; const method: ShortString);
 var
   name: ShortString;
@@ -3100,8 +3129,6 @@ begin
   if openssl_initialized <> lsAvailable then
     TryNotAvailable(caller, method);
 end;
-
-{$endif OPENSSLSTATIC}
 
 class function EOpenSsl.GetOpenSsl: string;
 begin
@@ -3148,6 +3175,42 @@ begin // parse 'SOFTWARE\OpenSSL Corporation\OpenSSL-{maj}.{min}-OpenSSLProject'
     minsel := min;
   end;
 end;
+
+var
+  // never retry once an irreversible process-wide setting has been applied
+  OpenSslOptionsLocked: boolean;
+  OpenSslCleanupPending: boolean;
+
+function OpenSslRequiredVersion: cardinal;
+begin
+  result := OpenSslMinVersion;
+  if result < LIB_MIN then
+    result := LIB_MIN;
+  if oioSafeOnly in OpenSslInitOptions then
+    // oldest branch accepted by OpenSslVersionIsSafe()
+    if result < OPENSSL35_VERNUM then
+      result := OPENSSL35_VERNUM;
+end;
+
+function OpenSslVersionIsSafe(Version: cardinal): boolean;
+begin
+  // upstream security baseline as of 2026-12-01
+  case Version and $fff00000 of
+    $30500000:
+      result := (Version >= $305000a0) and  // 3.5.10 LTS
+                (UnixTimeUtc < 1901836800); // 2030-04-08 UTC
+    $40000000:
+      result := (Version >= $40000040) and  // 4.0.4
+                (UnixTimeUtc < 1810252800); // 2027-05-14 UTC
+    $40100000:
+      result := (Version >= $40100010) and  // 4.1.1
+                (UnixTimeUtc < 1826928000); // 2027-11-23 UTC
+  else
+    result := false;
+  end;
+end; // check also OPENSSL35_VERNUM in OpenSslRequiredVersion() above
+
+procedure OpenSslApplyInitOptions; forward;
 
 {$ifndef OPENSSLSTATIC}
 
@@ -3672,6 +3735,8 @@ type
   public
     CRYPTO_malloc: function(num: PtrUInt; _file: PUtf8Char; line: integer): pointer; cdecl;
     CRYPTO_set_mem_functions: function(m: dyn_MEM_malloc_fn; r: dyn_MEM_realloc_fn; f: dyn_MEM_free_fn): integer; cdecl;
+    OPENSSL_init_crypto: function(opts: QWord; settings: pointer): integer; cdecl;
+    OPENSSL_cleanup: procedure; cdecl;
     CRYPTO_free: procedure(ptr: pointer; _file: PUtf8Char; line: integer); cdecl;
     CRYPTO_get_ex_new_index: function(class_index: integer; argl: clong; argp: pointer; new_func: PCRYPTO_EX_new; dup_func: PCRYPTO_EX_dup; free_func: PCRYPTO_EX_free): integer; cdecl;
     ERR_error_string_n: procedure(e: TErrQueueCode; buf: PUtf8Char; len: PtrUInt); cdecl;
@@ -4047,9 +4112,11 @@ type
   end;
 
 const
-  LIBCRYPTO_ENTRIES: array[0..371] of PAnsiChar = (
+  LIBCRYPTO_ENTRIES: array[0..373] of PAnsiChar = (
     'CRYPTO_malloc',
     'CRYPTO_set_mem_functions',
+    'OPENSSL_init_crypto',
+    'OPENSSL_cleanup',
     'CRYPTO_free',
     'CRYPTO_get_ex_new_index',
     'ERR_error_string_n',
@@ -6455,52 +6522,6 @@ begin
 end;
 
 
-{$ifdef OPENSSLUSERTLMM}
-
-// redirect OpenSSL to use our current pascal heap :)
-
-function rtl_malloc(siz: PtrUInt; fname: PUtf8Char; fline: integer): pointer; cdecl;
-begin
-  if siz <= 0 then
-    result := nil
-  else
-    GetMem(result, siz);
-end;
-
-function rtl_realloc(str: pointer; siz: PtrUInt;
-  fname: PUtf8Char; fline: integer): pointer; cdecl;
-begin
-  if str = nil then
-    if siz <= 0 then
-      result := nil
-    else
-      GetMem(result, siz)
-  else
-    result := ReallocMem(str, siz);
-end;
-
-procedure rtl_free(str: pointer; fname: PUtf8Char; fline: integer); cdecl;
-begin
-  FreeMem(str);
-end;
-
-{$endif OPENSSLUSERTLMM}
-
-procedure OpenSslIsAvailableInit;
-begin
-  OpenSslInitialize; // try loading OpenSSL with default parameters
-end;
-
-function OpenSslIsAvailable: boolean;
-begin
-  result := LibraryAvailable(openssl_initialized, OpenSslIsAvailableInit);
-end;
-
-function OpenSslIsLoaded: boolean;
-begin
-  result := openssl_initialized = lsAvailable;
-end;
-
 {$ifdef OSWINDOWS}
 {$ifdef CPU32}
 function OpenSslWinLocate: TFileName;
@@ -6540,16 +6561,18 @@ function OpenSslInitialize(const libcryptoname, libsslname: TFileName;
   const libprefix: RawUtf8): boolean;
 var
   error: string;
+  minver: cardinal;
   libenv, libsys1, libsys3, libsys4, libexe1, libexe3, libexe4,
   libpath, libexact, libname: TFileName;
 begin
   // not thread-safe: use manual GlobalLock/GlobalUnLock or OpenSslIsAvailable
   result := openssl_initialized = lsAvailable;
-  if not result then // set it once, but can retry with specific alternate libnames
+  if result or
+     OpenSslOptionsLocked then
+    exit;
+  // can retry alternate library names until process-wide options are applied
+  minver := OpenSslRequiredVersion;
   try
-    // paranoid thread-safe double check
-    if openssl_initialized = lsAvailable then
-      exit;
     // read and validate OPENSSL_LIBPATH environment variable
     libenv := OpenSslDefaultPath; // priority to the global variable
     if libenv = '' then
@@ -6567,16 +6590,22 @@ begin
       if libcryptoname = '' then
       begin
         {$ifndef NOOPENSSL1}
-        libexe1 := LibraryLocalName(LIB_CRYPTO1);
-        if not FileExists(libexe1) then
-          libexe1 := '';
-        libsys1 := libenv + LIB_CRYPTO1;
+        if minver < OPENSSL3_VERNUM then
+        begin
+          libexe1 := LibraryLocalName(LIB_CRYPTO1);
+          if not FileExists(libexe1) then
+            libexe1 := '';
+          libsys1 := libenv + LIB_CRYPTO1;
+        end;
         {$endif NOOPENSSL1}
         {$ifndef NOOPENSSL3}
-        libexe3 := LibraryLocalName(LIB_CRYPTO3);
-        if not FileExists(libexe3) then
-          libexe3 := '';
-        libsys3 := libenv + LIB_CRYPTO3;
+        if minver < OPENSSL4_VERNUM then
+        begin
+          libexe3 := LibraryLocalName(LIB_CRYPTO3);
+          if not FileExists(libexe3) then
+            libexe3 := '';
+          libsys3 := libenv + LIB_CRYPTO3;
+        end;
         {$endif NOOPENSSL3}
         {$ifndef NOOPENSSL4}
         libexe4 := LibraryLocalName(LIB_CRYPTO4);
@@ -6617,12 +6646,21 @@ begin
       OpenSslVersion := libcrypto.OpenSSL_version_num;
       OpenSslVersionHexa := IntToHex(OpenSslVersion, 8);
       OpenSslVersionText := RawUtf8(libcrypto.OpenSSL_version(OPENSSL_VERSION_));
-      if OpenSslVersion and $ffffff00 < LIB_MIN then // paranoid check
+      if OpenSslVersion < minver then
       begin
-        error := Format('Incorrect %s version in %s - expects ' + LIB_TXT,
+        error := Format('Incorrect %s version in %s - expects >= %s',
+          [OpenSslVersionText, libcrypto.LibraryPath, IntToHex(minver, 8)]);
+        exit;
+      end;
+      if (oioSafeOnly in OpenSslInitOptions) and
+         not OpenSslVersionIsSafe(OpenSslVersion) then
+      begin
+        error := Format('Unsupported or outdated %s in %s (oioSafeOnly option)',
           [OpenSslVersionText, libcrypto.LibraryPath]);
         exit;
       end;
+      // guess libssl names of the same version or name pattern from libcrypto
+      libpath := ExtractFilePath(libcrypto.LibraryPath);
       // guess libssl names of the same version or name pattern from libcrypto
       libpath := ExtractFilePath(libcrypto.LibraryPath);
       if OpenSslVersion < OPENSSL3_VERNUM then
@@ -6652,12 +6690,12 @@ begin
         exit; // silent failure on missing library or entry
       if not Assigned(libssl.SSL_add1_host) then // last known entry (paranoid)
         raise EOpenSsl.Create('OpenSslInitialize: incorrect libssl API');
-      // nothing is to be initialized with OpenSSL 1.1.*
-      {$ifdef OPENSSLUSERTLMM}
-      if libcrypto.CRYPTO_set_mem_functions(@rtl_malloc, @rtl_realloc, @rtl_free) = 0 then
-        raise EOpenSsl.Create('CRYPTO_set_mem_functions() failure');
-      {$endif OPENSSLUSERTLMM}
+      // install the allocator before any allocating OpenSSL initialization
+      OpenSslApplyInitOptions;
       OpenSslExIndexSsl := SSL_get_ex_new_index(0, nil, nil, nil, nil);
+      if OpenSslExIndexSsl < 0 then
+        raise EOpenSsl.Create('SSL_get_ex_new_index() failure');
+      OpenSslActiveOptions := OpenSslInitOptions;
       result := true; // if we reached here, everything is OK
     except
       on E: Exception do // EOpenSsl above are logic error and should be logged
@@ -6671,8 +6709,13 @@ begin
     end
     else
     begin
-      FreeAndNil(libcrypto);
-      FreeAndNil(libssl);
+      // retain the libraries until finalization if process-wide options
+      // have been applied: they may still own allocations using our MM
+      if not OpenSslOptionsLocked then
+      begin
+        FreeAndNil(libssl);
+        FreeAndNil(libcrypto);
+      end;
       openssl_initialized := lsNotAvailable
     end;
     openssl_initialize_errormsg := error;
@@ -8152,25 +8195,145 @@ function EVP_PKEY_encrypt(ctx: PEVP_PKEY_CTX; output: PByte; var outlen: PtrUInt
 
 function OpenSslInitialize(const libcryptoname, libsslname: TFileName;
   const libprefix: RawUtf8): boolean;
+var
+  minver: cardinal;
 begin
-  OpenSslVersion := OpenSSL_version_num;
-  OpenSslVersionHexa := IntToHex(OpenSslVersion, 8);
-  OpenSslVersionText := RawUtf8(OpenSSL_version(OPENSSL_VERSION_));
-  OpenSslExIndexSsl := SSL_get_ex_new_index(0, nil, nil, nil, nil);
-  result := true;
+  result := openssl_initialized = lsAvailable;
+  if result or
+     OpenSslOptionsLocked then
+    exit;
+  try
+    minver := OpenSslRequiredVersion;
+    OpenSslVersion := OpenSSL_version_num;
+    OpenSslVersionHexa := IntToHex(OpenSslVersion, 8);
+    OpenSslVersionText := RawUtf8(OpenSSL_version(OPENSSL_VERSION_));
+    if OpenSslVersion < minver then
+      raise EOpenSsl.CreateFmt('Incorrect %s version - expects >= %s',
+        [OpenSslVersionText, IntToHex(minver, 8)]);
+    OpenSslApplyInitOptions;
+    OpenSslExIndexSsl := SSL_get_ex_new_index(0, nil, nil, nil, nil);
+    if OpenSslExIndexSsl < 0 then
+      raise EOpenSsl.Create('SSL_get_ex_new_index() failure');
+    OpenSslActiveOptions := OpenSslInitOptions;
+    @NewNetTls := @NewOpenSslNetTls;
+    openssl_initialize_errormsg := '';
+    result := true;
+    openssl_initialized := lsAvailable;
+  except
+    on E: Exception do
+    begin
+      openssl_initialize_errormsg := E.Message;
+      openssl_initialized := lsNotAvailable;
+    end;
+  end;
+end;
+
+{$endif OPENSSLSTATIC}
+
+
+{ --------- common startup and shutdown options }
+
+{$ifdef OPENSSLSTATIC}
+// private aliases to avoid conflicts with OPENSSLFULLAPI declarations
+function OpenSslNativeInitCrypto(opts: QWord; settings: pointer): integer; cdecl;
+  external LIB_CRYPTO name _PU + 'OPENSSL_init_crypto';
+
+procedure OpenSslNativeCleanup; cdecl;
+  external LIB_CRYPTO name _PU + 'OPENSSL_cleanup';
+{$endif OPENSSLSTATIC}
+
+function rtl_malloc(siz: PtrUInt; fname: PUtf8Char; fline: integer): pointer; cdecl;
+begin
+  result := nil;
+  if (siz = 0) or
+     (siz > PtrUInt(High(PtrInt))) then
+    exit;
+  try
+    GetMem(result, siz);
+  except
+    // never propagate a Pascal allocation exception across the C ABI
+    result := nil;
+  end;
+end;
+
+function rtl_realloc(str: pointer; siz: PtrUInt;
+  fname: PUtf8Char; fline: integer): pointer; cdecl;
+begin
+  result := nil;
+  if siz = 0 then
+  begin
+    if str <> nil then
+      FreeMem(str);
+  end
+  else if siz <= PtrUInt(High(PtrInt)) then
+    try
+      if str = nil then
+        GetMem(result, siz)
+      else
+        result := ReallocMem(str, siz);
+    except
+      result := nil; // realloc failure must leave the original block valid
+    end;
+end;
+
+procedure rtl_free(str: pointer; fname: PUtf8Char; fline: integer); cdecl;
+begin
+  if str <> nil then
+    FreeMem(str);
+end;
+
+procedure OpenSslApplyInitOptions;
+const
+  INIT_NO_LOAD_CONFIG = $00000080;
+begin
+  if oioUsePascalMM in OpenSslInitOptions then
+  begin
+    if CRYPTO_set_mem_functions(@rtl_malloc, @rtl_realloc, @rtl_free) = 0 then
+      raise EOpenSsl.Create('CRYPTO_set_mem_functions() failure');
+    OpenSslOptionsLocked := true;
+  end;
+  OpenSslCleanupPending := oioExplicitCleanup in OpenSslInitOptions;
+  if OpenSslCleanupPending then
+    OpenSslOptionsLocked := true;
+  if oioNoConfig in OpenSslInitOptions then
+  begin
+    OpenSslOptionsLocked := true;
+    if {$ifdef OPENSSLSTATIC}OpenSslNativeInitCrypto{$else}
+       libcrypto.OPENSSL_init_crypto{$endif}(INIT_NO_LOAD_CONFIG, nil) = 0 then
+      raise EOpenSsl.Create('OPENSSL_init_crypto(NO_LOAD_CONFIG) failure');
+  end;
+end;
+
+procedure OpenSslIsAvailableInit;
+begin
+  OpenSslInitialize; // try loading OpenSSL with default parameters
 end;
 
 function OpenSslIsAvailable: boolean;
 begin
-  result := true;
+  result := LibraryAvailable(openssl_initialized, OpenSslIsAvailableInit);
 end;
 
 function OpenSslIsLoaded: boolean;
 begin
-  result := true;
+  result := openssl_initialized = lsAvailable;
 end;
 
-{$endif OPENSSLSTATIC}
+procedure OpenSslFinalizeOptions;
+begin
+  if OpenSslCleanupPending then
+  begin
+    OpenSslCleanupPending := false;
+    // leave automatic cleanup enabled as a fallback
+    // OpenSSL 4 may defer actual deinitialization to its native destructor
+    {$ifdef OPENSSLSTATIC}
+    OpenSslNativeCleanup;
+    {$else}
+    libcrypto.OPENSSL_cleanup;
+    {$endif OPENSSLSTATIC}
+  end;
+  OpenSslActiveOptions := [];
+end;
 
 
 { ******************** OpenSSL Library Types and Structures }
@@ -11375,16 +11538,15 @@ begin
     // SSL_set_fd() internally does essentially:
     //   BIO_new_socket(fd, BIO_NOCLOSE);
     //   SSL_set_bio(s, bio, bio);
-    // We reproduce it here so that BIO_C_SET_SEND_FLAGS can be applied
-    // before any TLS handshake/write takes place.
+    // we reproduce it here so that BIO_C_SET_SEND_FLAGS can be applied
+    // before any TLS handshake/write takes place
     bio := BIO_new_socket(fd, {BIO_NOCLOSE=}0);
     if bio = nil then
       exit(0); // BIO allocation is a fatal error: SSL_set_fd() won't do better
     if BIO_ctrl(bio, BIO_C_SET_SEND_FLAGS, NET_MSG_NOSIGNAL, nil) = OPENSSLSUCCESS then
     begin
-      // SSL takes ownership of the BIO.
-      // Passing the same BIO for read and write is exactly what SSL_set_fd()
-      // does for a normal stream socket.
+      // SSL takes ownership of the BIO: passing the same BIO for read and write
+      // is exactly what SSL_set_fd() does for a normal stream socket
       SSL_set_bio(s, bio, bio);
       result := OPENSSLSUCCESS;
       exit;
@@ -11767,7 +11929,7 @@ begin
   ctx := EVP_PKEY_CTX_new_id(EVP_PKEY_SCRYPT, nil);
   if ctx <> nil then
   try
-    // OpenSSL 1.1 rejects nil data pointers even for a zero-length input.
+    // OpenSSL 1.1 rejects nil data pointers even for a zero-length input
     empty := 0;
     pwd := pointer(Password);
     if pwd = nil then
@@ -12545,7 +12707,7 @@ begin
         mode := mode or SSL_VERIFY_CLIENT_ONCE;
       if Assigned(context.OnEachPeerVerify) then
         cb := @AfterConnectionPeerVerify;
-      // SSL_set1_verify_cert_store macro: SSL holds its own store reference.
+      // SSL_set1_verify_cert_store macro: SSL holds its own store reference
       if SSL_ctrl(s, SSL_CTRL_SET_VERIFY_CERT_STORE, 1,
            SSL_CTX_get_cert_store(sslctx)) <> OPENSSLSUCCESS then
         exit;
@@ -12566,7 +12728,7 @@ begin
     c.fTlsServerName := name;
     result := SSL_TLSEXT_ERR_OK;
   except
-    // Never propagate an exception through the OpenSSL C stack.
+    // never propagate an exception through the OpenSSL C stack
     result := SSL_TLSEXT_ERR_ALERT_FATAL;
   end;
 end;
@@ -12711,7 +12873,7 @@ begin
       SSLSetFdNoSigPipe(fSsl, Socket.Socket)); // MSG_NOSIGNAL on OpenSSL 4+
     if Async then
     begin
-      // CheckIO will drive SSL_accept before consuming any application bytes.
+      // CheckIO will drive SSL_accept before consuming any application bytes
       SSL_set_accept_state(fSsl);
       fAcceptState := tasWantRead;
       exit;
@@ -12778,7 +12940,7 @@ begin
       else if result = nrOK then
         result := nrFatalError;
     except
-      // Receive/Send report failure instead of raising through the poller.
+      // Receive/Send report failure instead of raising through the poller
       fDoSslShutdown := false;
       result := nrFatalError;
     end;
@@ -13142,6 +13304,9 @@ end;
 
 
 initialization
+  {$ifdef OPENSSLUSERTLMM} // deprecated compatibility default
+  include(OpenSslInitOptions, oioUsePascalMM);
+  {$endif OPENSSLUSERTLMM}
   // register the OpenSSL TLS layer factory for TCrtSocket (if no SChannel set)
   {$ifndef FORCE_OPENSSL}
   if not Assigned(NewNetTls) then
@@ -13150,17 +13315,19 @@ initialization
 
 finalization
   FinalizeUnit;
+  OpenSslFinalizeOptions;
   {$ifndef OPENSSLSTATIC}
   FreeAndNil(libssl);
   FreeAndNil(libcrypto);
-  openssl_initialized := lsNotAvailable;
   {$endif OPENSSLSTATIC}
+  openssl_initialized := lsNotAvailable;
 
 {$else}
 
 // some default void globals to avoid most $ifdef USE_OPENSSL ... $endif
 var
   OpenSslDefaultCrypto, OpenSslDefaultSsl, OpenSslDefaultPath: string;
+  OpenSslMinVersion: cardinal;
   OpenSslVersion: cardinal;
   OpenSslVersionHexa: string;
   OpenSslVersionText: Utf8String;
