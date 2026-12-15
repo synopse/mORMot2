@@ -109,7 +109,7 @@ begin
   try
     Prepare;
     fProxy.CheckConfig;
-    writeln('WAPT configuration is valid');
+    ConsoleWrite('WAPT configuration is valid');
   finally
     Stop;
   end;
@@ -122,17 +122,16 @@ begin
     fProxySettings.RuntimeLog.Apply;
     fProxy.Start;
   except
-    TSynLog.DoLog(sllError, 'Start result=fail', []);
-    Stop;
-    raise;
+    on E: Exception do
+    begin
+      TSynLog.DoLog(sllError, 'Start=fail as %', [PClass(E)^]);
+      Stop;
+      raise;
+    end;
   end;
-  TSynLog.DoLog(sllNewRun, 'Start result=ok hosts=%',
-    [length(fProxySettings.Hosts)]);
+  TSynLog.DoLog(sllInfo, 'Start=ok hosts=%', [length(fProxySettings.Hosts)]);
   if not fServiceMode then
-  begin
-    writeln('WAPT HTTPS frontend listening on ', fProxySettings.Server.Port);
-    Flush(Output);
-  end;
+    ConsoleWrite(['WAPT HTTPS frontend listening on ', fProxySettings.Server.Port]);
 end;
 
 procedure TWaptDaemon.Stop;
@@ -154,7 +153,7 @@ var
 
   procedure Invalid(const msg: RawUtf8);
   begin
-    error := error + msg + CRLF;
+    Append(error, msg, CRLF);
   end;
 
   procedure SelectMode(value: TWaptMode; enabled: boolean);

@@ -1517,6 +1517,15 @@ type
       read fSettings;
   end;
 
+  THttpProxyServerFlag = (
+    fUrlSet,
+    fSettingsOwned,
+    fHasLog,
+    fHasCacheClean,
+    fLocationRouting,
+    fVirtualHosts);
+  THttpProxyServerFlags = set of THttpProxyServerFlag;
+
   /// Exception class raised by THttpProxyServer
   EHttpProxyServer = class(ESynException);
 
@@ -1526,18 +1535,16 @@ type
     fSettings: THttpProxyServerSettings;
     fUrl: THttpProxyUrlObjArray;
     fLog: TSynLogClass;
-    fFlags: set of (
-      fUrlSet, fSettingsOwned, fHasLog, fHasCacheClean, fLocationRouting,
-      fVirtualHosts);
+    fFlags: THttpProxyServerFlags;
     fSources: THttpProxySources;
     fUrlOptions: THttpProxyUrlOptions; // consolidated from all fUrl[].Options
     fTempFilesTix: cardinal;
-    fStreamBufferBytes: integer; // resolved once before route publication
     fServer: THttpAsyncServer;
     fGC: TObjectDynArray;
     fPartials: THttpPartials;
     fHttpServerClass: THttpAsyncServerClass;
     fCredentialLock: TLightLock;
+    fStreamBufferBytes: integer; // resolved once before route publication
     fCredentials: TNetTlsCredentials;
     fCgi: TCgiProcessDynArray;
     fCgiReservedBytes: Int64;
@@ -6228,10 +6235,8 @@ begin
   // compute THttpAsyncServer options from settings
   hso := [hsoNoXPoweredHeader,  // we better hide ourself
           hsoIncludeDateHeader, // as most proxies do
-          hsoThreadSmooting];   // won't hurt and seems the smoothest
-  {$ifdef USE_WINIOCP}
-  include(hso, hsoWriteDirect); // better IOCP scaling when serving files
-  {$endif USE_WINIOCP}
+          // hsoThreadSmooting, // REST-oriented
+          hsoWriteDirect];      // much better socket scaling
   if Assigned(log) and
      (psoLogVerbose in fSettings.Server.Options) then
     include(hso, hsoLogVerbose);
@@ -6721,39 +6726,37 @@ var
   i: PtrInt;
 begin
   if Router is THttpProxyLocationRouter then
-  begin
-    THttpProxyLocationRouter(Router).Build(fUrl);
-    exit;
-  end;
-  for i := 0 to length(fUrl) - 1 do
-  begin
-    one := fUrl[i];
-    if one.Source <> hpsUndefined then
+    THttpProxyLocationRouter(Router).Build(fUrl)
+  else
+    for i := 0 to length(fUrl) - 1 do
     begin
-      settings := one.Settings;
-      uri := one.fFastCgiPrefix;
-      if (one.Source = hpsAsyncProxy) or
-         settings.HasAccessPolicy or
-         (settings.MaxRequestBytes > 0) then
+      one := fUrl[i];
+      if one.Source <> hpsUndefined then
       begin
-        methods := settings.Methods;
-        if settings.HasAccessPolicy then
-          // do not fall through to a less specific route for an unlisted method
-          methods := [low(TUriRouterMethod) .. high(TUriRouterMethod)];
-        if uri <> '' then
-          Router.Run(methods, uri, OnAsyncRoute, one);
-        Router.Run(methods, uri + '/', OnAsyncRoute, one);
-        Router.Run(methods, uri + '/*', OnAsyncRoute, one);
-      end
-      else
-      begin
-        if uri <> '' then
-          Router.Run(settings.Methods, uri, OnExecute, one);
-        Router.Run(settings.Methods, uri + '/', OnExecute, one);
-        Router.Run(settings.Methods, uri + '/*', OnExecute, one);
+        settings := one.Settings;
+        uri := one.fFastCgiPrefix;
+        if (one.Source = hpsAsyncProxy) or
+           settings.HasAccessPolicy or
+           (settings.MaxRequestBytes > 0) then
+        begin
+          methods := settings.Methods;
+          if settings.HasAccessPolicy then
+            // do not fall ino to a less specific route for an unlisted method
+            methods := [low(TUriRouterMethod) .. high(TUriRouterMethod)];
+          if uri <> '' then
+            Router.Run(methods, uri, OnAsyncRoute, one);
+          Router.Run(methods, uri + '/', OnAsyncRoute, one);
+          Router.Run(methods, uri + '/*', OnAsyncRoute, one);
+        end
+        else
+        begin
+          if uri <> '' then
+            Router.Run(settings.Methods, uri, OnExecute, one);
+          Router.Run(settings.Methods, uri + '/', OnExecute, one);
+          Router.Run(settings.Methods, uri + '/*', OnExecute, one);
+        end;
       end;
     end;
-  end;
 end;
 
 procedure THttpProxyServer.OnIdle(Sender: TObject; NowTix: Int64);
@@ -6794,7 +6797,7 @@ begin
   // delete deprecated file content in background thread - every 17 minutes
   if not (fHasCacheClean in fFlags) then
     exit;
-  tixmin := (NowTix shr 20) + 1; // check folder every 1048 seconds
+  tixmin := (NowTix shr 20) + 1; // check folder every 2048 seconds
   if fTempFilesTix = tixmin then
     exit;
   fTempFilesTix := tixmin;

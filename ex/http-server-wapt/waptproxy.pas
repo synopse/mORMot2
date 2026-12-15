@@ -95,6 +95,9 @@ type
 
 implementation
 
+
+{ TWaptRuntimeLogSettings }
+
 procedure TWaptRuntimeLogSettings.Apply;
 var
   folder: TFileName;
@@ -115,13 +118,14 @@ begin
   log.RotateFileCount := 4;
   // This family is also used by the framework. Keep wire traces and exception
   // dumps off, even at the debug setting.
-  levels := [sllError];
+  levels := LOG_APP[fLevel];
   if fLevel >= aplInfo then
     include(levels, sllNewRun);
-  if fLevel = aplDebug then
-    include(levels, sllUserAuth);
   log.Level := levels;
 end;
+
+
+{ TWaptRouteSettings }
 
 procedure TWaptRouteSettings.ForwardIdentity(Ctxt: THttpServerRequest;
   var Headers: RawUtf8);
@@ -224,6 +228,9 @@ begin
   OnAuthorize := AuthorizeRequest;
 end;
 
+
+{ TWaptProxySettings }
+
 constructor TWaptProxySettings.Create;
 begin
   fUrlSettingsClass := TWaptRouteSettings;
@@ -235,8 +242,11 @@ function TWaptProxySettings.LoadUrlSettings(One: THttpProxyUrlSettings;
 begin
   result := inherited LoadUrlSettings(One, Json) and not One.Disabled;
   if result then
-    TWaptRouteSettings(One).Configure;
+    (One as TWaptRouteSettings).Configure;
 end;
+
+
+{ TWaptProxyServer }
 
 procedure TWaptProxyServer.SetServer(var Options: THttpServerOptions);
 var
