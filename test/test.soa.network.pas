@@ -810,13 +810,17 @@ procedure TTestBidirectionalRemoteConnection.WebSocketsReconnect;
     end;
   end;
 
+var
+  port: integer;
 begin
   TInterfaceFactory.RegisterInterfaces([
     TypeInfo(IBidirService), TypeInfo(IBidirCallback)]);
-  Run(useBidirSocket, ToUtf8(Utf8ToInteger(HTTP_DEFAULTPORT) + 3), false);
-  Run(useBidirAsync, ToUtf8(Utf8ToInteger(HTTP_DEFAULTPORT) + 4), false);
-  Run(useBidirSocket, ToUtf8(Utf8ToInteger(HTTP_DEFAULTPORT) + 5), true);
-  Run(useBidirAsync, ToUtf8(Utf8ToInteger(HTTP_DEFAULTPORT) + 6), true);
+  port := Utf8ToInteger(HTTP_DEFAULTPORT);
+  Check(port <> 0);
+  Run(useBidirSocket, ToUtf8(port + 3), false);
+  Run(useBidirAsync,  ToUtf8(port + 4), false);
+  Run(useBidirSocket, ToUtf8(port + 5), true);
+  Run(useBidirAsync,  ToUtf8(port + 6), true);
 end;
 
 procedure TTestBidirectionalRemoteConnection.RelayStart;

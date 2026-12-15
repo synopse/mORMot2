@@ -108,6 +108,9 @@ const
   CONTENT_TYPE_WEBFORM: PAnsiChar = 'APPLICATION/X-WWW-FORM-URLENCODED';
   CONTENT_TYPE_MULTIPARTFORM: PAnsiChar = 'MULTIPART/FORM-DATA';
 
+  /// REST request header opting in to SOA callback retention on disconnect
+  REST_HEADER_RESTORE_CALLBACKS = 'Mormot-Restore-Callbacks';
+
 
 { ************ TRestBackgroundTimer for Multi-Thread Process }
 
@@ -1183,7 +1186,6 @@ type
   // - llfInProcess when run from the same process, i.e. on server side
   // - llfConnectionUpgrade when "connection: upgrade" is within headers
   // - llfAuthorized when a valid "authorization:" header is set
-  // - llfRestoreCallbacks if the WebSocket client requested SOA callback recovery
   // - llfHttp10 if the connection is of old HTTP/1.0 level
   // - should exactly match THttpServerRequestFlag from mormot.net.http.pas
   TRestUriParamsLowLevelFlag = (
@@ -1193,8 +1195,7 @@ type
     llfInProcess,
     llfConnectionUpgrade,
     llfAuthorized,
-    llfHttp10,
-    llfRestoreCallbacks);
+    llfHttp10);
 
   /// some flags set by the caller to notify low-level context
   TRestUriParamsLowLevelFlags = set of TRestUriParamsLowLevelFlag;

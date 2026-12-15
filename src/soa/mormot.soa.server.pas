@@ -1642,8 +1642,8 @@ type
     fLowLevelConnectionID: TRestConnectionID;
     fLowLevelConnectionOpaque: PRestServerConnectionOpaque;
     fService: TServiceFactoryServer;
-    fSession: cardinal; // non-zero only for secure, restorable callbacks
     fPreviousConnectionID: TRestConnectionID;
+    fSession: cardinal; // non-zero only for secure, restorable callbacks
     fReleasedOnClientSide: boolean;
     fDisconnected: boolean;
     fRaiseExceptionOnInvokeError: boolean;
@@ -1671,8 +1671,9 @@ begin
   fServer := aRequest.Server;
   fService := aRequest.Service as TServiceFactoryServer;
   if (aRequest.Session > CONST_AUTHENTICATION_NOT_USED) and
-     ([llfWebsockets, llfSecured, llfRestoreCallbacks] <=
-       aRequest.Call^.LowLevelConnectionFlags) then
+     ([llfWebsockets, llfSecured] <=
+       aRequest.Call^.LowLevelConnectionFlags) and
+     (aRequest.InHeader[REST_HEADER_RESTORE_CALLBACKS] = '1') then
     fSession := aRequest.Session;
   fLowLevelConnectionID := aRequest.Call^.LowLevelConnectionID;
   fLowLevelConnectionOpaque := aRequest.Call^.LowLevelConnectionOpaque;
@@ -1716,7 +1717,7 @@ begin
       [fServer, fServer.Model.Root, aMethod.InterfaceDotMethodName]);
   if fDisconnected then
   begin
-    // Skip notifications while offline. A synchronous call requires a reply.
+    // skip notifications while offline: a synchronous call requires a reply
     result := aMethod.ArgsOutputValuesCount = 0;
     if not result and
        (aErrorMsg <> nil) then
@@ -2096,7 +2097,7 @@ begin
           continue
         else if fake.fSession <> 0 then
         begin
-          // Keep the application's subscription, never the old socket.
+          // keep the application's subscription, never the old socket
           fake.fDisconnected := true;
           fake.fLowLevelConnectionOpaque := nil;
           continue;
@@ -2271,7 +2272,7 @@ begin
     for i := 0 to fFakeCallbacks.Count - 1 do
     begin
       fake := fFakeCallbacks.List[i];
-      // The reply may have been lost after a successful replacement.
+      // the reply may have been lost after a successful replacement
       if (fake.fLowLevelConnectionID <> old) and
          ((Ctxt = nil) or
           (fake.fPreviousConnectionID <> old)) then

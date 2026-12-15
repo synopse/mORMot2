@@ -836,7 +836,6 @@ type
   // - hsrConnectionUpgrade when "connection: upgrade" appears within headers
   // - hsrAuthorized when a valid "authorization:" header is set (and
   // THttpRequestContext.BearerToken is filled with the authorized User)
-  // - hsrRestoreCallbacks if the WebSocket client requested SOA callback recovery
   // - hsrHttp10 is set if the connection is of old HTTP/1.0 level
   // - should exactly match TRestUriParamsLowLevelFlag in mormot.rest.core
   THttpServerRequestFlag = (
@@ -846,8 +845,7 @@ type
     hsrInProcess,
     hsrConnectionUpgrade,
     hsrAuthorized,
-    hsrHttp10,
-    hsrRestoreCallbacks);
+    hsrHttp10);
 
   /// the THttpServerRequest connection attributes
   THttpServerRequestFlags = set of THttpServerRequestFlag;

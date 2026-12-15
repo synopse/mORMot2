@@ -8364,7 +8364,7 @@ begin
             if sllHTTP in fLogLevel then
               InternalLog('CacheFlush: replace connection % by % from %: soa=%',
                 [old, new, Ctxt.RemoteIPNotLocal, n], sllHTTP);
-            // Keep the legacy count and confirm the target of the rebind.
+            // keep the legacy count and confirm the target of the rebind
             Ctxt.Returns(['n', n, 'conn', new]);
           end;
       end;

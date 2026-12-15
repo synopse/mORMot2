@@ -2114,42 +2114,46 @@ procedure TRestClientUri.OnBackgroundProcess(
 var
   Call: ^TRestUriParams absolute ProcessOpaqueParam;
   retry: boolean;
-  {%H-}lock: IUnknown;
 begin
   if Call = nil then
     exit;
   if fReconnectThread <> nil then
     // serialize the entire close/retry sequence with background reconnection
-    lock := fSafe.ProtectMethod;
-  if Assigned(fOnBeforeCall) then
-    if not fOnBeforeCall(self, Call^) then
-      exit;
-  InternalUri(Call^);
-  if ((Sender = nil) or OnIdleBackgroundThreadActive) and
-     not (isDestroying in fInternalState) then
-  begin
-    if (Call^.OutStatus = HTTP_CLIENTERROR) and // was client-side exception
-       not (isClientError in fInternalState) then
+    fSafe.Enter;
+  try
+    if Assigned(fOnBeforeCall) then
+      if not fOnBeforeCall(self, Call^) then
+        exit;
+    InternalUri(Call^);
+    if ((Sender = nil) or OnIdleBackgroundThreadActive) and
+       not (isDestroying in fInternalState) then
     begin
-      retry := CanRetryOnClientError(Call^);
-      InternalClose;
-      if retry then
+      if (Call^.OutStatus = HTTP_CLIENTERROR) and // was client-side exception
+         not (isClientError in fInternalState) then
       begin
-        InternalLog('OnBackgroundProcess: recreate connection', sllDebug);
-        Include(fInternalState, isClientError);
-        if (Sender = nil) or
-           OnIdleBackgroundThreadActive then
-          InternalUri(Call^); // try request again
-      end
-      else
-        InternalLog('OnBackgroundProcess: retry suppressed by policy', sllDebug);
+        retry := CanRetryOnClientError(Call^);
+        InternalClose;
+        if retry then
+        begin
+          InternalLog('OnBackgroundProcess: recreate connection', sllDebug);
+          Include(fInternalState, isClientError);
+          if (Sender = nil) or
+             OnIdleBackgroundThreadActive then
+            InternalUri(Call^); // try request again
+        end
+        else
+          InternalLog('OnBackgroundProcess: retry suppressed by policy', sllDebug);
+      end;
+      if Call^.OutStatus <> HTTP_CLIENTERROR then
+        Exclude(fInternalState, isClientError);
     end;
-    if Call^.OutStatus <> HTTP_CLIENTERROR then
-      Exclude(fInternalState, isClientError);
+    if Assigned(fOnAfterCall) then
+      if not fOnAfterCall(self, Call^) then
+        InternalClose;
+  finally
+    if fReconnectThread <> nil then
+      fSafe.Leave;
   end;
-  if Assigned(fOnAfterCall) then
-    if not fOnAfterCall(self, Call^) then
-      InternalClose;
 end;
 
 procedure TRestClientUri.SetLastException(E: Exception; ErrorCode: integer;
@@ -2694,8 +2698,8 @@ var
       AppendLine(Call.InHead, [fSession.HttpHeader]);
     if SendData <> nil then
       Call.InBody := SendData^;
-    // A nested call from the reconnect thread or the OnIdle worker
-    // already owns the connection. Do not queue it on another thread.
+    // a nested call from the reconnect thread or the OnIdle worker
+    // already owns the connection. Do not queue it on another thread
     if Assigned(fOnIdle) and
        ((fReconnectThread = nil) or
         (GetCurrentThreadId <> fReconnectThread.ThreadID)) and

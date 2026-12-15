@@ -2947,8 +2947,6 @@ begin
       exit;
     end;
   end;
-  if Http.HeaderGetValue('SEC-WEBSOCKET-RESTORE-CALLBACKS') = '1' then
-    include(Protocol.fConnectionFlags, hsrRestoreCallbacks);
   // return the 101 header and switch protocols
   ComputeChallenge(key, dig);
   if {%H-}extout <> '' then

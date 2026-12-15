@@ -331,8 +331,8 @@ type
   protected
     fOnWebSocketsUpgrade, fOnWebSocketsUpgraded: TOnClientNotify;
     fOnWebSocketsClosed: TNotifyEvent;
-    fWebSocketLoopDelay: integer;
     fWebSocketProcessSettings: TWebSocketProcessSettings;
+    fWebSocketLoopDelay: integer;
     fUpgradeCount: integer;
     fRestoredCallbacks: integer;
     fCallbackSession: cardinal;
@@ -351,6 +351,8 @@ type
     function CallbackRequest(
       Ctxt: THttpServerRequestAbstract): cardinal; virtual;
     procedure InternalOpen; override;
+    function InternalRequest(const url, method: RawUtf8;
+      var Header, Data, DataType: RawUtf8): Int64Rec; override;
   public
     /// connect to TRestHttpServer on aServer:aPort
     // - this overriden method will handle properly WebSockets settings
@@ -1008,6 +1010,17 @@ begin
   inherited InternalOpen;
 end;
 
+function TRestHttpClientWebsockets.InternalRequest(const url, method: RawUtf8;
+  var Header, Data, DataType: RawUtf8): Int64Rec;
+begin
+  // carry this REST/SOA preference inside the request, not the WS handshake
+  if fWebSocketProcessSettings.ClientRestoreCallbacks and
+     (fSocket is THttpClientWebSockets) and
+     (THttpClientWebSockets(fSocket).WebSockets <> nil) then
+    AppendLine(Header, [REST_HEADER_RESTORE_CALLBACKS, ': 1']);
+  result := inherited InternalRequest(url, method, Header, Data, DataType);
+end;
+
 function TRestHttpClientWebsockets.IsOpen: boolean;
 
   function NeedConnect: boolean;
@@ -1052,7 +1065,7 @@ begin
     result := 0
   else
   begin
-    // The first registration after a fresh login starts its own history.
+    // the first registration after a fresh login starts its own history
     if ((fCallbackSession <> fSession.ID) or
         (fFakeCallbacks.Count = 0)) and
        (sockets.WebSockets <> nil) then
@@ -1111,6 +1124,7 @@ constructor TRestHttpClientWebsockets.Create(const aServer, aPort: RawUtf8;
 begin
   inherited;
   fWebSocketProcessSettings.SetDefaults;
+  // set REST convenient defaults to auto-restore any broken connection and its callbacks
   fWebSocketProcessSettings.ClientAutoReconnect := true;
   fWebSocketProcessSettings.ClientRestoreCallbacks := true;
 end;
@@ -1240,14 +1254,14 @@ begin
      (fFakeCallbacks = nil) or
      (fFakeCallbacks.Count = 0) then
     exit;
-  // Keep the last confirmed ID if this connection drops during the move.
+  // keep the last confirmed ID if this connection drops during the move
   fRestoredCallbacks := -1;
   if (fCallbackSession <> fSession.ID) or
      (not fHttps and
       not (hsrSecured in sockets.WebSockets.Protocol.ConnectionFlags)) then
     exit;
   current := sockets.WebSockets.ConnectionID;
-  // The REST authentication and error handlers still apply to this request.
+  // the REST authentication and error handlers still apply to this request
   body := Int64ToUtf8(fCallbackConnectionID);
   status := CallBack(mPOST, 'CacheFlush/_replaceconn_', body, response);
   if (status = HTTP_UNAVAILABLE) and
@@ -1255,13 +1269,13 @@ begin
      WebSocketsConnected and
      (InternalRequestOptions * [hcoNoRetry, hcoNoRetryAfterSend,
        hcoNoRetryNonIdempotent] = []) then
-    // Retry a refused move once on the same socket with the original ID.
+    // retry a refused move once on the same socket with the original ID
     status := CallBack(mPOST, 'CacheFlush/_replaceconn_', body, response);
   if (status <> HTTP_SUCCESS) or
      (response = '') or
      (sockets <> fSocket) then
     exit;
-  // 2.4 returned a positive count even for callbacks left in the released state.
+  // 2.4 returned a positive count even for callbacks left in the released state
   JsonDecode(response, ['n', 'conn'], @values);
   if (values[0].Text <> nil) and
      (values[1].Text <> nil) and
@@ -1295,7 +1309,7 @@ var
     fWebSocketUp := true;
     if sockets.WebSockets.State <> wpsRun then
     begin
-      // The reader may have seen a close before the worker was created.
+      // reader may have seen a close before the worker was created
       fWebSocketUp := false;
       result := 'WebSocket closed during upgrade';
       if fReconnectThread <> nil then
