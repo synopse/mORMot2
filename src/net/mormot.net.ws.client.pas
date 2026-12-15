@@ -505,7 +505,11 @@ begin
         fProcess.ProcessLoop;
       log.Log(sllDebug, 'Execute: after ProcessLoop % (%)',
         [fProcess, ToText(fProcess.fState)^], self);
-      // this connection is finished
+      // A silent peer may still have an open TCP connection.
+      if (fProcess.Socket <> nil) and
+         (fProcess.fState = wpsClose) and
+         (fProcess.InvalidPingSendCount <> 0) then
+        fProcess.Socket.Close;
       if (fProcess.Socket <> nil) and
          fProcess.Socket.InheritsFrom(THttpClientWebSockets) then
         with THttpClientWebSockets(fProcess.Socket) do

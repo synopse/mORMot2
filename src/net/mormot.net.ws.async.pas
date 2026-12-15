@@ -99,8 +99,6 @@ type
     function DecodeHeaders: integer; override;
     procedure EndProcess;
     procedure BeforeDestroy; override;
-    // called every 10 seconds to check against HeartbeatDelay and send ping
-    function OnLastOperationIdle(nowsec: TAsyncConnectionSec): boolean; override;
     // used e.g. by TWebSocketAsyncServer.WebSocketBroadcast
     // - never called within ConnectionLock: Write() may call ConnectionDelete()
     function SendDirect(const tmp: TSynTempBuffer;
@@ -117,6 +115,9 @@ type
     fOutgoingSafe: TLightLock; // atomic fOutgoingHandle[] access
     fOutgoingCount: integer;
     fOutgoingHandle: TConnectionAsyncHandleDynArray; // = array of integer
+    // Check a WebSocket even when the server keeps sending data.
+    function Heartbeat(Connection: TAsyncConnection;
+      nowsec: TAsyncConnectionSec): boolean;
     procedure NotifyOutgoing(Connection: TWebSocketAsyncConnection);
     procedure ProcessIdleTixSendFrames;
     // overriden to send pending frames
@@ -128,8 +129,6 @@ type
       aConnectionClass: TAsyncConnectionClass; const ProcessName: RawUtf8;
       aLog: TSynLogClass; aOptions: TAsyncConnectionsOptions;
       aThreadPoolCount: integer); override;
-    /// trigger TWebSocketAsyncConnection.OnLastOperationIdle every HeartbeatDelay
-    function GetLastOperationIdleSeconds: cardinal; override;
   end;
 
   /// callback signature to notify TWebSocketAsyncServer connections
@@ -276,23 +275,6 @@ begin
     result := soContinue; // frames are always provided as a single buffer
 end;
 
-function TWebSocketAsyncConnection.OnLastOperationIdle(
-  nowsec: TAsyncConnectionSec): boolean;
-var
-  delaysec: TAsyncConnectionSec; // HeartbeatDelay may be changed on the fly
-begin
-  // this code is run at most every second, very quick most of the time
-  result := false;
-  delaysec := TWebSocketAsyncServer(fServer).fSettings.HeartbeatDelay;
-  if (delaysec = 0) or
-     (nowsec - fLastOperation < delaysec div MilliSecsPerSec) then
-    exit; // nothing to send (most common case)
-  // it is time to notify the other end that we are still alive
-  fProcess.SendPing; // Write will change fWasActive, then fLastOperation
-  // warning: Write calls ConnectionDelete() so fConnectionLock on socket error
-  result := true; // notify TAsyncConnections.IdleEverySecond for logging
-end;
-
 function TWebSocketAsyncConnection.DecodeHeaders: integer;
 
   procedure TryUpgrade;
@@ -319,6 +301,7 @@ function TWebSocketAsyncConnection.DecodeHeaders: integer;
       serv.IncStat(grUpgraded);
       fProcess.ProcessStart; // OnClientConnected + focContinuation event
       fProcess.fState := wpsRun;
+      OnIdle := TWebSocketAsyncConnections(fOwner).Heartbeat;
       serv.DoConnect(self);
     end
     else
@@ -399,11 +382,16 @@ begin
     aLog, aOptions, aThreadPoolCount);
 end;
 
-function TWebSocketAsyncConnections.GetLastOperationIdleSeconds: cardinal;
+function TWebSocketAsyncConnections.Heartbeat(Connection: TAsyncConnection;
+  nowsec: TAsyncConnectionSec): boolean;
+var
+  ws: TWebSocketAsyncConnection absolute Connection;
 begin
-  result := TWebSocketAsyncServer(fAsyncServer).fSettings.HeartbeatDelay;
-  if result <> 0 then // HeartbeatDelay=0 means ping/pong disabled
-    result := MaxPtrUInt(1, result div MilliSecsPerSec);
+  // OnIdle owns the read lock, so no PONG can race with this check.
+  result := ws.fProcess.CheckHeartbeat(fLastOperationMS);
+  if result and
+     (ws.fProcess.fState = wpsClose) then
+    ConnectionAbortAndNil(Connection); // normal OnClose and deferred release
 end;
 
 procedure TWebSocketAsyncConnections.NotifyOutgoing(
@@ -491,7 +479,7 @@ var
   serv: TWebSocketAsyncServer;
 begin
   serv := aConnection.fServer as TWebSocketAsyncServer;
-  fNoLastSocketTicks := true; // aConnection.OnLastOperationIdle handles pings
+  fNoLastSocketTicks := true; // aConnection.OnIdle handles pings
   inherited Create(aProtocol, nil, @serv.fSettings, serv.ProcessName);
   fConnection := aConnection;
   fOnRead.Init(self, @fOnReadFrame);

@@ -77,6 +77,8 @@ uses
   mormot.net.async,
   mormot.net.proxy,
   mormot.net.ws.core,
+  mormot.net.ws.client,
+  mormot.net.ws.server,
   mormot.net.ws.async,
   mormot.net.openapi,
   mormot.net.ldap,
@@ -99,6 +101,7 @@ type
   TNetworkProtocols = class(TSynTestCase)
   protected
     safe: TLightLock;
+    fHeartbeatClosed, fHeartbeatPings: integer;
     TempDir: TFileName;
     // for DNSAndLDAP
     synopsednsip: RawUtf8;
@@ -225,6 +228,7 @@ type
     /// validate TWebSocketAsyncServer.WebSocketBroadcast with closing peers
     procedure DoTWebSocketAsyncServer(Sender: TObject);
     procedure DoTWebProcessInFrame;
+    procedure HeartbeatClosed(Sender: TObject);
     /// validate that THttpAsyncServer shutdown does close all its connections
     procedure DoHttpAsyncShutdown(Sender: TObject);
     /// async responses produced before Request() returned, with several threads
@@ -330,6 +334,8 @@ type
     {$endif USEWININET}
     /// asynchronously start slow tests in background threads on /multithread
     procedure SlowTests;
+    /// detect unanswered PINGs even on a busy connection
+    procedure WebSocketsHeartbeat;
     /// Engine.IO and Socket.IO regression tests
     procedure _SocketIO;
     /// validate DNS and LDAP clients (and NTP/SNTP)
@@ -863,6 +869,7 @@ type
   protected
     fInput: RawByteString;
     fInputPos: PtrInt;
+    fFailSend: boolean;
     function ComputeContext(
       out RequestProcess: TOnHttpServerRequest): THttpServerRequestAbstract; override;
   public
@@ -916,7 +923,7 @@ end;
 
 function TWebSocketProcessMem.SendBytes(P: pointer; Len: PtrInt): boolean;
 begin
-  result := true;
+  result := not fFailSend;
 end;
 
 function TWebSocketProcessMem.CanGetFrame(TimeOut: cardinal;
@@ -947,6 +954,253 @@ begin
   FastNewRawByteString(result, n + BodyLen);
   MoveFast(h, pointer(result)^, n);
   FillCharFast(PByteArray(result)[n], BodyLen, ord('x'));
+end;
+
+type
+  // Keep the socket open, answering only the second PING correctly.
+  THeartbeatPeer = class(TWebSocketProcessServer)
+  protected
+    fPings: integer;
+    fLastPong: RawByteString;
+  public
+    function SendBytes(P: pointer; Len: PtrInt): boolean; override;
+  end;
+
+procedure TNetworkProtocols.HeartbeatClosed(Sender: TObject);
+begin
+  if Sender.InheritsFrom(THeartbeatPeer) then
+    fHeartbeatPings := THeartbeatPeer(Sender).fPings
+  else
+    InterlockedIncrement(fHeartbeatClosed);
+end;
+
+function THeartbeatPeer.SendBytes(P: pointer; Len: PtrInt): boolean;
+begin
+  if (Len >= 2) and
+     (PByte(P)^ = byte(FRAME_OPCODE_FIN or byte(focPong))) then
+    case InterlockedIncrement(fPings) of
+      2:
+        FastSetRawByteString(fLastPong, P, Len); // echo as usual
+      4:
+        begin
+          result := inherited SendBytes(pointer(fLastPong), length(fLastPong));
+          exit; // a stale PONG must not reset the count
+        end;
+    else
+      result := true; // swallow the PONG
+      exit;
+    end;
+  result := inherited SendBytes(P, Len);
+end;
+
+procedure TNetworkProtocols.WebSocketsHeartbeat;
+
+  procedure TestClient(const port: RawUtf8; traffic: boolean);
+  var
+    srv: TRestServerFullMemory;
+    http: TRestHttpServer;
+    c: TRestHttpClientWebsockets;
+    t, next: Int64;
+    sent: integer;
+    frame: TWebSocketFrame;
+  begin
+    fHeartbeatClosed := 0;
+    fHeartbeatPings := 0;
+    srv := TRestServerFullMemory.CreateWithOwnModel([], false);
+    try
+      http := TRestHttpServer.Create('127.0.0.1:' + port, [srv],
+        '127.0.0.1', useBidirSocket);
+      try
+        with http.WebSocketsEnable(srv, '', true)^ do
+        begin
+          HeartbeatDelay := 0;
+          OnClientDisconnected := HeartbeatClosed;
+        end;
+        (http.HttpServer as TWebSocketServer).ProcessClass := THeartbeatPeer;
+        c := TRestHttpClientWebsockets.Create('127.0.0.1', port, srv.Model);
+        try
+          c.OnWebSocketsClosed := HeartbeatClosed;
+          c.Settings^.HeartbeatDelay := 150;
+          c.Settings^.LoopDelay := 10;
+          c.Settings^.DisconnectAfterInvalidHeartbeatCount := 3;
+          Check(c.WebSocketsUpgrade('', true) = '', 'client upgrade');
+          frame.opcode := focPong;
+          frame.content := [];
+          frame.tix := 0;
+          sent := 0;
+          t := GetTickCount64;
+          next := t;
+          while (fHeartbeatClosed = 0) and
+                (GetTickCount64 - t < 3000) do
+          begin
+            if traffic and
+               (GetTickCount64 >= next) then
+            begin
+              if c.WebSockets.WebSockets.SendFrame(frame) then
+                inc(sent);
+              inc(next, 30);
+            end;
+            SleepHiRes(2);
+          end;
+          CheckEqual(fHeartbeatClosed, 1);
+          Check(not c.WebSocketsConnected);
+          t := GetTickCount64 + 1000;
+          while (fHeartbeatPings = 0) and
+                (GetTickCount64 < t) do
+            SleepHiRes(1);
+          CheckEqual(fHeartbeatPings, 5);
+          CheckEqual(c.WebSockets.WebSockets.InvalidPingSendCount, 3);
+          if traffic then
+            Check(sent > 3);
+        finally
+          c.Free;
+        end;
+      finally
+        http.Free;
+      end;
+    finally
+      srv.Free;
+    end;
+  end;
+
+  procedure TestServer(mode: TRestHttpServerUse; const port: RawUtf8;
+    traffic: boolean);
+  var
+    srv: TRestServerFullMemory;
+    http: TRestHttpServer;
+    peer: TCrtSocket;
+    proc: TWebSocketProcessServer;
+    st: TWebSocketProcessSettings;
+    settings: PWebSocketProcessSettings;
+    line: RawUtf8;
+    frame, msg: TWebSocketFrame;
+    t, next: Int64;
+    received, err, count, budget: integer;
+  begin
+    fHeartbeatClosed := 0;
+    srv := TRestServerFullMemory.CreateWithOwnModel([], false);
+    try
+      http := TRestHttpServer.Create('127.0.0.1:' + port, [srv], '127.0.0.1', mode);
+      try
+        settings := http.WebSocketsEnable(srv, '', true);
+        settings^.HeartbeatDelay := 200;
+        settings^.LoopDelay := 10;
+        settings^.DisconnectAfterInvalidHeartbeatCount := 2;
+        settings^.OnClientDisconnected := HeartbeatClosed;
+        peer := TCrtSocket.Open('127.0.0.1', port, nlTcp, 2000);
+        try
+          peer.SockSend(['GET /root HTTP/1.1'#13#10'Host: 127.0.0.1'#13#10,
+            'Upgrade: websocket'#13#10'Connection: Upgrade'#13#10,
+            'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=='#13#10,
+            'Sec-WebSocket-Version: 13'#13#10,
+            'Sec-WebSocket-Protocol: synopsejson'#13#10]);
+          peer.SockSendFlush;
+          peer.SockRecvLn(line);
+          if CheckFailed(IdemPChar(pointer(line), 'HTTP/1.1 101')) then
+            exit;
+          repeat
+            peer.SockRecvLn(line);
+          until line = '';
+          st.SetDefaults;
+          // Read complete frames without starting the automatic PONG handler.
+          proc := TWebSocketProcessServer.Create(peer,
+            TWebSocketProtocolChat.Create('', ''), nil, @st, 'silent');
+          try
+            count := 0;
+            received := 0;
+            budget := 2500;
+            if mode = useBidirAsync then
+              budget := 6000; // one-second async timer granularity
+            msg.opcode := focText;
+            msg.payload := 'out';
+            msg.content := [];
+            msg.tix := 0;
+            t := GetTickCount64;
+            next := t + 30;
+            while (fHeartbeatClosed = 0) and
+                  (GetTickCount64 - t < budget) do
+            begin
+              if traffic and
+                 (GetTickCount64 >= next) then
+              begin
+                if mode = useBidirSocket then
+                  TWebSocketServer(http.HttpServer).WebSocketBroadcast(msg)
+                else
+                  TWebSocketAsyncServer(http.HttpServer).WebSocketBroadcast(msg, nil);
+                inc(next, 50);
+              end;
+              if proc.CanGetFrame(5, @err) and
+                 proc.GetFrame(frame, true, @err) then
+                case frame.opcode of
+                  focPing:
+                    inc(count);
+                  focText:
+                    inc(received);
+                end;
+              if err <> 0 then
+                SleepHiRes(1);
+            end;
+            CheckEqual(fHeartbeatClosed, 1);
+            CheckEqual(count, 2);
+            if traffic then
+              Check(received > 2);
+            // The stale peer should disappear from the broadcast targets.
+            if mode = useBidirSocket then
+            begin
+              next := GetTickCount64 + 1000;
+              while (TWebSocketServer(http.HttpServer).WebSocketConnections <> 0) and
+                    (GetTickCount64 < next) do
+                SleepHiRes(1);
+              CheckEqual(TWebSocketServer(http.HttpServer).WebSocketConnections, 0);
+            end
+            else
+              CheckEqual(TWebSocketAsyncServer(http.HttpServer).
+                WebSocketBroadcast(msg, nil), 0);
+          finally
+            proc.Free;
+          end;
+        finally
+          peer.Free;
+        end;
+      finally
+        http.Free;
+      end;
+    finally
+      srv.Free;
+    end;
+  end;
+
+var
+  settings: TWebSocketProcessSettings;
+  p: TWebSocketProcessMem;
+begin
+  settings.SetDefaults;
+  p := TWebSocketProcessMem.Create(
+    TWebSocketProtocolChat.Create('', ''), nil, @settings, 'heartbeat');
+  try
+    p.fState := wpsRun;
+    settings.DisconnectAfterInvalidHeartbeatCount := 0;
+    p.SendPing;
+    p.SendPing;
+    CheckEqual(p.InvalidPingSendCount, 0, 'keep-alive only');
+    settings.DisconnectAfterInvalidHeartbeatCount := 2;
+    p.fFailSend := true;
+    p.SendPing;
+    CheckEqual(p.InvalidPingSendCount, 1, 'failed send counted once');
+    Check(p.State = wpsRun);
+    p.SendPing;
+    CheckEqual(p.InvalidPingSendCount, 2);
+    Check(p.State = wpsClose);
+  finally
+    p.fState := wpsCreate;
+    p.Free;
+  end;
+  TestClient('19043', false);
+  TestClient('19044', true);
+  TestServer(useBidirSocket, '19045', false);
+  TestServer(useBidirSocket, '19046', true);
+  TestServer(useBidirAsync, '19047', false);
+  TestServer(useBidirAsync, '19048', true);
 end;
 
 procedure TNetworkProtocols.DoTWebProcessInFrame;
