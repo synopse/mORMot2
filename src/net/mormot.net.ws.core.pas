@@ -783,7 +783,7 @@ type
     procedure MarkAsInvalid;
     function LastPingDelay: Int64;
     procedure SetLastPingTicks;
-    procedure SendPing;
+    procedure SendPing(now: Int64 = 0);
     // called from the reader, or under the async connection read lock
     function CheckHeartbeat(now: Int64): boolean;
     /// callback methods run by ProcessLoop
@@ -3259,13 +3259,15 @@ begin
   result := (fState = wpsRun);
 end;
 
-procedure TWebSocketProcess.SendPing;
+procedure TWebSocketProcess.SendPing(now: Int64);
 var
   request: TWebSocketFrame;
 begin
   if (self = nil) or
      (fState <> wpsRun) then
     exit;
+  if now = 0 then // default call
+    now := GetTickCount64;
   LockedInc32(@fProcessCount);
   try
     if fWaitingPong then
@@ -3275,7 +3277,7 @@ begin
       if fState <> wpsRun then
         exit;
     end;
-    fHeartbeatTicks := GetTickCount64;
+    fHeartbeatTicks := now;
     request.opcode := focPing;
     request.content := [];
     request.tix := 0;
@@ -3304,7 +3306,7 @@ begin
   if (fState = wpsRun) and
      (now - fHeartbeatTicks >= fSettings^.HeartbeatDelay) then
   begin
-    SendPing;
+    SendPing(now); // use the same monotonic timestamp as the deadline check
     result := true;
   end;
 end;

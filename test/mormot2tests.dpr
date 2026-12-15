@@ -125,6 +125,7 @@ begin
     Param('oracleusr',    'the Oracle #user for --oraclesb/--oraclemb');
     Param('oraclepwd',    'the Oracle #password for --oraclesb/--oraclemb');
     Option('fullthreads', 'force extensive test.core.threads coverage');
+    Option('wsheartbeatwire', 'run real-time WebSocket heartbeat integration tests');
     Param('ntp',          'a NTP/SNTP #server name/IP instead of time.google.com');
     Option('nontp',       'disable the NTP/SNTP server tests');
     {$ifdef USE_OPENSSL}

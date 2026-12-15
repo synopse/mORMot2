@@ -229,6 +229,7 @@ type
     procedure DoTWebSocketAsyncServer(Sender: TObject);
     procedure DoTWebProcessInFrame;
     procedure HeartbeatClosed(Sender: TObject);
+    procedure WebSocketsHeartbeatWire;
     /// validate that THttpAsyncServer shutdown does close all its connections
     procedure DoHttpAsyncShutdown(Sender: TObject);
     /// async responses produced before Request() returned, with several threads
@@ -870,6 +871,8 @@ type
     fInput: RawByteString;
     fInputPos: PtrInt;
     fFailSend: boolean;
+    fPingCount: integer;
+    fLastPing: RawByteString;
     function ComputeContext(
       out RequestProcess: TOnHttpServerRequest): THttpServerRequestAbstract; override;
   public
@@ -924,6 +927,12 @@ end;
 function TWebSocketProcessMem.SendBytes(P: pointer; Len: PtrInt): boolean;
 begin
   result := not fFailSend;
+  if result and (Len >= 2) and
+     (PByte(P)^ = byte(FRAME_OPCODE_FIN or byte(focPing))) then
+  begin
+    inc(fPingCount);
+    FastSetRawByteString(fLastPing, P, Len);
+  end;
 end;
 
 function TWebSocketProcessMem.CanGetFrame(TimeOut: cardinal;
@@ -993,7 +1002,7 @@ begin
   result := inherited SendBytes(P, Len);
 end;
 
-procedure TNetworkProtocols.WebSocketsHeartbeat;
+procedure TNetworkProtocols.WebSocketsHeartbeatWire;
 
   procedure TestClient(const port: RawUtf8; traffic: boolean);
   var
@@ -1170,37 +1179,157 @@ procedure TNetworkProtocols.WebSocketsHeartbeat;
     end;
   end;
 
-var
-  settings: TWebSocketProcessSettings;
-  p: TWebSocketProcessMem;
 begin
-  settings.SetDefaults;
-  p := TWebSocketProcessMem.Create(
-    TWebSocketProtocolChat.Create('', ''), nil, @settings, 'heartbeat');
-  try
-    p.fState := wpsRun;
-    settings.DisconnectAfterInvalidHeartbeatCount := 0;
-    p.SendPing;
-    p.SendPing;
-    CheckEqual(p.InvalidPingSendCount, 0, 'keep-alive only');
-    settings.DisconnectAfterInvalidHeartbeatCount := 2;
-    p.fFailSend := true;
-    p.SendPing;
-    CheckEqual(p.InvalidPingSendCount, 1, 'failed send counted once');
-    Check(p.State = wpsRun);
-    p.SendPing;
-    CheckEqual(p.InvalidPingSendCount, 2);
-    Check(p.State = wpsClose);
-  finally
-    p.fState := wpsCreate;
-    p.Free;
-  end;
   TestClient('19043', false);
   TestClient('19044', true);
   TestServer(useBidirSocket, '19045', false);
   TestServer(useBidirSocket, '19046', true);
   TestServer(useBidirAsync, '19047', false);
   TestServer(useBidirAsync, '19048', true);
+end;
+
+procedure TNetworkProtocols.WebSocketsHeartbeat;
+
+  procedure TestSequence(traffic, client: boolean);
+  var
+    settings: TWebSocketProcessSettings;
+    p: TWebSocketProcessMem;
+    now: Int64;
+    stale: RawByteString;
+
+    procedure Pong(const token: RawByteString);
+    var
+      frame: TWebSocketFrame;
+    begin
+      frame.opcode := focPong;
+      frame.content := [];
+      frame.tix := 0;
+      frame.payload := token;
+      p.ProcessLoopReceived(frame);
+    end;
+
+    procedure Tick(pings, missed: integer; closed: boolean);
+    var
+      frame: TWebSocketFrame;
+      token: RawByteString;
+    begin
+      inc(now, settings.HeartbeatDelay);
+      if traffic then
+      begin
+        frame.opcode := focText;
+        frame.content := [];
+        frame.tix := 0;
+        frame.payload := 'out';
+        Check(p.SendFrame(frame), 'outgoing traffic');
+        frame.payload := 'in';
+        p.ProcessLoopReceived(frame);
+        Pong(''); // unsolicited PONG must not acknowledge a pending PING
+      end;
+      Check(not p.CheckHeartbeat(now - 1), 'no early PING');
+      Check(p.CheckHeartbeat(now), 'heartbeat due despite traffic');
+      CheckEqual(p.fPingCount, pings, 'PING count');
+      CheckEqual(p.InvalidPingSendCount, missed, 'missed PONG count');
+      if closed then
+      begin
+        Check(p.State = wpsClose, 'unresponsive peer closed');
+        Check(not p.fWaitingPong, 'no pending PONG after close');
+        Check(p.fConnectionCloseWasSent, 'no close handshake with silent peer');
+        Check(not p.CheckHeartbeat(now + settings.HeartbeatDelay),
+          'no PING after close');
+      end
+      else
+      begin
+        Check(p.State = wpsRun, 'still connected');
+        Check(p.fWaitingPong, 'awaiting PONG');
+        CheckEqual(p.fHeartbeatTicks, now, 'monotonic PING timestamp');
+        FastSetRawByteString(token, @now, SizeOf(now));
+        CheckEqual(length(p.fLastPing), 2 + SizeOf(now), 'PING wire length');
+        CheckEqual(copy(p.fLastPing, 3, MaxInt), token, 'PING wire token');
+      end;
+    end;
+
+  begin
+    settings.SetDefaults;
+    settings.HeartbeatDelay := 200;
+    settings.DisconnectAfterInvalidHeartbeatCount := 2 + ord(client);
+    p := TWebSocketProcessMem.Create(
+      TWebSocketProtocolChat.Create('', ''), nil, @settings, 'heartbeat');
+    try
+      now := 1000;
+      p.fState := wpsRun;
+      p.fHeartbeatTicks := now;
+      Tick(1, 0, false);
+      Tick(2, 1, false);
+      if client then
+      begin
+        // Same sequence as the wire client: only PING #2 is acknowledged.
+        stale := copy(p.fLastPing, 3, MaxInt);
+        Pong(stale);
+        CheckEqual(p.InvalidPingSendCount, 0, 'matching PONG resets misses');
+        Check(not p.fWaitingPong, 'matching PONG clears pending state');
+        Tick(3, 0, false);
+        Tick(4, 1, false);
+        Check(stale <> copy(p.fLastPing, 3, MaxInt), 'distinct PING tokens');
+        Pong(stale); // replay the genuine PONG for PING #2
+        CheckEqual(p.InvalidPingSendCount, 1, 'stale PONG ignored');
+        Check(p.fWaitingPong, 'stale PONG does not acknowledge current PING');
+        Tick(5, 2, false);
+        Tick(5, 3, true);
+      end
+      else
+        Tick(2, 2, true);
+    finally
+      p.fState := wpsCreate; // no processing thread or close handshake
+      p.Free;
+    end;
+  end;
+
+var
+  settings: TWebSocketProcessSettings;
+  p: TWebSocketProcessMem;
+begin
+  settings.SetDefaults;
+  settings.HeartbeatDelay := 200;
+  p := TWebSocketProcessMem.Create(
+    TWebSocketProtocolChat.Create('', ''), nil, @settings, 'heartbeat');
+  try
+    p.fState := wpsRun;
+    p.fHeartbeatTicks := 1000;
+    settings.DisconnectAfterInvalidHeartbeatCount := 0;
+    Check(p.CheckHeartbeat(1200));
+    Check(p.CheckHeartbeat(1400));
+    CheckEqual(p.fPingCount, 2, 'keep-alive PINGs');
+    CheckEqual(length(p.fLastPing), 2, 'keep-alive PING has no token');
+    CheckEqual(p.InvalidPingSendCount, 0, 'keep-alive only');
+    Check(not p.fWaitingPong);
+    settings.DisconnectAfterInvalidHeartbeatCount := 2;
+    Check(p.CheckHeartbeat(1600));
+    Check(p.CheckHeartbeat(1800));
+    CheckEqual(p.InvalidPingSendCount, 1);
+    Check(p.fWaitingPong);
+    settings.HeartbeatDelay := 0;
+    Check(not p.CheckHeartbeat(2000), 'heartbeat disabled');
+    CheckEqual(p.InvalidPingSendCount, 0, 'disabled clears misses');
+    Check(not p.fWaitingPong, 'disabled clears pending PONG');
+    settings.HeartbeatDelay := 200;
+    p.fFailSend := true;
+    Check(p.CheckHeartbeat(2000));
+    CheckEqual(p.InvalidPingSendCount, 1, 'failed send counted once');
+    Check(p.State = wpsRun);
+    Check(p.CheckHeartbeat(2200));
+    CheckEqual(p.InvalidPingSendCount, 2);
+    Check(p.State = wpsClose);
+  finally
+    p.fState := wpsCreate;
+    p.Free;
+  end;
+  TestSequence(false, true);
+  TestSequence(true, true);
+  TestSequence(false, false);
+  TestSequence(true, false);
+  // slow (8 seconds) real client/socket/async heartbeat scheduling and broadcast
+  if not fOwner.MultiThread then
+    WebSocketsHeartbeatWire;
 end;
 
 procedure TNetworkProtocols.DoTWebProcessInFrame;
