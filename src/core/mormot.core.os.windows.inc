@@ -5153,23 +5153,21 @@ begin
     result := 0;
 end;
 
-// append an argument to a command line, quoted as CommandLineToArgvW() expects
-procedure AppendArg(var line: TRunArg; const arg: TRunArg);
+function WinQuoteCommandArg(const arg: TRunArg; AlwaysQuote: boolean): TRunArg;
 var
   i, bs: PtrInt;
   c: char;
 begin
-  if line <> '' then
-    line := line + ' ';
-  if (arg <> '') and
+  if not AlwaysQuote and
+     (arg <> '') and
      (Pos(' ', arg) = 0) and
      (Pos(#9, arg) = 0) and
      (Pos('"', arg) = 0) then
   begin
-    line := line + arg;
+    result := arg;
     exit;
   end;
-  line := line + '"';
+  result := '"';
   bs := 0;
   for i := 1 to length(arg) do
   begin
@@ -5181,10 +5179,19 @@ begin
     end;
     if c = '"' then
       bs := bs * 2 + 1; // escape the backslashes and the double quote
-    line := line + StringOfChar('\', bs) + c;
+    result := result + StringOfChar('\', bs) + c;
     bs := 0;
   end;
-  line := line + StringOfChar('\', bs * 2) + '"'; // before the final quote
+  result := result + StringOfChar('\', bs * 2) + '"'; // before the final quote
+end;
+
+// append one argument, preserving the existing minimal quoting
+procedure AppendArg(var line: TRunArg; const arg: TRunArg);
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  if line <> '' then
+    line := line + ' ';
+  line := line + WinQuoteCommandArg(arg, {AlwaysQuote=}false);
 end;
 
 function TExternalProcess.DoStart(const cmd: TRunArg; const args: array of TRunArg;

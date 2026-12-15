@@ -4783,6 +4783,19 @@ var
   sec: TPipeSecurity;
   rd, wr: THandle;
 begin
+  // native Windows command-line quoting (also used for SCM service paths)
+  Check(WinQuoteCommandArg('') = '""', 'empty');
+  Check(WinQuoteCommandArg('plain') = '"plain"', 'always quote');
+  Check(WinQuoteCommandArg('plain', false) = 'plain', 'optional quote');
+  Check(WinQuoteCommandArg('', false) = '""', 'optional empty');
+  Check(WinQuoteCommandArg('a b', false) = '"a b"', 'space');
+  Check(WinQuoteCommandArg('a'#9'b', false) = '"a'#9'b"', 'tab');
+  Check(WinQuoteCommandArg('q"x') = '"q\"x"', 'quote');
+  Check(WinQuoteCommandArg('q\"x') = '"q\\\"x"', 'backslash before quote');
+  Check(WinQuoteCommandArg('c:\d\') = '"c:\d\\"', 'trailing backslash');
+  Check(WinQuoteCommandArg('c:\d\', false) = 'c:\d\', 'unquoted path');
+  Check(WinQuoteCommandArg('e f\', false) = '"e f\\"', 'quoted path');
+  Check(WinQuoteCommandArg('NAME=a b\') = '"NAME=a b\\"', 'definition');
   if not (wsWine in WindowsSpecs) then // findstr limination
     CheckStdinContent;
   // basic execution with stdout and exit code - no shell on Windows

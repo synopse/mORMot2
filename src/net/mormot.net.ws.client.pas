@@ -505,7 +505,7 @@ begin
         fProcess.ProcessLoop;
       log.Log(sllDebug, 'Execute: after ProcessLoop % (%)',
         [fProcess, ToText(fProcess.fState)^], self);
-      // A silent peer may still have an open TCP connection.
+      // a silent peer may still have an open TCP connection
       if (fProcess.Socket <> nil) and
          (fProcess.fState = wpsClose) and
          (fProcess.InvalidPingSendCount <> 0) then

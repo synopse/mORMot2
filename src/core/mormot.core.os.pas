@@ -6528,6 +6528,15 @@ type
   /// the low-level OS API type for executing processes arguments
   TRunArg = {$ifdef OSPOSIX} RawUtf8 {$else} TFileName {$endif};
 
+{$ifdef OSWINDOWS}
+/// quote one Windows process argument as CommandLineToArgvW() expects
+// - escapes double quotes and the preceding or trailing backslashes
+// - AlwaysQuote=true also quotes simple values, e.g. for SCM executable paths
+// - AlwaysQuote=false only quotes empty values or those with space/tab/quote
+// - for native command lines, not escaping for cmd.exe or PowerShell syntax
+function WinQuoteCommandArg(const arg: TRunArg; AlwaysQuote: boolean = true): TRunArg;
+{$endif OSWINDOWS}
+
 /// like SysUtils.ExecuteProcess, but allowing not to wait for the process to finish
 // - optional env value follows 'n1=v1'#0'n2=v2'#0'n3=v3'#0#0 Windows layout
 // - by default, TRunOptions = [] so would detach from the current process

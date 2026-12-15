@@ -115,7 +115,7 @@ type
     fOutgoingSafe: TLightLock; // atomic fOutgoingHandle[] access
     fOutgoingCount: integer;
     fOutgoingHandle: TConnectionAsyncHandleDynArray; // = array of integer
-    // Check a WebSocket even when the server keeps sending data.
+    // check a WebSocket even when the server keeps sending data
     function Heartbeat(Connection: TAsyncConnection;
       nowsec: TAsyncConnectionSec): boolean;
     procedure NotifyOutgoing(Connection: TWebSocketAsyncConnection);
