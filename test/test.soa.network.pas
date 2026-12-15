@@ -122,6 +122,8 @@ type
     procedure TestRest(Rest: TRest);
     procedure TestCallback(Rest: TRest; TryReconnect: boolean);
     procedure SoaCallbackViaWebsockets(Ajax, Relay: boolean);
+    /// idle REST client, failed upgrades, retained callbacks and shutdown
+    procedure DoWebSocketsReconnect(Sender: TObject);
   public
     property HttpServer: TRestHttpServer
       read fHttpServer;
@@ -136,8 +138,6 @@ type
     procedure SoaCallbackViaJsonWebsockets;
     /// test callbacks via interface-based services over binary WebSockets
     procedure SoaCallbackViaBinaryWebsockets;
-    /// idle REST client, failed upgrades, retained callbacks and shutdown
-    procedure WebSocketsReconnect;
     /// initialize SynProtoRelay tunnelling
     procedure RelayStart;
     /// test SynProtoRelay tunnelling over JSON WebSockets
@@ -269,6 +269,9 @@ procedure TTestBidirectionalRemoteConnection.WebsocketsProtocols;
 var
   Settings: TWebSocketProcessSettings;
 begin
+  // start slow background tests first
+  Run(DoWebSocketsReconnect, self, 'WebSocketsReconnect', true, false);
+  // validate our low-level WS protocols
   Settings.SetDefaults;
   WebsocketsLowLevel(
     TWebSocketProtocolJson.Create(''), focText, '');
@@ -642,7 +645,7 @@ end;
 type
   TRestServerForReconnect = class(TRestServerFullMemory);
 
-procedure TTestBidirectionalRemoteConnection.WebSocketsReconnect;
+procedure TTestBidirectionalRemoteConnection.DoWebSocketsReconnect(Sender: TObject);
 
   procedure Run(mode: TRestHttpServerUse; const port: RawUtf8; proactive: boolean);
   var
@@ -700,8 +703,11 @@ procedure TTestBidirectionalRemoteConnection.WebSocketsReconnect;
       http := TRestHttpServer.Create('127.0.0.1:' + port, [], '127.0.0.1', mode);
       try
         Check(http.AddServer(server));
-        http.WebSocketsEnable(server, WEBSOCKETS_KEY, true)^.OnClientDisconnected :=
-          ServerDisconnected;
+        with http.WebSocketsEnable(server, WEBSOCKETS_KEY, true)^ do
+        begin
+          LoopDelay := 10;
+          OnClientDisconnected := ServerDisconnected;
+        end;
         client := TRestHttpClientWebsockets.Create('127.0.0.1', port,
           TOrmModel.Create(server.Model));
         try
@@ -716,6 +722,7 @@ procedure TTestBidirectionalRemoteConnection.WebSocketsReconnect;
             client.Settings^.ClientAutoUpgrade := false
           else
             client.Settings^.ClientAutoReconnect := false;
+          client.Settings^.LoopDelay := 10;
           CheckEqual(client.WebSocketsUpgrade(WEBSOCKETS_KEY), '');
           CheckEqual(fRestored, 0);
           Check(client.SetUser('User', 'synopse'));
