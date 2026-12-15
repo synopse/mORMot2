@@ -313,8 +313,10 @@ const
 const
   OpenSslStatic = false;
 
+{$endif OPENSSLSTATIC}
+
 var
-  /// internal flag used by OpenSslIsAvailable function for dynamic loading
+  /// internal flag used by OpenSslIsAvailable function
   openssl_initialized: TLibraryState;
 
   /// the error message triggerred by OpenSslIsAvailable when loading OpenSSL
@@ -323,8 +325,6 @@ var
   openssl_initialize_errormsg: string;
 
 procedure OpenSslIsAvailableInit; // for inlining
-
-{$endif OPENSSLSTATIC}
 
 
 const

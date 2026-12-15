@@ -1101,7 +1101,9 @@ type
     /// input: release internal read/write TLS buffers on idle connection
     // - may be useful with high number of concurrent connections to save around
     // 34KB per idle TLS connection - false (disabled) by default
-    // - on OpenSSL client or server, set the SSL_MODE_RELEASE_BUFFERS option
+    // - on OpenSSL client or server, set the SSL_MODE_RELEASE_BUFFERS option -
+    // note that libc itself won't release the memory to the OS so you may also
+    // need to set include(OpenSslInitOptions, oioUsePascalMM) at startup
     // - on SChannel, releases idle read/write buffers when requested
     ReleaseBuffers: boolean;
     /// input: tolerate missing certificate revocation information

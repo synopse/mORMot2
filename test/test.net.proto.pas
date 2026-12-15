@@ -14197,6 +14197,9 @@ type
     function AuthorizeStream(Ctxt: THttpServerRequestAbstract): cardinal;
     procedure ForwardStream(Ctxt: THttpServerRequest; var Headers: RawUtf8);
     function Request(Ctxt: THttpServerRequestAbstract): cardinal;
+    function LocalEcho(Ctxt: THttpServerRequestAbstract;
+      const Uri: TUriMatchName; Met: TUriRouterMethod;
+      ProxyUrl: THttpProxyUrl): cardinal;
   end;
 
 procedure TAsyncHttpProxyTest.EditHeaders(const Method, Url: RawUtf8;
@@ -14233,6 +14236,15 @@ procedure TAsyncHttpProxyTest.ForwardStream(Ctxt: THttpServerRequest;
   var Headers: RawUtf8);
 begin
   AppendLine(Headers, ['X-Stream-Callback: yes'], #13#10);
+end;
+
+function TAsyncHttpProxyTest.LocalEcho(Ctxt: THttpServerRequestAbstract;
+  const Uri: TUriMatchName; Met: TUriRouterMethod;
+  ProxyUrl: THttpProxyUrl): cardinal;
+begin
+  Ctxt.OutContent := Ctxt.InContent;
+  Ctxt.OutContentType := BINARY_CONTENT_TYPE;
+  result := HTTP_SUCCESS;
 end;
 
 function TAsyncHttpProxyTest.Request(Ctxt: THttpServerRequestAbstract): cardinal;
@@ -14299,8 +14311,7 @@ begin
       Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders + #13#10 +
         'X-Origin-Route: ' + value;
     if GetHeader(Ctxt.InHeaders, 'CONTENT-ENCODING', value) then
-      Ctxt.OutCustomHeaders := Ctxt.OutCustomHeaders + #13#10 +
-        'Content-Encoding: ' + value;
+      Ctxt.AddOutHeader(['X-Origin-Content-Encoding: ', value]);
     for i := low(ECHO_HEADERS) to high(ECHO_HEADERS) do
       if GetHeader(Ctxt.InHeaders, ECHO_HEADERS[i], value) then
         Ctxt.AddOutHeader(['X-Origin-', ECHO_HEADERS[i], ': ', value]);
@@ -14676,18 +14687,21 @@ var
   end;
 
   procedure CheckRequestLimit(const Path, Framing, Body: RawUtf8;
-    Status: integer; const Echo: RawUtf8 = '');
+    Status: integer; const Echo: RawUtf8 = ''; const Encoding: RawUtf8 = '');
   var
     c: THttpSocket;
-    reply, expected: RawUtf8;
+    reply, expected, headers: RawUtf8;
   begin
     c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
     if not Check(c <> nil) then
       exit;
     try
       c.CreateSockIn;
+      headers := Framing;
+      if Encoding <> '' then
+        Append(headers, 'Content-Encoding: ' + Encoding + #13#10);
       c.SndLow('POST ' + Path + ' HTTP/1.1'#13#10'Host: localhost'#13#10 +
-        'Content-Type: application/octet-stream'#13#10 + Framing + #13#10 + Body);
+        'Content-Type: application/octet-stream'#13#10 + headers + #13#10 + Body);
       c.SockRecvLn(reply);
       FormatUtf8(' % ', [Status], expected);
       if CheckUtf8(PosEx(expected, reply) > 0, Path + ': ' + reply) and
@@ -14695,6 +14709,7 @@ var
       begin
         c.GetBody;
         CheckEqual(c.Http.Content, Echo);
+        CheckEqual(c.Http.HeaderGetValue('X-ORIGIN-CONTENT-ENCODING'), Encoding);
       end;
     finally
       c.Free;
@@ -14713,7 +14728,7 @@ var
   var
     oldlimit: Int64;
     accepted: Int64;
-    big, chunks, digest, path: RawUtf8;
+    big, chunks, digest, path, gzip, legacy: RawUtf8;
     i: integer;
   begin
     CheckRequestLimit('/limit-buffered/x', FIXED4 + CLOSE, 'abcd', HTTP_SUCCESS, 'abcd');
@@ -14724,6 +14739,22 @@ var
     CheckRequestLimit('/limit-large/x', 'Content-Length: 8388609'#13#10 + EXPECT100 + CLOSE,
       '', HTTP_PAYLOADTOOLARGE);
     CheckRequestLimit('/limit-large/x', CHUNKED + CLOSE, '800001'#13#10, HTTP_PAYLOADTOOLARGE);
+    // #947: /limit-large has a body-dependent callback, so it buffers.
+    // Genuine gzip and legacy WAPT zlib, both representing 'ab'.
+    gzip := HexToBin('1f8b08000000000002ff4b4c02006d48839e02000000');
+    legacy := HexToBin('789c4b4c0200012600c4');
+    CheckEqual(client.Request('/limit-large/x', 'POST', 5000,
+      'Content-Encoding: gzip', gzip, BINARY_CONTENT_TYPE), HTTP_SUCCESS);
+    CheckEqual(client.Content, gzip, 'buffered gzip bytes');
+    CheckEqual(client.HeaderGetValue('X-ORIGIN-CONTENT-ENCODING'), 'gzip');
+    // A local route on the same connection must still decode gzip.
+    accepted := proxy.Server.Async.Accepted;
+    CheckEqual(client.Request('/local-echo/x', 'POST', 5000,
+      'Content-Encoding: gzip', gzip, BINARY_CONTENT_TYPE), HTTP_SUCCESS);
+    CheckEqual(client.Content, 'ab', 'local gzip decoded');
+    CheckEqual(proxy.Server.Async.Accepted, accepted, 'same frontend connection');
+    CheckRequestLimit('/limit-large/x', CHUNKED + CLOSE,
+      'a'#13#10 + legacy + #13#10'0'#13#10#13#10, HTTP_SUCCESS, legacy, 'gzip');
     // Just above the buffered cap, with distinct bytes across the pipe boundaries.
     // The origin returns length + CRC32C instead of echoing the whole upload:
     // all four combinations below transfer less data than two full 9 MiB echoes.
@@ -14745,9 +14776,11 @@ var
       CheckRequestLimit(path, 'Content-Length: 16777217'#13#10 + EXPECT100 + CLOSE,
         '', HTTP_PAYLOADTOOLARGE);
       CheckRequestLimit(path, CHUNKED + CLOSE, '1000001'#13#10, HTTP_PAYLOADTOOLARGE);
+      // #947: unknown encodings are opaque, including above the buffered cap.
       CheckRequestLimit(path, 'Content-Length: 8388609'#13#10 + CLOSE,
-        big, HTTP_SUCCESS, digest);
-      CheckRequestLimit(path, CHUNKED + CLOSE, chunks, HTTP_SUCCESS, digest);
+        big, HTTP_SUCCESS, digest, 'x-wapt-test');
+      CheckRequestLimit(path, CHUNKED + CLOSE, chunks, HTTP_SUCCESS, digest,
+        'x-wapt-test');
     end;
     // A smaller listener limit must also win, including for cumulative chunks.
     oldlimit := proxy.Server.MaximumAllowedContentLength;
@@ -14983,7 +15016,7 @@ var
   end;
 
   procedure CheckStreamedRequest(Chunked, Aborted: boolean; EarlyStatus: integer;
-    HeaderCallbacks: boolean = false);
+    HeaderCallbacks: boolean = false; const Encoding: RawUtf8 = '');
   const
     REPLY: RawByteString = 'HTTP/1.1 200 OK'#13#10'Content-Length: 2'#13#10#13#10'ab';
     NEXT: RawByteString = 'GET /api/after HTTP/1.1'#13#10'Host: localhost'#13#10#13#10;
@@ -15018,6 +15051,8 @@ var
         route := '/wire-callbacks/upload'
       else
         route := '/wire-buffered/upload';
+      if Encoding <> '' then
+        Append(framing, 'Content-Encoding: ' + Encoding + #13#10);
       c.SndLow('POST ' + route + ' HTTP/1.1'#13#10'Host: localhost'#13#10 +
         'X-Stream-Allow: yes'#13#10'Content-Type: application/octet-stream'#13#10 +
         framing + 'Expect: 100-continue'#13#10#13#10);
@@ -15046,6 +15081,9 @@ var
           exit;
       until false;
       Check(PosEx('POST /upload HTTP/1.1', req) = 1, 'upstream target');
+      if Encoding <> '' then
+        Check(PosEx(#13#10'Content-Encoding: ' + Encoding + #13#10, req) > 0,
+          'upstream content encoding');
       if HeaderCallbacks then
         Check(PosEx(#13#10'X-Stream-Callback: yes'#13#10, req) > 0,
           'header callback before upload completion');
@@ -15648,6 +15686,7 @@ begin
       RewriteHost := true; // explicit nginx-like origin authority
       OnDownstreamResponseHeaders := env.EditHeaders;
     end;
+    settings.AddEvent(env.LocalEcho, 'local-echo').Methods := [urmPost];
     with settings.AddAsyncProxy(uri, 'limit-buffered') do
       MaxRequestBytes := 4;
     with settings.AddAsyncProxy(uri, 'limit-large') do
@@ -15873,8 +15912,9 @@ begin
     CheckEqual(client.Content, payload, 'request larger than the pipe');
     CheckStreamedRequest(false, false, 0);
     CheckStreamedRequest(true, false, 0);
-    CheckStreamedRequest(false, false, 0, true);
-    CheckStreamedRequest(true, false, 0, true);
+    // #947: even invalid gzip must reach the origin as opaque bytes, before EOF.
+    CheckStreamedRequest(false, false, 0, true, 'gzip');
+    CheckStreamedRequest(true, false, 0, true, 'gzip');
     CheckStreamedRequest(false, true, 0);
     CheckStreamedRequest(true, true, 0);
     CheckStreamedRequest(false, false, 103);
