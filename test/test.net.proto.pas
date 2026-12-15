@@ -12997,6 +12997,15 @@ type
   TPollReadPendingTest = class(TPollReadSockets)
     function MergeRead(aConnection: TPollAsyncConnection): integer;
   end;
+  TPollWritePendingTest = class(TPollAsyncSockets)
+  protected
+    function OnError(connection: TPollAsyncConnection;
+      events: TPollSocketEvents): boolean; override;
+    procedure OnClosed(connection: TPollAsyncConnection); override;
+    procedure RegisterConnection(connection: TPollAsyncConnection); override;
+  public
+    ClosedCount: integer;
+  end;
   {$endif USE_WINIOCP}
   TAsyncRelayWorkOwner = class(TAsyncConnections)
     function QueueClosed: boolean;
@@ -13126,6 +13135,22 @@ end;
 
 {$ifndef USE_WINIOCP}
 
+function TPollWritePendingTest.OnError(connection: TPollAsyncConnection;
+  events: TPollSocketEvents): boolean;
+begin
+  result := false;
+end;
+
+procedure TPollWritePendingTest.OnClosed(connection: TPollAsyncConnection);
+begin
+  inc(ClosedCount); // test owns the instance; no owner or connection GC
+end;
+
+procedure TPollWritePendingTest.RegisterConnection(connection: TPollAsyncConnection);
+begin
+  // subscriptions are installed explicitly by the test
+end;
+
 function TPollReadPendingTest.MergeRead(aConnection: TPollAsyncConnection): integer;
 var
   notif: TPollSocketResults;
@@ -13148,6 +13173,61 @@ var
   addr: TNetAddr;
   notif: TPollSocketResult;
 
+  procedure CheckWriteHangup;
+  var
+    conn: TAsyncRelayTestConnection;
+    sockets: TPollWritePendingTest;
+    event: TPollSocketResult;
+    tag: TPollSocketTag;
+    token: byte;
+  begin
+    if not PollSocketClass.FollowEpoll then
+      exit;
+    conn := nil;
+    sockets := nil;
+    try
+      sockets := TPollWritePendingTest.Create([], 1);
+      conn := TAsyncRelayTestConnection.Create(nil, addr);
+      conn.fHandle := 1;
+      // A real epoll descriptor, but no TCP handshake, traffic or peer.
+      conn.fSocket := NewRawSocket(nfIP4, nlTcp);
+      if not Check(conn.Socket <> nil, 'write hangup socket') then
+        exit;
+      tag := TPollSocketTag(conn);
+      if not Check(sockets.PollRead.ArmRead(conn.Socket, tag, psmReadOnce)) then
+        exit;
+      conn.SetFlag(fSubRead);
+      conn.SetFlag(fHttpReadOnce);
+      if not Check(sockets.PollRead.ArmRead(conn.Socket, tag, psmReadPause),
+          'pause streaming reader') then
+        exit;
+      token := 1;
+      conn.fWr.Append(@token, 1);
+      if not Check(sockets.PollWrite.Subscribe(conn.Socket, [pseWrite], tag),
+          'pending streaming write') then
+        exit;
+      conn.SetFlag(fSubWrite);
+      CheckEqual(sockets.PollWrite.Count, 1, 'write subscription installed');
+      CheckEqual(sockets.PollRead.Count, 1, 'read subscription installed');
+      // Inject the exact terminal notification observed on Linux. No wait.
+      SetRes(event, tag, [pseWrite, pseError, pseClosed]);
+      sockets.ProcessWrite(event, 0);
+      Check(conn.IsClosed, 'terminal write closes paused HTTP endpoint');
+      CheckEqual(sockets.ClosedCount, 1, 'closed once');
+      CheckEqual(sockets.PollWrite.Count, 0, 'write subscription retired');
+      CheckEqual(sockets.PollRead.Count, 0, 'read subscription retired');
+      Check(not sockets.PollWrite.GetOne(0, 'write-hangup', event),
+        'no repeated terminal write event');
+    finally
+      if (sockets <> nil) and
+         (conn <> nil) and
+         not conn.IsClosed then
+        sockets.Stop(conn, 'write-hangup cleanup');
+      sockets.Free;
+      conn.Free;
+    end;
+  end;
+
   function Next(expected: TPollAsyncConnection): boolean;
   begin
     result := Check(poll.GetOnePending(notif, 'read-pending'), 'pending read') and
@@ -13157,6 +13237,7 @@ var
 begin
   if not Check(addr.SetFrom('127.0.0.1', '0', nlTcp) = nrOk, 'address') then
     exit;
+  CheckWriteHangup;
   poll := nil;
   a := nil;
   b := nil;

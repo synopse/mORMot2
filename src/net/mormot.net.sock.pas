@@ -1682,16 +1682,6 @@ type
     function MergeSubscribeEvents: boolean;
     function SubscribeMode(socket: TNetSocket; events: TPollSocketEvents;
       tag: TPollSocketTag; mode: TPollSocketsSubscribeMode): boolean;
-    // grant a single read notification for a transfer which reserved storage
-    // - rearm/pause require the same live read-only socket/tag, serialized
-    // with Unsubscribe, and no previous pending/dispatching notification
-    // - pause disables read interest without removing or closing the socket
-    // where already fetched notifications have been consumed or invalidated
-    // - read readiness is consumed by the backend, not by an application
-    // callback; the socket remains registered for eventual Unsubscribe()
-    // - on poll/select, success means queued, as with Subscribe()
-    function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
-      mode: TPollSocketsSubscribeMode): boolean;
     // virtual methods below could be overridden for O(1) pending state check
     function EnsurePending(tag: TPollSocketTag): boolean; virtual;
     procedure SetPending(tag: TPollSocketTag); virtual;
@@ -1771,6 +1761,16 @@ type
     function WakeUp: boolean;
     /// notify any GetOne waiting method to stop its polling loop
     procedure Terminate; override;
+    /// grant a single read notification for a transfer which reserved storage
+    // - rearm/pause require the same live read-only socket/tag, serialized
+    // with Unsubscribe, and no previous pending/dispatching notification
+    // - pause disables read interest without removing or closing the socket
+    // where already fetched notifications have been consumed or invalidated
+    // - read readiness is consumed by the backend, not by an application
+    // callback; the socket remains registered for eventual Unsubscribe()
+    // - on poll/select, success means queued, as with Subscribe()
+    function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+      mode: TPollSocketsSubscribeMode): boolean;
     /// indicates that Unsubscribe() should also call ShutdownAndClose(socket)
     // - Destroy will also shutdown any remaining sockets if PollForPendingEvents
     // has not been called before shutdown

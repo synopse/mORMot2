@@ -3296,6 +3296,7 @@ var
   buf: PByte;
   buflen, w: integer; // warning: buflen should be integer, not PtrInt
   res: TPollAsyncSocketOnReadWrite;
+  events: TPollSocketEvents;
   start: Int64;
 begin
   connection := TPollAsyncConnection(ResToTag(notif));
@@ -3303,14 +3304,23 @@ begin
      fTerminated or
      connection.IsClosed then
     exit;
-  if (ResToEvents(notif) <> [pseWrite]) and
+  events := ResToEvents(notif);
+  if (events <> [pseWrite]) and
      not connection.HasFlag(fWriteWait) then
   begin
-    if connection.HasFlagFast(fRelayActive) then
-      TAsyncConnection(connection).QueueRelayClose;
+    if connection.HasFlagFast(fRelayActive) and
+       TAsyncConnection(connection).QueueRelayClose then
+      exit;
+    {$ifdef USE_WINIOCP}
     exit;
+    {$else}
+    // ERR/HUP on a level-triggered writer must retire its subscription:
+    // a paused one-shot HTTP reader may never see the terminal event
+    if events * [pseError, pseClosed] = [] then
+      exit;
+    {$endif USE_WINIOCP}
   end;
-  // we are now sure that the socket is writable and safe
+  // handle a ready write or a terminal notification under the endpoint lock
   //DoLog('ProcessWrite: fProcessingWrite=%', [fProcessingWrite]);
   LockedInc32(@fProcessingWrite);
   try
@@ -3325,6 +3335,22 @@ begin
     if connection.TryLock({writer=}true) then // no need to wait
     {$endif USE_WINIOCP}
     try
+      {$ifndef USE_WINIOCP}
+      if connection.IsClosed then
+        exit;
+      if (events * [pseError, pseClosed] <> []) and
+         not connection.HasFlagFast(fWriteWait) then
+      begin
+        if connection.HasFlagFast(fRelayActive) and
+           TAsyncConnection(connection).QueueRelayClose then
+          exit; // relay may have been attached while acquiring the lock
+        // use the ordinary send failure path (including early upload replies):
+        // soClose below calls CloseConnection/Stop; soDone cancels the upload
+        // and EndRequestBody(true) removes its write subscription
+        res := WriteFailed(connection);
+        exit;
+      end;
+      {$endif USE_WINIOCP}
       repeat
         buflen := connection.fWr.Len;
         if buflen = 0 then
