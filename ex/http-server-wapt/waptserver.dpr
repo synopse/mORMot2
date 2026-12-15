@@ -10,6 +10,7 @@ uses
   mormot.core.os,
   mormot.core.log,
   mormot.core.unicode,
+  mormot.core.text,
   mormot.app.daemon,
   mormot.net.sock,
   mormot.net.proxy,
@@ -20,7 +21,13 @@ uses
   waptproxy;
 
 type
-  TWaptMode = (wmConsole, wmCheck, wmRun, wmService, wmInstall, wmUninstall);
+  TWaptMode = (
+    wmConsole,
+    wmCheck,
+    wmRun,
+    wmService,
+    wmInstall,
+    wmUninstall);
 
   TWaptDaemon = class(TSynDaemon)
   protected
@@ -134,111 +141,112 @@ begin
   FreeAndNil(fProxySettings);
 end;
 
-procedure Usage;
-begin
-  writeln('Usage: waptserver <waptserver.hjson> [options]');
-  writeln('       waptserver --check <waptserver.hjson> [options]');
-  {$ifdef OSPOSIX}
-  writeln('       waptserver --run <waptserver.hjson> [options]');
-  {$else}
-  writeln('       waptserver --install <waptserver.hjson> [options]');
-  writeln('       waptserver --uninstall');
-  writeln('  --schannel              use Windows native TLS');
-  {$endif OSPOSIX}
-  writeln('  --preprocess            enable strict configuration preprocessing');
-  writeln('  --define NAME=value     literal definition (repeatable, nonsecret)');
-  Halt(2);
-end;
-
-{$ifdef OSWINDOWS}
-// Quote one Windows command-line argument (including trailing backslashes).
-// The SCM stores the complete command line, not an argv array.
-function QuoteServiceArg(const Arg: string): string;
+procedure Run;
 var
-  i, n: integer;
-begin
-  result := '"';
-  n := 0;
-  for i := 1 to length(Arg) do
-    if Arg[i] = '\' then
-      inc(n)
-    else
-    begin
-      if Arg[i] = '"' then
-        n := 2 * n + 1;
-      result := result + StringOfChar('\', n) + Arg[i];
-      n := 0;
-    end;
-  result := result + StringOfChar('\', 2 * n) + '"';
-end;
-{$endif OSWINDOWS}
-
-var
+  cmd: TExecutableCommandLine;
   daemon: TWaptDaemon;
   mode: TWaptMode;
   config: TFileName;
-  arg: string;
+  filename, error: RawUtf8;
   defines: TRawUtf8DynArray;
   index: integer;
-  schannel, preprocess: boolean;
+  schannel, preprocess, help: boolean;
+
+  procedure Invalid(const msg: RawUtf8);
+  begin
+    error := error + msg + CRLF;
+  end;
+
+  function Flag(const name, description: RawUtf8): boolean;
+  var
+    value: RawUtf8;
+  begin
+    result := cmd.Option(name, description);
+    // The shared parser treats --flag filename as a parameter. Accept the
+    // filename here too, to retain the documented --check/--run config syntax
+    // and allow the configuration argument before or after other switches.
+    if cmd.Get(name, value) then
+    begin
+      if result then
+        Invalid('Duplicate --' + name + ' option');
+      if (filename <> '') or (value = '') then
+        Invalid('Unexpected value for --' + name)
+      else
+        filename := value;
+      result := true;
+    end;
+  end;
+
+  procedure SelectMode(value: TWaptMode; enabled: boolean);
+  begin
+    if enabled then
+      if mode <> wmConsole then
+        Invalid('Select only one execution mode')
+      else
+        mode := value;
+  end;
 
 begin
-  if ParamCount = 0 then
-    Usage;
-  index := 2;
-  mode := wmConsole;
-  if ParamStr(1) = '--check' then
-    mode := wmCheck
+  cmd := Executable.Command;
+  // Keep the existing --long-switch spelling on Windows as well as POSIX.
+  cmd.Parse(CRLF, '-', '--');
+  cmd.CaseSensitiveNames := true;
+  cmd.ExeDescription := 'WAPT HTTPS frontend with a multi-host configuration';
   {$ifdef OSPOSIX}
-  else if ParamStr(1) = '--run' then
-    mode := wmRun
+  filename := cmd.ArgU(0, '#configuration file');
   {$else}
-  else if ParamStr(1) = '--service' then
-    mode := wmService
-  else if ParamStr(1) = '--install' then
-    mode := wmInstall
-  else if ParamStr(1) = '--uninstall' then
-    mode := wmUninstall
+  filename := cmd.ArgU(0, '#configuration file (except --uninstall)');
   {$endif OSPOSIX}
-  else
-    index := 1;
-  schannel := false;
-  preprocess := false;
+  mode := wmConsole;
+  error := '';
+  SelectMode(wmCheck, Flag('check', 'validate configuration without listening'));
+  {$ifdef OSPOSIX}
+  SelectMode(wmRun, Flag('run', 'run in the foreground until terminated'));
+  {$else}
+  SelectMode(wmService, Flag('service', 'run as a Windows service (SCM)'));
+  SelectMode(wmInstall, Flag('install', 'validate and install the Windows service'));
+  SelectMode(wmUninstall, cmd.Option('uninstall', 'uninstall the Windows service'));
+  {$endif OSPOSIX}
+  schannel := Flag('schannel', 'use Windows native TLS (Windows only)');
+  preprocess := Flag('preprocess', 'enable strict configuration preprocessing');
+  cmd.Get(['define'], defines,
+    '#NAME=value literal definition (repeatable, nonsecret)', {includeempty=}true);
+  help := cmd.Option(['h', 'help'], 'display this help');
+  if help then
+  begin
+    ConsoleWrite(cmd.FullDescription);
+    exit;
+  end;
   if mode = wmUninstall then
   begin
-    if ParamCount <> 1 then
-      Usage;
+    if (length(cmd.Args) <> 0) or
+      (filename <> '') or
+       schannel or preprocess or
+       (defines <> nil) then
+      Invalid('--uninstall does not accept a configuration file or other options');
   end
   else
   begin
-    while index <= ParamCount do
-    begin
-      arg := ParamStr(index);
-      if (arg = '--schannel') and not schannel then
-        schannel := true
-      else if (arg = '--preprocess') and not preprocess then
-        preprocess := true
-      else if arg = '--define' then
-      begin
-        inc(index);
-        if index > ParamCount then
-          Usage;
-        arg := ParamStr(index);
-        if (pos('=', arg) <= 1) or (copy(arg, 1, 2) = '--') then
-          Usage;
-        SetLength(defines, length(defines) + 1);
-        defines[high(defines)] := StringToUtf8(arg);
-      end
-      else if (config = '') and (arg <> '') and (copy(arg, 1, 2) <> '--') then
-        config := arg
-      else
-        Usage;
-      inc(index);
-    end;
-    if (config = '') or ((defines <> nil) and not preprocess) then
-      Usage;
-    config := ExpandFileName(config);
+    if filename = '' then
+      Invalid('Missing configuration file');
+    if (defines <> nil) and not preprocess then
+      Invalid('--define requires --preprocess');
+    for index := 0 to high(defines) do
+      if (pos('=', defines[index]) <= 1) or
+         (copy(defines[index], 1, 2) = '--') then
+        Invalid('--define expects NAME=value');
   end;
+  error := error + cmd.DetectUnknown;
+  if error <> '' then
+  begin
+    ConsoleWrite(cmd.FullDescription);
+    ConsoleWrite(error, ccLightRed);
+    ExitCode := 2;
+    exit;
+  end;
+  config := '';
+  if filename <> '' then
+    config := ExpandFileName(Utf8ToString(filename));
   daemon := TWaptDaemon.Create(config, schannel, mode in [wmService, wmInstall],
     preprocess, defines);
   try
@@ -261,8 +269,8 @@ begin
           daemon.CheckConfig;
           with daemon.Settings do
           begin
-            ServiceExecutable := QuoteServiceArg(Executable.ProgramFileName) +
-              ' --service ' + QuoteServiceArg(config);
+            ServiceExecutable := WinQuoteCommandArg(Executable.ProgramFileName) +
+              ' --service ' + WinQuoteCommandArg(config);
             if schannel then
               ServiceExecutable := ServiceExecutable + ' --schannel';
             if preprocess then
@@ -270,7 +278,7 @@ begin
               ServiceExecutable := ServiceExecutable + ' --preprocess';
               for index := 0 to high(defines) do
                 ServiceExecutable := ServiceExecutable + ' --define ' +
-                  QuoteServiceArg(Utf8ToString(defines[index]));
+                  WinQuoteCommandArg(Utf8ToString(defines[index]));
             end;
           end;
           daemon.Command(cInstall);
@@ -282,4 +290,22 @@ begin
   finally
     daemon.Free;
   end;
+end;
+
+begin
+  try
+    Run;
+  except
+    on E: Exception do
+    begin
+      ExitCode := 1;
+      ConsoleShowFatalException(E, {WaitForEnterKey=}false);
+    end;
+    else
+    begin
+      ExitCode := 1;
+      ConsoleWrite('Unexpected non-Exception object', ccLightRed);
+    end;
+  end;
 end.
+
