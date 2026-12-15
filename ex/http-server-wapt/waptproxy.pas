@@ -150,16 +150,20 @@ function TWaptRouteSettings.AuthorizeRequest(
   Ctxt: THttpServerRequestAbstract): cardinal;
 var
   front: THttpAsyncServerConnection;
+  range: RawUtf8;
 begin
   result := HTTP_SUCCESS;
   if not ReverseProxy then
     exit;
-  front := THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection);
+  front := THttpAsyncServerConnection(
+    THttpServerRequest(Ctxt).Connection);
   if (hfConnectionUpgrade in front.Http.HeaderFlags) and
      (not fWebSocket or not PropNameEquals(
-       front.Http.HeaderGetValue('UPGRADE'), 'websocket')) then
+       front.Http.Upgrade, 'websocket')) then
     result := HTTP_BADREQUEST
-  else if not fAllowRange and (front.Http.HeaderGetValue('RANGE') <> '') then
+  else if not fAllowRange and
+          FindNameValue(Ctxt.InHeaders, 'RANGE:', range) and
+          (range <> '') then
     result := HTTP_NOTIMPLEMENTED;
 end;
 
