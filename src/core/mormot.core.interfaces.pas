@@ -4456,8 +4456,15 @@ begin
         // https://developer.apple.com/documentation/xcode/
         //    writing-arm64-code-for-apple-platforms#Pass-arguments-to-functions-correctly
         // "arguments may consume slots on the stack that are not multiples of 8 bytes"
-        if a^.ValueDirection = imdConst then
+        // - but a const record passed by reference is a pointer on the stack
+        if (a^.ValueDirection = imdConst) and
+           not (vPassedByReference in a^.ValueKindAsm) then
           a^.SizeInStack := a^.ArgRtti.Size;
+        // - and each argument is aligned to its natural alignment, e.g. an
+        // integer (4 bytes) after a boolean (1 byte), or a pointer after an integer
+        // (SizeInStack is always 1, 2, 4 or 8 here)
+        while m^.ArgsSizeInStack and (cardinal(a^.SizeInStack) - 1) <> 0 do
+          inc(m^.ArgsSizeInStack);
         {$else}
         {$ifdef ABIA32}
         // parameter must be aligned on a SizeInStack boundary
