@@ -157,26 +157,6 @@ var
     error := error + msg + CRLF;
   end;
 
-  function Flag(const name, description: RawUtf8): boolean;
-  var
-    value: RawUtf8;
-  begin
-    result := cmd.Option(name, description);
-    // The shared parser treats --flag filename as a parameter. Accept the
-    // filename here too, to retain the documented --check/--run config syntax
-    // and allow the configuration argument before or after other switches.
-    if cmd.Get(name, value) then
-    begin
-      if result then
-        Invalid('Duplicate --' + name + ' option');
-      if (filename <> '') or (value = '') then
-        Invalid('Unexpected value for --' + name)
-      else
-        filename := value;
-      result := true;
-    end;
-  end;
-
   procedure SelectMode(value: TWaptMode; enabled: boolean);
   begin
     if enabled then
@@ -199,16 +179,22 @@ begin
   {$endif OSPOSIX}
   mode := wmConsole;
   error := '';
-  SelectMode(wmCheck, Flag('check', 'validate configuration without listening'));
+  SelectMode(wmCheck, cmd.Flag('check', filename,
+    'validate configuration without listening'));
   {$ifdef OSPOSIX}
-  SelectMode(wmRun, Flag('run', 'run in the foreground until terminated'));
+  SelectMode(wmRun, cmd.Flag('run', filename,
+    'run in the foreground until terminated'));
   {$else}
-  SelectMode(wmService, Flag('service', 'run as a Windows service (SCM)'));
-  SelectMode(wmInstall, Flag('install', 'validate and install the Windows service'));
+  SelectMode(wmService, cmd.Flag('service', filename,
+    'run as a Windows service (SCM)'));
+  SelectMode(wmInstall, cmd.Flag('install', filename,
+    'validate and install the Windows service'));
   SelectMode(wmUninstall, cmd.Option('uninstall', 'uninstall the Windows service'));
   {$endif OSPOSIX}
-  schannel := Flag('schannel', 'use Windows native TLS (Windows only)');
-  preprocess := Flag('preprocess', 'enable strict configuration preprocessing');
+  schannel := cmd.Flag('schannel', filename,
+    'use Windows native TLS (Windows only)');
+  preprocess := cmd.Flag('preprocess', filename,
+    'enable strict configuration preprocessing');
   cmd.Get(['define'], defines,
     '#NAME=value literal definition (repeatable, nonsecret)', {includeempty=}true);
   help := cmd.Option(['h', 'help'], 'display this help');

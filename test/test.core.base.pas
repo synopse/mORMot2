@@ -5134,6 +5134,60 @@ begin
     CheckEqual(f, 'file.txt');
     Check(c.Get('t', t));
     CheckEqual(t, 1);
+    // a flag may be parsed as either an option or a parameter
+    c.Clear;
+    c.CaseSensitiveNames := false;
+    c.RawParams := CsvToRawUtf8DynArray(
+      '--RUN config.json --preprocess --define NAME=value', ' ');
+    Check(c.Parse(#10, '-', '--'));
+    f := c.ArgU(0);
+    CheckEqual(f, '');
+    Check(c.Flag('&run', f));
+    CheckEqual(f, 'config.json');
+    Check(c.Flag('preprocess', f));
+    Check(not c.Flag('check', f));
+    CheckEqual(f, 'config.json');
+    CheckEqual(c.Param('define'), 'NAME=value');
+    CheckEqual(length(c.Args), 0);
+    CheckEqual(length(c.Options), 1);
+    CheckEqual(length(c.Names), 2);
+    CheckEqual(c.DetectUnknown, '');
+    // a positional value or an explicit parameter value is also supported
+    c.Clear;
+    c.RawParams := CsvToRawUtf8DynArray('config.json --run', ' ');
+    Check(c.Parse(#10, '-', '--'));
+    f := c.ArgU(0);
+    Check(c.Flag('run', f));
+    CheckEqual(f, 'config.json');
+    CheckEqual(c.DetectUnknown, '');
+    c.Clear;
+    c.RawParams := CsvToRawUtf8DynArray('-r=config.json', ' ');
+    Check(c.Parse(#10, '-', '--'));
+    f := '';
+    Check(c.Flag(['r', 'run'], f));
+    CheckEqual(f, 'config.json');
+    CheckEqual(c.DetectUnknown, '');
+    // a second occurrence or value is left for DetectUnknown
+    c.Clear;
+    c.RawParams := CsvToRawUtf8DynArray('--run --run config.json', ' ');
+    Check(c.Parse(#10, '-', '--'));
+    f := '';
+    Check(c.Flag('run', f));
+    CheckEqual(c.DetectUnknown, 'Unexpected --run config.json parameter'#10);
+    c.Clear;
+    c.RawParams := CsvToRawUtf8DynArray('first --run second', ' ');
+    Check(c.Parse(#10, '-', '--'));
+    f := c.ArgU(0);
+    Check(c.Flag('run', f));
+    CheckEqual(f, 'first');
+    CheckEqual(c.DetectUnknown, 'Unexpected --run second parameter'#10);
+    c.Clear;
+    c.RawParams := CsvToRawUtf8DynArray('--run=', ' ');
+    Check(c.Parse(#10, '-', '--'));
+    f := '';
+    Check(c.Flag('run', f));
+    CheckEqual(f, '');
+    CheckEqual(c.DetectUnknown, 'Unexpected --run  parameter'#10);
     // regression for #654: positional argument after a parameter
     c.Clear;
     c.RawParams := CsvToRawUtf8DynArray(

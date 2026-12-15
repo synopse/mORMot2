@@ -1447,6 +1447,18 @@ type
     // - returns true if any '-name' or '--name' or '/name' do appear
     function Option(const name: array of RawUtf8;
       const description: RawUtf8 = ''): boolean; overload;
+    /// search for a switch with an optional value
+    // - matches either Option(name) or Get(name, value), with a single option
+    // description and the same & shortcut handling as Option()
+    // - value is left unchanged if absent or specified as a plain option
+    // - a non-empty parameter value is accepted only if value is still empty,
+    // e.g. to share a value with ArgU() or other flags
+    // - duplicate switches and unexpected values are reported by DetectUnknown
+    function Flag(const name: RawUtf8; var value: RawUtf8;
+      const description: RawUtf8 = ''): boolean; overload;
+    /// search for one or several switches with an optional shared value
+    function Flag(const name: array of RawUtf8; var value: RawUtf8;
+      const description: RawUtf8 = ''): boolean; overload;
     /// search for "-parametername" and return its RawUtf8 "parametervalue"
     // - returns true if '-name' or '--name' or '/name' do appear with a value
     // - if name contains a & character, will also register the following char,
@@ -10933,6 +10945,30 @@ function TExecutableCommandLine.Option(const name: array of RawUtf8;
   const description: RawUtf8): boolean;
 begin
   result := Find(name, clkOption, description) >= 0;
+end;
+
+function TExecutableCommandLine.Flag(const name: RawUtf8; var value: RawUtf8;
+  const description: RawUtf8): boolean;
+begin
+  result := Flag(UnAmp(name), value, description);
+end;
+
+function TExecutableCommandLine.Flag(const name: array of RawUtf8;
+  var value: RawUtf8; const description: RawUtf8): boolean;
+var
+  i: PtrInt;
+begin
+  result := Option(name, description);
+  if result then
+    exit; // any duplicate parameter will be reported by DetectUnknown
+  i := Find(name, clkParam);
+  result := i >= 0;
+  if result then
+    if (value = '') and
+       (fValues[i] <> '') then
+      value := fValues[i]
+    else
+      fRetrieved[clkParam][i] := false; // unexpected or empty value
 end;
 
 function TExecutableCommandLine.Get(const name: RawUtf8; out value: RawUtf8;
