@@ -4148,6 +4148,24 @@ procedure RetrieveSysInfoText(var text: ShortString);
 /// used by RetrieveSysInfoText() from text = ''
 procedure AppendSysInfo(var text: ShortString);
 
+type
+  /// runtime overrides of mormot.core.fpcx64mm compilation flags
+  // - both units must keep these definitions in sync
+  TFpcMMOption = (
+    mmoNoReportMemoryLeaks,
+    mmoNoReportObjectLeaks,
+    mmoNoFullCleanup);
+  TFpcMMOptions = set of TFpcMMOption;
+  PFpcMMOptions = ^TFpcMMOptions;
+
+/// access the fpcx64mm runtime options without a direct unit dependency
+// - e.g. Include(GetFpcMMOptions^, mmoNoReportMemoryLeaks) before shutdown
+// - on other memory managers, returns a dummy global set with no actual effect
+// - options only disable compiled features and should be changed outside
+// concurrent access, typically at project startup
+// - mmoNoFullCleanup does not prevent cleanup needed for leak reporting
+function GetFpcMMOptions: PFpcMMOptions;
+
 /// retrieve low-level information about current memory usage
 // - as used e.g. by TSynMonitorMemory or GetMemoryInfoText
 // - under BSD, only memtotal/memfree/percent are properly returned
@@ -9843,6 +9861,26 @@ begin
   AppendShortCharSafe('/', dest);
   AppendKb(total, dest);
   AppendShortCharSafe(' ', dest);
+end;
+
+var
+  FpcMMOptionsDummy: TFpcMMOptions;
+
+function GetFpcMMOptions: PFpcMMOptions;
+begin
+  {$ifdef FPC}
+  {$ifdef ASMX64}
+  // same magic marker as RetrieveMemoryManagerInfo in mormot.core.log
+  with System.GetHeapStatus do
+    if PShortString(@TotalAddrSpace)^ = 'fpcx64mm' then
+    begin
+      result := PPointer(@TotalFree)^;
+      if result <> nil then
+        exit;
+    end;
+  {$endif ASMX64}
+  {$endif FPC}
+  result := @FpcMMOptionsDummy;
 end;
 
 function GetMemoryInfoText: TShort31;

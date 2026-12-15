@@ -3519,6 +3519,20 @@ end;
 
 {$else}
 
+// should match the definition in mormot.core.os
+type
+  /// runtime overrides of the fpcx64mm compilation flags as in mormot.core.os
+  // - both units must keep these definitions in sync: only append new options
+  TFpcMMOption = (
+    mmoNoReportMemoryLeaks,
+    mmoNoReportObjectLeaks,
+    mmoNoFullCleanup);
+  TFpcMMOptions = set of TFpcMMOption;
+  PFpcMMOptions = ^TFpcMMOptions;
+
+var
+  FpcMMOptions: TFpcMMOptions;
+
 function _GetFPCHeapStatus: TFPCHeapStatus;
 var
   mm: PMMStatus;
@@ -3546,7 +3560,8 @@ begin
   // use this deprecated 32-bit structure to return hidden information
   FillChar(result{%H-}, sizeof(result), 0);
   PShortString(@result.TotalAddrSpace)^ := 'fpcx64mm'; // magic
-  PPointer(@result.Unused)^ := @_GetHeapInfo;
+  PPointer(@result.Unused)^    := @_GetHeapInfo;
+  PPointer(@result.TotalFree)^ := @FpcMMOptions;
 end;
 
 type
@@ -3790,7 +3805,20 @@ begin
   if context[0] <> #0 then
     LF(context);
   if compilationflags then
+  begin
     LF(' Flags:' + FPCMM_FLAGS);
+    if FpcMMOptions <> [] then
+    begin
+      W(' Runtime:');
+      if mmoNoReportMemoryLeaks in FpcMMOptions then
+        W(' nomemleak');
+      if mmoNoReportObjectLeaks in FpcMMOptions then
+        W(' noobjleak');
+      if mmoNoFullCleanup in FpcMMOptions then
+        W(' nocleanup');
+      LF;
+    end;
+  end;
   with CurrentHeapStatus do
   begin
     K(' Small:  ', SmallBlocks);
@@ -4085,8 +4113,6 @@ end;
 
 {$ifdef FPCMM_REPORTMEMORYLEAKS}
 
-{$define FPCMM_FULLCLEANUP} // leaks are tracked in FreeAllMemory
-
 var
   MemoryLeakReported: boolean;
 
@@ -4190,7 +4216,8 @@ begin
       if header and IsSmallBlockPoolInUseFlag <> 0 then
       begin
         {$ifdef FPCMM_REPORTMEMORYLEAKS_EXPERIMENTAL}
-        if PSmallBlockPoolHeader(block).BlocksInUse > 0 then // some leaks
+        if not (mmoNoReportObjectLeaks in FpcMMOptions) and
+           (PSmallBlockPoolHeader(block).BlocksInUse > 0) then // some leaks
         begin
           blocksize := PSmallBlockPoolHeader(block).BlockType.BlockSize;
           first := PByte(block) + SmallBlockPoolHeaderSize;
@@ -4276,19 +4303,21 @@ begin
   // small-block pool has the same flag value as a large block, so the generic
   // dispatcher would wrongly send it to FreeLargeBlock.
   {$ifdef FPCMM_REPORTMEMORYLEAKS}
-  while list <> nil do
-  begin
-    next := list^;
-    PPtrUInt(PByte(list) - BlockHeaderSize)^ :=
-      PPtrUInt(PByte(list) - BlockHeaderSize)^ or IsFreeBlockFlag;
-    list := next;
-  end;
+  if not (mmoNoReportMemoryLeaks in FpcMMOptions) then
+    while list <> nil do
+    begin
+      next := list^;
+      PPtrUInt(PByte(list) - BlockHeaderSize)^ :=
+        PPtrUInt(PByte(list) - BlockHeaderSize)^ or IsFreeBlockFlag;
+      list := next;
+    end;
   {$endif FPCMM_REPORTMEMORYLEAKS}
   medium := Info.PoolsCircularList.NextMediumBlockPoolHeader;
   while medium <> @Info.PoolsCircularList do
   begin
     {$ifdef FPCMM_REPORTMEMORYLEAKS}
-    MediumMemoryLeakReport(Info, medium);
+    if not (mmoNoReportMemoryLeaks in FpcMMOptions) then
+      MediumMemoryLeakReport(Info, medium);
     {$endif FPCMM_REPORTMEMORYLEAKS}
     nextmedium := medium.NextMediumBlockPoolHeader;
     FreeMedium(medium, Info);
@@ -4320,9 +4349,11 @@ var
   list, next: PPointer;
   {$ifdef FPCMM_REPORTMEMORYLEAKS}
   leak, leaks: PtrUInt;
+  report: boolean;
   {$endif FPCMM_REPORTMEMORYLEAKS}
 begin
   {$ifdef FPCMM_REPORTMEMORYLEAKS}
+  report := not (mmoNoReportMemoryLeaks in FpcMMOptions);
   leaks := 0;
   {$endif FPCMM_REPORTMEMORYLEAKS}
   p := @SmallBlockInfo;
@@ -4347,13 +4378,16 @@ begin
     p^.NextSequentialFeedBlockAddress := pointer(1);
     p^.MaxSequentialFeedBlockAddress := nil;
     {$ifdef FPCMM_REPORTMEMORYLEAKS}
-    leak := p^.GetmemCount - p^.FreememCount;
-    if leak <> 0 then
+    if report then
     begin
-      StartReport;
-      inc(leaks, leak);
-      writeln(' small block leak x', leak, ' of size=', p^.BlockSize,
-        '  (GetMem=', p^.GetmemCount, ' FreeMem=', p^.FreememCount, ')');
+      leak := p^.GetmemCount - p^.FreememCount;
+      if leak <> 0 then
+      begin
+        StartReport;
+        inc(leaks, leak);
+        writeln(' small block leak x', leak, ' of size=', p^.BlockSize,
+          '  (GetMem=', p^.GetmemCount, ' FreeMem=', p^.FreememCount, ')');
+      end;
     end;
     {$endif FPCMM_REPORTMEMORYLEAKS}
     inc(p);
@@ -4372,7 +4406,8 @@ begin
   {$endif FPCMM_MEDIUMPERTHREAD}
   FreeMediumPool(MediumBlockInfo);
   {$ifdef FPCMM_REPORTMEMORYLEAKS_EXPERIMENTAL}
-  if ObjectLeaksCount <> 0 then
+  if report and
+     (ObjectLeaksCount <> 0) then
     writeln(' Total objects leaks = ', ObjectLeaksCount);
   {$endif FPCMM_REPORTMEMORYLEAKS_EXPERIMENTAL}
   {$ifdef FPCMM_LARGECACHE}
@@ -4389,8 +4424,11 @@ begin
   begin
     size := large.BlockSizeAndFlags and DropMediumAndLargeFlagsMask;
     {$ifdef FPCMM_REPORTMEMORYLEAKS}
-    StartReport;
-    writeln(' large block leak of ', size, ' bytes');
+    if report then
+    begin
+      StartReport;
+      writeln(' large block leak of ', size, ' bytes');
+    end;
     {$endif FPCMM_REPORTMEMORYLEAKS}
     nextlarge := large.NextLargeBlockHeader;
     FreeLarge(large, size);
@@ -4428,10 +4466,20 @@ initialization
   SetMemoryManager(NewMM);
 
 finalization
-  {$ifdef FPCMM_FULLCLEANUP}
-  SetMemoryManager(OldMM);
-  FreeAllMemory;
-  {$endif FPCMM_FULLCLEANUP}
+  {$if defined(FPCMM_FULLCLEANUP) or defined(FPCMM_REPORTMEMORYLEAKS)}
+  // leak reporting requires full cleanup, even with mmoNoFullCleanup
+  if {$ifdef FPCMM_REPORTMEMORYLEAKS}
+     not (mmoNoReportMemoryLeaks in FpcMMOptions) or
+     {$endif FPCMM_REPORTMEMORYLEAKS}
+     {$ifdef FPCMM_FULLCLEANUP}
+     not (mmoNoFullCleanup in FpcMMOptions) or
+     {$endif FPCMM_FULLCLEANUP}
+     false then
+  begin
+    SetMemoryManager(OldMM);
+    FreeAllMemory;
+  end;
+  {$ifend}
 
 {$endif FPCMM_STANDALONE}
 
