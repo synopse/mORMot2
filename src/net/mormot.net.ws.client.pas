@@ -803,6 +803,8 @@ begin
                     'Upgrade: websocket'#13#10 +
                     'Sec-WebSocket-Key: ', bin1, #13#10 +
                     'Sec-WebSocket-Version: 13']);
+      if fSettings.ClientRestoreCallbacks then
+        SockSendLine(['Sec-WebSocket-Restore-Callbacks: 1']);
       expectedprot := aProtocol.GetSubprotocols;
       if expectedprot <> '' then
         // this header may be omitted, e.g. by TWebSocketEngineIOProtocol

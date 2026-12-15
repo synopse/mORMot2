@@ -211,8 +211,9 @@ type
     /// if the WebSockets Client should be upgraded after socket reconnection
     // - default is TRUE
     ClientAutoUpgrade: boolean;
-    /// restore callbacks retained by the service in the same signed session
-    // - default is FALSE - does not replay messages lost in transit
+    /// request SOA callback restoration within the same authenticated session
+    // - enabled by default for TRestHttpClientWebsockets, over WSS or an
+    // encrypted binary protocol - does not replay notifications lost in transit
     ClientRestoreCallbacks: boolean;
     /// call ProcessIncomingFrame method for all frames, e.g. focPing/focPong
     NotifyAllFrames: boolean;
@@ -250,7 +251,7 @@ type
     // - default is 60000, i.e. DEFAULT_ECCROUNDS
     EcdheRounds: integer;
     /// reconnect an idle REST WebSocket client after a successful upgrade
-    // - set before WebSocketsUpgrade - default is FALSE
+    // - enabled by default for TRestHttpClientWebsockets - set before WebSocketsUpgrade
     ClientAutoReconnect: boolean;
     /// will set the default values
     // - will also reset the HeartbeatDelay to 0, as expected on client side
@@ -2341,11 +2342,13 @@ end;
 function TWebSocketProtocolBinary.Clone(
   const aClientUri: RawUtf8): TWebSocketProtocol;
 begin
-  result := TWebSocketProtocolBinary.Create(
-    fUri, {dummykey=}self, 0, fOptions);
+  result := TWebSocketProtocolBinary.Create(fUri, fOptions);
   TWebSocketProtocolBinary(result).fSequencing := fSequencing;
   if fEncryption <> nil then
+  begin
     result.fEncryption := fEncryption.Clone;
+    include(result.fConnectionFlags, hsrSecured);
+  end;
 end;
 
 procedure TWebSocketProtocolBinary.FrameCompress(const Head: RawUtf8;
@@ -2942,6 +2945,8 @@ begin
       exit;
     end;
   end;
+  if Http.HeaderGetValue('SEC-WEBSOCKET-RESTORE-CALLBACKS') = '1' then
+    include(Protocol.fConnectionFlags, hsrRestoreCallbacks);
   // return the 101 header and switch protocols
   ComputeChallenge(key, dig);
   if {%H-}extout <> '' then

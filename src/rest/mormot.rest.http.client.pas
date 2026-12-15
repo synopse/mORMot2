@@ -335,17 +335,18 @@ type
     fWebSocketProcessSettings: TWebSocketProcessSettings;
     fUpgradeCount: integer;
     fRestoredCallbacks: integer;
+    fCallbackSession: cardinal;
+    fCallbackConnectionID: THttpServerConnectionID;
     fWebSocketUp: boolean;
     fWebSocketAutoUpgradeParams: record
       AutoUpgrade: boolean;
       Ajax: boolean;
       BinaryOptions: TWebSocketProtocolBinaryOptions;
       Key: RawUtf8;
-      ConnectionID: THttpServerConnectionID;
     end;
     fWebSocketsUrl, fWebSocketsBearer: RawUtf8;
     procedure WebSocketsClosed(Sender: TObject);
-    procedure RestoreCallbacks(previous: THttpServerConnectionID);
+    procedure RestoreCallbacks(sockets: THttpClientWebSockets);
     procedure Reconnect(Sender: TSynBackgroundThreadProcess);
     function CallbackRequest(
       Ctxt: THttpServerRequestAbstract): cardinal; virtual;
@@ -374,8 +375,11 @@ type
     // - once upgraded, the client would automatically re-upgrade any new
     // HTTP client link on automatic reconnection, so that use of this class
     // should be not tied to a particular TCP/IP socket - use OnWebsocketsUpgraded
-    // event to perform any needed initialization set, e.g. SOA real-time
-    // callbacks registration
+    // event to initialize the connection and check RestoredCallbacks
+    // - by default, reconnect in the background and try to restore callbacks
+    // within the same authenticated session over WSS or encrypted synopsebin
+    // - set Settings^.ClientAutoReconnect and/or ClientRestoreCallbacks to
+    // false before the first upgrade to disable these features
     // - will return '' on success, or an error message on failure
     function WebSocketsUpgrade(const aWebSocketsEncryptionKey: RawUtf8;
       aWebSocketsAjax: boolean = false;
@@ -388,8 +392,9 @@ type
       aWebSocketsAjax: boolean = false;
       aWebSocketsBinaryOptions: TWebSocketProtocolBinaryOptions =
         [pboSynLzCompress]): RawUtf8;
-    /// number of callbacks moved to this WebSocket at the last upgrade
-    // - 0 if none, or -1 on error, e.g. when the server has lost the session
+    /// number of callbacks confirmed on this WebSocket at the last upgrade
+    // - 0 if none, or -1 for an unconfirmed move (e.g. a 2.4 server),
+    // a lost session or an unsecured transport
     // - available in OnWebSocketsUpgraded to register callbacks if needed
     property RestoredCallbacks: integer
       read fRestoredCallbacks;
@@ -1034,8 +1039,11 @@ end;
 function TRestHttpClientWebsockets.FakeCallbackRegister(Sender: TServiceFactory;
   const Method: TInterfaceMethod; const ParamInfo: TInterfaceMethodArgument;
   ParamValue: pointer): TRestClientCallbackID;
+var
+  sockets: THttpClientWebSockets;
 begin
-  if WebSockets = nil then
+  sockets := WebSockets;
+  if sockets = nil then
     EServiceException.RaiseUtf8('Missing %.WebSocketsUpgrade() call ' +
       'to enable interface parameter callbacks for %.%(%: %)',
       [self, Sender.InterfaceTypeInfo^.RawName, Method.Uri,
@@ -1043,8 +1051,18 @@ begin
   if ParamValue = nil then
     result := 0
   else
+  begin
+    // The first registration after a fresh login starts its own history.
+    if ((fCallbackSession <> fSession.ID) or
+        (fFakeCallbacks.Count = 0)) and
+       (sockets.WebSockets <> nil) then
+    begin
+      fCallbackSession := fSession.ID;
+      fCallbackConnectionID := sockets.WebSockets.ConnectionID;
+    end;
     result := fFakeCallbacks.DoRegister(ParamValue,
       TInterfaceFactory.Get(ParamInfo.ArgRtti.Info));
+  end;
 end;
 
 function TRestHttpClientWebsockets.FakeCallbackUnregister(
@@ -1093,6 +1111,8 @@ constructor TRestHttpClientWebsockets.Create(const aServer, aPort: RawUtf8;
 begin
   inherited;
   fWebSocketProcessSettings.SetDefaults;
+  fWebSocketProcessSettings.ClientAutoReconnect := true;
+  fWebSocketProcessSettings.ClientRestoreCallbacks := true;
 end;
 
 destructor TRestHttpClientWebsockets.Destroy;
@@ -1206,20 +1226,29 @@ begin
   result.Settings^ := fWebSocketProcessSettings;
 end;
 
-procedure TRestHttpClientWebsockets.RestoreCallbacks(previous: THttpServerConnectionID);
+procedure TRestHttpClientWebsockets.RestoreCallbacks(sockets: THttpClientWebSockets);
 var
+  current: THttpServerConnectionID;
   status: integer;
   body, response: RawUtf8;
+  values: array[0..1] of TValuePUtf8Char;
 begin
   fRestoredCallbacks := 0;
-  if (previous = 0) or
+  if (fCallbackConnectionID = 0) or
      not fWebSocketProcessSettings.ClientRestoreCallbacks or
      (fSession.ID <= CONST_AUTHENTICATION_NOT_USED) or
      (fFakeCallbacks = nil) or
      (fFakeCallbacks.Count = 0) then
     exit;
+  // Keep the last confirmed ID if this connection drops during the move.
+  fRestoredCallbacks := -1;
+  if (fCallbackSession <> fSession.ID) or
+     (not fHttps and
+      not (hsrSecured in sockets.WebSockets.Protocol.ConnectionFlags)) then
+    exit;
+  current := sockets.WebSockets.ConnectionID;
   // The REST authentication and error handlers still apply to this request.
-  body := Int64ToUtf8(previous);
+  body := Int64ToUtf8(fCallbackConnectionID);
   status := CallBack(mPOST, 'CacheFlush/_replaceconn_', body, response);
   if (status = HTTP_UNAVAILABLE) and
      not Assigned(fOnError) and
@@ -1228,11 +1257,19 @@ begin
        hcoNoRetryNonIdempotent] = []) then
     // Retry a refused move once on the same socket with the original ID.
     status := CallBack(mPOST, 'CacheFlush/_replaceconn_', body, response);
-  if status = HTTP_SUCCESS then
-    fRestoredCallbacks := Utf8ToInteger(JsonDecode(response, 'n'), -1)
-  else
-    // A lost session cannot be repaired by another WebSocket upgrade.
-    fRestoredCallbacks := -1;
+  if (status <> HTTP_SUCCESS) or
+     (response = '') or
+     (sockets <> fSocket) then
+    exit;
+  // 2.4 returned a positive count even for callbacks left in the released state.
+  JsonDecode(response, ['n', 'conn'], @values);
+  if (values[0].Text <> nil) and
+     (values[1].Text <> nil) and
+     (values[1].ToInt64 = current) then
+  begin
+    fRestoredCallbacks := values[0].ToInteger;
+    fCallbackConnectionID := current;
+  end;
 end;
 
 function TRestHttpClientWebsockets.WebSocketsUpgrade(
@@ -1243,14 +1280,9 @@ var
   sockets: THttpClientWebSockets;
 
   procedure AfterUpgrade;
-  var
-    previous: THttpServerConnectionID;
   begin
     with fWebSocketAutoUpgradeParams do
     begin
-      // InternalClose has usually released the previous socket.
-      previous := ConnectionID;
-      ConnectionID := sockets.WebSockets.ConnectionID;
       AutoUpgrade := sockets.Settings^.ClientAutoUpgrade;
       Key := aWebSocketsEncryptionKey;
       BinaryOptions := aWebSocketsBinaryOptions;
@@ -1270,7 +1302,7 @@ var
         fReconnectThread.ProcessEvent.SetEvent;
       exit;
     end;
-    RestoreCallbacks(previous);
+    RestoreCallbacks(sockets);
     if (sockets <> fSocket) or
        not WebSocketsConnected then
       exit; // the REST error handler already closed or replaced this socket
