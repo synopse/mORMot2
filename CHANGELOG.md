@@ -19,6 +19,7 @@ Details are available [on out GitHub repository](https://github.com/synopse/mORM
 - DuckDB support (`mormot.db.sql.duckdb.pas`), including ORM integration and a native client of the DuckDB Quack protocol
 - BZip2 support (`mormot.lib.bzip2.pas`), with pure pascal decompression and `libbz2` compression
 ### Breaking Changes
+- WebSockets now close after `DisconnectAfterInvalidHeartbeatCount` consecutive failed or unanswered PINGs, even during outgoing traffic. Allow for long-running handlers on the peer's reader thread. Set this count to 0 for keep-alives without a PONG timeout, or `HeartbeatDelay` to 0 to disable PINGs. See [#944](https://github.com/synopse/mORMot2/issues/944).
 - refactored main units to reduce their size: you may need to explicitly add `mormot.core.fmt`, `mormot.core.datetime` or `mormot.core.search` to your uses clause now
 - extracted the `ICrypt*` / `TCrypt*` high-level factories from `mormot.crypt.secure.pas` into the new `mormot.crypt.factory.pas` unit: add it to your `uses` clause if you call `Rnd()` `Hash()` `Sign()` `Cipher()` `Asym()` `Cert()` `Store()` or use `ICryptCert` / `ICryptStore`
 - extracted `THttpPeerCache` from `mormot.net.server.pas` into the new `mormot.net.peercache.pas` unit: add it to your `uses` clause if you use the peer-to-peer cache

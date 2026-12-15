@@ -171,6 +171,7 @@ type
     /// time in milliseconds between each focPing commands sent to the other end
     // - default is 0, i.e. no automatic ping sending on client side, and
     // 20000, i.e. 20 seconds, on server side
+    // - the async server checks this interval on its one-second timer
     HeartbeatDelay: cardinal;
     /// maximum period time in milliseconds when ProcessLoop thread will stay
     // idle before checking for the next pending requests
@@ -186,13 +187,10 @@ type
     // - setting 0 will disable any frame gathering (may be used on a loopback
     // or a local network for very low latency - not useful on the Internet)
     SendDelay: cardinal;
-    /// will close the connection after a given number of invalid Heartbeat sent
-    // - when a Hearbeat is failed to be transmitted, the class will start
-    // counting how many ping/pong did fail: when this property value is
-    // reached, it will release and close the connection
-    // - client could then try to reestablish the weak connection, e.g. if a
-    // mobile connection reconnects after a white zone and may change its IP
-    // - default value is 5
+    /// close after this many consecutive failed or unanswered PINGs
+    // - each matching PONG is expected within one HeartbeatDelay interval
+    // - default 5, or set to 0 to send keep-alives without a PONG deadline
+    // - allow for the longest handler running on the peer's reader thread
     DisconnectAfterInvalidHeartbeatCount: cardinal;
     /// how many milliseconds the callback notification should wait acquiring
     // the connection before failing
@@ -774,16 +772,20 @@ type
     fProcessEnded: boolean;
     fConnectionCloseWasSent: boolean;
     fNoLastSocketTicks: boolean;
+    fWaitingPong: boolean;
     fProcessCount: integer;
     fInvalidPingSendCount: cardinal;
     fSettings: PWebSocketProcessSettings;
     fSafeIn, fSafeOut: TOSLock;
     fLastSocketTicks: Int64;
+    fHeartbeatTicks: Int64; // independent of socket activity
     fProcessName: RawUtf8;
     procedure MarkAsInvalid;
     function LastPingDelay: Int64;
     procedure SetLastPingTicks;
     procedure SendPing;
+    // called from the reader, or under the async connection read lock
+    function CheckHeartbeat(now: Int64): boolean;
     /// callback methods run by ProcessLoop
     procedure ProcessStart; virtual;
     procedure ProcessStop; virtual;
@@ -891,7 +893,7 @@ type
     /// the associated process name
     property ProcessName: RawUtf8
       read fProcessName write fProcessName;
-    /// how many invalid heartbeat frames have been sent
+    /// consecutive failed or unanswered heartbeat frames
     // - a non 0 value indicates a connection problem
     property InvalidPingSendCount: cardinal
       read fInvalidPingSendCount;
@@ -3095,6 +3097,7 @@ end;
 procedure TWebSocketProcess.Reset(aConnectionID: THttpServerConnectionID);
 begin
   fConnectionID := 0;
+  fConnectionCloseWasSent := false;
   fState := wpsCreate;
   fProcessEnded := false;
   fProtocol.Reset;
@@ -3104,6 +3107,9 @@ procedure TWebSocketProcess.ProcessStart;
 var
   frame: TWebSocketFrame; // notify e.g. TOnWebSocketProtocolChatIncomingFrame
 begin
+  fHeartbeatTicks := GetTickCount64;
+  fWaitingPong := false;
+  fInvalidPingSendCount := 0;
   if Assigned(fSettings^.OnClientConnected) then
   try
     WebSocketLog.Add.Log(sllTrace, 'ProcessStart: OnClientConnected', self);
@@ -3145,10 +3151,19 @@ begin
 end;
 
 procedure TWebSocketProcess.MarkAsInvalid;
+var
+  limit: cardinal;
 begin
+  limit := fSettings^.DisconnectAfterInvalidHeartbeatCount;
+  if limit = 0 then
+    exit;
   inc(fInvalidPingSendCount);
+  if fInvalidPingSendCount < limit then
+    exit;
+  // No close handshake on an unresponsive connection.
   fSafeOut.Lock;
   fConnectionCloseWasSent := true;
+  fState := wpsClose;
   fSafeOut.UnLock;
 end;
 
@@ -3157,7 +3172,6 @@ begin
   if fNoLastSocketTicks then
     EWebSockets.RaiseUtf8('Unexpected %.LastPingDelay', [self]);
   fLastSocketTicks := GetTickCount64;
-  fInvalidPingSendCount := 0;
 end;
 
 function TWebSocketProcess.LastPingDelay: Int64;
@@ -3179,6 +3193,15 @@ begin
         request.opcode := focPong;
         SendFrame(request); // immediate pong frame sending
         request.opcode := focPing; // for notify below
+      end;
+    focPong:
+      if fWaitingPong and
+         (length(request.payload) = SizeOf(fHeartbeatTicks)) and
+         (PInt64(pointer(request.payload))^ = fHeartbeatTicks) then
+      begin
+        // RFC 6455 section 5.5.3 also allows unsolicited PONGs.
+        fWaitingPong := false;
+        fInvalidPingSendCount := 0;
       end;
     focText,
     focBinary:
@@ -3243,39 +3266,65 @@ begin
   if (self = nil) or
      (fState <> wpsRun) then
     exit;
-  LockedInc32(@fProcessCount); // flag currently processing
+  LockedInc32(@fProcessCount);
   try
+    if fWaitingPong then
+    begin
+      fWaitingPong := false;
+      MarkAsInvalid; // previous PING timed out
+      if fState <> wpsRun then
+        exit;
+    end;
+    fHeartbeatTicks := GetTickCount64;
     request.opcode := focPing;
     request.content := [];
     request.tix := 0;
-    if not SendFrame(request) then // immediate frame sending
-      if (fSettings^.DisconnectAfterInvalidHeartbeatCount <> 0) and
-         (fInvalidPingSendCount >=
-           fSettings^.DisconnectAfterInvalidHeartbeatCount) then
-        fState := wpsClose
-      else
-        MarkAsInvalid;
+    if fSettings^.DisconnectAfterInvalidHeartbeatCount = 0 then
+      fInvalidPingSendCount := 0 // keep-alive only
+    else
+      FastSetRawByteString(request.payload, @fHeartbeatTicks, SizeOf(fHeartbeatTicks));
+    if SendFrame(request) then
+      fWaitingPong := request.payload <> ''
+    else
+      MarkAsInvalid; // failed write, no PONG to wait for
   finally
-    LockedDec32(@fProcessCount); // release flag
+    LockedDec32(@fProcessCount);
+  end;
+end;
+
+function TWebSocketProcess.CheckHeartbeat(now: Int64): boolean;
+begin
+  result := false;
+  if fSettings^.HeartbeatDelay = 0 then
+  begin
+    fWaitingPong := false;
+    fInvalidPingSendCount := 0;
+    exit;
+  end;
+  if (fState = wpsRun) and
+     (now - fHeartbeatTicks >= fSettings^.HeartbeatDelay) then
+  begin
+    SendPing;
+    result := true;
   end;
 end;
 
 function TWebSocketProcess.ProcessLoopStepSend: boolean;
 var
-  elapsed: cardinal;
+  now: Int64;
 begin
   if fState = wpsRun then
   begin
     LockedInc32(@fProcessCount); // flag currently processing
     try
-      elapsed := LastPingDelay;
-      if elapsed > fSettings^.SendDelay then
-        if (fOutgoing.Count > 0) and
-           (SendPendingOutgoingFrames < 0) then
-          fState := wpsClose // SendFrames() failed
-        else if (fSettings^.HeartbeatDelay <> 0) and
-                (elapsed > fSettings^.HeartbeatDelay) then
-          SendPing;
+      now := GetTickCount64;
+      if (now - fLastSocketTicks > fSettings^.SendDelay) and
+         (fOutgoing.Count > 0) and
+         (SendPendingOutgoingFrames < 0) then
+        fState := wpsClose
+      else if (fSettings^.HeartbeatDelay <> 0) or
+              fWaitingPong then
+        CheckHeartbeat(now);
     finally
       LockedDec32(@fProcessCount); // release flag
     end;
@@ -3565,7 +3614,7 @@ begin
       result := false;
     end;
     if not result then
-      MarkAsInvalid
+      fConnectionCloseWasSent := true
     else if not fNoLastSocketTicks then
       SetLastPingTicks;
   finally
