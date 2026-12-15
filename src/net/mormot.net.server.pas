@@ -2417,7 +2417,8 @@ begin
        (fRespStatus = HTTP_NOCONTENT) or
        (fRespStatus = HTTP_RESETCONTENT) or
        (fRespStatus = HTTP_NOTMODIFIED) or
-       (fRespStatus = HTTP_PARTIALCONTENT) or
+       ((fRespStatus = HTTP_PARTIALCONTENT) and
+        not (hroProxyContent in Context.Options)) or
        (Context.CommandMethod = 'CONNECT') then
     begin
       OutContentStreamDiscard;
@@ -2510,6 +2511,14 @@ var
   h: PRawByteStringBuffer;
   // note: caller should have set hfConnectionClose in Context.HeaderFlags
 begin
+  // a native proxy has already selected the representation and range upstream
+  if hroProxyContent in Context.Options then
+  begin
+    Context.ResponseFlags := Context.ResponseFlags -
+      [rfAcceptRange, rfWantRange, rfRange];
+    Context.ContentEncoding := nil;
+    integer(Context.CompressAcceptHeader) := 0;
+  end;
   // process content
   Context.ContentLength := 0; // needed by ProcessStaticFile
   Context.ContentLastModified := 0;

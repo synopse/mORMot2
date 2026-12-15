@@ -341,12 +341,15 @@ type
   // - hroDiscardBody marks a server-owned sink for a pending 401 rejection
   // - hroStrictFramingHeaders checks field syntax and unambiguous length/coding
   // before the async parser chooses the body state; intended for proxy exchanges
+  // - hroStrictRequestHost triggers strict framing: validate one request authority
+  // - hroProxyContent preserves native proxy content and representation headers
   THttpRequestOptions = set of (
     hroHeadersUnfiltered,
     hroHeadersSanitize,
     hroDiscardBody,
     hroStrictFramingHeaders,
-    hroStrictRequestHost); // with strict framing: validate one request authority
+    hroStrictRequestHost, 
+    hroProxyContent);
 
   /// map the presence of some HTTP headers for THttpRequestContext.HeaderFlags
   // - separated from THttpRequestResponseFlags so that they would both be stored
@@ -3987,10 +3990,14 @@ begin // caller ensured P <> nil
     end;
     if not (hh in [hhConnection, hhTransferEncoding]) and
        not (Chunked and
-         ((hh in [hhContentLength, hhAcceptRangeBytes]) or
+         ((hh = hhContentLength) or
           ((hh = hhUnknown) and
-           (IdemPCharSep(P, 'CONTENT-LENGTH:|CONNECTION:|' +
-             'CONTENT-RANGE:|ACCEPT-RANGES:|') >= 0)))) then
+           (IdemPCharSep(P, 'CONTENT-LENGTH:|CONNECTION:') >= 0)))) and
+       not (Chunked and
+         not (hroProxyContent in Options) and
+         ((hh = hhAcceptRangeBytes) or
+          ((hh = hhUnknown) and
+           (IdemPCharSep(P, 'CONTENT-RANGE:|ACCEPT-RANGES:') >= 0)))) then
     begin
       Head.Append(P, len);
       Head.AppendCRLF; // normalize CR/LF endings
@@ -4377,7 +4384,7 @@ begin
     // unknown length: HTTP/1.1 chunks it, HTTP/1.0 closes the connection
     if ContentStream = nil then
       ContentLength := 0
-    else
+    else if not (hroProxyContent in Options) then
       result^.AppendShort('Accept-Ranges: none'#13#10);
     if rfHttp10 in ResponseFlags then
       include(HeaderFlags, hfConnectionClose)
@@ -4661,8 +4668,9 @@ begin
     include(aOptions, hosNoRange);
   if hosNoRange in aOptions then
   begin
-    // this stream can only be read forward: no Range: support at all
-    AppendLine(ResponseHeaders, ['Accept-Ranges: none']);
+    // a proxy forwards the origin's range decision, without seeking locally
+    if not (hroProxyContent in Options) then
+      AppendLine(ResponseHeaders, ['Accept-Ranges: none']);
     // ignoring the range means a whole 200 response, and not a 206 without
     // any Content-Range:, which rfWantRange would otherwise produce
     exclude(ResponseFlags, rfWantRange);

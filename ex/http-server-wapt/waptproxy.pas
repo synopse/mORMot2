@@ -183,7 +183,7 @@ constructor TWaptRouteSettings.Create;
 begin
   inherited Create;
   RequireClientCertificate := true; // public WAPT locations must opt out explicitly
-  ConnectionAffinity := true;
+  // Keep the native default (false): WAPT and proxycache may be distinct origins.
 end;
 
 procedure TWaptRouteSettings.Configure;

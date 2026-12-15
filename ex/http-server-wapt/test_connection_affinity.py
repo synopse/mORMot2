@@ -4,6 +4,7 @@ Run: python3 test_connection_affinity.py ./waptserver [--schannel] [--tls13]
 Requires Python 3.8+ and the OpenSSL CLI, like test_virtual_hosts.py.
 """
 import argparse
+import gzip
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -14,6 +15,11 @@ import subprocess
 import tempfile
 from threading import Lock, Thread
 import time
+import zlib
+
+
+RANGE_BODY = b"0123456789abcdef" * (9 * 65536)  # 9 MiB, beyond the buffered limit
+ENCODED_RESPONSE = gzip.compress(b"encoded response", mtime=0)
 
 
 class Origin(ThreadingHTTPServer):
@@ -69,9 +75,22 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self, body=b""):
         self.requests += 1
         status = 401 if self.path == "/challenge" else 200
+        if self.path in ("/fixed-range", "/chunked-range"):
+            status = 206
+            body = RANGE_BODY if self.path == "/chunked-range" else RANGE_BODY[:16]
+        if self.path == "/encoded-response":
+            body = ENCODED_RESPONSE
         self.send_response(status)
         self.send_header("X-Origin-Session", str(self.session))
         self.send_header("X-Origin-Requests", str(self.requests))
+        encoding = self.headers.get("Content-Encoding")
+        if encoding is not None:
+            self.send_header("X-Origin-Content-Encoding", encoding)
+        if self.path == "/encoded-response":
+            self.send_header("Content-Encoding", "gzip")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes 100-{99 + len(body)}/{100 + len(body)}")
+            self.send_header("Accept-Ranges", "bytes")
         if status == 401:
             self.send_header("WWW-Authenticate", "NTLM")
         if self.path == "/extension":
@@ -84,6 +103,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             self.wfile.write(b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n")
+        elif self.path == "/chunked-range":
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for i in range(0, len(body), 65536):
+                chunk = body[i:i + 65536]
+                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
         else:
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -170,9 +196,13 @@ def run(executable, schannel=False, tls13=False):
             (root / "routes.json").write_text(json.dumps([
                 {"path": "/local/*", "strip-prefix": "/local", "source": str(static),
                  "require-client-certificate": False},
-                route("/other/*", other.url),
-                route("/limited/*", origin.url, **{"max-request-bytes": 4}),
-                route("/*", origin.url),  # exercise WAPT default affinity
+                route("/plain/*", origin.url),  # default: per-request routing
+                route("/plain-other/*", other.url),
+                route("/other/*", other.url, **{"connection-affinity": True}),
+                route("/limited/*", origin.url, **{"max-request-bytes": 4,
+                                                   "connection-affinity": True}),
+                route("/*", origin.url, **{"connection-affinity": True,
+                                         "allow-range": True}),
             ]))
             ctx = ssl.create_default_context(cafile=str(cert))
             version = ssl.TLSVersion.TLSv1_3 if tls13 else ssl.TLSVersion.TLSv1_2
@@ -200,13 +230,16 @@ def run(executable, schannel=False, tls13=False):
                             return False
                     wait_for(ready, "WAPT did not start", 12)
 
-                    def request(sock, path="/get", method="GET", headers=b"", body=b"", status=200):
+                    def request(sock, path="/get", method="GET", headers=b"", body=b"",
+                                status=200, expected_headers=None):
                         sock.sendall(f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n".encode()
                                      + headers + b"\r\n" + body)
                         response = http.client.HTTPResponse(sock, method=method)
                         response.begin()
                         content = response.read()
-                        assert response.status == status, (path, response.status, status, content)
+                        assert response.status == status, (path, response.status, status, content[:256])
+                        for name, value in (expected_headers or {}).items():
+                            assert response.getheader(name) == value, (path, name, response.getheader(name), value)
                         return (int(response.getheader("X-Origin-Session", "0")),
                                 response.getheader("Connection", "").lower(), content)
 
@@ -230,6 +263,30 @@ def run(executable, schannel=False, tls13=False):
                                        body=b"abc")[::2] == (first, b"abc")
                         assert request(a, method="POST", headers=b"Transfer-Encoding: chunked\r\n",
                                        body=b"2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n")[::2] == (first, b"abcde")
+                        # Legacy WAPT zlib with a gzip header, real gzip, unknown coding.
+                        for encoding, body in [(b"gzip", zlib.compress(b"inventory")),
+                                               (b"gzip", gzip.compress(b"inventory")),
+                                               (b"x-wapt-test", b"opaque\x00body")]:
+                            headers = b"Content-Encoding: " + encoding + b"\r\n"
+                            expected = {"X-Origin-Content-Encoding": encoding.decode(),
+                                        "Content-Encoding": None}
+                            fixed = headers + f"Content-Length: {len(body)}\r\n".encode()
+                            assert request(a, "/update_host", "POST", fixed, body,
+                                           expected_headers=expected)[::2] == (first, body)
+                            chunked = f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n"
+                            assert request(a, "/update_host", "POST",
+                                           headers + b"Transfer-Encoding: chunked\r\n", chunked,
+                                           expected_headers=expected)[::2] == (first, body)
+                        assert request(a, "/encoded-response",
+                            headers=b"Accept-Encoding: gzip\r\n",
+                            expected_headers={"Content-Encoding": "gzip"})[2] == ENCODED_RESPONSE
+                        for path, body in [("/fixed-range", RANGE_BODY[:16]),
+                                           ("/chunked-range", RANGE_BODY)]:
+                            expected = {"Content-Range": f"bytes 100-{99 + len(body)}/{100 + len(body)}",
+                                        "Accept-Ranges": "bytes", "Content-Encoding": None}
+                            headers = f"Range: bytes=100-{99 + len(body)}\r\nAccept-Encoding: gzip\r\n".encode()
+                            assert request(a, path, headers=headers, status=206,
+                                           expected_headers=expected)[::2] == (first, body)
                         with connect() as b:
                             second, _, _ = request(b)
                             assert second != first and origin.accepted == 2
@@ -272,7 +329,16 @@ def run(executable, schannel=False, tls13=False):
                         closed(a)
                     wait_for(lambda: origin.active_count() == 0, "cumulative limit leaked")
 
-                    print("Connection affinity OK; 100 requests used one origin TCP connection")
+                    # Ordinary WAPT routes can alternate origins on one frontend socket.
+                    with connect() as a:
+                        before = (origin.accepted, other.accepted)
+                        assert request(a, "/plain/get")[2] == b"ok"
+                        assert request(a, "/plain-other/get")[2] == b"ok"
+                        assert request(a, "/plain/get")[2] == b"ok"
+                        assert (origin.accepted, other.accepted) == (before[0] + 2, before[1] + 1)
+                    wait_for(lambda: origin.active_count() == other.active_count() == 0,
+                             "non-affine origin leaked")
+                    print("Connection affinity, opaque uploads and range streaming OK")
                 except BaseException:
                     log.flush()
                     log.seek(0)

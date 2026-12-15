@@ -2963,11 +2963,11 @@ var
   len, kind: PtrInt;
   name: RawUtf8;
   connection: TCgiConnectionHeaders; // stack-local options buffer
-  keep, hostseen: boolean;
+  f: set of (keep, hostseen, encoded);
   h: TSynTempAdder;
 begin
   result := false;
-  hostseen := false;
+  f := [];
   Dest := '';
   fEncoding := '';
   p := pointer(Source);
@@ -2999,7 +2999,7 @@ begin
           exit;
         inc(v);
       end;
-      keep := false;
+      exclude(f, keep);
       kind := IdemPCharSep(p, PROXY_CGIHEADER);
       if ([phRequest, phStripIdentity] <= Flags) and
          (PosChar(p, colon - p, '_') <> nil) then
@@ -3015,7 +3015,7 @@ begin
       end;
       case kind of
         0:
-          keep := true; // CGI Status
+          include(f, keep); // CGI Status
         1..2, // content type and length are handled separately
         5..12:
           ; // framing/hop-by-hop fields are generated per hop
@@ -3025,23 +3025,29 @@ begin
         13:
           if phRequest in Flags then
           begin
-            if hostseen then
+            if hostseen in f then
               exit; // do not forward ambiguous client authorities
-            hostseen := true;
+            include(f, hostseen);
           end
           else
-            keep := true; // upstream Host is handled separately
+            include(f, keep); // upstream Host is handled separately
         14:
-          keep := true; // preserve User-Agent
+          include(f, keep); // preserve User-Agent
         15, 16:
-          keep := not (phRequest in Flags); // Expect, RemoteIP
+          if phRequest in Flags then // Expect, RemoteIP
+            exclude(f, keep)
+          else
+            include(f, keep);
         17..22,
         24..28:
           // never forward client-supplied identity assertions if phStripIdentity
-          keep := not ([phRequest, phStripIdentity] <= Flags);
+          if [phRequest, phStripIdentity] * Flags = [phRequest, phStripIdentity] then
+            exclude(f, keep)
+          else
+            include(f, keep);
         23: // Content-Encoding
           begin
-            keep := true;
+            f := f + [keep, encoded];
             if phEncoding in Flags then
             begin
               Append(fEncoding, p, len);
@@ -3049,9 +3055,9 @@ begin
             end;
           end;
       else
-        keep := true; // Location and any other end-to-end header
+        include(f, keep); // Location and any other end-to-end header
       end;
-      if keep then
+      if keep in f then
       begin
         h.Add(p, len);
         h.AddDirect(#13, #10);
@@ -3061,7 +3067,9 @@ begin
     connection.Remove(h);
     if h.Size > 0 then
       FastSetString(Dest, h.Buffer, h.Size - 2);
-    result := true;
+    // never detach an encoding from its body via a Connection option
+    result := not (encoded in f) or
+              (FindNameValue(pointer(Dest), 'CONTENT-ENCODING:') <> nil);
   finally
     connection.Done;
     h.Store.Done;
@@ -3454,8 +3462,6 @@ begin
         else if StreamResponse and
                 not IsHead(http^.CommandMethod) and
                 (Connection.ResponseStatus <> HTTP_RESETCONTENT) and
-                not ((Connection.ResponseStatus = HTTP_PARTIALCONTENT) and
-                     (hfTransferChunked in http^.HeaderFlags)) and
                 (http^.State in [hrsGetBodyChunkedHexFirst,
                                  hrsGetBodyContentLengthFirst]) then
         begin
@@ -3618,8 +3624,12 @@ begin
     include(http^.HeaderFlags, hfConnectionClose);
   end;
   result := HTTP_UNSUPPORTEDMEDIATYPE;
-  if FindNameValue(pointer(Ctxt.InHeaders), 'CONTENT-ENCODING:') <> nil then
-    exit; // a still-encoded entity requires an explicit upstream encoding policy
+  if ((Settings = nil) or
+      not (hroProxyContent in http^.Options)) and
+     (FindNameValue(pointer(Ctxt.InHeaders), 'CONTENT-ENCODING:') <> nil) then
+    exit; // a late application callback may already have decoded the content
+  if Settings <> nil then
+    include(http^.Options, hroProxyContent);
   result := HTTP_PAYLOADTOOLARGE;
   if (Ctxt.InContentStream <> nil) or
      (length(Ctxt.InContent) > Limit) then
@@ -7376,6 +7386,14 @@ begin
   result := one.Authenticate(THttpServerRequest(Ctxt), http, Early);
   if result <> HTTP_SUCCESS then
     exit;
+  // select opaque content before either streaming or buffered body reception
+  if Early and
+     (one.Source = hpsAsyncProxy) and
+     (http <> nil) then
+  begin
+    include(http^.Options, hroProxyContent);
+    http^.ContentEncoding := nil; // retain the actual header, skip decoding
+  end;
   // preserve buffered dispatch for callbacks which may inspect the body
   stream := Early and
             (one.Source = hpsAsyncProxy) and
@@ -7383,8 +7401,6 @@ begin
             (http^.State in [hrsGetBodyChunkedHexFirst, hrsGetBodyContentLengthFirst]) and
             not (hfConnectionUpgrade in http^.HeaderFlags) and
             (http^.Upgrade = '') and
-            (http^.ContentEncoding = nil) and
-            (FindNameValue(pointer(Ctxt.InHeaders), 'CONTENT-ENCODING:') = nil) and
             not PropNameEquals(Ctxt.InContentType, STATICFILE_CONTENT_TYPE) and
             (one.Settings.RequestCallbacksHeadersOnly or
              (not Assigned(one.Settings.OnAuthorize) and

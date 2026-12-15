@@ -732,7 +732,7 @@ The files rotate daily and can be collected by a log agent.
 | `reverse-proxy`, `rewrite-host`, `forward-ssl-auth` | All default `false`. Enable WAPT forwarding, override outbound Host, and export verified WAPT TLS identity, respectively. |
 | `websocket`, `allow-range` | Default `false` on WAPT reverse routes. Set `websocket: true` for WebSocket upgrades and `allow-range: true` to forward Range requests to the origin. Disallowed upgrades receive `400`. Disallowed Range requests receive `501`. |
 | `max-request-bytes` | Default `0`. Sets a route body limit in bytes. Zero or negative removes the route-specific limit. Greater limits cannot override a lower native limit. |
-| `connection-affinity` | Default `true` for WAPT reverse routes (`false` in the generic native proxy). Dedicate one HTTP/1.1 origin socket to each frontend connection. Never share it with another client. |
+| `connection-affinity` | Default `false`. Opt in to one dedicated HTTP/1.1 origin socket per frontend connection for connection-bound authentication (e.g. NTLM). Never share it with another client. |
 | `return-status`, `redirect` | Terminal handlers use no `source`. Use a status from 400 to 599 for a local error, or use `redirect` with an optional 301, 302, 303, 307, or 308 status. Redirect defaults to 302. ACLs and methods still apply. |
 | `request-headers`, `response-headers` | Optional header policy objects. See below. |
 
@@ -742,9 +742,11 @@ not resolve the origin again. A different origin or a non-affine reverse
 route receives 421; local routes may run between origin requests. The origin
 must support HTTP/1.1 persistence. If it closes, the frontend also closes;
 the proxy does not replay a request or silently replace connection-bound
-authentication state. Set `connection-affinity` to `false` on all reverse
-routes of a host to use a new upstream connection per request, e.g. for an
-origin that always closes or mixed origins.
+authentication state. Leave `connection-affinity` at `false` on all reverse
+routes of a host with mixed origins (e.g. WAPT API and proxycache), or when
+an origin always closes. Existing configurations relying on connection-bound
+upstream authentication must explicitly set it to `true` on their same-origin
+reverse routes.
 
 ### Reverse proxy streaming and limits
 
@@ -754,7 +756,9 @@ independently of connection affinity. The former `stream-fixed-length`
 setting is no longer needed or supported. WAPT declares its authorization
 and upstream-request callbacks as headers-only, so they do not prevent
 streaming. Body-dependent callbacks in applications embedding the native
-proxy can still require buffered request processing.
+proxy can still require buffered request processing. Both paths preserve the
+original request body and Content-Encoding header without decoding, including
+legacy WAPT inventories. Local application routes retain normal decompression.
 
 The transport uses bounded in-memory pipes with backpressure, without
 per-transfer threads or temporary spool files. Two optional listener settings
@@ -776,10 +780,11 @@ earlier bytes have reached the origin. Chunked bodies are decoded and
 re-chunked as needed; trailers are not forwarded.
 
 Buffered proxy request and response bodies have an independent 8 MiB limit;
-streamed bodies are not subject to that buffered limit. For example, the
-native proxy buffers chunked 206 Partial Content responses. EOF-delimited
-origin response bodies are not generally supported; configure the origin
-to send Content-Length or chunked framing.
+streamed bodies are not subject to that buffered limit. Fixed-length and
+chunked 206 Partial Content responses are streamed with the origin's range
+headers, without applying the client's Range again. EOF-delimited origin
+response bodies are not generally supported; configure the origin to send
+Content-Length or chunked framing.
 
 The WAPT sample sets `ServerKeepAliveTimeOut` to 60 seconds. Active reverse
 proxy HTTP exchanges use it as an inactivity timeout based on transferred
