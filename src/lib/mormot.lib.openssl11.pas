@@ -360,6 +360,12 @@ var
   // - can raise but not lower the compiled-in LIB_MIN requirement
   OpenSslMinVersion: cardinal = LIB_MIN;
 
+/// compute the minimum version for the supplied initialization policy
+// - never lower than LIB_MIN; oioSafeOnly implies at least OPENSSL35_VERNUM
+// - OpenSslVersionIsSafe() performs the additional branch-specific checks
+function OpenSslRequiredVersion(MinVersion: cardinal;
+  Options: TOpenSslInitOptions): cardinal;
+
 /// returns true if the supplied OpenSSL version matches our security policy
 // - expects a hexadecimal version number as returned by OpenSSL_version_num()
 // or stored in the OpenSslVersion global variable
@@ -372,7 +378,7 @@ var
 // - may reject older distribution packages with backported security fixes
 // - does not guarantee the absence of vulnerabilities in an accepted version
 // - enforced during initialization if oioSafeOnly is in OpenSslInitOptions
-function OpenSslVersionIsSafe(Version: cardinal): boolean;
+function OpenSslVersionIsSafe(Version: cardinal; Utc: TUnixTime = 0): boolean;
 
 /// return TRUE if OpenSSL 1.1 / 3.x / 4.x library can be used
 // - will load and initialize it, calling OpenSslInitialize if necessary with
@@ -3181,30 +3187,32 @@ var
   OpenSslOptionsLocked: boolean;
   OpenSslCleanupPending: boolean;
 
-function OpenSslRequiredVersion: cardinal;
+function OpenSslRequiredVersion(MinVersion: cardinal; Options: TOpenSslInitOptions): cardinal;
 begin
-  result := OpenSslMinVersion;
+  result := MinVersion;
   if result < LIB_MIN then
     result := LIB_MIN;
-  if oioSafeOnly in OpenSslInitOptions then
+  if oioSafeOnly in Options then
     // oldest branch accepted by OpenSslVersionIsSafe()
     if result < OPENSSL35_VERNUM then
       result := OPENSSL35_VERNUM;
 end;
 
-function OpenSslVersionIsSafe(Version: cardinal): boolean;
+function OpenSslVersionIsSafe(Version: cardinal; Utc: TUnixTime): boolean;
 begin
+  if Utc = 0 then
+    Utc := UnixTimeUtc;
   // upstream security baseline as of 2026-12-01
   case Version and $fff00000 of
     $30500000:
       result := (Version >= $305000a0) and  // 3.5.10 LTS
-                (UnixTimeUtc < 1901836800); // 2030-04-08 UTC
+                (Utc < 1901836800); // 2030-04-08 UTC
     $40000000:
       result := (Version >= $40000040) and  // 4.0.4
-                (UnixTimeUtc < 1810252800); // 2027-05-14 UTC
+                (Utc < 1810252800); // 2027-05-14 UTC
     $40100000:
       result := (Version >= $40100010) and  // 4.1.1
-                (UnixTimeUtc < 1826928000); // 2027-11-23 UTC
+                (Utc < 1826928000); // 2027-11-23 UTC
   else
     result := false;
   end;
@@ -6571,7 +6579,7 @@ begin
      OpenSslOptionsLocked then
     exit;
   // can retry alternate library names until process-wide options are applied
-  minver := OpenSslRequiredVersion;
+  minver := OpenSslRequiredVersion(OpenSslMinVersion, OpenSslInitOptions);
   try
     // read and validate OPENSSL_LIBPATH environment variable
     libenv := OpenSslDefaultPath; // priority to the global variable
@@ -8203,13 +8211,17 @@ begin
      OpenSslOptionsLocked then
     exit;
   try
-    minver := OpenSslRequiredVersion;
+    minver := OpenSslRequiredVersion(OpenSslMinVersion, OpenSslInitOptions);
     OpenSslVersion := OpenSSL_version_num;
     OpenSslVersionHexa := IntToHex(OpenSslVersion, 8);
     OpenSslVersionText := RawUtf8(OpenSSL_version(OPENSSL_VERSION_));
     if OpenSslVersion < minver then
       raise EOpenSsl.CreateFmt('Incorrect %s version - expects >= %s',
         [OpenSslVersionText, IntToHex(minver, 8)]);
+    if (oioSafeOnly in OpenSslInitOptions) and
+       not OpenSslVersionIsSafe(OpenSslVersion) then
+      raise EOpenSsl.CreateFmt('Unsupported or outdated %s (oioSafeOnly option)',
+        [OpenSslVersionText]);
     OpenSslApplyInitOptions;
     OpenSslExIndexSsl := SSL_get_ex_new_index(0, nil, nil, nil, nil);
     if OpenSslExIndexSsl < 0 then
@@ -8270,7 +8282,10 @@ begin
       if str = nil then
         GetMem(result, siz)
       else
-        result := ReallocMem(str, siz);
+      begin
+        result := str;
+        ReallocMem(result, siz);
+      end;
     except
       result := nil; // realloc failure must leave the original block valid
     end;

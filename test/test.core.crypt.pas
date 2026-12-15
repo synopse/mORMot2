@@ -77,6 +77,10 @@ type
     procedure TestArgon2id(api: TArgon2Raw; const name: RawUtf8);
     procedure OpenSslTest(Algo: THashAlgo; const msg, exp: RawUtf8); overload;
     procedure OpenSslTest(Algo: THashAlgo; const msg, key, exp: RawUtf8); overload;
+    {$ifdef USE_OPENSSL}
+    /// OpenSSL minimum version and upstream security policy
+    procedure OpenSslPolicy;
+    {$endif USE_OPENSSL}
   published
     /// 32-bit to 128-bit hashing functions: crc32c, AesNiHash, MD5, MD4...
     procedure Hashes;
@@ -2901,6 +2905,70 @@ begin
   {$endif USE_OPENSSL}
 end;
 
+{$ifdef USE_OPENSSL}
+
+procedure TTestCoreCrypto.OpenSslPolicy;
+
+  procedure Branch(MinVersion: cardinal; Year, Month, Day: PtrUInt);
+  var
+    eol: TUnixTime;
+  begin
+    // use calendar dates as an independent check of the Unix constants
+    eol := DateTimeToUnixTime(EncodeDate(Year, Month, Day));
+    Check(not OpenSslVersionIsSafe(MinVersion - $10, eol - 1));
+    Check(not OpenSslVersionIsSafe(MinVersion - 1, eol - 1));
+    Check(OpenSslVersionIsSafe(MinVersion, eol - 1));
+    Check(OpenSslVersionIsSafe(MinVersion + $10, eol - 1));
+    Check(OpenSslVersionIsSafe(MinVersion + $100, eol - 1));
+    Check(not OpenSslVersionIsSafe(MinVersion, eol));
+    Check(not OpenSslVersionIsSafe(MinVersion + $100, eol));
+    Check(not OpenSslVersionIsSafe(MinVersion + $100, eol + 1));
+  end;
+
+const
+  UNSAFE: array[0..12] of cardinal = (
+    0, $10100000, $1010117f,
+    $30000ff0, $30100ff0, $30200ff0, $30300ff0, $30400ff0,
+    $30600ff0, $30700ff0, $40200ff0, $50000ff0, $ffffffff);
+var
+  i: PtrInt;
+  atutc: TUnixTime;
+begin
+  // discovery floor: no native OpenSSL library or global state needed
+  CheckEqual(OpenSslRequiredVersion(0, []), LIB_MIN);
+  CheckEqual(OpenSslRequiredVersion(OPENSSL1_VERNUM, []), LIB_MIN);
+  CheckEqual(OpenSslRequiredVersion(OPENSSL35_VERNUM, []), OPENSSL35_VERNUM);
+  CheckEqual(OpenSslRequiredVersion($305000b0, []), $305000b0);
+  CheckEqual(OpenSslRequiredVersion(0, [oioSafeOnly]), OPENSSL35_VERNUM);
+  CheckEqual(OpenSslRequiredVersion(OPENSSL3_VERNUM, [oioSafeOnly]),
+    OPENSSL35_VERNUM);
+  CheckEqual(OpenSslRequiredVersion(OPENSSL35_VERNUM, [oioSafeOnly]),
+    OPENSSL35_VERNUM);
+  CheckEqual(OpenSslRequiredVersion($305000b0, [oioSafeOnly]), $305000b0);
+  CheckEqual(OpenSslRequiredVersion(OPENSSL4_VERNUM, [oioSafeOnly]),
+    OPENSSL4_VERNUM);
+  CheckEqual(OpenSslRequiredVersion(0,
+    [oioUsePascalMM, oioNoConfig, oioExplicitCleanup]), LIB_MIN);
+  CheckEqual(OpenSslRequiredVersion(0,
+    [oioUsePascalMM, oioSafeOnly, oioNoConfig, oioExplicitCleanup]),
+    OPENSSL35_VERNUM);
+  // update with the upstream baseline in OpenSslVersionIsSafe()
+  atutc := DateTimeToUnixTime(EncodeDate(2026, 12, 1));
+  for i := 0 to high(UNSAFE) do
+    Check(not OpenSslVersionIsSafe(UNSAFE[i], atutc));
+  Check(OpenSslVersionIsSafe($305000a0, atutc));
+  Check(OpenSslVersionIsSafe($40000040, atutc));
+  Check(OpenSslVersionIsSafe($40100010, atutc));
+  Branch($305000a0, 2030, 4, 8);
+  Branch($40000040, 2027, 5, 14);
+  Branch($40100010, 2027, 11, 23);
+  // the default overload rejects unsupported versions regardless of time
+  Check(not OpenSslVersionIsSafe(0));
+  Check(not OpenSslVersionIsSafe($ffffffff));
+end;
+
+{$endif USE_OPENSSL}
+
 procedure TTestCoreCrypto.Streams;
 var
   w: TAesPkcs7Writer;
@@ -4057,6 +4125,10 @@ var
   h128, ref128: THash128;
   bak: THash512;
 begin
+  {$ifdef USE_OPENSSL}
+  // OpenSSL minimum version and upstream security policy
+  OpenSslPolicy;
+  {$endif USE_OPENSSL}
   // validate AesNiHash128() against reference vectors
   // - should be done FIRST with no process in the background
   FillIncreasingB(@bytes, 0, high(bytes));
