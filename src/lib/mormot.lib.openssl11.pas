@@ -258,7 +258,8 @@ var
   // - those options only work before any OpenSSL initialization
   // - oioUsePascalMM redirects allocation to the current RTL memory manager,
   // which makes a huge RSS difference for TLS connections - WARNING: OpenSSL
-  // 1.1/3.x always leak memory, but 4.x probably not with explicit cleanup
+  // 1.1/3.x always leak memory, but 4.x probably not with explicit cleanup, so
+  // setting this option will disable fpcx64mm memory/object leak reporting
   // - oioSafeOnly only accept OpenSslVersionIsSafe() matching versions
   // - oioNoConfig suppresses automatic openssl.cnf loading (including system
   // provider/FIPS policy)
@@ -8306,6 +8307,8 @@ begin
     if CRYPTO_set_mem_functions(@rtl_malloc, @rtl_realloc, @rtl_free) = 0 then
       raise EOpenSsl.Create('CRYPTO_set_mem_functions() failure');
     OpenSslOptionsLocked := true;
+    // OpenSSL may retain allocations until after Pascal unit finalization
+    include(GetFpcMMOptions^, mmoNoReportMemoryLeaks);
   end;
   OpenSslCleanupPending := oioExplicitCleanup in OpenSslInitOptions;
   if OpenSslCleanupPending then

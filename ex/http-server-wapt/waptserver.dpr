@@ -150,7 +150,7 @@ var
   filename, error: RawUtf8;
   defines: TRawUtf8DynArray;
   index: integer;
-  schannel, preprocess, help: boolean;
+  schannel, preprocess, openssllibcmm, help: boolean;
 
   procedure Invalid(const msg: RawUtf8);
   begin
@@ -195,6 +195,8 @@ begin
     'use Windows native TLS (Windows only)');
   preprocess := cmd.Flag('preprocess', filename,
     'enable strict configuration preprocessing');
+  openssllibcmm := cmd.Flag('openssl-libc-mm', filename,
+    'use OpenSSL native memory manager (keep Pascal leak reporting)');
   cmd.Get(['define'], defines,
     '#NAME=value literal definition (repeatable, nonsecret)', {includeempty=}true);
   help := cmd.Option(['h', 'help'], 'display this help');
@@ -207,7 +209,7 @@ begin
   begin
     if (length(cmd.Args) <> 0) or
       (filename <> '') or
-       schannel or preprocess or
+       schannel or preprocess or openssllibcmm or
        (defines <> nil) then
       Invalid('--uninstall does not accept a configuration file or other options');
   end
@@ -230,6 +232,13 @@ begin
     ExitCode := 2;
     exit;
   end;
+  {$ifdef USE_OPENSSL}
+  // use the faster Pascal MM by default, before any OpenSSL initialization
+  if openssllibcmm then
+    exclude(OpenSslInitOptions, oioUsePascalMM)
+  else
+    include(OpenSslInitOptions, oioUsePascalMM);
+  {$endif USE_OPENSSL}
   config := '';
   if filename <> '' then
     config := ExpandFileName(Utf8ToString(filename));
@@ -256,9 +265,11 @@ begin
           with daemon.Settings do
           begin
             ServiceExecutable := WinQuoteCommandArg(Executable.ProgramFileName) +
-              ' --service ' + WinQuoteCommandArg(config);
+                                 ' --service ' + WinQuoteCommandArg(config);
             if schannel then
               ServiceExecutable := ServiceExecutable + ' --schannel';
+            if openssllibcmm then
+              ServiceExecutable := ServiceExecutable + ' --openssl-libc-mm';
             if preprocess then
             begin
               ServiceExecutable := ServiceExecutable + ' --preprocess';

@@ -40,8 +40,14 @@ OpenSSL remains the default when available; Windows can also run entirely
 with SChannel and native X.509 cryptography, including ACME. Verified client
 subjects are cached by the TLS provider, not parsed by the sample per request.
 
+OpenSSL uses the Pascal memory manager by default to reduce memory usage.
+This disables fpcx64mm leak reporting once the OpenSSL allocator is installed.
+Use `--openssl-libc-mm` to retain OpenSSL's native allocator and normal Pascal
+leak reporting. The switch is also supported by `--check`, `--run` and
+`--install` (and is preserved in the Windows service command line).
+
 ```text
-waptserver <waptserver.hjson> [--schannel]
+waptserver <waptserver.hjson> [--schannel] [--openssl-libc-mm]
 ```
 
 ## Optional configuration preprocessing
