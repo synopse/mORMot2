@@ -8358,13 +8358,14 @@ begin
             old := GetInt64(pointer(Ctxt.Call^.InBody));
             new := Ctxt.Call^.LowLevelConnectionID;
             n := 0;
-            if Ctxt.Session > CONST_AUTHENTICATION_NOT_USED then
-              n := soa.ClientReplaceConnectionID(old, new);
-            // note: LockedSessionAccess() did update TAuthSession.ConnectionID
+            if (Ctxt.Session > CONST_AUTHENTICATION_NOT_USED) and
+               (llfSecured in Ctxt.Call^.LowLevelConnectionFlags) then
+              n := soa.ClientReplaceConnectionID(old, new, Ctxt);
             if sllHTTP in fLogLevel then
               InternalLog('CacheFlush: replace connection % by % from %: soa=%',
                 [old, new, Ctxt.RemoteIPNotLocal, n], sllHTTP);
-            Ctxt.Returns(['n', n]);
+            // Keep the legacy count and confirm the target of the rebind.
+            Ctxt.Returns(['n', n, 'conn', new]);
           end;
       end;
   end;

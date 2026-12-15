@@ -29,6 +29,7 @@ Details are available [on out GitHub repository](https://github.com/synopse/mORM
 - refined cross-platform and cross-cpu conditionals (e.g. new internal `ASM*` definitions)
 - `mormot.crypt.x509` now writes Ed25519 certificates with the RFC 8410 signature OID: the `x509-eddsa-int` certificates of previous versions had the X25519 OID, so are now rejected and should be reissued
 - `OpenSslLoad()` `X509Load()` and the OpenSSL store now select the algorithm of a certificate from its subject public key, not from its issuer signature: e.g. a P-384 certificate self-signed with SHA-256 is now loaded as ES384, and a RSA certificate issued by an ECC authority as RS256 - use an explicit factory to select another algorithm
+- `TRestHttpClientWebsockets` now reconnects in the background and restores SOA callbacks within the same authenticated session over WSS or encrypted `synopsebin`. `OnWebSocketsUpgraded` may run on the reconnect thread. Check `RestoredCallbacks` before registering again. Set `Settings^.ClientAutoReconnect` and `Settings^.ClientRestoreCallbacks` to `false` before the first upgrade for the previous on-demand behavior. See [#944](https://github.com/synopse/mORMot2/issues/944).
 ### Changed
 - Numerous bug fixes, optimisations and enhancements
 
