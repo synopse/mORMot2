@@ -2750,10 +2750,7 @@ function THttpServerRequest.TempJsonWriter(
   var temp: TTextWriterStackBuffer): TJsonWriter;
 begin
   if fTempWriter = nil then
-  begin
-    fTempWriter := TJsonWriter.CreateOwnedStream(temp);
-    fTempWriter.FlushToStreamNoAutoResize := true;
-  end
+    fTempWriter := TJsonWriter.CreateOwnedStream(temp) // with AutoResize
   else
     fTempWriter.CancelAllWith(temp); // reuse during THttpServerRequest lifetime
   result := fTempWriter;
