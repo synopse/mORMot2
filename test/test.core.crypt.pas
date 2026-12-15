@@ -2932,7 +2932,7 @@ const
     $30600ff0, $30700ff0, $40200ff0, $50000ff0, $ffffffff);
 var
   i: PtrInt;
-  atutc: TUnixTime;
+  utc: TUnixTime;
 begin
   // discovery floor: no native OpenSSL library or global state needed
   CheckEqual(OpenSslRequiredVersion(0, []), LIB_MIN);
@@ -2953,12 +2953,12 @@ begin
     [oioUsePascalMM, oioSafeOnly, oioNoConfig, oioExplicitCleanup]),
     OPENSSL35_VERNUM);
   // update with the upstream baseline in OpenSslVersionIsSafe()
-  atutc := DateTimeToUnixTime(EncodeDate(2026, 12, 1));
+  utc := DateTimeToUnixTime(EncodeDate(2026, 12, 1));
   for i := 0 to high(UNSAFE) do
-    Check(not OpenSslVersionIsSafe(UNSAFE[i], atutc));
-  Check(OpenSslVersionIsSafe($305000a0, atutc));
-  Check(OpenSslVersionIsSafe($40000040, atutc));
-  Check(OpenSslVersionIsSafe($40100010, atutc));
+    Check(not OpenSslVersionIsSafe(UNSAFE[i], utc));
+  Check(OpenSslVersionIsSafe($305000a0, utc));
+  Check(OpenSslVersionIsSafe($40000040, utc));
+  Check(OpenSslVersionIsSafe($40100010, utc));
   Branch($305000a0, 2030, 4, 8);
   Branch($40000040, 2027, 5, 14);
   Branch($40100010, 2027, 11, 23);

@@ -9,12 +9,18 @@ uses
   sysutils,
   mormot.core.base,
   mormot.core.os,
+  mormot.core.unicode,
+  mormot.core.text,
+  mormot.core.rtti,
   mormot.core.log,
   mormot.core.search,
-  mormot.net.acme,
+  mormot.crypt.core,
+  mormot.net.sock,
   mormot.net.http,
   mormot.net.server,
-  mormot.net.proxy;
+  mormot.net.async,
+  mormot.net.proxy,
+  mormot.net.acme;
 
 type
   TWaptRuntimeLogSettings = class(TSynPersistent)
@@ -51,15 +57,19 @@ type
     function AuthorizeRequest(Ctxt: THttpServerRequestAbstract): cardinal;
     procedure ForwardIdentity(Ctxt: THttpServerRequest; var Headers: RawUtf8);
     function SpecialRequest(Ctxt: THttpServerRequestAbstract;
-      const Uri: TUriMatchName; Met: TUriRouterMethod; Route: THttpProxyUrl): cardinal;
+      const {%H-}Uri: TUriMatchName; Met: TUriRouterMethod; {%H-}Route: THttpProxyUrl): cardinal;
     procedure Configure;
   public
     constructor Create; override;
   published
-    property ServeFile: boolean read fServeFile write fServeFile;
-    property ForwardSslAuth: boolean read fForwardSslAuth write fForwardSslAuth;
-    property Websocket: boolean read fWebSocket write fWebSocket;
-    property AllowRange: boolean read fAllowRange write fAllowRange;
+    property ServeFile: boolean
+      read fServeFile write fServeFile;
+    property ForwardSslAuth: boolean
+      read fForwardSslAuth write fForwardSslAuth;
+    property Websocket: boolean
+      read fWebSocket write fWebSocket;
+    property AllowRange: boolean
+      read fAllowRange write fAllowRange;
   end;
 
   TWaptProxySettings = class(TAcmeHttpProxySettings)
@@ -82,15 +92,8 @@ type
     procedure SetServer(var Options: THttpServerOptions); override;
   end;
 
-implementation
 
-uses
-  mormot.core.text,
-  mormot.core.unicode,
-  mormot.core.rtti,
-  mormot.crypt.core,
-  mormot.net.sock,
-  mormot.net.async;
+implementation
 
 procedure TWaptRuntimeLogSettings.Apply;
 var
@@ -138,7 +141,8 @@ begin
   else
   begin
     // Never assert SUCCESS if the cached verified identity cannot be formatted.
-    if (subject = '') or HasControlChars(pointer(subject), length(subject)) then
+    if (subject = '') or
+       HasControlChars(pointer(subject), length(subject)) then
       EHttpProxyServer.RaiseUtf8('Unable to format the verified client subject', []);
     // SHA-1 is the WAPT identifier. The TLS provider verifies the certificate.
     AppendLine(Headers, ['X-Ssl-Authenticated: SUCCESS'#13#10 +
@@ -150,20 +154,19 @@ function TWaptRouteSettings.AuthorizeRequest(
   Ctxt: THttpServerRequestAbstract): cardinal;
 var
   front: THttpAsyncServerConnection;
-  range: RawUtf8;
+  len: PtrInt;
 begin
   result := HTTP_SUCCESS;
   if not ReverseProxy then
     exit;
-  front := THttpAsyncServerConnection(
-    THttpServerRequest(Ctxt).Connection);
+  front := (Ctxt as THttpServerRequest).Connection as THttpAsyncServerConnection;
   if (hfConnectionUpgrade in front.Http.HeaderFlags) and
-     (not fWebSocket or not PropNameEquals(
-       front.Http.Upgrade, 'websocket')) then
+     (not fWebSocket or
+      not PropNameEquals(front.Http.Upgrade, 'websocket')) then
     result := HTTP_BADREQUEST
   else if not fAllowRange and
-          FindNameValue(Ctxt.InHeaders, 'RANGE:', range) and
-          (range <> '') then
+          (FindNameValuePointer(pointer(Ctxt.InHeaders), 'RANGE:', len) <> nil) and
+          (len <> 0) then
     result := HTTP_NOTIMPLEMENTED;
 end;
 
@@ -183,7 +186,7 @@ constructor TWaptRouteSettings.Create;
 begin
   inherited Create;
   RequireClientCertificate := true; // public WAPT locations must opt out explicitly
-  // Keep the native default (false): WAPT and proxycache may be distinct origins.
+  ConnectionAffinity := true;
 end;
 
 procedure TWaptRouteSettings.Configure;
@@ -240,10 +243,11 @@ var
   config: TWaptProxySettings;
   telemetry: TWaptTelemetrySettings;
 begin
-  config := TWaptProxySettings(fSettings);
+  config := fSettings as TWaptProxySettings;
   // Keep runtime tracing independent from the raw HTTP frame logger.
   exclude(Options, hsoLogVerbose);
-  if (config.RuntimeLog <> nil) and (config.RuntimeLog.Level = aplDebug) then
+  if (config.RuntimeLog <> nil) and
+     (config.RuntimeLog.Level = aplDebug) then
     include(Options, hsoAuditLog);
   telemetry := config.Telemetry;
   if telemetry <> nil then
@@ -254,7 +258,8 @@ begin
       include(Options, hsoTelemetryJson);
   end;
   inherited SetServer(Options);
-  if (telemetry <> nil) and (telemetry.DestFolder <> '') and
+  if (telemetry <> nil) and
+     (telemetry.DestFolder <> '') and
      (Server.Analyzer <> nil) then
     Server.Analyzer.DestFolder := telemetry.DestFolder;
   // HTTP keep-alive and reverse-proxy exchange inactivity timeout, not the relay

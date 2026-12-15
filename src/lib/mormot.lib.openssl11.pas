@@ -3206,13 +3206,13 @@ begin
   case Version and $fff00000 of
     $30500000:
       result := (Version >= $305000a0) and  // 3.5.10 LTS
-                (Utc < 1901836800); // 2030-04-08 UTC
+                (Utc < 1901836800);         // 2030-04-08 UTC
     $40000000:
       result := (Version >= $40000040) and  // 4.0.4
-                (Utc < 1810252800); // 2027-05-14 UTC
+                (Utc < 1810252800);         // 2027-05-14 UTC
     $40100000:
       result := (Version >= $40100010) and  // 4.1.1
-                (Utc < 1826928000); // 2027-11-23 UTC
+                (Utc < 1826928000);         // 2027-11-23 UTC
   else
     result := false;
   end;
