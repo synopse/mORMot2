@@ -408,8 +408,10 @@ type
     procedure ClientFakeCallbackRelease(Ctxt: TRestServerUriContext);
     /// low-level method called from client root/cacheflush/_replaceconn_ URI
     // - returns the number of SOA callbacks changed
-    // - would also modify any active connection
-    function ClientReplaceConnectionID(old, new: TRestConnectionID): integer;
+    // - with Ctxt supplied, only restore callbacks from its own session
+    // - an explicit unregister is final, even if the service kept a reference
+    function ClientReplaceConnectionID(old, new: TRestConnectionID;
+      Ctxt: TRestServerUriContext = nil): integer;
     /// purge a fake callback from the internal list
     // - called e.g. by ClientFakeCallbackRelease() or
     // RemoveFakeCallbackOnConnectionClose()
@@ -1638,7 +1640,9 @@ type
     fLowLevelConnectionID: TRestConnectionID;
     fLowLevelConnectionOpaque: PRestServerConnectionOpaque;
     fService: TServiceFactoryServer;
+    fSession: cardinal;
     fReleasedOnClientSide: boolean;
+    fDisconnected: boolean;
     fRaiseExceptionOnInvokeError: boolean;
     fFakeInterface: pointer;
     fOpaque: pointer;
@@ -1663,6 +1667,7 @@ begin
     opt := [];
   fServer := aRequest.Server;
   fService := aRequest.Service as TServiceFactoryServer;
+  fSession := aRequest.Session;
   fLowLevelConnectionID := aRequest.Call^.LowLevelConnectionID;
   fLowLevelConnectionOpaque := aRequest.Call^.LowLevelConnectionOpaque;
   fFakeID := aFakeID;
@@ -2058,7 +2063,10 @@ begin
         fake := fFakeCallbacks.List[i];
         if (fake.fLowLevelConnectionID = aConnectionID) and
            not fake.fReleasedOnClientSide then
+        begin
+          fake.fDisconnected := true;
           RemoveFakeCallback(fake, ctxt);
+        end;
       end;
     finally
       fFakeCallbacks.Safe.WriteUnLock;
@@ -2211,27 +2219,11 @@ begin
     result := nil;
 end;
 
-function FakeCallbackReplaceID(list: PPointer; n: integer;
-  old, new: TRestConnectionID): integer;
-var
-  fake: TInterfacedObjectFakeServer;
-begin
-  result := 0;
-  if n <> 0 then
-    repeat
-      fake := list^;
-      inc(list);
-      if fake.fLowLevelConnectionID = old then
-      begin
-        fake.fLowLevelConnectionID := new;
-        inc(result);
-      end;
-      dec(n);
-    until n = 0;
-end;
-
 function TServiceContainerServer.ClientReplaceConnectionID(
-  old, new: TRestConnectionID): integer;
+  old, new: TRestConnectionID; Ctxt: TRestServerUriContext): integer;
+var
+  i: PtrInt;
+  fake: TInterfacedObjectFakeServer;
 begin
   result := 0;
   if (fFakeCallbacks = nil) or
@@ -2239,12 +2231,29 @@ begin
      (new <= 0) or
      (old = new) then
     exit;
-  fFakeCallbacks.Safe.ReadOnlyLock;
+  fFakeCallbacks.Safe.WriteLock;
   try
-    result := FakeCallbackReplaceID(pointer(fFakeCallbacks.List),
-      fFakeCallbacks.Count, old, new);
+    for i := 0 to fFakeCallbacks.Count - 1 do
+    begin
+      fake := fFakeCallbacks.List[i];
+      if fake.fLowLevelConnectionID <> old then
+        continue;
+      if Ctxt <> nil then
+      begin
+        // Only reconnect callbacks still held by the service for this session.
+        if (fake.fSession <> Ctxt.Session) or
+           (fake.fReleasedOnClientSide and
+            not fake.fDisconnected) then
+          continue;
+        fake.fLowLevelConnectionOpaque := Ctxt.Call^.LowLevelConnectionOpaque;
+        fake.fReleasedOnClientSide := false;
+        fake.fDisconnected := false;
+      end;
+      fake.fLowLevelConnectionID := new;
+      inc(result);
+    end;
   finally
-    fFakeCallbacks.Safe.ReadOnlyUnLock;
+    fFakeCallbacks.Safe.WriteUnLock;
   end;
 end;
 

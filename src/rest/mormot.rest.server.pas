@@ -8359,7 +8359,7 @@ begin
             new := Ctxt.Call^.LowLevelConnectionID;
             n := 0;
             if Ctxt.Session > CONST_AUTHENTICATION_NOT_USED then
-              n := soa.ClientReplaceConnectionID(old, new);
+              n := soa.ClientReplaceConnectionID(old, new, Ctxt);
             // note: LockedSessionAccess() did update TAuthSession.ConnectionID
             if sllHTTP in fLogLevel then
               InternalLog('CacheFlush: replace connection % by % from %: soa=%',

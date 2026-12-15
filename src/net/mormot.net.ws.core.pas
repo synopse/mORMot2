@@ -211,8 +211,8 @@ type
     /// if the WebSockets Client should be upgraded after socket reconnection
     // - default is TRUE
     ClientAutoUpgrade: boolean;
-    /// notify the server to move any callbacks to the renewed connection
-    // - default is FALSE
+    /// restore callbacks retained by the service in the same signed session
+    // - default is FALSE - does not replay messages lost in transit
     ClientRestoreCallbacks: boolean;
     /// call ProcessIncomingFrame method for all frames, e.g. focPing/focPong
     NotifyAllFrames: boolean;
@@ -249,6 +249,9 @@ type
     /// TWebSocketProtocol.SetEncryptKey 'password#xxxxxx.private' password rounds
     // - default is 60000, i.e. DEFAULT_ECCROUNDS
     EcdheRounds: integer;
+    /// reconnect an idle REST WebSocket client after a successful upgrade
+    // - set before WebSocketsUpgrade - default is FALSE
+    ClientAutoReconnect: boolean;
     /// will set the default values
     // - will also reset the HeartbeatDelay to 0, as expected on client side
     procedure SetDefaults;
@@ -2975,6 +2978,7 @@ begin
   OnClientConnected := nil;
   OnClientDisconnected := nil;
   ClientAutoUpgrade := true;
+  ClientAutoReconnect := false;
   ClientRestoreCallbacks := false;
   NotifyAllFrames := false;
   AesSalt := 'E750ACCA-2C6F-4B0E-999B-D31C9A14EFAB';

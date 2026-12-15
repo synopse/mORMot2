@@ -102,6 +102,13 @@ type
     fPublicRelayClientsPort, fPublicRelayPort: RawUtf8;
     fPublicRelay: TPublicRelay;
     fPrivateRelay: TPrivateRelay;
+    fClosed, fDisconnected, fUpgraded, fAttempts: integer;
+    fMoves, fRestored: integer;
+    function BeforeMove(Ctxt: TRestServerUriContext): boolean;
+    procedure ClientClosed(Sender: TObject);
+    procedure ServerDisconnected(Sender: TObject);
+    procedure BeforeUpgrade(Sender: TRestClientUri);
+    procedure AfterUpgrade(Sender: TRestClientUri);
     procedure CleanUp; override;
     function NewClient(const port: RawUtf8): TRestHttpClientWebsockets;
     procedure WebsocketsLowLevel(protocol: TWebSocketProtocol;
@@ -123,6 +130,8 @@ type
     procedure SoaCallbackViaJsonWebsockets;
     /// test callbacks via interface-based services over binary WebSockets
     procedure SoaCallbackViaBinaryWebsockets;
+    /// idle REST client, failed upgrades, retained callbacks and shutdown
+    procedure WebSocketsReconnect;
     /// initialize SynProtoRelay tunnelling
     procedure RelayStart;
     /// test SynProtoRelay tunnelling over JSON WebSockets
@@ -403,16 +412,19 @@ var
   d: integer;
   subscribed: IBidirCallback;
   resp: RawUtf8;
+  client: TRestHttpClientWebsockets;
+  previous, untilms: Int64;
+  count, expected: integer;
 
-  procedure WaitUntilNotified;
+  procedure WaitUntilNotified(value: integer = 6);
   var
     timeout: cardinal;
   begin
     timeout := GetTickSec + 5; // never wait forever
-    while (subscribed.value <> 6) and
+    while (subscribed.value <> value) and
           (GetTickSec < timeout) do
       sleep(1);
-    CheckEqual(subscribed.value, 6, 'timeout');
+    CheckEqual(subscribed.value, value, 'timeout');
   end;
 
 begin
@@ -440,17 +452,34 @@ begin
   end;
   WaitUntilNotified;
   subscribed := TBidirCallback.Create(Rest, IBidirCallback);
+  expected := 0;
   for d := -5 to 6 do
   begin
     check(I.TestCallback(d, subscribed) = (d <> 0));
     if TryReconnect and
        (d and 3 = 0) then
-    begin
-      // simulate a broken connection
-      //TRestHttpClientWebsockets(Rest).WebSockets.Close;
-      // should reconnect and upgrade the socket, then move the callbacks
-      CheckEqual(TRestClientUri(Rest).CallBackGet('timestamp', [], resp), 200);
-    end;
+      if fPublicRelay <> nil then
+        CheckEqual(TRestClientUri(Rest).CallBackGet('timestamp', [], resp), 200)
+      else
+      begin
+        // Do not drop notifications still queued on the old connection.
+        WaitUntilNotified(expected);
+        client := Rest as TRestHttpClientWebsockets;
+        previous := client.WebSockets.WebSockets.ConnectionID;
+        count := client.UpgradeCount;
+        client.WebSockets.Close; // drop the TCP socket without a close frame
+        untilms := GetTickCount64 + 3000;
+        while client.WebSocketsConnected and
+              (GetTickCount64 < untilms) do
+          SleepHiRes(1);
+        Check(not client.WebSocketsConnected);
+        CheckEqual(client.UpgradeCount, count);
+        CheckEqual(client.CallBackGet('timestamp', [], resp), HTTP_SUCCESS);
+        CheckEqual(client.UpgradeCount, count + 1);
+        Check(client.WebSockets.WebSockets.ConnectionID <> previous);
+        CheckEqual(fBidirServer.LaunchSynchCallback, expected);
+      end;
+    inc(expected, d);
     I.LaunchAsyncCallback(d);
     I.RemoveCallback;
   end;
@@ -471,7 +500,7 @@ begin
   result := TRestHttpClientWebsockets.Create(
     '127.0.0.1', port, TOrmModel.Create(fServer.Model));
   result.Model.Owner := result;
-  result.WebSockets.Settings.SetFullLog.ClientRestoreCallbacks := true;
+  result.Settings.SetFullLog.ClientRestoreCallbacks := true;
 end;
 
 procedure TTestBidirectionalRemoteConnection.SoaCallbackViaWebsockets(
@@ -531,6 +560,152 @@ end;
 procedure TTestBidirectionalRemoteConnection.SoaCallbackViaBinaryWebsockets;
 begin
   SoaCallbackViaWebsockets({ajax=}false, {relay=}false);
+end;
+
+procedure TTestBidirectionalRemoteConnection.ClientClosed(Sender: TObject);
+begin
+  InterlockedIncrement(fClosed);
+end;
+
+procedure TTestBidirectionalRemoteConnection.ServerDisconnected(Sender: TObject);
+begin
+  InterlockedIncrement(fDisconnected);
+end;
+
+procedure TTestBidirectionalRemoteConnection.BeforeUpgrade(Sender: TRestClientUri);
+begin
+  // Let the server reject two upgrade requests, then accept the next one.
+  case InterlockedIncrement(fAttempts) of
+    1, 4:
+      TRestHttpClientWebsockets(Sender).WebSocketsUrl := '';
+  else
+    TRestHttpClientWebsockets(Sender).WebSocketsUrl := 'offline';
+  end;
+end;
+
+function TTestBidirectionalRemoteConnection.BeforeMove(
+  Ctxt: TRestServerUriContext): boolean;
+begin
+  result := true;
+  if (PosEx('_replaceconn_', Ctxt.Call^.Url) <> 0) and
+     (InterlockedIncrement(fMoves) = 1) then
+  begin
+    Ctxt.Error('retry later', HTTP_UNAVAILABLE);
+    result := false;
+  end;
+end;
+
+procedure TTestBidirectionalRemoteConnection.AfterUpgrade(Sender: TRestClientUri);
+begin
+  fRestored := TRestHttpClientWebsockets(Sender).RestoredCallbacks;
+  InterlockedIncrement(fUpgraded);
+end;
+
+procedure TTestBidirectionalRemoteConnection.WebSocketsReconnect;
+
+  procedure Run(mode: TRestHttpServerUse; const port: RawUtf8);
+  var
+    server: TRestServerFullMemory;
+    http: TRestHttpServer;
+    service: TBidirServer;
+    client: TRestHttpClientWebsockets;
+    intf: IBidirService;
+    cb: IBidirCallback;
+    frame: TWebSocketFrame;
+    previous, untilms: Int64;
+  begin
+    fClosed := 0;
+    fDisconnected := 0;
+    fAttempts := 0;
+    fUpgraded := 0;
+    fMoves := 0;
+    fRestored := -1;
+    server := TRestServerFullMemory.CreateWithOwnModel([], true);
+    try
+      server.Server.CreateMissingTables;
+      server.OnBeforeUri := BeforeMove;
+      service := TBidirServer.Create;
+      Check(server.ServiceDefine(service, [IBidirService]) <> nil);
+      http := TRestHttpServer.Create('127.0.0.1:' + port, [], '127.0.0.1', mode);
+      try
+        Check(http.AddServer(server));
+        http.WebSocketsEnable(server, WEBSOCKETS_KEY, true)^.OnClientDisconnected :=
+          ServerDisconnected;
+        client := TRestHttpClientWebsockets.Create('127.0.0.1', port,
+          TOrmModel.Create(server.Model));
+        try
+          client.Model.Owner := client;
+          client.OnWebSocketsUpgrade := BeforeUpgrade;
+          client.OnWebSocketsUpgraded := AfterUpgrade;
+          client.OnWebSocketsClosed := ClientClosed;
+          Check(not client.Settings^.ClientAutoReconnect);
+          client.Settings^.ClientAutoUpgrade := false;
+          client.Settings^.ClientAutoReconnect := true;
+          client.Settings^.ClientRestoreCallbacks := true;
+          CheckEqual(client.WebSocketsUpgrade(WEBSOCKETS_KEY,
+            mode = useBidirSocket, [pboSynLzCompress]), '');
+          CheckEqual(fRestored, 0);
+          Check(client.SetUser('User', 'synopse'));
+          Check(client.ServiceDefine(IBidirService, sicShared) <> nil);
+          client.Services.Resolve(IBidirService, intf);
+          cb := TBidirCallbackInterfacedObject.Create;
+          cb.AsyncEvent(944);
+          Check(intf.TestCallback(1, cb));
+          CheckEqual(service.LaunchSynchCallback, 944);
+          previous := client.WebSockets.WebSockets.ConnectionID;
+          client.WebSockets.Close;
+          untilms := GetTickCount64 + 5000;
+          while ((client.UpgradeCount < 2) or
+                 (fDisconnected = 0)) and
+                (GetTickCount64 < untilms) do
+            SleepHiRes(1); // no REST requests
+          CheckEqual(fAttempts, 4);
+          CheckEqual(fClosed, 1);
+          CheckEqual(fDisconnected, 1);
+          CheckEqual(fUpgraded, 2);
+          CheckEqual(client.UpgradeCount, 2);
+          CheckEqual(fMoves, 2, 'retry on the same socket');
+          CheckEqual(fRestored, 1, 'visible during OnWebSocketsUpgraded');
+          if CheckFailed(client.WebSocketsConnected) then
+            exit;
+          Check(client.WebSockets.WebSockets.ConnectionID <> previous);
+          CheckEqual(service.LaunchSynchCallback, 944);
+          intf.RemoveCallback;
+          intf := nil;
+          cb := nil;
+          // Graceful close, followed by permanent upgrade failure.
+          frame.opcode := focConnectionClose;
+          frame.content := [];
+          frame.tix := 0;
+          Check(client.WebSockets.WebSockets.SendFrame(frame));
+          untilms := GetTickCount64 + 5000;
+          while (fAttempts < 6) and
+                (GetTickCount64 < untilms) do
+            SleepHiRes(1);
+          Check(fAttempts >= 6);
+          CheckEqual(fClosed, 2);
+          CheckEqual(fDisconnected, 2);
+          CheckEqual(fUpgraded, 2);
+          untilms := GetTickCount64 + 2000;
+        finally
+          intf := nil;
+          cb := nil;
+          client.Free;
+        end;
+        Check(GetTickCount64 < untilms, 'shutdown during retry');
+      finally
+        http.Free;
+      end;
+    finally
+      server.Free;
+    end;
+  end;
+
+begin
+  TInterfaceFactory.RegisterInterfaces([
+    TypeInfo(IBidirService), TypeInfo(IBidirCallback)]);
+  Run(useBidirSocket, ToUtf8(Utf8ToInteger(HTTP_DEFAULTPORT) + 3));
+  Run(useBidirAsync, ToUtf8(Utf8ToInteger(HTTP_DEFAULTPORT) + 4));
 end;
 
 procedure TTestBidirectionalRemoteConnection.RelayStart;

@@ -5,6 +5,7 @@ Details are available [on out GitHub repository](https://github.com/synopse/mORM
 
 ## [2.5.stable] - trunk
 ### Added 
+- Optional `ClientAutoReconnect` for idle `TRestHttpClientWebsockets` connections. `ClientRestoreCallbacks` can rebind SOA callbacks still held by the service in the same authenticated session. See [#944](https://github.com/synopse/mORMot2/issues/944).
 - Preliminary compatibility with Delphi 13.1+ Linux MacOS Android iOS
 - New `mormot.core.fmt.pas` `mormot.crypt.factory.pas` `mormot.net.peercache.pas` `mormot.net.server.win.pas` `mormot.net.proxy.pas` extracted units
 - Native CNG support on Windows via `mormot.crypt.win.pas`
