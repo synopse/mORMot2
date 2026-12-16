@@ -10806,8 +10806,8 @@ var
   h: cardinal;
 begin
   conn := nil;
-  if THttpServerRequest(Ctxt).Connection is THttpAsyncServerConnection then
-    conn := THttpServerRequest(Ctxt).Connection as THttpBodyDownloadConnection;
+  if Ctxt.Connection is THttpAsyncServerConnection then
+    conn := Ctxt.Connection as THttpBodyDownloadConnection;
   result := HTTP_SUCCESS;
   if Ctxt.Url = '/mem' then
   begin
@@ -17151,7 +17151,7 @@ function THttpInputStreamTest.Early(Ctxt: THttpServerRequestAbstract): cardinal;
 begin
   result := 0;
   if Ctxt.Url = '/pipe' then
-    if not Install(THttpAsyncConnection(THttpServerRequest(Ctxt).Connection)) then
+    if not Install(Ctxt.Connection as THttpAsyncConnection) then
       result := HTTP_SERVERERROR;
 end;
 
@@ -17159,7 +17159,7 @@ function THttpInputStreamTest.Request(Ctxt: THttpServerRequestAbstract): cardina
 var
   c: THttpAsyncConnection;
 begin
-  c := THttpAsyncConnection(THttpServerRequest(Ctxt).Connection);
+  c := Ctxt.Connection as THttpAsyncConnection;
   if (c.Http.ContentStream <> nil) or
      (c.Http.ContentStreamOptions <> []) then
   begin
@@ -21111,7 +21111,7 @@ var
   deadline: Int64;
 begin
   result := HTTP_SUCCESS;
-  tls := THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection).Secure;
+  tls := (Ctxt.Connection as THttpAsyncServerConnection).Secure;
   if tls <> nil then
   begin
     Test.Check(tls.GetAcceptState(@deadline) = tasReady,

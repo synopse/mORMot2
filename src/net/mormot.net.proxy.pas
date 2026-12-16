@@ -5825,10 +5825,10 @@ begin
   if fVirtualHosts in fOwner.fFlags then
   begin
     result := HTTP_BADREQUEST;
-    if not (Ctxt is THttpServerRequest) or
-       not (THttpServerRequest(Ctxt).Connection is THttpAsyncServerConnection) then
+    if not Ctxt.InheritsFrom(THttpServerRequest) or
+       not Ctxt.Connection.InheritsFrom(THttpAsyncServerConnection) then
       exit;
-    front := THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection);
+    front := THttpAsyncServerConnection(Ctxt.Connection);
     group := front.TlsHostIndex;
     if (fOwner.Settings.Hosts <> nil) and
        ((group <= 0) or
@@ -7384,8 +7384,8 @@ begin
     exit;
   // PrepareDirect has no ConnectionHttp during early dispatch
   http := nil;
-  if THttpServerRequest(Ctxt).Connection is THttpAsyncServerConnection then
-    http := @THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection).Http;
+  if Ctxt.Connection.InheritsFrom(THttpAsyncServerConnection) then
+    http := @THttpAsyncServerConnection(Ctxt.Connection).Http;
   result := one.Authenticate(THttpServerRequest(Ctxt), http, Early);
   if result <> HTTP_SUCCESS then
     exit;
@@ -7453,7 +7453,7 @@ begin
     end;
     if stream then
       result := OnAsyncProxy(THttpServerRequest(Ctxt), one,
-        THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection))
+        THttpAsyncServerConnection(Ctxt.Connection))
     else
       result := 0; // let the normal path receive the body and dispatch
     exit;

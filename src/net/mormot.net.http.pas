@@ -1000,6 +1000,7 @@ type
     fRouteName: pointer; // TRawUtf8DynArray set by TUriTreeNode.LookupParam
     fRouteValuePosLen: TIntegerDynArray; // [pos1,len1,...] pairs in fUri
     fHttp: PHttpRequestContext; // as supplied to Prepare() - seldom used
+    fConnection: TObject;       // e.g. THttpAsyncServerConnection
     function GetRouteValuePosLen(const Name: RawUtf8;
       var Value: TValuePUtf8Char): boolean;
     function GetRouteValue(const Name: RawUtf8): RawUtf8;
@@ -1178,6 +1179,14 @@ type
     /// append a new line of HTTP headers to the request output
     // - just a wrapper around AppendLine(fOutCustomHeaders, Args)
     procedure SetOutCustomHeader(const Args: array of const);
+    /// serialize a given value as JSON into OutContent/OutContentStream fields
+    // - this function returns HTTP_SUCCESS
+    function SetOutJson(Value: pointer; TypeInfo: PRttiInfo): cardinal; overload; virtual; abstract;
+    /// serialize a given TObject as JSON into OutContent/OutContentStream fields
+    // - this function returns HTTP_SUCCESS
+    function SetOutJson(Value: TObject): cardinal; overload; virtual; abstract;
+    /// after TempJsonWriter.Write(), assign it to OutContent/OutContentStream
+    function SetOutTempJsonWriter: cardinal; virtual; abstract;
     /// read any pending SetOutStream() body into the OutContent memory buffer
     // - to be called by the servers which can not stream a response body, e.g.
     // THttpApiServer (http.sys) or a REST-over-WebSockets answer
@@ -1197,6 +1206,10 @@ type
     /// options of the pending SetOutStream() response body
     property OutContentStreamOptions: THttpOutStreamOptions
       read fOutContentStreamOpt;
+    // optional reference to the low-level associated connection
+    // - may be nil or e.g. a THttpAsyncServerConnection instance
+    property Connection: TObject
+      read fConnection write fConnection;
   published
     /// input parameter containing the caller URI
     property Url: RawUtf8

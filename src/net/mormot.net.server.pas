@@ -399,7 +399,6 @@ type
     fChunkedState: THttpServerChunkedState;         // 8-bit
     fErrorMessage: string;
     fChunkedSocket: TObject;  // THttpServerSocket set by THttpServer.Process
-    fConnection: TObject;     // e.g. THttpAsyncServerConnection
     fTempWriter: TJsonWriter; // reused between SetOutJson() calls
     fAuthenticationOpaque: pointer; // non-owning request-local proof
     function GetFullUrl: RawUtf8; virtual;
@@ -458,12 +457,10 @@ type
     procedure SetOutReprDigest(const Hash: THashDigest);
     /// serialize a given value as JSON into OutContent/OutContentStream fields
     // - this function returns HTTP_SUCCESS
-    function SetOutJson(Value: pointer; TypeInfo: PRttiInfo): cardinal; overload;
-      {$ifdef HASINLINE} inline; {$endif}
+    function SetOutJson(Value: pointer; TypeInfo: PRttiInfo): cardinal; overload; override;
     /// serialize a given TObject as JSON into OutContent/OutContentStream fields
     // - this function returns HTTP_SUCCESS
-    function SetOutJson(Value: TObject): cardinal; overload;
-      {$ifdef HASINLINE} inline; {$endif}
+    function SetOutJson(Value: TObject): cardinal; overload; override;
     /// low-level initialization of the associated TJsonWriter instance
     // - will reset and reuse an TJsonWriter associated to this execution context
     // - as called by SetOutJson() overloaded methods using RTTI
@@ -471,7 +468,7 @@ type
     function TempJsonWriter(var temp: TTextWriterStackBuffer): TJsonWriter;
       {$ifdef HASINLINE} inline; {$endif}
     /// after TempJsonWriter.Write(), assign it to OutContent/OutContentStream
-    function SetOutTempJsonWriter: cardinal;
+    function SetOutTempJsonWriter: cardinal; override;
     /// an additional custom parameter, as provided to TUriRouter.Setup
     function RouteOpaque: pointer; override;
     /// return the low-level internal handle for Server.AsyncResponse() delayed call
@@ -488,10 +485,6 @@ type
     // - may be a THttpServer or a THttpApiServer class
     property Server: THttpServerGeneric
       read fServer;
-    // optional reference to the low-level associated connection
-    // - may be nil or e.g. a THttpAsyncServerConnection instance
-    property Connection: TObject
-      read fConnection write fConnection;
     /// optional error message which will be used by SetupResponse
     property ErrorMessage: string
       read fErrorMessage write fErrorMessage;
