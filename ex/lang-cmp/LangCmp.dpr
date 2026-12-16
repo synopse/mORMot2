@@ -205,7 +205,7 @@ begin
     [hsoNoXPoweredHeader,
      hsoNoStats,
      hsoHeadersInterning,
-     hsoThreadSmooting]);
+     hsoWriteDirect]);
   server.HttpQueueLength := 100000;
   server.OnRequest := DoOnRequest;
   server.WaitStarted;
