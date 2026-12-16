@@ -10658,7 +10658,7 @@ begin
   if (current = 0) and
      aStream.InheritsFrom(TRawByteStringStream) and
      ((aSize < 0) or
-      (aSize = length(TRawByteStringStream(aStream).DataString))) then
+      (aSize = aStream.Size)) then
   begin
     result := TRawByteStringStream(aStream).DataString; // fast COW
     exit;

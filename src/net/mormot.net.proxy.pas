@@ -7382,8 +7382,8 @@ begin
   result := one.Authorize(THttpServerRequest(Ctxt));
   if result <> HTTP_SUCCESS then
     exit;
-  http := nil;
   // PrepareDirect has no ConnectionHttp during early dispatch
+  http := nil;
   if THttpServerRequest(Ctxt).Connection is THttpAsyncServerConnection then
     http := @THttpAsyncServerConnection(THttpServerRequest(Ctxt).Connection).Http;
   result := one.Authenticate(THttpServerRequest(Ctxt), http, Early);

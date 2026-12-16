@@ -4297,7 +4297,7 @@ begin
   CheckEqual(RawLdapTranslateFilter('(toto)', {noraise=}true), '');
   CheckEqual(RawLdapTranslateFilter('x', {noraise=}true), '');
   // validate ASN.1 length decoding
-  o := HexToBin('0403616263');
+  o := mormot.core.text.HexToBin('0403616263');
   ap := 1;
   CheckEqual(AsnNext(ap, o), ASN1_OCTSTR);
   CheckEqual(ap, 6);
@@ -4310,7 +4310,7 @@ begin
   CheckEqual(AsnNextDer(ai, av), ASN1_OCTSTR);
   CheckEqual(ai.Len, 0);
   // BER long-form length is accepted by the generic decoder, not DER
-  o := HexToBin('048103616263');
+  o := mormot.core.text.HexToBin('048103616263');
   ap := 1;
   CheckEqual(AsnNext(ap, o), ASN1_OCTSTR);
   ai.Data := pointer(o);
@@ -4329,7 +4329,7 @@ begin
   for i := 0 to high(ASN_BADLEN) do
   begin
     // truncated or overflowing lengths, and a missing BIT STRING header byte
-    o := HexToBin(ASN_BADLEN[i]);
+    o := mormot.core.text.HexToBin(ASN_BADLEN[i]);
     ap := 1;
     CheckEqual(AsnNext(ap, o), ASN_NULL, ASN_BADLEN[i]);
     CheckEqual(ap, 1, ASN_BADLEN[i]);
@@ -4923,7 +4923,7 @@ begin
     scope.Main.Static := CsvToRawUtf8DynArray(RESERVATION);
     err := DhcpSetupError(server, settings);
     scope.Main.Static := nil;
-    uuid := HexToBin(UUID_HEX);
+    uuid := mormot.core.text.HexToBin(UUID_HEX);
     if CheckFailed(err = '', err) then
     begin
       // complete the sequence even if the first setup failed
@@ -5103,7 +5103,7 @@ begin
     CheckEqual(DhcpDiscoverOffer(server, mac), '', 'main pool exhausted');
     // a MAC-style option 61 must not suppress a matching option 97 UUID
     Check(server.AddStatic(UUID_HEX + '=192.168.1.17'));
-    uuid := HexToBin('00' + UUID_HEX);
+    uuid := mormot.core.text.HexToBin('00' + UUID_HEX);
     CheckEqual(length(uuid), 17, 'UUID97 size');
     CheckEqualHex(uuid, '00' + UUID_HEX, 'UUID97 bytes');
     f := d.ClientNew(dmtDiscover, DHCP_SETUP_MAC);
@@ -5473,7 +5473,7 @@ begin
     Check(pool^.FindIp4(ToIP4(IP)) = nil, 'released static MAC not held');
     // anonymous UUID: conservative scope watermark, no per-reservation array
     Check(server.AddStatic(UUID_HEX + '=' + IP));
-    uuid := HexToBin(UUID_HEX);
+    uuid := mormot.core.text.HexToBin(UUID_HEX);
     f := d.ClientNew(dmtRequest, MAC2);
     DhcpAddOptionBuf(f, doClientIdentifier, pointer(uuid), length(uuid));
     DhcpAddOption32(f, doRequestedAddress, ToIP4(IP));
@@ -5922,7 +5922,7 @@ var
   var
     bin, tlv: RawByteString;
   begin
-    bin := HexToBin(hex);
+    bin := mormot.core.text.HexToBin(hex);
     Check(IsValidRfc3925(pointer(bin), length(bin)));
     Prepend(bin, [AnsiChar($7c), AnsiChar(length(bin))]); // make as option
     CheckEqual(TlvOptionToJson(pointer(bin), true), json);
@@ -7460,11 +7460,11 @@ begin
     // Binary KVM video and input messages, delivered with no TCP port.
     for i := 1 to 8 do
     begin
-      data := HexToBin('766964656F0080FF'); // 'video'#0#128#255
+      data := mormot.core.text.HexToBin('766964656F0080FF'); // 'video'#0#128#255
       client.SendData(data);
       CheckEqual(serverkvm.Frames, i);
       CheckBlocks(log, data, serverkvm.LastFrame, 1);
-      data := HexToBin('6B657900011B');; // 'key'#0#1#27
+      data := mormot.core.text.HexToBin('6B657900011B');; // 'key'#0#1#27
       server.SendData(data);
       CheckEqual(clientkvm.Frames, i);
       CheckBlocks(log, data, clientkvm.LastFrame, 2);
@@ -14700,11 +14700,11 @@ var
       headers := Framing;
       if Encoding <> '' then
         Append(headers, 'Content-Encoding: ' + Encoding + #13#10);
-      c.SndLow('POST ' + Path + ' HTTP/1.1'#13#10'Host: localhost'#13#10 +
-        'Content-Type: application/octet-stream'#13#10 + headers + #13#10 + Body);
+      c.SndLow(Join(['POST ', Path, ' HTTP/1.1'#13#10'Host: localhost'#13#10 +
+        'Content-Type: application/octet-stream'#13#10, headers, #13#10, Body]));
       c.SockRecvLn(reply);
       FormatUtf8(' % ', [Status], expected);
-      if CheckUtf8(PosEx(expected, reply) > 0, Path + ': ' + reply) and
+      if CheckUtf8(PosEx(expected, reply) > 0, Join([Path, ': ', reply])) and
          (Status = HTTP_SUCCESS) and Check(c.GetHeader(true)) then
       begin
         c.GetBody;
@@ -14741,8 +14741,8 @@ var
     CheckRequestLimit('/limit-large/x', CHUNKED + CLOSE, '800001'#13#10, HTTP_PAYLOADTOOLARGE);
     // #947: /limit-large has a body-dependent callback, so it buffers.
     // Genuine gzip and legacy WAPT zlib, both representing 'ab'.
-    gzip := HexToBin('1f8b08000000000002ff4b4c02006d48839e02000000');
-    legacy := HexToBin('789c4b4c0200012600c4');
+    gzip := mormot.core.text.HexToBin('1f8b08000000000002ff4b4c02006d48839e02000000');
+    legacy := mormot.core.text.HexToBin('789c4b4c0200012600c4');
     CheckEqual(client.Request('/limit-large/x', 'POST', 5000,
       'Content-Encoding: gzip', gzip, BINARY_CONTENT_TYPE), HTTP_SUCCESS);
     CheckEqual(client.Content, gzip, 'buffered gzip bytes');
@@ -14753,8 +14753,9 @@ var
       'Content-Encoding: gzip', gzip, BINARY_CONTENT_TYPE), HTTP_SUCCESS);
     CheckEqual(client.Content, 'ab', 'local gzip decoded');
     CheckEqual(proxy.Server.Async.Accepted, accepted, 'same frontend connection');
-    CheckRequestLimit('/limit-large/x', CHUNKED + CLOSE,
-      'a'#13#10 + legacy + #13#10'0'#13#10#13#10, HTTP_SUCCESS, legacy, 'gzip');
+    CheckRequestLimit('/limit-large/x',
+      CHUNKED + CLOSE, Join(['a'#13#10, legacy, #13#10'0'#13#10#13#10]),
+      HTTP_SUCCESS, legacy, 'gzip');
     // Just above the buffered cap, with distinct bytes across the pipe boundaries.
     // The origin returns length + CRC32C instead of echoing the whole upload:
     // all four combinations below transfer less data than two full 9 MiB echoes.
