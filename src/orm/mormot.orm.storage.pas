@@ -1016,6 +1016,9 @@ type
     // its offset as TrackChanges(@TOrmClass(nil).TrackedFields, OrmWriter);
     // - then AddOne/UpdateOne/DeleteOne methods will be tracked
     // - if you manually update one record, call TrackChangeUpdated() overloads
+    // under StorageLock, together with the actual record modification
+    // - configure tracking before starting the background flush thread, or
+    // while no flush or tracked modification is taking place
     procedure TrackChanges(FieldBitsOffset: pointer; const Persistence: IRestOrm);
     /// after TrackChanges, refresh a TOrm manually updated in-place
     procedure TrackChangeUpdated(aRec: TOrm; const Fields: TFieldBits); overload;
@@ -1024,7 +1027,10 @@ type
     procedure TrackChangeUpdated(aRec: TOrm; const Fields: array of PUtf8Char); overload;
     /// send all TrackChanges modifications into the associated Persistence
     // - could be called from a background thread, e.g. once a few seconds
-    // - returns false on error, true if changes have been pushed (or nothing to do)
+    // - returns false on BATCH error (including individual operation failures),
+    // true on success or if there is nothing to do (or a flush is in progress)
+    // - tracked changes are consumed during batch preparation, and are not
+    // automatically retried on failure: reconcile the persistence if needed
     function TrackChangesAndFlush: boolean;
     /// low-level TOnFindWhereEqual callback doing nothing
     class procedure DoNothingEvent(aDest: pointer; aRec: TOrm; aIndex: integer);
@@ -3054,27 +3060,32 @@ function TRestStorageInMemory.TrackChangesAndFlush: boolean;
 var
   batch: TRestBatch;
   b: PFieldBits;
-  off, i: PtrInt;
+  off, i, firstAdd, afterAdd: PtrInt;
+  status: integer;
+  ok: boolean;
+  results: TIDDynArray;
   log: ISynLog;
   p, pEnd: POrm; // this is the fastest pattern to iterate over the list
 begin
   result := true; // success (may be no write at all)
-  off := fTrackChangesFieldBitsOffset;
-  if (off = 0) or
-     fTrackChangesAndFlushRunning or
-     (fTrackChangesPersistence = nil) or
-     ((fCount = 0) and
-      (fTrackChangesDeletedCount = 0)) then
-    exit;
-  fTrackChangesAndFlushRunning := true; // paranoid check if BatchSend is slow
-  batch := TRestBatch.Create(fTrackChangesPersistence, fStoredClass);
+  batch := nil;
   try
     // fill the batch instance with pending tracked changes
     StorageLock({modify=}false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesAndFlush'{$endif});
     try
+      off := fTrackChangesFieldBitsOffset;
+      if (off = 0) or
+         fTrackChangesAndFlushRunning or
+         (fTrackChangesPersistence = nil) or
+         ((fCount = 0) and
+          (fTrackChangesDeletedCount = 0)) then
+        exit;
+      batch := TRestBatch.Create(fTrackChangesPersistence, fStoredClass);
+      fTrackChangesAndFlushRunning := true; // protected by StorageLock
       // delete any previous value before any Add/Update
       for i := 0 to fTrackChangesDeletedCount - 1 do
-        batch.Delete(fTrackChangesDeleted[i]);
+        if batch.Delete(fTrackChangesDeleted[i]) < 0 then
+          result := false;
       if fTrackChangesDeletedCount > 10000 then
         fTrackChangesDeleted := nil;  // release memory only if > 16KB
       fTrackChangesDeletedCount := 0; // flush
@@ -3089,7 +3100,8 @@ begin
         begin
           if log = nil then // only start logging if something is to be written
             logclass.EnterLocal(log, self, 'TrackChangesAndFlush Add');
-          batch.Add(p^, {senddata=}true, {forceid=}true, ALL_FIELDS, true);
+          if batch.Add(p^, {senddata=}true, {forceid=}true, ALL_FIELDS, true) < 0 then
+            result := false;
           FillZero(b^); // flush
         end;
         inc(p);
@@ -3103,7 +3115,8 @@ begin
         begin
           if log = nil then
             logclass.EnterLocal(log, self, 'TrackChangesAndFlush Update');
-          batch.Update(p^, b^, {DoNotAutoComputeFields=}true);
+          if batch.Update(p^, b^, {DoNotAutoComputeFields=}true) < 0 then
+            result := false;
           FillZero(b^); // flush
         end;
         inc(p);
@@ -3111,19 +3124,56 @@ begin
     finally
       StorageUnLock;
     end;
+    if not result then
+      logclass.Add.Log(sllError,
+        'TrackChangesAndFlush: rejected operation(s) during batch preparation', self);
     // send the pending data as batch in the background thread
     if batch.Count > 0 then
-      if fTrackChangesPersistence.BatchSend(batch) <> HTTP_SUCCESS then
+    begin
+      status := batch.Rest.BatchSend(batch, results);
+      if (status <> HTTP_SUCCESS) or
+         (length(results) <> batch.Count) then
       begin
-        if log = nil then // deletion-only batch (or logging disabled)
-          logclass.Add.Log(sllError, 'TrackChangesAndFlush: SendBatch error', self)
-        else
-          log.Log(sllError, 'TrackChangesAndFlush: SendBatch error', self);
-        result := false; // notify error
+        logclass.Add.Log(sllError,
+          'TrackChangesAndFlush: BatchSend status=% results=% expected=%',
+          [status, length(results), batch.Count], self);
+        result := false;
+      end
+      else
+      begin
+        // order is DELETE, INSERT, UPDATE: an INSERT returns a positive ID,
+        // other operations must return HTTP_SUCCESS
+        firstAdd := batch.DeleteCount;
+        afterAdd := firstAdd + batch.AddCount;
+        for i := 0 to high(results) do
+        begin
+          if (i >= firstAdd) and
+             (i < afterAdd) then
+            ok := results[i] > 0
+          else
+            ok := results[i] = HTTP_SUCCESS;
+          if not ok then
+          begin
+            logclass.Add.Log(sllError,
+              'TrackChangesAndFlush: BatchSend results[%]=% (delete=% add=% update=%)',
+              [i, results[i], batch.DeleteCount, batch.AddCount, batch.UpdateCount], self);
+            result := false;
+            break;
+          end;
+        end;
       end;
+    end;
   finally
-    fTrackChangesAndFlushRunning := false;
-    batch.Free;
+    if batch <> nil then
+    begin
+      StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TrackChangesAndFlush'{$endif});
+      try
+        fTrackChangesAndFlushRunning := false;
+      finally
+        StorageUnLock;
+      end;
+      batch.Free;
+    end;
   end;
 end;
 

@@ -157,6 +157,8 @@ type
     procedure InsertFailure;
     /// persist partial updates and deletions of the last in-memory records
     procedure StorageTrackChanges;
+    /// detect failed and partially applied tracking batches
+    procedure StorageTrackChangesFailure;
   end;
 
 
@@ -3188,6 +3190,131 @@ begin
     db.Free;
   end;
 end;
+
+procedure TTestSqliteMemory.StorageTrackChangesFailure;
+var
+  db: TRestServerDB;
+  mem: TRestServerFullMemory;
+  storage: TRestStorageInMemory;
+  r: TOrmTracked;
+  ndx: integer;
+begin
+  db := TRestServerDB.CreateWithOwnModel([TOrmTracked],
+    SQLITE_MEMORY_DATABASE_NAME);
+  try
+    db.Server.CreateMissingTables;
+    mem := TRestServerFullMemory.CreateWithOwnModel([TOrmTracked]);
+    try
+      storage := TRestOrmServerFullMemory(mem.OrmInstance).GetStorage(TOrmTracked);
+      if not Check(storage <> nil) then
+        exit;
+      ndx := mem.Model.GetTableIndexExisting(TOrmTracked);
+      storage.TrackChanges(@TOrmTracked(nil).TrackedFields, db.Orm);
+      r := TOrmTracked.Create;
+      try
+        CheckEqual(storage.EngineAdd(ndx, '{"ID":41,"X":1,"Y":10}'), 41);
+        CheckEqual(storage.EngineAdd(ndx, '{"ID":42,"X":2,"Y":10}'), 42);
+        Check(storage.TrackChangesAndFlush);
+        CheckEqual(db.Orm.TableRowCount(TOrmTracked), 2);
+        // HTTP_SUCCESS for the BATCH does not imply a successful UPDATE
+        db.DB.Execute('CREATE TRIGGER TrackedReject BEFORE UPDATE ON Tracked ' +
+          'BEGIN SELECT RAISE(ABORT,''rejected''); END');
+        TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+        try
+          Check(storage.EngineUpdate(ndx, 42, '{"X":20}'));
+          Check(not storage.TrackChangesAndFlush, 'rejected update');
+          Check(db.Orm.Retrieve(42, r));
+          CheckEqual(r.X, 2);
+          // DELETE succeeds, UPDATE fails: still return false
+          Check(storage.EngineDelete(ndx, 41));
+          Check(storage.EngineUpdate(ndx, 42, '{"X":30}'));
+          Check(not storage.TrackChangesAndFlush, 'partially applied batch');
+          CheckEqual(db.Orm.TableRowCount(TOrmTracked), 1);
+          Check(db.Orm.Retrieve(42, r));
+          CheckEqual(r.X, 2);
+        finally
+          TSynLog.Family.ExceptionIgnoreCurrentThread := false;
+        end;
+        db.DB.Execute('DROP TRIGGER TrackedReject');
+        // no automatic replay or latched failure: new changes still flush
+        Check(storage.TrackChangesAndFlush, 'idle after failure');
+        Check(storage.EngineUpdate(ndx, 42, '{"Y":22}'));
+        Check(storage.TrackChangesAndFlush, 'flush after failure');
+        Check(db.Orm.Retrieve(42, r));
+        CheckEqual(r.X, 2, 'failed X update not replayed');
+        CheckEqual(r.Y, 22);
+        // a rejected INSERT with a forced ID must also return false
+        db.DB.Execute('CREATE TRIGGER TrackedRejectInsert BEFORE INSERT ON Tracked ' +
+          'BEGIN SELECT RAISE(ABORT,''rejected''); END');
+        CheckEqual(storage.EngineAdd(ndx, '{"ID":43,"X":3,"Y":30}'), 43);
+        TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+        try
+          Check(not storage.TrackChangesAndFlush, 'rejected insert');
+        finally
+          TSynLog.Family.ExceptionIgnoreCurrentThread := false;
+        end;
+        CheckEqual(db.Orm.TableRowCount(TOrmTracked), 1);
+        // deferred multi-insert failure may raise instead of returning results
+        CheckEqual(storage.EngineAdd(ndx, '{"ID":44,"X":4}'), 44);
+        CheckEqual(storage.EngineAdd(ndx, '{"ID":45,"X":5}'), 45);
+        TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+        try
+          Check(not storage.TrackChangesAndFlush, 'rejected multi-insert');
+        finally
+          TSynLog.Family.ExceptionIgnoreCurrentThread := false;
+        end;
+        CheckEqual(db.Orm.TableRowCount(TOrmTracked), 1);
+        db.DB.Execute('DROP TRIGGER TrackedRejectInsert');
+        // exercise ordered results, including IDs equal to HTTP status values
+        Check(storage.EngineUpdate(ndx, 42, '{"X":44}'));
+        CheckEqual(storage.EngineAdd(ndx, '{"ID":200,"X":20}'), 200);
+        CheckEqual(storage.EngineAdd(ndx, '{"ID":404,"X":40}'), 404);
+        Check(storage.TrackChangesAndFlush, 'mixed successful batch');
+        CheckEqual(db.Orm.TableRowCount(TOrmTracked), 3);
+        Check(db.Orm.Retrieve(42, r));
+        CheckEqual(r.X, 44);
+        Check(db.Orm.Retrieve(200, r));
+        CheckEqual(r.X, 20);
+        Check(db.Orm.Retrieve(404, r));
+        CheckEqual(r.X, 40);
+        // DELETE can fail without a global BATCH error too
+        db.DB.Execute('CREATE TRIGGER TrackedRejectDelete BEFORE DELETE ON Tracked ' +
+          'BEGIN SELECT RAISE(ABORT,''rejected''); END');
+        TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+        try
+          Check(storage.EngineDelete(ndx, 200));
+          Check(not storage.TrackChangesAndFlush, 'rejected delete');
+          Check(db.Orm.Retrieve(200, r));
+        finally
+          TSynLog.Family.ExceptionIgnoreCurrentThread := false;
+        end;
+        db.DB.Execute('DROP TRIGGER TrackedRejectDelete');
+        Check(storage.TrackChangesAndFlush, 'no replay of rejected delete');
+        Check(db.Orm.Retrieve(200, r));
+        Check(db.Orm.Delete(TOrmTracked, 200)); // manual reconciliation
+        // DELETE, INSERT and UPDATE in the same successful batch
+        Check(storage.EngineDelete(ndx, 404));
+        CheckEqual(storage.EngineAdd(ndx, '{"ID":600,"X":60}'), 600);
+        Check(storage.EngineUpdate(ndx, 42, '{"Y":66}'));
+        Check(storage.TrackChangesAndFlush, 'successful mixed flush');
+        CheckEqual(db.Orm.TableRowCount(TOrmTracked), 2);
+        Check(not db.Orm.Retrieve(404, r));
+        Check(db.Orm.Retrieve(600, r));
+        CheckEqual(r.X, 60);
+        Check(db.Orm.Retrieve(42, r));
+        CheckEqual(r.Y, 66);
+        Check(storage.TrackChangesAndFlush, 'idle');
+      finally
+        r.Free;
+      end;
+    finally
+      mem.Free;
+    end;
+  finally
+    db.Free;
+  end;
+end;
+
 
 
 { TRestServerTest }

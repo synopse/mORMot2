@@ -1122,12 +1122,15 @@ type
     // - send all pending Add/Update/Delete statements to the DB or remote server
     // - will return the URI Status value, i.e. 200/HTTP_SUCCESS OK on success
     // - a dynamic array of integers will be created in Results,
-    // containing all ROWDID created for each BatchAdd call, 200 (=HTTP_SUCCESS)
-    // for all successful BatchUpdate/BatchDelete, or 0 on error
+    // containing the created ROWID for each successful BatchAdd call (0 on
+    // failure), or 200 (=HTTP_SUCCESS) for each successful BatchUpdate/
+    // BatchDelete (another value on failure)
     // - any error during server-side process MUST be checked against Results[]
     // (the main URI Status is 200 if about communication success, and won't
     // imply that all statements in the BATCH sequence were successful),
     // or boRollbackOnError should be set in TRestBatchOptions
+    // - on a global error, Results[] may not describe the committed state:
+    // earlier automatic transactions may already have been committed
     // - note that the caller shall still free the supplied Batch instance
     function BatchSend(Batch: TRestBatch; var Results: TIDDynArray): integer; overload;
     /// execute a BATCH sequence prepared in a TRestBatch instance
@@ -1384,8 +1387,9 @@ type
     // - URI is 'ModelRoot/TableName/0' with POST (or PUT) method
     // - will return the URI Status value, i.e. 200/HTTP_SUCCESS OK on success
     // - a dynamic array of integers will be created in Results,
-    // containing all ROWDID created for each BatchAdd call, 200 (=HTTP_SUCCESS)
-    // for all successful BatchUpdate/BatchDelete, or 0 on error
+    // containing the created ROWID for each successful BatchAdd call (0 on
+    // failure), or 200 (=HTTP_SUCCESS) for each successful BatchUpdate/
+    // BatchDelete (another value on failure)
     // - any error during server-side process MUST be checked against Results[]
     // (the main URI Status is 200 if about communication success, and won't
     // imply that all statements in the BATCH sequence were successful
