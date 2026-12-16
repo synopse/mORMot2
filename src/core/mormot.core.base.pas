@@ -4739,44 +4739,49 @@ type
     function Seek(const Offset: Int64; Origin: TSeekOrigin): Int64; override;
   end;
 
-  /// TStream using a RawByteString as internal storage
+  /// TStream using a RawByteString and optional appended buffers as storage
+  // - designed for sequential writing, e.g. by TTextWriter or TBufferWriter
+  // - large buffered appends avoid reallocating the previously written content
   // - default TStringStream uses UTF-16 WideChars since Delphi 2009, so it is
-  // not compatible with previous versions or FPC, and it makes more sense to
-  // work with RawByteString/RawUtf8 in our UTF-8 oriented framework
-  // - just like TStringStream, is designed for appending data, not modifying
-  // in-place, as requested e.g. by TJsonWriter or TBufferWriter classes
+  // not compatible with previous Delphi versions or FPC, and no UTF-8 friendly
   TRawByteStringStream = class(TStreamWithPosition)
   protected
-    fDataString: RawByteString;
+    fData: TRawByteStringDynArray;
+    fDataCount: integer;
+    fSize: integer;
+    fReadIndex: integer;
+    fReadOffset: integer;
+    procedure Compact(NewSize: integer);
+    function GetDataString: RawByteString;
+    procedure SetDataString(const Value: RawByteString);
     function GetSize: Int64; override;
     procedure SetSize(NewSize: Longint); override;
   public
     /// initialize the storage, optionally with some RawByteString content
-    // - to be used for Read() from this memory buffer
     constructor Create(const aString: RawByteString); overload;
     /// read some bytes from the internal storage
     // - returns the number of bytes filled into Buffer (<=Count)
     function Read(var Buffer; Count: Longint): Longint; override;
-    /// append some data to the buffer
-    // - will resize the buffer, i.e. will replace the end of the string from
-    // the current position with the supplied data
+    /// write some bytes at the current position
+    // - large sequential writes may be buffered as separate RawByteString
     function Write(const Buffer; Count: Longint): Longint; override;
     /// retrieve the stored content from a given position, as UTF-8 text
-    // - warning: may directly return DataString and reset its value to ''
+    // - may directly return DataString and reset its value to ''
     procedure GetAsText(StartPos, Len: PtrInt; var Text: RawUtf8);
-    /// reset the internal DataString content and the current position
+    /// reset the internal storage content and the current position
     procedure Clear;
       {$ifdef HASINLINE}inline;{$endif}
     {$ifdef HASCODEPAGE}
-    /// will ensure that the DataString storage is a RawUtf8 with CP_UTF8
-    // - is called e.g. from TTextWriter.FlushFinal
+    /// ensure that the logical storage code page is CP_UTF8 if possible
+    // - won't materialize the pending buffers
     procedure EnsureDataStringIsUtf8;
       {$ifdef HASSAFEINLINE}inline;{$endif}
     {$endif HASCODEPAGE}
-    /// direct low-level access to the internal RawByteString storage
-    // - if no RawByteString was supplied in Create(), result will be CP_UTF8
+    /// access the internal storage as a contiguous RawByteString
+    // - reading may concatenate the pending buffers
+    // - assigning discards any pending buffers and preserves Position
     property DataString: RawByteString
-      read fDataString write fDataString;
+      read GetDataString write SetDataString;
   end;
 
   /// TStream pointing to some existing in-memory data, for instance UTF-8 text
@@ -14714,100 +14719,209 @@ end;
 
 constructor TRawByteStringStream.Create(const aString: RawByteString);
 begin
-  fDataString := aString;
+  if aString <> '' then
+    SetDataString(aString);
 end;
 
-function TRawByteStringStream.Read(var Buffer; Count: Longint): Longint;
+procedure TRawByteStringStream.Clear;
 begin
-  if Count <= 0 then
-    result := 0
+  fData := nil;
+  fDataCount := 0;
+  fSize := 0;
+  fReadIndex := 0;
+  fReadOffset := 0;
+  fPosition := 0;
+end;
+
+procedure TRawByteStringStream.SetDataString(const Value: RawByteString);
+begin
+  if Value = '' then
+  begin
+    Clear;
+    exit;
+  end;
+  SetLength(fData, 1);
+  fData[0] := Value;
+  fSize := length(Value);
+  fDataCount := 1;
+  fReadIndex := 0;
+  fReadOffset := 0;
+end;
+
+procedure TRawByteStringStream.Compact(NewSize: integer);
+var
+  P: PByte;
+  i, len, remaining: integer;
+begin
+  if NewSize <= 0 then
+  begin
+    Clear;
+    exit;
+  end;
+  if fDataCount = 0 then
+    SetLength(fData, 1);
+  len := length(fData[0]);
+  SetLength(fData[0], NewSize); // materialize whole content in fData[0]
+  remaining := NewSize - len;
+  P := pointer(fData[0]);
+  for i := 1 to fDataCount - 1 do
+  begin
+    if remaining > 0 then
+    begin
+      inc(P, len);
+      len := MinPtrInt(length(fData[i]), remaining);
+      MoveFast(pointer(fData[i])^, P^, len);
+      dec(remaining, len);
+    end;
+    FastAssignNew(fData[i]); // free all transient buffers
+  end;
+  fSize := NewSize;
+  fDataCount := 1;
+  fReadIndex := 0;
+  fReadOffset := 0;
+end;
+
+function TRawByteStringStream.GetDataString: RawByteString;
+begin
+  if fDataCount = 0 then
+    result := ''
   else
   begin
-    result := Length(fDataString) - fPosition;
-    if result = 0 then
-      exit;
-    if result > Count then
-      result := Count;
-    MoveFast(PByteArray(fDataString)[fPosition], Buffer, result);
-    inc(fPosition, result);
+    if fDataCount > 1 then
+      Compact(fSize);
+    result := fData[0];
   end;
 end;
 
 function TRawByteStringStream.GetSize: Int64;
 begin
-  // faster than the TStream inherited method calling Seek() twice
-  result := length(fDataString);
+  result := fSize;
+end;
+
+function TRawByteStringStream.Read(var Buffer; Count: Longint): Longint;
+var
+  P: PByte;
+  i: PtrInt;
+  pos, start, ofs, len, n: integer;
+begin // locate the first buffer, reusing the sequential read cache
+  result := 0;
+  pos := fPosition;
+  if (Count <= 0) or
+     (pos >= fSize) then
+    exit;
+  result := fSize - pos;
+  if result > Count then
+    result := Count;
+  Count := result;
+  P := @Buffer;
+  i := fReadIndex;
+  start := fReadOffset;
+  if pos < start then
+  begin
+    i := 0;
+    start := 0;
+  end;
+  repeat
+    len := length(fData[i]);
+    ofs := pos - start;
+    if ofs < len then
+    begin
+      n := len - ofs;
+      if n > Count then
+        n := Count;
+      MoveFast(PByteArray(fData[i])[ofs], P^, n);
+      inc(pos, n);
+      dec(Count, n);
+      if Count = 0 then
+        break;
+      inc(P, n);
+    end;
+    inc(start, len);
+    inc(i);
+  until false;
+  fPosition := pos;
+  fReadIndex := i;
+  fReadOffset := start;
+end;
+
+function TRawByteStringStream.Write(const Buffer; Count: Longint): Longint;
+begin
+  result := 0;
+  if Count <= 0 then
+    exit;
+  if fPosition + Count > _STRMAXSIZE then
+    RaiseStreamError(self, 'Write overflow');
+  if fPosition <> fSize then // preserve existing content when overwriting
+  begin
+    Compact(MaxPtrInt(fSize, fPosition + Count)); // single fData[]
+    MoveFast(Buffer, PByteArray(fData[0])[fPosition], Count);
+  end
+  else
+  begin
+    if (fDataCount = 0) or
+       ((fSize >= 128 shl 10) and // several fData[] when total size > 128KB
+        (Count >= 4 shl 10)) then // fData[] items should be > 4KB
+    begin
+      if fDataCount = length(fData) then
+        SetLength(fData, NextGrow(fDataCount));
+      FastSetStringCP(fData[fDataCount], @Buffer, Count, CP_UTF8);
+      inc(fDataCount);
+    end
+    else
+      AppendBufferToUtf8(@Buffer, Count, RawUtf8(fData[fDataCount - 1]));
+    inc(fSize, Count);
+  end;
+  inc(fPosition, Count);
+  result := Count;
 end;
 
 procedure TRawByteStringStream.SetSize(NewSize: Longint);
 begin
-  SetLength(fDataString, NewSize);
+  if (NewSize < 0) or
+     (NewSize > _STRMAXSIZE) then
+    RaiseStreamError(self, 'SetSize overflow');
+  if NewSize <> fSize then
+    Compact(NewSize);
   if fPosition > NewSize then
-    fPosition := NewSize; // truncated
-end;
-
-function TRawByteStringStream.Write(const Buffer; Count: Longint): Longint;
-var
-  needed: PtrInt;
-begin
-  result := Count;
-  if result <= 0 then
-    exit;
-  if fDataString = '' then // we know that fPosition=0 in this case
-  begin
-    FastSetString(RawUtf8(fDataString), @Buffer, result); // force CP_UTF8
-    fPosition := result;
-    exit;
-  end;
-  needed := fPosition + result;
-  if needed > PStrLen(PAnsiChar(pointer(fDataString)) - _STRLEN)^ then
-    SetLength(fDataString, needed); // resize - keeping existing codepage
-  MoveFast(Buffer, PByteArray(fDataString)[fPosition], result);
-  fPosition := needed;
+    fPosition := NewSize;
 end;
 
 procedure TRawByteStringStream.GetAsText(StartPos, Len: PtrInt; var Text: RawUtf8);
 var
-  L: PtrInt;
+  bakpos: Int64;
 begin
+  FastAssignNew(Text);
   if StartPos < 0 then
     StartPos := 0;
-  L := length(fDataString);
-  if (L = 0) or
-     (StartPos >= L) then
-    FastAssignNew(Text) // nothing to return
-  else if (StartPos = 0) and
-          (Len = L) and
-          (PStrCnt(PAnsiChar(pointer(fDataString)) - _STRCNT)^ = 1) then
-    FastAssignUtf8(Text, fDataString) // fast return the fDataString instance
+  Len := MinPtrInt(Len, fSize - StartPos); // mimics copy() logic
+  if Len <= 0 then
+    exit;
+  if (StartPos = 0) and
+     (GetRefCount(fData[0]) = 1) then
+  begin
+    Compact(Len); // reuse and resize the first buffer
+    FastAssignUtf8(Text, RawByteString(fData[0])); // Text now owns the string
+    Clear;
+  end
   else
   begin
-    dec(L, StartPos);
-    if Len > L then
-      Len := L; // avoid any buffer overflow
-    FastSetString(Text, @PByteArray(fDataString)[StartPos], Len);
+    bakpos := fPosition;
+    fPosition := StartPos;
+    if Read(FastSetString(Text, Len)^, Len) <> Len then // no Compact() needed
+      FastAssignNew(Text); // paranoid guard
+    fPosition := bakpos;
   end;
 end;
 
 {$ifdef HASCODEPAGE}
 procedure TRawByteStringStream.EnsureDataStringIsUtf8;
-var
-  sr: PStrRec;
-begin // faster than EnsureRawUtf8() since in most cases it is already CP_UTF8
-  sr := pointer(fDataString);
-  if sr = nil then
-    exit;
-  dec(sr);
-  if sr^.refCnt = 1 then
-    sr^.CodePage := CP_UTF8; // just replace in-place (paranoid anyway)
+begin
+  if fDataCount <> 0 then
+    if (fDataCount > 1) or
+       (GetRefCount(fData[0]) = 1) then // first buffer defines the code page
+      EnsureRawUtf8(fData[0]);
 end;
 {$endif HASCODEPAGE}
-
-procedure TRawByteStringStream.Clear;
-begin
-  fPosition := 0;
-  FastAssignNew(fDataString);
-end;
 
 
 { TSynMemoryStream }
