@@ -4790,7 +4790,7 @@ end;
 function TTextWriter.FlushAsStream: TStream;
 begin
   FlushFinal;
-  if twfDestIsOwnedStream in fFlags then
+  if not (twfDestIsOwnedStream in fFlags) then
   begin
     result := nil;
     exit;
@@ -4814,7 +4814,7 @@ end;
 procedure TTextWriter.SetText(var result: RawUtf8; reformat: TTextWriterJsonFormat);
 var
   Len: PtrInt;
-  temp: TTextWriter;
+  W: TTextWriter; // reformat using same fTempBuf but not the same RawUtf8
 begin
   FlushFinal;
   Len := fWrittenBytes - fInitialStreamPosition;
@@ -4847,16 +4847,14 @@ begin
     if not StreamReadAll(TStream(fDest), pointer(result), Len) then
       FastAssignNew(result);
   end;
-  if reformat <> jsonCompact then
-  begin
-    // reformat using the very same temp buffer but not the same RawUtf8
-    temp := DefaultJsonWriter.CreateOwnedStream(fTempBuf, fTempBufSize);
-    try
-      temp.AddJsonReformat(pointer(result), reformat);
-      temp.SetText(result);
-    finally
-      temp.Free;
-    end;
+  if reformat = jsonCompact then
+    exit;
+  W := DefaultJsonWriter.CreateOwnedStream(fTempBuf, fTempBufSize);
+  try
+    W.AddJsonReformat(pointer(result), reformat);
+    W.SetText(result);
+  finally
+    W.Free;
   end;
 end;
 
