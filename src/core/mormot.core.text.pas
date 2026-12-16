@@ -685,6 +685,9 @@ type
     // - call CancelAll to reuse this instance after this method - or SetText()
     procedure FlushFinal;
       {$ifdef HASINLINE}inline;{$endif}
+    /// call FlushFinal and extract the internal TStream instance as dis-owned
+    // - caller should Free itself if a TStream is returned
+    function FlushAsStream: TStream;
 
     /// append one ASCII char
     procedure Add(const c: AnsiChar); overload;
@@ -4782,6 +4785,14 @@ begin
   B := P - 1;
   FlushToStream;
   result := fTempBuf;
+end;
+
+function TTextWriter.FlushAsStream: TStream;
+begin
+  FlushFinal;
+  result := GetStream;
+  if result <> nil then
+    fDest := nil; // caller will own this TStream from now on
 end;
 
 procedure TTextWriter.ForceContent(const text: RawUtf8);
