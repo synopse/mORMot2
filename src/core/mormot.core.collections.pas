@@ -1196,6 +1196,8 @@ end;
 function TIListParent.TryFromJson(const Json: RawJson): boolean;
 begin
   result := fDynArray.LoadFromJson(Json);
+  if fHasher <> nil then
+    fHasher^.ForceReHash;
 end;
 
 function TIListParent.ToBinary: RawByteString;
@@ -1206,6 +1208,8 @@ end;
 function TIListParent.TryFromBinary(const Binary: RawByteString): boolean;
 begin
   result := fDynArray.LoadFromBinary(Binary);
+  if fHasher <> nil then
+    fHasher^.ForceReHash;
 end;
 
 function TIListParent.Data: PDynArray;

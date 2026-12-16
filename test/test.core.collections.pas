@@ -261,6 +261,15 @@ begin
   CheckEqual(li.ToJson, '[1,3,7]');
   Check(li.TryFromBinary(bin), 'bin');
   CheckEqual(li.ToJson, '[1,2,3,4,5]');
+  li := Collections.NewList<integer>([loCreateUniqueIndex]);
+  Check(li.TryFromJson('[1,3,7]'));
+  CheckEqual(li.IndexOf(3), 1);
+  CheckEqual(li.Add(3), 1);
+  CheckEqual(li.Count, 3);
+  Check(li.TryFromBinary(bin));
+  CheckEqual(li.IndexOf(2), 1);
+  CheckEqual(li.Add(2), 1);
+  CheckEqual(li.Count, 5);
   // manual IList<double> validation
   ld := Collections.NewList<double>;
   for d in ld do
