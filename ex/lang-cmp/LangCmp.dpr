@@ -12,9 +12,6 @@ program LangCmp;
 // - loading is slightly slower, but memory consumption is 68MB instead of 380MB
 {$define LANGCMP_CSVTEXTINTERNING}
 
-// define this to display BuildTripResponse and JSON timing
-{ $define LANGCMP_TIMING}
-
 
 {$I mormot.defines.inc}
 
@@ -80,7 +77,6 @@ type
     procedure GetStopTimes;
     procedure GetTrips;
     procedure BuildTripResponse(const route: RawUtf8; out result: TTripResponses);
-    function BuildTripResponseJson(const route: RawUtf8): RawUtf8;
     function DoOnRequest(Ctxt: THttpServerRequestAbstract): cardinal;
   public
     procedure LoadCsvData;
@@ -161,42 +157,14 @@ begin
   until trn = 0;
 end;
 
-{$ifdef LANGCMP_TIMING}
-
-function TScheduler.BuildTripResponseJson(const route: RawUtf8): RawUtf8;
-var
-  resp: TTripResponses;
-  start: Int64;
-begin
-  QueryPerformanceMicroSeconds(start);
-  BuildTripResponse(route, resp);
-  ConsoleWrite('BuildTripResponseJson: %', [MicroSecFrom(start)]);
-  QueryPerformanceMicroSeconds(start);
-  result := DynArraySaveJson(resp, TypeInfo(TTripResponses));
-  ConsoleWrite('JSONify: % (%)', [MicroSecFrom(start), KBNoSpace(length(result))]);
-  QueryPerformanceMicroSeconds(start);
-  Finalize(resp);
-  ConsoleWrite('cleanup: %', [MicroSecFrom(start)]);
-end;
-
-{$else}
-
-function TScheduler.BuildTripResponseJson(const route: RawUtf8): RawUtf8;
-var
-  resp: TTripResponses;
-begin
-  BuildTripResponse(route, resp);
-  result := DynArraySaveJson(resp, TypeInfo(TTripResponses));
-end;
-
-{$endif LANGCMP_TIMING}
-
 function TScheduler.DoOnRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+var
+  resp: TTripResponses;
 begin
   if not IdemPChar(pointer(Ctxt.Url), '/SCHEDULES/') then
     exit(HTTP_NOTFOUND);
-  Ctxt.SetOutJson(BuildTripResponseJson(copy(Ctxt.Url, 12, 100)));
-  result := HTTP_SUCCESS;
+  BuildTripResponse(copy(Ctxt.Url, 12, 100), resp);
+  result := Ctxt.SetOutJson(@resp, TypeInfo(TTripResponses));
 end;
 
 procedure TScheduler.StartServer;
