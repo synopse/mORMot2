@@ -10785,7 +10785,8 @@ begin
   // fast O(log(n)) binary search by first ID field = inlined TDynArray.Find()
   dec(R);
   L := 0;
-  repeat
+  while L <= R do
+  begin
     result := (L + R) shr 1;
     id := P[result].ID;
     if id = V then
@@ -10796,7 +10797,7 @@ begin
       R := m
     else
       L := result;
-  until L > R;
+  end;
   result := -1;
 end;
 

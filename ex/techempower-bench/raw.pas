@@ -630,10 +630,10 @@ begin
     SetLength(params{%H-}, cnt);
     for i := 0 to cnt - 1 do
       params[i] := res[i].id;
-    stmt.BindArray(1, params);
+    stmt.BindArrayInt(1, params);
     for i := 0 to cnt - 1 do
       params[i] := res[i].randomNumber;
-    stmt.BindArray(2, params);
+    stmt.BindArrayInt(2, params);
   end
   else
   begin
