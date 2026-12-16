@@ -4439,7 +4439,7 @@ begin
         (reg > PARAMREG_LAST) // Win64 x64: XMMs overlap regular registers
         {$else}  // Linux x64, armhf, aarch64 - and aarch64 on Windows
         ((SizeInFPR = 1) and (fpreg > FPREG_LAST)) or // too many FP registers
-        ((SizeInFPR = 0) and (reg > PARAMREG_LAST))  // too many int registers
+        ((SizeInFPR <> 1) and (reg > PARAMREG_LAST)) // too many int registers
         {$endif ABIWINX64}
         {$else}
         (reg > PARAMREG_LAST) // Win32, Linux x86, armel
@@ -4456,15 +4456,21 @@ begin
         // https://developer.apple.com/documentation/xcode/
         //    writing-arm64-code-for-apple-platforms#Pass-arguments-to-functions-correctly
         // "arguments may consume slots on the stack that are not multiples of 8 bytes"
-        // - but a const record passed by reference is a pointer on the stack
+        // - but a const variant or record > 16 bytes (not HFA) is passed by
+        // reference, i.e. as a pointer on the stack
+        // - smaller or HFA records are passed by value, so keep their size to
+        // raise "missing var or const?" below, as such records are unsupported
         if (a^.ValueDirection = imdConst) and
-           not (vPassedByReference in a^.ValueKindAsm) then
+           (not (vPassedByReference in a^.ValueKindAsm) or
+            ((a^.ValueType = imvRecord) and
+             ((a^.ArgRtti.Size <= 16) or
+              (vIsHFA in a^.ValueKindAsm)))) then
           a^.SizeInStack := a^.ArgRtti.Size;
         // - and each argument is aligned to its natural alignment, e.g. an
         // integer (4 bytes) after a boolean (1 byte), or a pointer after an integer
-        // (SizeInStack is always 1, 2, 4 or 8 here)
-        while m^.ArgsSizeInStack and (cardinal(a^.SizeInStack) - 1) <> 0 do
-          inc(m^.ArgsSizeInStack);
+        if a^.SizeInStack in [2, 4, 8] then
+          while m^.ArgsSizeInStack and (cardinal(a^.SizeInStack) - 1) <> 0 do
+            inc(m^.ArgsSizeInStack);
         {$else}
         {$ifdef ABIA32}
         // parameter must be aligned on a SizeInStack boundary
