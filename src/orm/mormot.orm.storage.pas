@@ -754,6 +754,7 @@ type
       {$ifdef HASINLINE}inline;{$endif}
     procedure InternalTrackChangeUpdated(aRec: TOrm; const Fields: TFieldBits);
       {$ifdef HASINLINE}inline;{$endif}
+    function CopyForUpdate(aRec: TOrm): TOrm;
     procedure SetFileName(const aFileName: TFileName);
     procedure ComputeStateAfterLoad(loadstart: Int64; binary: boolean);
     procedure SetBinaryFile(aBinary: boolean);
@@ -2335,6 +2336,17 @@ begin
   {$else}
   b^ := b^ + Fields;
   {$ifend}
+end;
+
+function TRestStorageInMemory.CopyForUpdate(aRec: TOrm): TOrm;
+var
+  off: PtrUInt;
+begin
+  result := aRec.CreateCopy;
+  // pending changes are stored outside the published ORM fields
+  off := fTrackChangesFieldBitsOffset;
+  if off <> 0 then
+    PFieldBits(PAnsiChar(result) + off)^ := PFieldBits(PAnsiChar(aRec) + off)^;
 end;
 
 function TRestStorageInMemory.IDToIndex(ID: TID): PtrInt;
@@ -4086,7 +4098,7 @@ begin
     if fUnique <> nil then
     begin
       // use temp rec to ensure no collision when updated Unique field
-      rec := fValue[i].CreateCopy;       // copy since can be a partial update
+      rec := CopyForUpdate(fValue[i]);
       rec.FillFrom(SentData, @modified); // overwrite updated properties
       if not UniqueFieldsUpdateOK(rec, i, @modified) then
       begin
@@ -4167,7 +4179,7 @@ begin
     if fUnique <> nil then
     begin
       // use temp rec to ensure no collision when updated Unique field
-      rec := fValue[i].CreateCopy; // copy since can be a partial update
+      rec := CopyForUpdate(fValue[i]);
       if not rec.SetFieldSqlVars(Values) or
          not UniqueFieldsUpdateOK(rec, i, nil) then
       begin
