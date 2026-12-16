@@ -13387,6 +13387,32 @@ begin
     for i := 0 to high(fn) do
       check(DeleteFile(fn[i]));
   end;
+  // An empty in-memory file must not absorb the following attachment.
+  st := THttpMultiPartStream.Create;
+  try
+    st.AddFileContent('notes', 'notes.txt', '');
+    st.AddFileContent('report', 'report.txt', 'report data');
+    st.Flush;
+    dec := THttpMultiPartDecoder.CreateFromContentType(st, st.MultipartContentType);
+    try
+      if Check(dec.NextPart, 'empty file') then
+      begin
+        CheckEqual(dec.FileName, 'notes.txt');
+        CheckEqual(ReadAll(dec.Content), '', 'empty file content');
+      end;
+      if Check(dec.NextPart, 'next file') then
+      begin
+        CheckEqual(dec.FileName, 'report.txt');
+        CheckEqual(ReadAll(dec.Content), 'report data');
+      end;
+      Check(not dec.NextPart);
+      Check(dec.Close);
+    finally
+      dec.Free;
+    end;
+  finally
+    st.Free;
+  end;
   // incremental decoding of a huge section using a small work buffer, with
   // '--xyz' delimiter near-misses so that the scanner has to handle
   // delimiter prefixes split by the work buffer boundaries
