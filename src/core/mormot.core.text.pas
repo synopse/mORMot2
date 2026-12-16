@@ -4790,6 +4790,11 @@ end;
 function TTextWriter.FlushAsStream: TStream;
 begin
   FlushFinal;
+  if twfDestIsOwnedStream in fFlags then
+  begin
+    result := nil;
+    exit;
+  end;
   result := GetStream;
   if result <> nil then
     fDest := nil; // caller will own this TStream from now on
@@ -4823,6 +4828,8 @@ begin
     FastAssignUtf8(result, RawByteString(fDest)) // direct assign
   else if twfRawByteStringStream in fFlags then
   begin
+    if twfDestExpectsRawUtf8 in fFlags then
+      Len := TStream(fDest).Size; // include any initial aAppendTo prefix
     TRawByteStringStream(fDest).GetAsText(fInitialStreamPosition, Len, result);
     if twfDestExpectsRawUtf8 in fFlags then
     begin
@@ -4864,15 +4871,13 @@ begin
   result := nil; // if the TStream has no proper memory buffer to return
   if (fInitialStreamPosition = 0) and
      not (twfDestIsShortString in fFlags) then
-    if twfDestIsRawUtf8 in fFlags then // fDest is a RawUtf8 not a TStream
+    if fFlags * [twfDestIsRawUtf8, twfRawByteStringStream] <> [] then
     begin
       FlushFinal;
-      result := fDest;
-    end
-    else if twfRawByteStringStream in fFlags then
-    begin
-      FlushFinal;
-      result := pointer(TRawByteStringStream(fDest).DataString);
+      if twfDestIsRawUtf8 in fFlags then
+        result := fDest
+      else
+        result := pointer(TRawByteStringStream(fDest).DataString);
     end
     else if TStream(fDest).InheritsFrom(TCustomMemoryStream) then
     begin

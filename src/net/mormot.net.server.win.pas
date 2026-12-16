@@ -1216,8 +1216,8 @@ var
 begin
   aLog.EnterLocal(log, 'Create(%) processname=% threads=%',
     [QueueName, ProcessName, ServerThreadPoolCount], self);
-  ProcessOptions := ProcessOptions - [hsoThreadCpuAffinity,
-    hsoThreadSocketAffinity, hsoReusePort, hsoThreadSmooting];
+  ProcessOptions := ProcessOptions + [hsoNoStreamJson] -
+    [hsoThreadCpuAffinity, hsoThreadSocketAffinity, hsoReusePort, hsoThreadSmooting];
   inherited Create(OnStart, OnStop, ProcessName, ProcessOptions, aLog);
   // create the Request Queue
   HttpApiInitialize; // will raise an exception in case of failure

@@ -456,11 +456,11 @@ type
     procedure SetErrorMessage(const Fmt: RawUtf8; const Args: array of const);
     /// append a "Repr-Digest:" HTTP header to the request output
     procedure SetOutReprDigest(const Hash: THashDigest);
-    /// serialize a given value as JSON into OutContent and OutContentType fields
+    /// serialize a given value as JSON into OutContent/OutContentStream fields
     // - this function returns HTTP_SUCCESS
     function SetOutJson(Value: pointer; TypeInfo: PRttiInfo): cardinal; overload;
       {$ifdef HASINLINE} inline; {$endif}
-    /// serialize a given TObject as JSON into OutContent and OutContentType fields
+    /// serialize a given TObject as JSON into OutContent/OutContentStream fields
     // - this function returns HTTP_SUCCESS
     function SetOutJson(Value: TObject): cardinal; overload;
       {$ifdef HASINLINE} inline; {$endif}
@@ -470,6 +470,8 @@ type
     // - a local TTextWriterStackBuffer should be provided as temporary buffer
     function TempJsonWriter(var temp: TTextWriterStackBuffer): TJsonWriter;
       {$ifdef HASINLINE} inline; {$endif}
+    /// after TempJsonWriter.Write(), assign it to OutContent/OutContentStream
+    function SetOutTempJsonWriter: cardinal;
     /// an additional custom parameter, as provided to TUriRouter.Setup
     function RouteOpaque: pointer; override;
     /// return the low-level internal handle for Server.AsyncResponse() delayed call
@@ -546,6 +548,7 @@ type
   // for debugging purposes - may disclose sensitive information to clients
   // - hsoRelayWork enables queued relay actions on THttpAsyncServer
   // - hsoStrictRequestHost ensure strict request authority for async reverse proxy
+  // - hsoNoStreamJson disable SetOutJson() to return large JSON content as TStream
   THttpServerOption = (
     hsoHeadersUnfiltered,
     hsoHeadersInterning,
@@ -554,6 +557,7 @@ type
     hsoNoStats,
     hsoCreateSuspended,
     hsoLogVerbose,
+    hsoAuditLog,
     hsoIncludeDateHeader,
     hsoEnableTls,
     hsoBan40xIP,
@@ -572,7 +576,7 @@ type
     hsoDebugError,
     hsoRelayWork,
     hsoStrictRequestHost,
-    hsoAuditLog);
+    hsoNoStreamJson);
 
   /// how a THttpServerGeneric class is expected to process incoming requests
   THttpServerOptions = set of THttpServerOption;
@@ -2750,10 +2754,35 @@ function THttpServerRequest.TempJsonWriter(
   var temp: TTextWriterStackBuffer): TJsonWriter;
 begin
   if fTempWriter = nil then
-    fTempWriter := TJsonWriter.CreateOwnedStream(temp) // with AutoResize
+    fTempWriter := TJsonWriter.CreateOwnedStream(temp) // as RawUtf8
   else
     fTempWriter.CancelAllWith(temp); // reuse during THttpServerRequest lifetime
   result := fTempWriter;
+end;
+
+function THttpServerRequest.SetOutTempJsonWriter: cardinal;
+var
+  s: TStream;
+begin
+  if (fServer <> nil) and
+     not (hsoNoStreamJson in fServer.fOptions) and
+     (fConnectionFlags * [hsrWebsockets, hsrInProcess] = []) and
+     (fHttp <> nil) and
+     (integer(fHttp^.CompressAcceptHeader) = 0) then
+  begin
+    s := fTempWriter.FlushAsStream;
+    if s <> nil then // TJsonWriter has been promoted to TRawByteStringStream
+    begin
+      s.Seek(0, soBeginning);  // s.Read() would avoid huge allocation
+      result := SetOutStream(s, [hosOwned], JSON_CONTENT_TYPE_VAR, s.Size);
+      FreeAndNil(fTempWriter); // as expected by FlushAsStream
+      exit;
+    end;
+  end;
+  OutContentStreamDiscard;
+  fTempWriter.SetText(RawUtf8(fOutContent));
+  fOutContentType := JSON_CONTENT_TYPE_VAR;
+  result := HTTP_SUCCESS;
 end;
 
 function THttpServerRequest.SetOutJson(Value: pointer; TypeInfo: PRttiInfo): cardinal;
@@ -2761,9 +2790,7 @@ var
   temp: TTextWriterStackBuffer; // 8KB work buffer on stack
 begin
   TempJsonWriter(temp).AddTypedJson(Value, TypeInfo, []);
-  fTempWriter.SetText(RawUtf8(fOutContent));
-  fOutContentType := JSON_CONTENT_TYPE_VAR;
-  result := HTTP_SUCCESS;
+  result := SetOutTempJsonWriter;
 end;
 
 function THttpServerRequest.SetOutJson(Value: TObject): cardinal;
@@ -2771,9 +2798,7 @@ var
   temp: TTextWriterStackBuffer;
 begin
   TempJsonWriter(temp).WriteObject(Value, []);
-  fTempWriter.SetText(RawUtf8(fOutContent));
-  fOutContentType := JSON_CONTENT_TYPE_VAR;
-  result := HTTP_SUCCESS;
+  result := SetOutTempJsonWriter;
 end;
 
 function THttpServerRequest.RouteOpaque: pointer;
