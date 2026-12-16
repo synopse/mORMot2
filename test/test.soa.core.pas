@@ -324,6 +324,8 @@ type
     procedure ClientSideRESTCustomRecord(Client: TRestClientDBNamed);
     /// initialize a new REST server + REST client with SOA implementation
     function NewClient(aClientSide: TClientSide): TRestClientDBNamed;
+    /// test HTTP Basic session cookies with and without rsoCookieSecure
+    procedure DoHttpBasicCookies;
   published
     /// test the SetWeak/SetWeakZero weak interface functions
     procedure WeakInterfaces;
@@ -1816,6 +1818,7 @@ var
   GroupID: TID;
   g: TIDDynArray;
 begin
+  DoHttpBasicCookies;
   fMain.ServicesRouting := TRestServerRoutingJsonRpc.ClientRouting;
   fMain.Server.ServicesRouting := TRestServerRoutingJsonRpc;
   GroupID := fMain.Server.Orm.MainFieldID(TAuthGroup, 'User');
@@ -1867,6 +1870,79 @@ begin
   Check(fMain.SetUser('User', 'synopse'));
   Test([1, 2, 3, 4, 5], 'restore allowed for everybody');
   FreeAndNil(fMain);
+end;
+
+procedure TTestServiceOrientedArchitecture.DoHttpBasicCookies;
+var
+  c: TRestClientDBNamed;
+  secure: boolean;
+
+  procedure TestCookies;
+  var
+    call: TRestUriParams;
+    p: PUtf8Char;
+    cookie, name, value, wrong, resp: RawUtf8;
+
+    procedure Ask(const header: RawUtf8; status: integer);
+    var
+      req: TRestUriParams;
+    begin
+      req.Init('root/Calculator.Add?n1=1&n2=2', 'GET', header, '');
+      req.RestAccessRights := @FULL_ACCESS_RIGHTS;
+      c.Server.Uri(req);
+      CheckEqual(req.OutStatus, status, 'HTTP Basic cookie');
+    end;
+
+  begin
+    c.SessionClose;
+    c.Server.AuthenticationUnregisterAll;
+    c.Server.AuthenticationRegister(TRestServerAuthenticationHttpBasic);
+    if secure then
+      c.Server.Options := c.Server.Options + [rsoCookieSecure]
+    else
+      c.Server.Options := c.Server.Options - [rsoCookieSecure];
+    // simulate a browser: replay exactly the cookie name sent by /auth
+    call.Init('root/auth', 'GET', 'Authorization: Basic VXNlcjpzeW5vcHNl', '');
+    call.RestAccessRights := @FULL_ACCESS_RIGHTS;
+    c.Server.Uri(call);
+    if not CheckEqual(call.OutStatus, HTTP_SUCCESS) then
+      exit;
+    p := FindNameValue(pointer(call.OutHead), 'SET-COOKIE:');
+    if not Check(p <> nil) then
+      exit;
+    p := GotoNextNotSpaceSameLine(p);
+    GetNextItem(p, ';', cookie);
+    Split(cookie, '=', name, value);
+    Check(value <> '');
+    if secure then
+    begin
+      CheckEqual(name, '__Secure-root');
+      Check(PosEx('; Secure', call.OutHead) > 0);
+      wrong := 'root=' + value;
+    end
+    else
+    begin
+      CheckEqual(name, 'root');
+      wrong := '__Secure-root=' + value;
+    end;
+    Ask('Cookie: ' + cookie, HTTP_SUCCESS);
+    Ask('', HTTP_FORBIDDEN);
+    Ask('Cookie: ' + wrong, HTTP_FORBIDDEN); // no fallback to another name
+    // the native client must preserve the same wire name
+    if Check(TRestClientAuthenticationHttpBasic.ClientSetUser(c, 'User', 'synopse')) then
+      CheckEqual(c.Uri('root/Calculator.Add?n1=1&n2=2', 'GET', @resp), HTTP_SUCCESS);
+  end;
+
+begin
+  for secure := false to true do
+  begin
+    c := NewClient(csBasic);
+    try
+      TestCookies;
+    finally
+      c.Free;
+    end;
+  end;
 end;
 
 type

@@ -1245,7 +1245,7 @@ type
     /// initialize the RESTful authentication method and its TAesSignature instance
     constructor Create(aServer: TRestServer); override;
     /// will check the caller signature
-    // - retrieve the session ID from "Cookie: ModelRoot=..." HTTP header
+    // - retrieve the session ID from the ModelRoot cookie, respecting rsoCookieSecure
     // - method execution is protected by TRestServer.Sessions.ReadOnlyLock
     function RetrieveSession(Ctxt: TRestServerUriContext): TAuthSession; override;
     /// compute a cookie as expected by RetrieveSession()
@@ -5684,7 +5684,7 @@ begin
   result := nil;
   if fServer.AuthenticationBearerHeader = nil then
     exit; // paranoid
-  c := Ctxt.InputCookies^.FindCookie(fServer.Model.Root);
+  c := Ctxt.InCookieSearch(fServer.Model.Root);
   if c = nil then
     exit; // no cookie
   Ctxt.fSession := fServer.AuthenticationBearerHeader^.

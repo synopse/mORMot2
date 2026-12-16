@@ -1323,7 +1323,7 @@ class function TRestClientAuthentication.ClientGetSessionKey(
 var
   resp, hdr, name: RawUtf8;
   values: array[0..high(AUTH_N)] of TValuePUtf8Char;
-  cookie, eq: PUtf8Char;
+  cookie, nameStart, eq: PUtf8Char;
   a: integer;
 begin
   if (Sender.CallBackGet('auth', aNameValueParameters, resp,
@@ -1379,13 +1379,14 @@ begin
       if cookie = nil then
         exit; // no session cookie: use the default suaCRC32 algorithm
       cookie := GotoNextNotSpaceSameLine(cookie);
-      if IdemPChar(cookie, '__SECURE-') then
-        inc(cookie, 9); // e.g. if rsoCookieSecure is in Server.Options
-      eq := PosChar(cookie, '='); // bounded by #0, so never reads beyond hdr
+      nameStart := cookie; // skip the prefix for matching, not for storage
+      if IdemPChar(nameStart, '__SECURE-') then
+        inc(nameStart, 9); // e.g. if rsoCookieSecure is in Server.Options
+      eq := PosChar(nameStart, '='); // bounded by #0, so never reads beyond hdr
       if (eq <> nil) and
-         IdemPropNameU(name, cookie, eq - cookie) then
+         IdemPropNameU(name, nameStart, eq - nameStart) then
       begin
-        GetNextItem(cookie, ';', Sender.fSession.IDHexa8); // 'root=value'
+        GetNextItem(cookie, ';', Sender.fSession.IDHexa8); // '[__Secure-]root=value'
         exit;
       end;
       cookie := GotoNextLine(cookie);
