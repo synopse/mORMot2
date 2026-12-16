@@ -799,6 +799,9 @@ const
   // - even if FPC on CPU64 can handle bigger strings, consider other patterns
   _STRMAXSIZE = (800 shl 20) - 1;
 
+  _STREAM_THRESHOLD = 128 shl 10;
+  _STREAM_MINWRITE  = 4 shl 10;
+
   /// in-memory TBytes process will allow up to 800 MB
   // - used as high limit e.g. for TBufferWriter.FlushToBytes
   // - even if a dynamic array can handle PtrInt length, consider other patterns
@@ -14859,8 +14862,8 @@ begin
   else
   begin
     if (fDataCount = 0) or
-       ((fSize >= 128 shl 10) and // several fData[] when total size > 128KB
-        (Count >= 4 shl 10)) then // fData[] items should be > 4KB
+       ((fSize >= _STREAM_THRESHOLD) and  // several fData[] when total > 128KB
+        (Count >= _STREAM_MINWRITE)) then // fData[] items should be > 4KB
     begin
       if fDataCount = length(fData) then
         SetLength(fData, NextGrow(fDataCount));

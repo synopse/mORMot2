@@ -408,6 +408,7 @@ type
   // TTextWriter instance - as a TRawByteStringStream with twfRawByteStringStream
   // - twfDestIsShortString is set by CreateOwnedShort or with a TLocalWriter
   // - twfDestIsRawUtf8 is set by CreateOwnedStream(TTextWriterStackBuffer)
+  // and twfDestExpectsRawUtf8 would restore it even after promotion to TStream
   // - twfFlushNoAutoResize would forbid FlushToStream to adjust the internal
   // memory buffer size - see TTextWriter.FlushToStreamNoAutoResize property
   // - twfNoWriteToStreamException let WriteToStream silently fail - use
@@ -419,6 +420,7 @@ type
     twfRawByteStringStream,
     twfDestIsShortString,
     twfDestIsRawUtf8,
+    twfDestExpectsRawUtf8,
     twfFlushNoAutoResize,
     twfNoWriteToStreamException,
     twfBufferIsOnStack);
@@ -4646,9 +4648,13 @@ begin
   ReplaceLastComma(']');
 end;
 
+const
+  STREAM_PROMOTE = [twfDestExpectsRawUtf8, twfDestIsOwnedStream, twfRawByteStringStream];
+
 procedure TTextWriter.WriteToStream(data: pointer; len: PtrUInt);
 var
   written: PtrInt;
+  s: TRawByteStringStream;
 begin
   if Assigned(fOnFlushToStream) then
     fOnFlushToStream(data, len);
@@ -4656,10 +4662,20 @@ begin
     exit;
   if twfDestIsRawUtf8 in fFlags then // fDest is a RawUtf8 not a TStream
   begin
-    inc(fWrittenBytes, len);
-    Append(RawUtf8(fDest), data, len); // fDest may be nil = ''
-  end
-  else if Assigned(fDest) then
+    if (len < _STREAM_MINWRITE) or
+       (length(RawUtf8(fDest)) < _STREAM_THRESHOLD) then
+    begin
+      Append(RawUtf8(fDest), data, len); // fDest may be nil = ''
+      inc(fWrittenBytes, len);
+      exit;
+    end;
+    s := TRawByteStringStream.Create(RawByteString(fDest));
+    s.Seek(0, soEnd);
+    FastAssignNew(RawUtf8(fDest));
+    fDest := s;
+    fFlags := fFlags - [twfDestIsRawUtf8] + STREAM_PROMOTE;
+  end;
+  if Assigned(fDest) then
     if twfDestIsShortString in fFlags then
     begin // here fDest is a PShortString not a TStream
       inc(fWrittenBytes, len);
@@ -4702,7 +4718,7 @@ end;
 
 procedure TTextWriter.SetStream(aStream: TStream);
 begin
-  if fFlags * [twfDestIsRawUtf8, twfDestIsShortString] <> [] then
+  if fFlags * [twfDestIsRawUtf8, twfDestIsShortString, twfDestExpectsRawUtf8] <> [] then
     exit; // invalid call
   exclude(fFlags, twfRawByteStringStream);
   if fDest <> nil then
@@ -4795,7 +4811,14 @@ begin
   if twfDestIsRawUtf8 in fFlags then // fDest is a RawUtf8 not a TStream
     FastAssignUtf8(result, RawByteString(fDest)) // direct assign
   else if twfRawByteStringStream in fFlags then
-    TRawByteStringStream(fDest).GetAsText(fInitialStreamPosition, Len, result)
+  begin
+    TRawByteStringStream(fDest).GetAsText(fInitialStreamPosition, Len, result);
+    if twfDestExpectsRawUtf8 in fFlags then
+    begin
+      FreeAndNil(fDest);
+      fFlags := fFlags + [twfDestIsRawUtf8] - STREAM_PROMOTE;
+    end;
+  end
   else if TStream(fDest).InheritsFrom(TCustomMemoryStream) then
     FastSetString(result, PAnsiChar(TCustomMemoryStream(fDest).Memory) +
                             fInitialStreamPosition, Len)
@@ -4857,7 +4880,13 @@ procedure TTextWriter.CancelAll;
 begin
   if self = nil then
     exit; // avoid GPF
-  if fWrittenBytes <> 0 then
+  if twfDestExpectsRawUtf8 in fFlags then
+  begin
+    FreeAndNil(fDest);
+    fFlags := fFlags + [twfDestIsRawUtf8] - STREAM_PROMOTE;
+    fWrittenBytes := 0;
+  end
+  else if fWrittenBytes <> 0 then
     if twfDestIsRawUtf8 in fFlags then // fDest is a RawUtf8 not a TStream
     begin
       fWrittenBytes := 0;
