@@ -3180,6 +3180,14 @@ begin
         Check(db.Orm.Retrieve(99, r));
         CheckEqual(r.X, 4);
         CheckEqual(r.Y, 40);
+        Check(mem.Orm.UpdateField(TOrmTracked, 99, 'Y', [41]));
+        Check(storage.TrackChangesAndFlush);
+        Check(db.Orm.Retrieve(99, r));
+        CheckEqual(r.Y, 41);
+        Check(mem.Orm.UpdateField(TOrmTracked, 'X', [4], 'Y', [42]));
+        Check(storage.TrackChangesAndFlush);
+        Check(db.Orm.Retrieve(99, r));
+        CheckEqual(r.Y, 42);
       finally
         r.Free;
       end;
