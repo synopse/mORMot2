@@ -519,6 +519,7 @@ var
   bin: RawByteString;
   valid: boolean;
   obj, v: Variant;
+  cache: TOrmCacheTableDynArray;
 begin
   Check(IsSqlReserved('in'));
   Check(IsSqlReserved('iF'));
@@ -777,6 +778,24 @@ begin
     Check(VariantLoad(v, pointer(bin), @JSON_[mFast],
       PAnsiChar(bin) + length(bin)) <> nil);
     CheckEqual(VariantSaveMongoJson(v, modMongoStrict), '{"name":"John","int":1234}');
+    // The first ID empties the cache while the batch still has work to do.
+    SetLength(cache, 1);
+    with cache[0] do
+    begin
+      Init;
+      try
+        SetCacheAll;
+        SetValue(1, J);
+        Check(Exists(1));
+        FlushCacheEntries([1, 2]);
+        CheckEqual(CachedEntries, 0);
+        SetValue(2, J);
+        Check(Exists(2));
+        Check(not Exists(1));
+      finally
+        Clear;
+      end;
+    end;
   finally
     M.Free;
     T2.Free;
