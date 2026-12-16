@@ -1149,6 +1149,9 @@ begin
   Check(LoadJson(colors, JSON_COLORS, TypeInfo(TMustacheColors)));
   html := mustache.RenderData(colors, TypeInfo(TMustacheColors));
   CheckEqual(TrimU(html), RES_COLORS, 'RenderData1');
+  mustache := TSynMustache.Parse('{{#items}}{{name}}[{{missing}}]{{/items}}');
+  CheckEqual(mustache.RenderData(colors, TypeInfo(TMustacheColors)),
+    'red[]green[]blue[]');
   mustache := TSynMustache.Parse(
     '<h1>{{header}}</h1>'#13#10'{{#items}}'#13#10'{{#first}}'#13#10 +
     '<li><strong>{{name}}</strong></li>'#13#10'{{/}}'#13#10 +

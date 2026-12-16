@@ -1229,6 +1229,7 @@ begin
   else
   begin
     // try {{helper value}} or {{helper}}
+    TSynVarData(tmp).VType := varEmpty; // a missing helper leaves tmp unchanged
     GetHelperFromContext(ValueSpace, ValueName, tmp, {owned=}nil);
     if tmp.VType <= varNull then
       exit;
