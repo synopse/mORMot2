@@ -3228,6 +3228,13 @@ begin
         Check(db.Orm.Retrieve(1, r));
         CheckEqual(r.X, 10, 'first pending update');
         CheckEqual(r.Y, 20);
+        Check(db.Orm.Retrieve(2, r));
+        CheckEqual(r.X, 20, 'pending insert EngineUpdate');
+        CheckEqual(TOrmTrackedUnique(r).Code, 2);
+        Check(db.Orm.Retrieve(3, r));
+        CheckEqual(r.X, 3, 'pending insert UpdateOne');
+        CheckEqual(r.Y, 3);
+        CheckEqual(TOrmTrackedUnique(r).Code, 3);
       finally
         r.Free;
       end;
