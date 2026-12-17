@@ -168,16 +168,16 @@ end;
 constructor TWaptRouteSettings.Create;
 begin
   inherited Create;
-  RequireClientCertificate := true; // public WAPT locations must opt out explicitly
-  ConnectionAffinity := true;
+  // public WAPT locations must opt out of client certificates explicitly
+  SetOptions([hpoRequireClientCertificate, hpoConnectionAffinity]);
 end;
 
 procedure TWaptRouteSettings.Configure;
 var
   uri: TUri;
 begin
-  if not ReverseProxy then
-    ConnectionAffinity := false;
+  if not (hpoReverseProxy in Options) then
+    UnsetOptions([hpoConnectionAffinity]);
   if (ReturnStatus <> 0) or (Redirect <> '') then
   begin
     if fServeFile then
@@ -188,7 +188,7 @@ begin
   begin
     if Source = '' then
       EHttpProxyServer.RaiseUtf8('Missing WAPT source for %', [Path]);
-    if ReverseProxy then
+    if hpoReverseProxy in Options then
     begin
       if fServeFile or
          not uri.From(Source) or
@@ -198,8 +198,10 @@ begin
          (uri.Password <> '') then
         EHttpProxyServer.RaiseUtf8('Invalid WAPT HTTP origin for %', [Path]);
       // preserve the WAPT-specific defaults and allow explicit native opt-outs
-      DisableWebSocket := DisableWebSocket or not fWebSocket;
-      RejectRange := RejectRange or not fAllowRange;
+      if not fWebSocket then
+        SetOptions([hpoDisableWebSocket]);
+      if not fAllowRange then
+        SetOptions([hpoRejectRange]);
       RequestCallbacksHeadersOnly := true;
       if fForwardSslAuth then
         OnUpstreamRequest := ForwardIdentity;
@@ -221,7 +223,8 @@ end;
 function TWaptProxySettings.LoadUrlSettings(One: THttpProxyUrlSettings;
   const Json: RawUtf8): boolean;
 begin
-  result := inherited LoadUrlSettings(One, Json) and not One.Disabled;
+  result := inherited LoadUrlSettings(One, Json) and
+            not (hpoDisabled in One.Options);
   if result then
     (One as TWaptRouteSettings).Configure;
 end;

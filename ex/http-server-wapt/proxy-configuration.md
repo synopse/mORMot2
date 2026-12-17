@@ -721,6 +721,35 @@ The files rotate daily and can be collected by a log agent.
 
 ### Route fields and handlers
 
+Native route flags can be specified in the `options` array, as individual
+boolean fields, or both. For example, these two reverse routes have the
+same options:
+
+```hjson
+{ path: "/api/*"
+  source: "http://127.0.0.1:8080"
+  options: [reverse-proxy, rewrite-host]
+  require-client-certificate: false
+}
+```
+
+```hjson
+{ path: "/api/*"
+  source: "http://127.0.0.1:8080"
+  reverse-proxy: true
+  rewrite-host: true
+  require-client-certificate: false
+}
+```
+
+The array enables options in addition to the WAPT route defaults. An explicit
+boolean overrides both the array and the defaults, regardless of field order.
+For example, an empty array does not disable client-certificate verification;
+use `require-client-certificate: false` for a public route. Both
+`require-client-certificate` and `connection-affinity` default to true in WAPT
+(connection affinity is disabled for non-reverse routes). The native set names
+use the usual application-selected kebab-case RTTI naming.
+
 | Route field | Default or behavior |
 | --- | --- |
 | `path`, `strip-prefix` | `path` is required. `strip-prefix` is optional and defaults to retaining the full route path. |
@@ -734,7 +763,7 @@ The files rotate daily and can be collected by a log agent.
 | `disable-web-socket`, `reject-range` | Native reverse-proxy opt-outs (both default `false` in the base settings class); the WAPT switches above also map to them. Disallowed upgrades receive `400` and disallowed Range requests receive `501`, before dialing the origin or accepting a body. An invalid request can be rejected earlier by the HTTP parser. Local file/cache Range handling is unaffected. |
 | `send-remote-ip-response-header` | Default `false`. On admitted requests, the proxy emits its resolved frontend address as `X-Remote-IP` on native responses, including 101 and gateway failures. Forwarded addresses are resolved according to the existing trusted-proxy/explicit remote-IP header settings. Origin/callback copies of the field and all hyphen/underscore aliases are removed on this route. No header is generated for an unmatched request, parser failure, ACL/authentication denial or route policy rejection. |
 | `max-request-bytes` | Default `0`. Sets a route body limit in bytes. Zero or negative removes the route-specific limit. Greater limits cannot override a lower native limit. |
-| `connection-affinity` | Default `false`. Opt in to one dedicated HTTP/1.1 origin socket per frontend connection for connection-bound authentication (e.g. NTLM). Never share it with another client. |
+| `connection-affinity` | Default `true` for WAPT reverse routes (`false` in the native base settings). Opt out explicitly with `false`. Dedicates an HTTP/1.1 origin socket per frontend connection for connection-bound authentication (e.g. NTLM). Never share it with another client. |
 | `return-status`, `redirect` | Terminal handlers use no `source`. Use a status from 400 to 599 for a local error, or use `redirect` with an optional 301, 302, 303, 307, or 308 status. Redirect defaults to 302. ACLs and methods still apply. |
 | `request-headers`, `response-headers` | Optional header policy objects. See below. |
 

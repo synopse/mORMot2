@@ -834,6 +834,15 @@ type
   // - hpoNoXCache will purge any X-Cache: X-Served-By: Via: Age: headers
   // - hpoFastCgiWsgi makes fcgi:// sources pass SCRIPT_NAME/PATH_INFO for
   // a WSGI application instead of locating a physical script file
+  // - hpoDisabled disables processing of this route
+  // - hpoReverseProxy selects the async HTTP reverse proxy for an HTTP(S) source
+  // - hpoRewriteHost replaces the original Host with the origin authority (not TLS SNI)
+  // - hpoConnectionAffinity dedicates a plain HTTP/1.1 origin socket per frontend, never reconnecting
+  // - hpoRequireClientCertificate requires a verified TLS client certificate
+  // - hpoAllowInsecureBasic allows cleartext Basic authentication (trusted development only)
+  // - hpoDisableWebSocket rejects HTTP upgrades on reverse proxy routes with 400
+  // - hpoRejectRange rejects Range headers on reverse proxy routes with 501
+  // - hpoSendRemoteIPResponseHeader emits a trusted resolved X-Remote-IP on admitted responses
   THttpProxyUrlOption = (
     hpoNoSubFolder,
     hpoNoFolderHtmlIndex,
@@ -852,7 +861,16 @@ type
     hpoClientNormalizeCaseHash,
     hpoNoXProxyName,
     hpoNoXCache,
-    hpoFastCgiWsgi);
+    hpoFastCgiWsgi,
+    hpoDisabled,
+    hpoReverseProxy,
+    hpoRewriteHost,
+    hpoConnectionAffinity,
+    hpoRequireClientCertificate,
+    hpoAllowInsecureBasic,
+    hpoDisableWebSocket,
+    hpoRejectRange,
+    hpoSendRemoteIPResponseHeader);
   /// store THttpProxyUrl.Settings options for a given URI
   THttpProxyUrlOptions = set of THttpProxyUrlOption;
 
@@ -882,14 +900,11 @@ type
   /// define one URL content / THttpProxyUrl setting for THttpProxyServer
   THttpProxyUrlSettings = class(TSynAutoCreateFields)
   protected
-    fUrl, fSource, fPath, fStripPrefix, fAllowedIPs, fHost, fRedirect: RawUtf8;
-    fDisabled, fAsyncProxy, fRequireClientCertificate: boolean;
-    fRewriteHost, fAllowInsecureBasic, fRequestCallbacksHeadersOnly: boolean;
-    fConnectionAffinity: boolean;
-    fDisableWebSocket, fRejectRange, fSendRemoteIPResponseHeader: boolean;
     fOptions: THttpProxyUrlOptions;
     fMethods: TUriRouterMethods;
+    fRequestCallbacksHeadersOnly: boolean;
     fReturnStatus, fCacheControlMaxAgeSec: integer;
+    fUrl, fSource, fPath, fStripPrefix, fAllowedIPs, fHost, fRedirect: RawUtf8;
     fMaxRequestBytes: Int64;
     fHttpKeepAlive, fHttpHeadCacheSec, fHttpDirectGetKB, fHttpLimitPerSecond: integer;
     fFastCgiTimeoutSec, fCgiTimeoutSec, fCgiMaxProcesses, fCgiMaxOutputKB: integer;
@@ -910,15 +925,17 @@ type
   public
     /// setup the default values of this URL
     constructor Create; override;
-    /// allow to customize the processing options in a fluent calling interface
+    /// enable processing options without replacing existing ones (fluent API)
     function SetOptions(aOptions: THttpProxyUrlOptions): THttpProxyUrlSettings;
+    /// disable processing options without replacing existing ones (fluent API)
+    function UnsetOptions(aOptions: THttpProxyUrlOptions): THttpProxyUrlSettings;
     /// optional event handler when a remote URI connection is instantiated
     property OnRemoteClient: TOnHttpProxyUrlClient
       read fOnRemoteClient write fOnRemoteClient;
     /// optional event handler when a callback is to be called
     property OnRequest: TOnHttpProxyServerRequest
       read fOnRequest write fOnRequest;
-    /// optional per-route ACL after AllowedIPs and RequireClientCertificate
+    /// optional per-route ACL after AllowedIPs and hpoRequireClientCertificate
     // - return HTTP_SUCCESS to allow or an HTTP error to reject
     // - a buffered request can be checked again at dispatch; keep it side-effect free
     property OnAuthorize: TOnHttpServerRequest
@@ -945,9 +962,6 @@ type
     /// frontend authentication object or nonempty array of alternative schemes
     property Authentication: variant
       read fAuthentication write fAuthentication;
-    /// opt in to cleartext Basic authentication (trusted development only)
-    property AllowInsecureBasic: boolean
-      read fAllowInsecureBasic write fAllowInsecureBasic;
     /// TDocVariant to modify upstream end-to-end headers on reverse proxy routes
     // - string or string array replaces all lines, null or [] removes them
     // - +Name appends, ?Name sets only when absent (string or nonempty string array)
@@ -959,40 +973,12 @@ type
     // - same syntax as RequestHeaders; transport and identity fields are reserved
     property ResponseHeaders: variant
       read fResponseHeaders write fResponseHeaders;
-    /// select the async HTTP reverse proxy for this HTTP(S) source
-    property ReverseProxy: boolean
-      read fAsyncProxy write fAsyncProxy;
-    /// dedicate a plain HTTP/1.1 upstream socket to each frontend connection
-    // - requires ReverseProxy with a TCP origin; never silently reconnect
-    // - a different origin or authority requires a new frontend connection
-    property ConnectionAffinity: boolean
-      read fConnectionAffinity write fConnectionAffinity;
-    /// reject HTTP upgrades on this reverse-proxy route with 400
-    // - false (default) retains the native WebSocket handshake/relay behavior
-    property DisableWebSocket: boolean
-      read fDisableWebSocket write fDisableWebSocket;
-    /// reject any Range request header on this reverse-proxy route with 501
-    // - false (default) lets the origin select the representation
-    // - does not affect local files or cached HTTP(S) sources
-    property RejectRange: boolean
-      read fRejectRange write fRejectRange;
-    /// emit a trusted X-Remote-IP response header on admitted requests
-    // - false (default) leaves existing response header behavior unchanged
-    // - uses the resolved frontend address, not client or origin assertions
-    // - applies to native route responses, including reverse proxy 101/errors
-    property SendRemoteIPResponseHeader: boolean
-      read fSendRemoteIPResponseHeader write fSendRemoteIPResponseHeader;
     /// maximum accepted request body size, in bytes, for this route
     // - <= 0 disables the route limit, but not listener or transport limits
     // - applies before 100 Continue or upstream connect, including chunked
     // - this is not a response limit, nor a WebSocket message size limit
     property MaxRequestBytes: Int64
       read fMaxRequestBytes write fMaxRequestBytes;
-    /// replace the original HTTP Host with the configured origin authority
-    // - by default the original Host is preserved, when present
-    // - does not affect the upstream address or TLS SNI
-    property RewriteHost: boolean
-      read fRewriteHost write fRewriteHost;
     /// optional literal mount to remove from a matched path before dispatch
     // - e.g. '/static' for Path='/static/*'; otherwise keep the entire path
     // - must be a complete leading segment of the configured pattern
@@ -1003,18 +989,14 @@ type
     // - ACL routes reserve the location for all methods; Methods still limits dispatch
     property AllowedIps: RawUtf8
       read fAllowedIPs write fAllowedIPs;
-    /// reject requests without a verified TLS client certificate
-    property RequireClientCertificate: boolean
-      read fRequireClientCertificate write fRequireClientCertificate;
-    /// this source won't be processed if this property is set to true
-    property Disabled: boolean
-      read fDisabled write fDisabled;
     /// which methods are applied to the local Source folder or relayed to
     // the Remote server
     // - equals by default [urmGet, urmHead]
     property Methods: TUriRouterMethods
       read fMethods write fMethods;
-    /// refined the process of this URI definition
+    /// customize this URI; assigning Options replaces the whole set
+    // - use SetOptions/UnsetOptions to enable/disable individual options
+    // - AddFromFile accepts both named options and individual boolean properties
     property Options: THttpProxyUrlOptions
       read fOptions write fOptions;
     /// optional case-insensitive hostname glob, without port; requires Path
@@ -1341,6 +1323,12 @@ type
       const uri: RawUtf8 = ''): THttpProxyUrlSettings;
     /// append route definitions from a JSON object or array of objects
     // - uses the current RTTI property names, named method/option arrays and Path patterns
+    // - options add to constructor defaults; individual option names may also
+    // be used as boolean properties, overriding the array/defaults regardless
+    // of JSON field order (e.g. "reverseProxy":true, "rewriteHost":false)
+    // - option names are reserved for these aliases, including in descendants
+    // - explicitly use false to disable a constructor default; a saved set
+    // alone may not restore a disabled default when reloaded via AddFromFile
     // - applications may opt into human-friendly names at startup, e.g.
     // ! Rtti.ByClass[THttpProxyUrlSettings].Props.NameChangeCase(scKebabCase, true, true);
     // - nested class and enum/set RTTI is shared process-wide: choose the
@@ -2800,7 +2788,7 @@ begin
      (Settings.Redirect = '') then
     exit;
   if (Settings.Source <> '') or
-     Settings.ReverseProxy or
+     (hpoReverseProxy in Settings.Options) or
      Assigned(Settings.OnRequest) then
     EHttpProxyServer.RaiseUtf8('Return/redirect cannot use a source for %',
       [Settings.Path]);
@@ -3237,7 +3225,7 @@ begin
   end;
   if one.fFastCgiPrefix <> '' then
     AppendLine(Headers, ['X-Forwarded-Prefix: ', one.fFastCgiPrefix]);
-  if one.Settings.RewriteHost then
+  if hpoRewriteHost in one.Settings.Options then
     Host := '';
   result := true;
 end;
@@ -3666,7 +3654,7 @@ begin
   if http = nil then
     exit;
   keep := (Settings <> nil) and
-          Settings.ConnectionAffinity;
+          (hpoConnectionAffinity in Settings.Options);
   front := THttpAsyncServerConnection(Ctxt.Connection);
   affinity := nil;
   if front <> nil then
@@ -3789,7 +3777,7 @@ begin
       exchange.Policy.InitEvent(Ctxt, Settings.OnDownstreamResponseHeaders,
         Route.fResponsePolicy, ResponseValues);
       exchange.BufferSize := Route.fOwner.fStreamBufferBytes;
-      exchange.SendRemoteIPResponseHeader := Settings.SendRemoteIPResponseHeader;
+      exchange.SendRemoteIPResponseHeader := hpoSendRemoteIPResponseHeader in Settings.Options;
     end;
     exchange.Server := Server;
     exchange.Handle := Ctxt.AsyncHandle;
@@ -4353,7 +4341,7 @@ end;
 function THttpProxyUrlSettings.HasAccessPolicy: boolean;
 begin
   result := (fAllowedIPs <> '') or
-            fRequireClientCertificate or
+            (hpoRequireClientCertificate in fOptions) or
             not VarIsEmptyOrNull(fAuthentication) or
             Assigned(fOnAuthorize);
 end;
@@ -4363,6 +4351,13 @@ begin
   result := self;
   if result <> nil then
     fOptions := fOptions + aOptions;
+end;
+
+function THttpProxyUrlSettings.UnsetOptions(aOptions: THttpProxyUrlOptions): THttpProxyUrlSettings;
+begin
+  result := self;
+  if result <> nil then
+    fOptions := fOptions - aOptions;
 end;
 
 
@@ -4382,7 +4377,7 @@ begin
     fResponsePolicy, fResponseCapture);
   CompileProxyReturn(aSettings, fResponsePolicy, fRedirectTemplate, fRedirectCapture);
   if (fRequestPolicy <> nil) and
-     not aSettings.ReverseProxy then
+     not (hpoReverseProxy in aSettings.Options) then
     EHttpProxyServer.RaiseUtf8('request-headers requires reverse-proxy for %',
       [aSettings.Path]);
 end;
@@ -4503,7 +4498,7 @@ begin
     if not allowed then
       exit;
   end;
-  if fSettings.RequireClientCertificate then
+  if hpoRequireClientCertificate in fSettings.Options then
   begin
     conn := THttpAsyncServerConnection(Ctxt.Connection);
     allowed := (conn <> nil) and
@@ -4653,7 +4648,8 @@ begin
   // protected routes require a live async request context: never bypass auth
   if Http = nil then
     exit;
-  tls := (hsrHttps in Ctxt.ConnectionFlags) or fSettings.AllowInsecureBasic;
+  tls := (hsrHttps in Ctxt.ConnectionFlags) or
+         (hpoAllowInsecureBasic in fSettings.Options);
   req.Method := Ctxt.Method;
   req.Uri := Http^.CommandUri; // original, before any upstream URI rewriting
   req.Opaque := Ctxt.ConnectionID;
@@ -5408,7 +5404,7 @@ begin
   result := CreateUrlSettings;
   result.Url := localuri;
   result.Source := remoteuri;
-  result.fAsyncProxy := true;
+  result.SetOptions([hpoReverseProxy]);
   result.Methods := [urmGet, urmHead, urmPost, urmPut, urmDelete,
     urmOptions, urmPatch];
   result := AddUrl(result);
@@ -5471,6 +5467,52 @@ begin
       EHttpProxyServer.RaiseUtf8('Unknown "%" value "%"', [Name, value]);
 end;
 
+// skip the already validated option aliases, preserving the original JSON of
+// unrelated properties (e.g. RawJson or numeric values on descendant classes)
+function ProxyJsonWithoutOptionBooleans(const Json: RawUtf8;
+  const Fields: TDocVariantData): RawUtf8;
+var
+  r: TRttiCustom;
+  parser: TJsonParser;
+  p, e: PUtf8Char;
+  i: PtrInt;
+  w: TTextWriter;
+  temp: TTextWriterStackBuffer;
+begin
+  r := Rtti[TypeInfo(THttpProxyUrlOptions)];
+  parser.Init({strict=}true, nil);
+  p := GotoNextNotSpace(pointer(Json)) + 1; // skip initial '{'
+  w := TTextWriter.CreateOwnedStream(temp);
+  try
+    w.AddDirect('{');
+    for i := 0 to Fields.Count - 1 do
+    begin
+      parser.State := stPropName;
+      e := parser.GotoEnd(p);
+      if (e = nil) or
+         (e^ <> ':') then
+        EHttpProxyServer.RaiseU('Invalid proxy route settings');
+      parser.State := stValue;
+      e := parser.GotoEnd(e + 1);
+      if (e = nil) or
+         not (e^ in [',', '}']) or
+         ((e^ = '}') <> (i = Fields.Count - 1)) then
+        EHttpProxyServer.RaiseU('Invalid proxy route settings');
+      if r.GetEnumFromText(pointer(Fields.Names[i]), length(Fields.Names[i])) < 0 then
+      begin
+        w.AddNoJsonEscape(p, e - p);
+        w.AddComma;
+      end;
+      p := e + 1;
+    end;
+    w.CancelLastComma;
+    w.AddDirect('}');
+    w.SetText(result);
+  finally
+    w.Free;
+  end;
+end;
+
 function THttpProxyServerSettings.NormalizeUrlSettings(const Json: RawUtf8): RawUtf8;
 begin
   result := Json; // do nothing by default
@@ -5484,6 +5526,8 @@ var
   capture: TProxyHeaderCapturePlan;
   template: TProxyHeaderTemplate;
   authentication: THttpAuthBindings;
+  defaults, enabled, disabled: THttpProxyUrlOptions;
+  input: RawUtf8;
 begin
   // validate the exact expected JSON input format (less tolerant than RTTI)
   if not fields.InitJson(Json, JSON_FAST) or
@@ -5491,10 +5535,23 @@ begin
     EHttpProxyServer.RaiseU('Missing proxy route settings');
   ValidateProxySet(fields, 'methods', TypeInfo(TUriRouterMethods));
   ValidateProxySet(fields, 'options', TypeInfo(THttpProxyUrlOptions));
+  // preserve constructor defaults (e.g. WAPT client-certificate policies)
+  defaults := One.Options;
+  try
+    if fields.GetSetFromBooleans(TypeInfo(THttpProxyUrlOptions),
+         enabled, disabled) <> 0 then
+      input := ProxyJsonWithoutOptionBooleans(Json, fields)
+    else
+      input := Json;
+  except
+    on E: EDocVariant do
+      EHttpProxyServer.RaiseUtf8('Invalid proxy route options: %', [E.Message]);
+  end;
   // RTTI JSON decoding and compiling
-  if not ObjectLoadJson(One, Json, nil, [jpoHandleCustomVariants]) then
+  if not ObjectLoadJson(One, input, nil, [jpoHandleCustomVariants]) then
     EHttpProxyServer.RaiseU('Invalid proxy route settings');
-  if not One.Disabled then
+  One.Options := (defaults + One.Options + enabled) - disabled;
+  if not (hpoDisabled in One.Options) then
   begin
     if One.Path = '' then
       EHttpProxyServer.RaiseUtf8('Missing proxy path pattern in %', [One]);
@@ -5508,7 +5565,7 @@ begin
     end;
     CompileProxyHeaderPolicy(One.RequestHeaders, true, One.Path, policy, capture);
     if (policy <> nil) and
-       not One.ReverseProxy then
+       not (hpoReverseProxy in One.Options) then
       EHttpProxyServer.RaiseUtf8('request-headers requires reverse-proxy for %', [One.Path]);
     CompileProxyHeaderPolicy(One.ResponseHeaders, false, One.Path, policy, capture);
     ProxyHostPattern(One.Host); // validate at file load, even before Start
@@ -6284,7 +6341,7 @@ begin
     if (fSettings.Url[i].fVirtualHost = nil) or
        (fSettings.Url[i].Host <> '') then
       EHttpProxyServer.RaiseUtf8('Ambiguous virtual host route %', [fSettings.Url[i].Path])
-    else if fSettings.Url[i].RequireClientCertificate and
+    else if (hpoRequireClientCertificate in fSettings.Url[i].Options) and
             not (fSettings.Url[i].fVirtualHost.OptionalClientCertificates or
                  fSettings.Url[i].fVirtualHost.RequireClientCertificates) then
       EHttpProxyServer.RaiseUtf8('Client authentication disabled for %', [fSettings.Url[i].Path]);
@@ -6385,9 +6442,9 @@ begin
   for i := 0 to length(fSettings.Url) - 1 do
   begin
     s := fSettings.Url[i];
-    if s.Disabled then
+    if hpoDisabled in s.Options then
       continue;
-    if s.SendRemoteIPResponseHeader then
+    if hpoSendRemoteIPResponseHeader in s.Options then
       responsepolicies := true;
     if not VarIsEmptyOrNull(s.ResponseHeaders) then
     begin
@@ -6417,7 +6474,7 @@ begin
       authroutes := true;
       include(hso, hsoHeadersUnfiltered);
     end;
-    if s.fAsyncProxy then
+    if hpoReverseProxy in s.fOptions then
     begin
       hso := hso + [hsoHeadersUnfiltered, hsoRelayWork];
       early := true; // also bound the buffered request before reading its body
@@ -6453,7 +6510,7 @@ begin
     // a front controller at the root has its own /favicon.ico file
     for i := 0 to length(fSettings.Url) - 1 do
       with fSettings.Url[i] do
-        if (not Disabled) and
+        if not (hpoDisabled in Options) and
            (FastCgiIndex <> '') and
            ((Url = '') or
             (Url = '/')) then
@@ -6611,7 +6668,7 @@ begin
     for i := 0 to high(fSettings.Url) do
     begin
       route := fSettings.Url[i];
-      if route.Disabled then
+      if hpoDisabled in route.Options then
         continue;
       if route.Path <> '' then
         include(fFlags, fLocationRouting)
@@ -6663,7 +6720,7 @@ begin
     for i := 0 to length(fSettings.Url) - 1 do
     begin
       s := fSettings.Url[i];
-      if s.Disabled then
+      if hpoDisabled in s.Options then
         continue;
       one := THttpProxyUrl.Create(s, self);
       PtrArrayAdd(fUrl, one);
@@ -6728,7 +6785,7 @@ begin
         begin
           // detects also 'http://unix:/path/to/socket.sock:/url/path'
           if one.fRemoteUri.From(s.Source) then
-            if s.fAsyncProxy then
+            if hpoReverseProxy in s.fOptions then
             begin
               // the ordinary asynchronous client currently supports TCP only
               if one.fRemoteUri.Layer = nlTcp then
@@ -6748,12 +6805,12 @@ begin
           end;
         end;
       one.fSource := hps;
-       if s.ConnectionAffinity and
-          ((hps <> hpsAsyncProxy) or
-           one.fRemoteUri.Https or
-           (one.fRemoteUri.Layer <> nlTcp)) then
-         EHttpProxyServer.RaiseUtf8(
-           'ConnectionAffinity requires a plain HTTP TCP reverse proxy for %', [s.Path]);
+      if (hpoConnectionAffinity in s.Options) and
+         ((hps <> hpsAsyncProxy) or
+          one.fRemoteUri.Https or
+          (one.fRemoteUri.Layer <> nlTcp)) then
+        EHttpProxyServer.RaiseUtf8(
+          'ConnectionAffinity requires a plain HTTP TCP reverse proxy for %', [s.Path]);
       if hps = hpsUndefined then
       begin
         if CheckOnly then
@@ -7394,7 +7451,7 @@ begin
   if (one = nil) or
      (PtrArrayFind(fUrl, one) < 0) then // ensure is a true THttpProxyUrl
     exit;
-  remoteip := one.Settings.SendRemoteIPResponseHeader;
+  remoteip := hpoSendRemoteIPResponseHeader in one.Settings.Options;
   if (one.fResponsePolicy = nil) and
      not remoteip then
     exit;
@@ -7497,7 +7554,7 @@ begin
   result := HTTP_NOTFOUND; // 404 by default
   one := Ctxt.RouteOpaque;
   if (one = nil) or
-     one.Settings.Disabled or
+     (hpoDisabled in one.Settings.Options) or
      (one.Source = hpsUndefined) then
     exit;
   // validate the request method
@@ -7549,14 +7606,14 @@ begin
   if (one.Source = hpsAsyncProxy) and
      (http <> nil) then
   begin
-    if one.Settings.DisableWebSocket and
+    if (hpoDisableWebSocket in one.Settings.Options) and
        ((hfConnectionUpgrade in http^.HeaderFlags) or
         (http^.Upgrade <> '')) then
     begin
       result := HTTP_BADREQUEST;
       exit;
     end;
-    if one.Settings.RejectRange and
+    if (hpoRejectRange in one.Settings.Options) and
        (FindNameValuePointer(pointer(http^.Headers), 'RANGE:', n) <> nil) then
     begin
       result := HTTP_NOTIMPLEMENTED;
@@ -7615,7 +7672,7 @@ begin
     exit;
   end;
   // gets exactly one trusted response identity
-  if one.Settings.SendRemoteIPResponseHeader and
+  if (hpoSendRemoteIPResponseHeader in one.Settings.Options) and
      (not Early or stream) then
     if not ComputeResponseHeader(http,
              THttpAsyncServerConnection(Ctxt.Connection).RemoteIP) or

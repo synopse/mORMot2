@@ -14667,18 +14667,18 @@ var
       begin
         AllowedIPs := LOOPBACK;
         ResponseHeaders := _Json(POLICY);
-        SendRemoteIPResponseHeader := true;
+        SetOptions([hpoSendRemoteIPResponseHeader]);
       end;
       with cfg.AddAsyncProxy(target, '/alternate') do
       begin
         AllowedIPs := LOOPBACK;
         ResponseHeaders := _Json(POLICY);
-        SendRemoteIPResponseHeader := true;
+        SetOptions([hpoSendRemoteIPResponseHeader]);
       end;
       with cfg.AddAsyncProxy(target, '/denied') do
       begin
         AllowedIPs := '198.51.100.42';
-        SendRemoteIPResponseHeader := true;
+        SetOptions([hpoSendRemoteIPResponseHeader]);
       end;
       with cfg.AddAsyncProxy(target, '/tls-auth') do
       begin
@@ -15904,24 +15904,24 @@ begin
     end;
     with settings.AddAsyncProxy(uri, 'api') do
     begin
-      RewriteHost := true; // explicit nginx-like origin authority
+      SetOptions([hpoRewriteHost]); // explicit nginx-like origin authority
       OnDownstreamResponseHeaders := env.EditHeaders;
     end;
     with settings.AddAsyncProxy(uri, 'remote-ip') do
     begin
-      SendRemoteIPResponseHeader := true;
+      SetOptions([hpoSendRemoteIPResponseHeader]);
       OnDownstreamResponseHeaders := env.EditHeaders;
     end;
     with settings.AddAsyncProxy(uri, 'remote-ip-buffered') do
     begin
-      SendRemoteIPResponseHeader := true;
+      SetOptions([hpoSendRemoteIPResponseHeader]);
       OnUpstreamRequest := env.ForwardStream; // force buffering for this test
     end;
     settings.AddEvent(env.LocalEcho, 'local-echo').Methods := [urmPost];
     with settings.AddEvent(env.LocalEcho, 'local-remote-ip') do
     begin
       Methods := [urmPost];
-      SendRemoteIPResponseHeader := true;
+      SetOptions([hpoSendRemoteIPResponseHeader]);
     end;
     with settings.AddAsyncProxy(uri, 'limit-buffered') do
       MaxRequestBytes := 4;
@@ -15935,14 +15935,14 @@ begin
       MaxRequestBytes := 16 shl 20;
       OnUpstreamRequest := env.ForwardStream;
       RequestCallbacksHeadersOnly := true;
-      ConnectionAffinity := true;
+      SetOptions([hpoConnectionAffinity]);
     end;
     with settings.AddAsyncProxy(uri, 'limit-streamed-independent') do
     begin
       MaxRequestBytes := 16 shl 20;
       OnUpstreamRequest := env.ForwardStream;
       RequestCallbacksHeadersOnly := true;
-      ConnectionAffinity := false;
+      UnsetOptions([hpoConnectionAffinity]);
     end;
     with settings.AddAsyncProxy(uri) do
     begin
@@ -15970,10 +15970,10 @@ begin
     begin
       Path := '/auth-buffered/*';
       StripPrefix := '/auth-buffered';
-      SendRemoteIPResponseHeader := true;
+      SetOptions([hpoSendRemoteIPResponseHeader]);
       Authentication := _Json('{"mode":"basic","realm":"buffered",' +
         '"users":{"reader":"secret"}}');
-      AllowInsecureBasic := true;
+      SetOptions([hpoAllowInsecureBasic]);
       RequestHeaders := _Json('{"X-Policy-URI":"$remote_user|$auth_scheme|' +
         '$http_authorization|$http_x_remote_user"}');
       ResponseHeaders := _Json('{"X-Auth-Test":"$remote_user|$auth_scheme"}');
@@ -15982,7 +15982,7 @@ begin
     begin
       Path := '/negotiate-buffered/*';
       StripPrefix := '/negotiate-buffered';
-      SendRemoteIPResponseHeader := true;
+      SetOptions([hpoSendRemoteIPResponseHeader]);
       Authentication := _Json('{"mode":"negotiate-test"}');
       RequestHeaders := _Json('{"X-Policy-URI":"$remote_user|$auth_scheme|' +
         '$http_authorization|$http_x_remote_user"}');
@@ -15995,7 +15995,7 @@ begin
       StripPrefix := '/negotiate-alternative';
       Authentication := _Json('[{"mode":"negotiate-test"},' +
         '{"mode":"basic","realm":"alternative","users":{"reader":"secret"}}]');
-      AllowInsecureBasic := true;
+      SetOptions([hpoAllowInsecureBasic]);
       RequestHeaders := _Json('{"X-Policy-URI":"$remote_user|$auth_scheme|' +
         '$http_authorization|$http_x_remote_user"}');
       ResponseHeaders := _Json('{"X-Auth-Test":"$remote_user|$auth_scheme"}');
@@ -16014,21 +16014,18 @@ begin
     if not Check(listener <> nil, 'buffered origin listener') then
       exit;
     settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port,
-      'wire-buffered').SendRemoteIPResponseHeader := true;
+      'wire-buffered').SetOptions([hpoSendRemoteIPResponseHeader]);
     with settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire-affinity') do
     begin
-      ConnectionAffinity := true;
-      SendRemoteIPResponseHeader := true;
+      SetOptions([hpoConnectionAffinity, hpoSendRemoteIPResponseHeader]);
     end;
     with settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire-restricted') do
     begin
-      DisableWebSocket := true;
-      RejectRange := true;
-      SendRemoteIPResponseHeader := true;
+      SetOptions([hpoDisableWebSocket, hpoRejectRange, hpoSendRemoteIPResponseHeader]);
     end;
     with settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire-callbacks') do
     begin
-      SendRemoteIPResponseHeader := true;
+      SetOptions([hpoSendRemoteIPResponseHeader]);
       RequestCallbacksHeadersOnly := true;
       OnAuthorize := env.AuthorizeStream;
       OnUpstreamRequest := env.ForwardStream;
@@ -16036,7 +16033,7 @@ begin
     with settings.AddAsyncProxy('http://127.0.0.1:' + env.RefusedPort, 'down-buffered') do
     begin
       ResponseHeaders := _Json('{"X-Policy-Error":"$request_uri","Server":null}');
-      SendRemoteIPResponseHeader := true;
+      SetOptions([hpoSendRemoteIPResponseHeader]);
     end;
     proxy := THttpProxyServer.Create(settings);
     proxy.Start;
@@ -16418,15 +16415,13 @@ begin
       OnUpstreamRequest := env.ForwardIdentity;
     with settings.AddAsyncProxy(target, '/protected') do
     begin
-      RequireClientCertificate := true;
-      SendRemoteIPResponseHeader := true;
+      SetOptions([hpoRequireClientCertificate, hpoSendRemoteIPResponseHeader]);
       OnUpstreamRequest := env.ForwardIdentity;
     end;
     Check(FileFromString('protected package', fileName));
     with settings.AddFolder(folder, '/files') do
     begin
-      RequireClientCertificate := true;
-      SendRemoteIPResponseHeader := true;
+      SetOptions([hpoRequireClientCertificate, hpoSendRemoteIPResponseHeader]);
     end;
     settings.AddAsyncProxy(target); // public fallback must not receive /files POST
     proxy := THttpProxyServer.Create(settings);
@@ -18183,11 +18178,14 @@ type
   protected
     fCustomValue: integer;
     fCustomJson: RawJson;
+    fCustomFlag: boolean;
   published
     property CustomValue: integer
       read fCustomValue write fCustomValue;
     property CustomJson: RawJson
       read fCustomJson write fCustomJson;
+    property CustomFlag: boolean
+      read fCustomFlag write fCustomFlag;
   end;
 
   TTestProxySettings = class(THttpProxyServerSettings)
@@ -18196,6 +18194,7 @@ type
     function NormalizeUrlSettings(const Json: RawUtf8): RawUtf8; override;
   public
     Created, Normalized: integer;
+    DefaultOptions: THttpProxyUrlOptions;
     MalformedNormalization: boolean;
     constructor Create; override;
     function ShowLocation(Ctxt: THttpServerRequestAbstract; const Uri: TUriMatchName;
@@ -18241,6 +18240,7 @@ function TTestProxySettings.CreateUrlSettings: THttpProxyUrlSettings;
 begin
   inc(Created);
   result := inherited CreateUrlSettings;
+  result.SetOptions(DefaultOptions);
 end;
 
 function TTestProxySettings.NormalizeUrlSettings(const Json: RawUtf8): RawUtf8;
@@ -18549,7 +18549,7 @@ var
       result.Path := Path;
       result.Methods := [urmGet, urmHead, urmPost];
       result.Authentication := JsonToVariant(Authentication);
-      result.AllowInsecureBasic := true;
+      result.SetOptions([hpoAllowInsecureBasic]);
       result.ResponseHeaders := _Json('{"X-Test-User":"$remote_user",' +
         '"X-Test-Scheme":"$auth_scheme","X-Test-Cred":"$http_authorization",' +
         '"X-Test-Identity":"$http_x_remote_user"}');
@@ -18649,12 +18649,12 @@ var
         '"users":{"reader":"other"}}');
       route := Add('/tls-only', '{"mode":"basic","realm":"tls",' +
         '"users":{"reader":"secret"}}');
-      route.AllowInsecureBasic := false;
+      route.UnsetOptions([hpoAllowInsecureBasic]);
       Add('/custom', '{"mode":"basic-test-db","realm":"custom"}');
       route := Add('/denied', '{"mode":"basic-test-db","realm":"denied"}');
       route.AllowedIPs := '192.0.2.1';
       route := Add('/cert', '{"mode":"basic-test-db","realm":"cert"}');
-      route.RequireClientCertificate := true;
+      route.SetOptions([hpoRequireClientCertificate]);
       // JSON serialization handles platform-dependent file names.
       filejson := VariantSaveJson(_Obj(['mode', 'digest', 'realm', 'one',
         'file-name', StringToUtf8(cred1), 'algo', 'sha256']));
@@ -18824,6 +18824,122 @@ var
     end;
   end;
 
+  procedure CheckRouteOptions(NewCase: TSetCase);
+  const
+    DEFAULTS: THttpProxyUrlOptions = [hpoRequireClientCertificate, hpoConnectionAffinity];
+  var
+    parsed: TTestProxySettings;
+    route: THttpProxyUrlSettings;
+    name: TFileName;
+    proxy, cert, cache, rew, prefix, arrayvalue, custom, customflag, raw: RawUtf8;
+    bak: boolean;
+
+    procedure Add(const Extra: RawUtf8; const Expected: THttpProxyUrlOptions);
+    begin
+      Check(FileFromString(prefix + Extra + '}', name));
+      try
+        CheckEqual(parsed.AddFromFile(name), 1);
+      except
+        on E: EHttpProxyServer do
+          EHttpProxyServer.RaiseUtf8('Case % - %: %',
+            [ord(NewCase), Extra, E.Message]);
+      end;
+      route := parsed.Url[high(parsed.Url)];
+      Check(route.Options = Expected, 'route option overlay');
+    end;
+
+    procedure Invalid(const Extra: RawUtf8);
+    var
+      count: integer;
+    begin
+      count := length(parsed.Url);
+      Check(FileFromString(prefix + Extra + '}', name));
+      try
+        parsed.AddFromFile(name);
+        CheckUtf8(false, 'invalid route options % should raise', [Extra]);
+      except
+        on E: EHttpProxyServer do
+          Check(Pos('entry 1', E.Message) > 0, 'file entry context');
+      end;
+      CheckEqual(length(parsed.Url), count, 'invalid options never add routes');
+    end;
+
+  begin
+    name := TempDir + 'proxy-options.json';
+    parsed := TTestProxySettings.Create;
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    try
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      Rtti.ByClass[TTestProxyUrlSettings].Props.NameChangeCase(NewCase, true, true);
+      case NewCase of
+        scKebabCase:
+          begin
+            proxy := 'reverse-proxy';
+            cert := 'require-client-certificate';
+            cache := 'no-xcache';
+            rew := 'rewrite-host';
+            arrayvalue := 'reverse-proxy';
+            custom := 'custom-json';
+            customflag := 'custom-flag';
+          end;
+        scLowerCaseFirst:
+          begin
+            proxy := 'reverseProxy';
+            cert := 'requireClientCertificate';
+            cache := 'noXCache';
+            rew := 'rewriteHost';
+            arrayvalue := 'reverseProxy';
+            custom := 'customJson';
+            customflag := 'customFlag';
+          end;
+      else
+        begin
+          proxy := 'ReverseProxy';
+          cert := 'RequireClientCertificate';
+          cache := 'NoXCache';
+          rew := 'RewriteHost';
+          arrayvalue := 'hpoReverseProxy';
+          custom := 'CustomJson';
+          customflag := 'CustomFlag';
+        end;
+      end;
+      prefix := '{"path":"/options","source":"' + ORIGIN + '"';
+      parsed.DefaultOptions := DEFAULTS; // model TWaptRouteSettings constructor
+      Add(',"options":["' + arrayvalue + '"]', DEFAULTS + [hpoReverseProxy]);
+      Add(',"' + proxy + '":true', DEFAULTS + [hpoReverseProxy]);
+      Add(',"options":[]', DEFAULTS);
+      Add(',"disabled":true', DEFAULTS + [hpoDisabled]);
+      // a JSON alias must not round-trip unrelated descendant values via variant
+      Add(',"' + custom + '":{"precise":1.234567890123456789}', DEFAULTS);
+      raw := RawUtf8(TTestProxyUrlSettings(route).CustomJson);
+      Add(',"' + proxy + '":true,"' + custom +
+        '":{"precise":1.234567890123456789},"' + customflag + '":true',
+        DEFAULTS + [hpoReverseProxy]);
+      CheckEqual(RawUtf8(TTestProxyUrlSettings(route).CustomJson), raw, 'preserve RawJson');
+      Check(TTestProxyUrlSettings(route).CustomFlag, 'preserve descendant boolean');
+      Add(',"' + cert + '":false,"options":["' + arrayvalue + '"],"' +
+        cache + '":true', [hpoConnectionAffinity, hpoReverseProxy, hpoNoXCache]);
+      Add(',"options":["' + arrayvalue + '"],"' + proxy + '":false,"' +
+        rew + '":true', DEFAULTS + [hpoRewriteHost]);
+      Add(',"' + proxy + '":false,"' + rew + '":true,"options":["' +
+        arrayvalue + '"]', DEFAULTS + [hpoRewriteHost]);
+      Check(route.SetOptions([hpoNoSubFolder]) = route);
+      Check(route.UnsetOptions([hpoRewriteHost]) = route);
+      Check(route.Options = DEFAULTS + [hpoNoSubFolder]);
+      Invalid(',"' + cert + '":"false"');
+      Invalid(',"' + cert + '":null');
+      Invalid(',"' + cert + '":0');
+      Invalid(',"' + cert + '":false,"hpoRequireClientCertificate":true');
+      Invalid(',"requestCallbacksHeadersOnly":true');
+      Invalid(',"unknown-option":true');
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+      Rtti.ByClass[TTestProxyUrlSettings].Props.NameChangeCase(scNoTrim, true, true);
+      parsed.Free;
+      DeleteFile(name);
+    end;
+  end;
+
   procedure CheckRouteFile(KebabCase: boolean);
   const
     BAD_POLICY: array[0..21] of RawUtf8 = (
@@ -18881,18 +18997,19 @@ var
       CheckEqual(parsed.AddFromFile(name), 2, 'route array');
       if Check(length(parsed.Url) = 3) then
       begin
-        Check(parsed.Url[1].ReverseProxy, 'native JSON reverse proxy flag');
-        Check(parsed.Url[1].DisableWebSocket and parsed.Url[1].RejectRange and
-          parsed.Url[1].SendRemoteIPResponseHeader, 'native JSON boolean policies');
-        Check(not (parsed.Url[2].DisableWebSocket or parsed.Url[2].RejectRange or
-          parsed.Url[2].SendRemoteIPResponseHeader), 'backward-compatible defaults');
+        Check(hpoReverseProxy in parsed.Url[1].Options, 'native JSON reverse proxy flag');
+        Check([hpoDisableWebSocket, hpoRejectRange, hpoSendRemoteIPResponseHeader] <=
+          parsed.Url[1].Options, 'native JSON boolean policies');
+        Check(parsed.Url[2].Options = [], 'backward-compatible defaults');
         CheckEqual(parsed.Url[1].MaxRequestBytes, Int64(1) shl 32);
         CheckEqual(parsed.Url[2].MaxRequestBytes, 0);
         Check(parsed.Url[1].Methods = [urmGet, urmPost], 'HTTP method names');
-        Check(parsed.Url[1].Options = [hpoNoFolderHtmlIndex, hpoPublishSha256],
+        Check(parsed.Url[1].Options = [hpoNoFolderHtmlIndex, hpoPublishSha256,
+          hpoReverseProxy, hpoDisableWebSocket, hpoRejectRange, hpoSendRemoteIPResponseHeader],
           'option names');
         if KebabCase then
-          Check(PosEx('"options":["no-folder-html-index","publish-sha-256"]',
+          Check(PosEx('"options":["no-folder-html-index","publish-sha-256","reverse-proxy",' +
+            '"disable-web-socket","reject-range","send-remote-ip-response-header"]',
             ObjectToJson(parsed.Url[1])) > 0, 'kebab-case set serialization');
         CheckEqual(parsed.Url[1].StripPrefix, '/async');
         CheckEqual(parsed.Url[1].MemCache.MaxSizeKB, 64, 'nested property name');
@@ -18968,9 +19085,8 @@ var
         begin
           CheckEqual(parsed.Url[3].Path, '/hjson/*');
           CheckEqual(parsed.Url[3].Source, ORIGIN);
-          Check(parsed.Url[3].ReverseProxy and parsed.Url[3].RewriteHost);
           Check(parsed.Url[3].Methods = [urmGet, urmPost]);
-          Check(parsed.Url[3].Options = [hpoNoFolderHtmlIndex]);
+          Check(parsed.Url[3].Options = [hpoNoFolderHtmlIndex, hpoReverseProxy, hpoRewriteHost]);
           Check(PosEx('"X-Policy-URI":"$request_uri"', ObjectToJson(parsed.Url[3])) > 0);
           Check(PosEx('"+Set-Cookie":["a=1","b=2"]', ObjectToJson(parsed.Url[3])) > 0);
           Check(PosEx('"?X-Policy-Default":"yes"', ObjectToJson(parsed.Url[3])) > 0);
@@ -19122,13 +19238,13 @@ begin
     settings.Server.ServerName := 'proxyfactory';
     settings.DiskCache.Path := cache;
     url := settings.AddFolder(root, 'static');
-    url.SendRemoteIPResponseHeader := true;
-    url.RejectRange := true; // does not change local-file range handling
-    url.Options := [hpoPublishMd5, hpoPublishSha256];
+    // hpoRejectRange does not change local-file range handling
+    url.Options := [hpoSendRemoteIPResponseHeader, hpoRejectRange,
+                    hpoPublishMd5, hpoPublishSha256];
     url.RejectCsv := '*.secret';
     url := settings.AddFolder(root, 'flat');
     url.Options := [hpoNoSubFolder, hpoNoFolderHtmlIndex];
-    settings.AddProxy(ORIGIN, 'remote').SendRemoteIPResponseHeader := true;
+    settings.AddProxy(ORIGIN, 'remote').SetOptions([hpoSendRemoteIPResponseHeader]);
     settings.AddProxy('http://127.0.0.1:8882/files', 'noslash');
     url := settings.AddProxy(ORIGIN, 'slow');
     if fOwner.MultiThread then
@@ -19143,7 +19259,7 @@ begin
     url.Methods := [urmGet, urmPost];
     // #837: all URL helpers should call the virtual factory
     url := settings.AddFastCgi('fcgi://127.0.0.1:1/var/www', 'unused');
-    url.Disabled := true; // no FastCGI application needed here
+    url.SetOptions([hpoDisabled]); // no FastCGI application needed here
     fn := TempDir + 'proxyfactory.json';
     try
       if not CheckFailed(FileFromString(JsonEncode(['Path', '/json/*',
@@ -19165,6 +19281,9 @@ begin
     CheckRouteFile(false); // native RTTI defaults
     CheckRouteFile(true);  // application-selected kebab-case
     CheckRouteFile(false); // verify restoration of native names
+    CheckRouteOptions(scNoTrim);
+    CheckRouteOptions(scLowerCaseFirst);
+    CheckRouteOptions(scKebabCase);
     CheckLocations;
     CheckRouteAuthentication;
     proxy := TTestProxyServer.Create(settings);
