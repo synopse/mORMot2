@@ -1283,6 +1283,20 @@ type
   // - tasUnsupported identifies a provider requiring synchronous AfterAccept
   TNetTlsAcceptState = (tasReady, tasUnsupported, tasWantRead, tasWantWrite);
 
+  /// snapshot of the verified client leaf certificate of a TLS session
+  // - as optionally returned by INetTls.VerifiedClientCertificate method
+  TNetTlsClientCertificate = record
+    /// raw binary content of the client leaf certificate
+    Der: RawByteString;
+    /// RFC 2253 distinguished name of the certificate subject
+    Subject: RawUtf8;
+    /// RFC 2253 distinguished name of the certificate issuer
+    Issuer: RawUtf8;
+    /// compact uppercase hexadecimal of the certificate serial
+    Serial: RawUtf8;
+  end;
+  PNetTlsClientCertificate = ^TNetTlsClientCertificate;
+
   /// abstract definition of the TLS encrypted layer
   // - is implemented e.g. by the SChannel API on Windows by this unit, or
   // OpenSSL on POSIX if you include mormot.lib.openssl11 to your project
@@ -1332,11 +1346,10 @@ type
     // - returns empty if no local certificate is available (e.g. an anonymous client)
     // - optionally returns its signature algorithm hash, as with GetRawCert()
     function GetRawLocal(SignHashName: PRawUtf8 = nil): RawByteString;
-    /// the verified client leaf certificate in DER
-    // - returns empty outside a server-side connection with a verified client
-    // - optionally returns its RFC 2253 subject DN (UTF-8), cached at validation
-    // - Subject^ is always reset; on SChannel requires mormot.crypt.x509 to format
-    function VerifiedClientCertificate(Subject: PRawUtf8 = nil): RawByteString;
+    /// the verified client leaf certificate and its cached identity
+    // - false and cleared Cert outside a server-side verified client connection
+    // - the returned record is a consistent snapshot, including on renegotiation
+    function VerifiedClientCertificate(Cert: PNetTlsClientCertificate): boolean;
     /// receive some data from the TLS layer
     function Receive(Buffer: pointer; var Length: integer): TNetResult;
     /// check if there are some input data within the TLS buffers

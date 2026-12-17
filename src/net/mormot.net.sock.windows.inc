@@ -21,7 +21,7 @@ const
 
 const
   // default on Windows is 64, but we grow it to 512 for TPollSocketSelect
-  // as stated by Raymond Chen: "you can make FD_SET­SIZE bigger if you need to"
+  // as stated by Raymond Chen: "you can make FD_SETSIZE bigger if you need to"
   // https://devblogs.microsoft.com/oldnewthing/20161221-00/?p=94985
   // -> Xitami uses 1024 since 1996
   // -> safe since our TFDSet is INTERNAL to this unit, and never published :)
@@ -2606,7 +2606,7 @@ type
     procedure AddClientCa(Cert: pointer; const Origin: ShortString); overload;
     procedure ValidateClientCertificate(Socket: TNetSocket;
       var Context: TNetTlsContext; Ctxt: PSecHandle; CallAfter: boolean;
-      var VerifiedDer: RawByteString; var VerifiedSubject: RawUtf8);
+      var Verified: TNetTlsClientCertificate);
   public
     constructor Create(Socket: TNetSocket; var Context: TNetTlsContext);
     destructor Destroy; override;
@@ -2647,8 +2647,7 @@ type
     fTlsHostIndex: integer;
     fPeerInfo: TWinCertInfo;
     fVerifiedIdentitySafe: TLightLock;
-    fVerifiedClientCertificate: RawByteString;
-    fVerifiedClientSubject: RawUtf8;
+    fVerifiedClient: TNetTlsClientCertificate;
     procedure ValidateClientCertificate(CallAfter: boolean);
     procedure ESChannelRaiseError(const ctx: ShortString; res: cardinal);
     procedure CheckOK(const ctx: ShortString; res: integer);
@@ -2689,7 +2688,7 @@ type
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
     function GetRawLocal(SignHashName: PRawUtf8): RawByteString;
-    function VerifiedClientCertificate(Subject: PRawUtf8): RawByteString;
+    function VerifiedClientCertificate(Cert: PNetTlsClientCertificate): boolean;
     function Receive(Buffer: pointer; var Length: integer): TNetResult;
     function ReceivePending: integer;
     function Send(Buffer: pointer; var Length: integer): TNetResult;
@@ -2743,8 +2742,8 @@ begin
   if (Context.CertificateRaw = nil) and
      (Context.PrivateKeyFile <> '') then
   begin
-    // PEM identity: all key import/chain handling stays in mormot.core.os.security.
-    // An explicitly configured but missing file must never select MY instead.
+    // PEM identity: all key import/chain handling stays in mormot.core.os.security
+    // - an explicitly configured but missing file must never select MY instead
     if pfx = '' then
       raise ESChannel.Create('AfterBind: missing PEM certificate chain');
     key := StringFromFile(TFileName(Context.PrivateKeyFile));
@@ -2755,7 +2754,7 @@ begin
       if Assigned(Context.OnPrivatePassword) then
         password := Context.OnPrivatePassword(Socket, @Context, nil);
       fPemIdentity := TWinCertIdentity.CreatePem(pfx, key, password);
-      // Retain a separate reference so the existing destructor is unchanged.
+      // retain a separate reference so the existing destructor is unchanged
       fCertificate := CertDuplicateCertificateContext(fPemIdentity.Certificate);
       if fCertificate = nil then
         RaiseLastError('AfterBind: CertDuplicateCertificateContext', ESChannel);
@@ -2937,7 +2936,7 @@ end;
 
 procedure TSChannelServerContext.ValidateClientCertificate(Socket: TNetSocket;
   var Context: TNetTlsContext; Ctxt: PSecHandle; CallAfter: boolean;
-  var VerifiedDer: RawByteString; var VerifiedSubject: RawUtf8);
+  var Verified: TNetTlsClientCertificate);
 var
   res: cardinal;
   peer: mormot.core.os.security.PCCERT_CONTEXT;
@@ -2953,10 +2952,17 @@ var
   i, j: PtrInt;
   wasok, accepted: boolean;
   callback: TNetTlsContext;
-  subject: TAsnObject;
+
+  function FormatName(const Blob: CERT_NAME_BLOB): RawUtf8;
+  var
+    name: TAsnObject;
+  begin
+    FastSetRawByteString(name, Blob.pbData, Blob.cbData);
+    result := XNameAsRfc2253(name);
+  end;
+
 begin
-  VerifiedDer := '';
-  VerifiedSubject := '';
+  Finalize(Verified); // all managed strings reset to ''
   peer := nil;
   chain := nil;
   res := QueryContextAttributesW(Ctxt, SECPKG_ATTR_REMOTE_CERT_CONTEXT, @peer);
@@ -3094,15 +3100,17 @@ begin
     end;
     if policy.dwError = 0 then
     begin
-      FastSetRawByteString(VerifiedDer, peer^.pbCertEncoded, peer^.cbCertEncoded);
-      // the Windows certificate instance already exposes its DER Name
-      if Assigned(WinX509NameToRfc2253) and // injected from mormot.crypt.x509.pas
-        (peer^.pCertInfo <> nil) then
-      begin
-        FastSetRawByteString(subject, peer^.pCertInfo^.Subject.pbData,
-          peer^.pCertInfo^.Subject.cbData);
-        VerifiedSubject := WinX509NameToRfc2253(subject);
-      end;
+      FastSetRawByteString(Verified.Der, peer^.pbCertEncoded, peer^.cbCertEncoded);
+      // the Windows certificate instance already exposes both DER Names
+      if (Verified.Der <> '') and
+         (peer^.pCertInfo <> nil) then
+        with peer^.pCertInfo^ do
+        begin
+          Verified.Subject := FormatName(Subject);
+          Verified.Issuer := FormatName(Issuer);
+          Verified.Serial := AsnSerialToHex(pointer(SerialNumber.pbData),
+            SerialNumber.cbData, {Reverse=}true);
+        end;
     end;
   finally
     if chain <> nil then
@@ -3389,8 +3397,7 @@ begin
   fHelloSize := 0;
   fSizeMaxRecord := 0;
   fCipherName := '';
-  fVerifiedClientCertificate := '';
-  fVerifiedClientSubject := '';
+  Finalize(fVerifiedClient);
   fInputCount := 0;
   fOutputPos := 0;
   fOutputCount := 0;
@@ -3683,7 +3690,7 @@ begin
        (fTlsHostIndex <= 0) then
       raise ESChannel.Create('Unrecognized TLS server name');
   end;
-  // Pin the chosen credential before the callback's provider reference drops.
+  // pin the chosen credential before the callback's provider reference drops
   ctx := fAcceptContext.AcceptCert;
   if ctx = nil then
     raise ESChannel.Create('AfterAccept: missing AfterBind');
@@ -3820,37 +3827,34 @@ end;
 
 procedure TSChannelNetTls.ValidateClientCertificate(CallAfter: boolean);
 var
-  der: RawByteString;
-  subject: RawUtf8;
+  cert: TNetTlsClientCertificate;
 begin
   // a new validation round invalidates the previously exposed identity
   fVerifiedIdentitySafe.Lock;
   try
-    fVerifiedClientCertificate := '';
-    fVerifiedClientSubject := '';
+    Finalize(fVerifiedClient);
   finally
     fVerifiedIdentitySafe.UnLock;
   end;
   // callbacks must run outside the identity lock (they may inspect the peer)
   fServerContext.ValidateClientCertificate(fSocket, fAcceptContext, @fCtxt,
-    CallAfter, der, subject);
+    CallAfter, cert);
   fVerifiedIdentitySafe.Lock;
   try
-    fVerifiedClientCertificate := der;
-    fVerifiedClientSubject := subject;
+    fVerifiedClient := cert;
   finally
     fVerifiedIdentitySafe.UnLock;
   end;
 end;
 
-function TSChannelNetTls.VerifiedClientCertificate(Subject: PRawUtf8): RawByteString;
+function TSChannelNetTls.VerifiedClientCertificate(Cert: PNetTlsClientCertificate): boolean;
 begin
-  // never mix DER and DN from different validation rounds
+  // never mix metadata from different validation rounds
   fVerifiedIdentitySafe.Lock;
   try
-    result := fVerifiedClientCertificate;
-    if Subject <> nil then
-      Subject^ := fVerifiedClientSubject;
+    result := fVerifiedClient.Der <> '';
+    if Cert <> nil then
+      Cert^ := fVerifiedClient; // fast by-reference copy
   finally
     fVerifiedIdentitySafe.UnLock;
   end;
