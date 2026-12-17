@@ -1685,17 +1685,19 @@ begin
               fTasks.WaitFor(120 * MilliSecsPerSec);
             // Cleanup virtual method to be done before Destroy call
             c.CleanUp;
+            // flush pending console output
+            if c.fRunConsole <> '' then
+            begin
+              DoColor(ccGreen);
+              DoTextLn(['   ', c.fRunConsole]);
+              c.fRunConsole := '';
+            end;
             // notify console
             if c.AssertionsFailed = 0 then
               DoColor(ccLightGreen)
             else
               DoColor(ccLightRed);
             s := '';
-            if c.fRunConsole <> '' then
-            begin
-              Make(['   ', c.fRunConsole, CRLF], s);
-              c.fRunConsole := '';
-            end;
             Append(s, ['  Total failed: ', IntToThousandString(c.AssertionsFailed),
               ' / ', IntToThousandString(c.Assertions), ' - ', c.Ident]);
             if c.AssertionsFailed = 0 then
