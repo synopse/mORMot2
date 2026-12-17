@@ -2953,7 +2953,8 @@ var
   wasok, accepted: boolean;
   callback: TNetTlsContext;
 
-  function FormatName(const Blob: CERT_NAME_BLOB): RawUtf8;
+  function FormatName( // not Windows.CERT_NAME_BLOB on newer Delphi
+    const Blob: mormot.core.os.security.CERT_NAME_BLOB): RawUtf8;
   var
     name: TAsnObject;
   begin
