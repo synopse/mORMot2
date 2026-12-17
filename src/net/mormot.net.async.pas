@@ -832,8 +832,6 @@ type
   // - acoWritePollOnly and acoWriteNoLoop will be translated into
   // paoWritePollOnly/paoWriteNoLoop raw async TPollAsyncSockets options
   // - acoDebugReadWriteLog would make low-level send/receive logging
-  // - acoNoConnectionTrack would force to by-pass the internal Connections list
-  // if it is not needed - not used by now
   // - acoEnableTls flag for TLS support, via Windows SChannel or OpenSSL 1.1/3.x
   // - either acoThreadCpuAffinity or acoThreadSocketAffinity could be set: the
   // first for thread affinity to one CPU logic core, the 2nd for affinity to
@@ -858,7 +856,6 @@ type
     acoAuditLog,
     acoWritePollOnly,
     acoDebugReadWriteLog,
-    acoNoConnectionTrack,
     acoEnableTls,
     acoThreadCpuAffinity,
     acoThreadSocketAffinity,
@@ -937,8 +934,7 @@ type
       Address, Port: RawUtf8; // the remote server to connect to
     end;
     function AllThreadsStarted: boolean; virtual;
-    procedure AddGC(aConnection: TPollAsyncConnection; const aContext: ShortString;
-      aUnregister: boolean = false);
+    procedure AddGC(aConnection: TPollAsyncConnection; const aContext: ShortString);
     procedure DoGC;
     procedure FreeGC(var conn: TPollAsyncConnections);
     function ConnectionCreate(aSocket: TNetSocket; const aRemoteIp: TNetAddr;
@@ -1006,7 +1002,6 @@ type
     /// high-level access to a connection instance, from its handle
     // - use efficient O(log(n)) binary search
     // - could be executed e.g. from a TAsyncConnection.OnRead method
-    // - raise an exception if acoNoConnectionTrack option was defined
     // - returns nil if the handle was not found
     // - returns the maching instance, and caller should release the main lock as:
     // ! try ... finally UnLock(aLock); end;
@@ -1050,10 +1045,9 @@ type
     // - caller should have called Lock before this method is done
     function LockedConnectionSearch(Handle: TConnectionAsyncHandle): TAsyncConnection;
     /// remove an handle from the internal list, and close its connection
-    // - raise an exception if acoNoConnectionTrack option was defined
     // - could be executed e.g. from a TAsyncConnection.OnRead method
     function ConnectionRemove(Handle: TConnectionAsyncHandle): boolean;
-    /// call ConnectionRemove unless acoNoConnectionTrack is set
+    /// release a closed connection, including an unregistered initial request
     procedure EndConnection(connection: TAsyncConnection);
     /// create a copy of all live TAsyncConnection.Handle (i.e. not IsClosed)
     // - to be resolved using ConnectionFind() methods just before usage
@@ -4088,8 +4082,7 @@ begin
      (aPeer = self) or
      (fOwner = nil) or
      (aPeer.fOwner <> fOwner) or
-     not (acoRelayWork in fOwner.fOptions) or
-     (acoNoConnectionTrack in fOwner.fOptions) then
+     not (acoRelayWork in fOwner.fOptions) then
     exit;
   relay := TAsyncConnectionRelay.Create;
   try
@@ -4384,7 +4377,6 @@ function TAsyncConnection.EnableResume: boolean;
 begin
   result := false;
   if IsClosed or fOwner.Terminated or
-     (acoNoConnectionTrack in fOwner.fOptions) or
      HasAnyFlag([fSeparateWLock, fRelayActive]) then
     exit;
   // set while owning the endpoint lock, before a peer may notify us
@@ -4890,16 +4882,11 @@ end;
 {.$define GCVERBOSE} // help debugging
 
 procedure TAsyncConnections.AddGC(aConnection: TPollAsyncConnection;
-  const aContext: ShortString; aUnregister: boolean);
+  const aContext: ShortString);
 begin
   if (aConnection = nil) or // no Terminated check here to avoid leaks
      aConnection.SetFlag(fInGC) then // atomic claim: queue at most once
     exit;
-  // for acoNoConnectionTrack, only the GC owner releases the count
-  // and only if ConnectionNew had actually registered this instance
-  if aUnregister then
-    if aConnection.ClearFlag(fRegistered) then
-      LockedDec32(@fConnectionCount); // before publication to GC
   {$ifdef GCVERBOSE}
   if Assigned(fLogClass) then
     fLogClass.Add.Log(sllTrace, 'AddGC %', [aContext], aConnection);
@@ -5259,8 +5246,7 @@ var
 begin
   if (Handle <= 0) or
      (self = nil) or
-     Terminated or
-     (acoNoConnectionTrack in fOptions) then
+     Terminated then
     exit;
   wake := false;
   fConnectionLock.ReadOnlyLock;
@@ -5298,8 +5284,7 @@ var
 begin
   if (self = nil) or
      Terminated or
-     (Handle <= 0) or
-     (acoNoConnectionTrack in fOptions) then
+     (Handle <= 0) then
     exit;
   wake := false;
   fConnectionLock.ReadOnlyLock;
@@ -5532,8 +5517,7 @@ begin
     ProcessRelayWork(false); // writers joined; retire remaining queue references
   FreeAndNilSafe(fSockets);    // release main TAsyncConnectionsSockets
   // there may be some trailing connection instances to be released
-  if not (acoNoConnectionTrack in fOptions) then // we own them
-    ObjArrayClear(fConnection, {continueonexception=}true, @fConnectionCount);
+  ObjArrayClear(fConnection, {continueonexception=}true, @fConnectionCount);
   FreeGC(fGC1);
   FreeGC(fGC2);
 end;
@@ -5544,8 +5528,7 @@ begin
   inherited Destroy;
   // fIocpAccept was already drained and freed during Shutdown,
   // before the forwarded-event owner fSockets.fIocpRecvSend
-  if (acoNoConnectionTrack in fOptions) or
-     (fConnectionCount = 0) then
+  if fConnectionCount = 0 then
     exit;
   // they are normally no working connection anymore: time to free memory
   if Assigned(fLogClass) then
@@ -5681,15 +5664,10 @@ begin
     LockedAdd32(PCardinal(@fLastHandle)^, $80000000); // thread-safe reset to 0
     aConnection.fHandle := InterlockedIncrement(fLastHandle);
   end;
-  if acoNoConnectionTrack in fOptions then
-  begin
-    if not aConnection.SetFlag(fRegistered) then // owned by TAsyncConnections
-      LockedInc32(@fConnectionCount);
-  end
-  else if {$ifndef USE_WINIOCP} (fThreadReadPoll = nil) or {$endif}
-          (acoEnableTls in fOptions) or // ensures TLS connections are registered
-          aAddAndSubscribe then
-    // ProcessClientStart() won't delay SuscribeConnection + RegisterConnection
+  if {$ifndef USE_WINIOCP} (fThreadReadPoll = nil) or {$endif}
+     (acoEnableTls in fOptions) or // ensures TLS connections are registered
+     aAddAndSubscribe then
+    // ProcessClientStart() won't delay SubscribeConnection + RegisterConnection
     ConnectionAdd(aConnection);
   aConnection.AfterCreate; // Handle has been computed
   if acoVerboseLog in fOptions then
@@ -5719,8 +5697,7 @@ var
 
 begin
   result := nrNotImplemented;
-  if (acoNoConnectionTrack in fOptions) or
-     not (acoRelayWork in fOptions) then
+  if not (acoRelayWork in fOptions) then
     exit;
   result := nrNoSocket;
   if Terminated then
@@ -5857,8 +5834,7 @@ var
   sock: TNetSocket;
 begin
   result := nrNotImplemented;
-  if (not (acoRelayWork in fOptions)) or
-     (acoNoConnectionTrack in fOptions) then
+  if not (acoRelayWork in fOptions) then
     exit;
   result := nrNoSocket;
   if Terminated then
@@ -6055,9 +6031,6 @@ begin
      Terminated or
      (aHandle <= 0) then
     exit;
-  if acoNoConnectionTrack in fOptions then
-    EAsyncConnections.RaiseUtf8(
-      'Unexpected %.ConnectionFindAndLock(%)', [self, aHandle]);
   fConnectionLock.Lock(aLock);
   {$ifdef HASFASTTRYFINALLY}
   try
@@ -6124,8 +6097,7 @@ begin
   result := nil;
   if (self = nil) or
      Terminated or
-     (Handle <= 0) or
-     (acoNoConnectionTrack in fOptions) then
+     (Handle <= 0) then
     exit;
   fConnectionLock.ReadOnlyLock;
   {$ifdef HASFASTTRYFINALLY}
@@ -6150,8 +6122,7 @@ begin
   result := nrNotFound;
   if (self = nil) or
      Terminated or
-     (Handle <= 0) or
-     (acoNoConnectionTrack in fOptions) then
+     (Handle <= 0) then
     exit;
   fConnectionLock.ReadOnlyLock;
   try
@@ -6255,10 +6226,7 @@ end;
 
 procedure TAsyncConnections.EndConnection(connection: TAsyncConnection);
 begin
-  if acoNoConnectionTrack in fOptions then
-    AddGC(connection, 'EndConnection', {aUnregister=}true) // also at shutdown
-  else
-    ConnectionDelete(connection);
+  ConnectionDelete(connection);
 end;
 
 function TAsyncConnections.GetConnectionHandles: TConnectionAsyncHandleDynArray;
@@ -6439,8 +6407,7 @@ var
   start: Int64;
 begin
   if Terminated or
-     (fConnectionCount = 0) or
-     (acoNoConnectionTrack in fOptions) then
+     (fConnectionCount = 0) then
     exit;
   // update TAsyncConnection.fLastOperation according to fWasActive flag
   // call TAsyncConnection.ReleaseMemoryOnIdle and OnLastOperationIdle events
@@ -7003,8 +6970,7 @@ begin
     if aHttp10Port then
       connection.SetFlag(fHttp10Port);
     connection.fTlsDeadline := deadline;
-    if (deadline = 0) or
-       (acoNoConnectionTrack in fOptions) then
+    if deadline = 0 then
       result := fSockets.Start(connection)
     else if (fMaxTlsPending > 0) and
             (fSockets.fTlsPendingCount >= fMaxTlsPending) then
@@ -8173,9 +8139,6 @@ begin
   else if (aMethod = '') or
           (aUrl.Server = '') then
     result := nrNotFound
-  else if (aKeepAlive or Assigned(aOnIdle)) and
-          (acoNoConnectionTrack in fOwner.fOptions) then
-    result := nrNotImplemented
   else if aReuseHandle <> 0 then
     result := nrOk
   else
@@ -9755,7 +9718,6 @@ begin
     fInterning := AllocMem(SizeOf(fInterning^));
     fInterning.Init;
   end;
-  //include(aco, acoNoConnectionTrack);
   //include(aco, acoWritePollOnly);
   if hsoEnableTls in ProcessOptions then
     include(aco, acoEnableTls);

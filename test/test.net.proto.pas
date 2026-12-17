@@ -3112,13 +3112,11 @@ begin
       {$endif USE_WINIOCP}
       first := 0;
       if mode = 2 then
-        // no-track: test initial queued/processing requests, not idle subscribers
+        // test initial queued/processing requests without idle subscribers
         first := 4;
       srv := THttpAsyncServer.Create('8898', nil, nil, 'shutdown', threads);
       try
         shutdownsrv := srv;
-        if mode = 2 then
-          srv.Async.Options := srv.Async.Options + [acoNoConnectionTrack];
         srv.OnRequest := DoShutdownRequest;
         srv.WaitStarted(10);
         // HTTP/1.0 responses completed without needing asynchronous writes
@@ -3135,7 +3133,7 @@ begin
         end;
         CheckEqual(shutdownrequests, 16, 'fast requests');
         {$ifndef USE_WINIOCP}
-        if mode = 1 then
+        if threads = 2 then
           CheckEqual(srv.Async.ConnectionHigh, 0, 'fast requests not registered');
         {$endif USE_WINIOCP}
         for i := first to high(client) do
@@ -3214,7 +3212,9 @@ begin
         // explicitly exercise repeated Shutdown as well as the destructor
         srv.Shutdown; // stop HTTP keep-alive before terminating its workers
         srv.Async.Shutdown;
+        CheckEqual(srv.Async.ConnectionCount, 0);
         srv.Async.Shutdown;
+        CheckEqual(srv.Async.ConnectionCount, 0);
         FreeAndNil(srv);
         for i := first to high(client) do
           CheckUtf8(ClosedByServer(client[i].Sock), 'closed % mode=% round=%',
@@ -18897,12 +18897,11 @@ var
       content: RawUtf8;
     begin
       // on Windows 11, accessing the same file in a loop fails sometimes with
-      // error 43 - ensure we use a transient genuine file for each test
+      // ERROR_SHARING_VIOLATION - ensure transient genuine file for each test
       result := MakeString([TempDir, 'proxy-', InterlockedIncrement(nameindex)]);
       Join([prefix, Extra, '}'], content);
       Check(FileFromString(content, result), result);
       CheckEqual(StringFromFile(result), content, Extra);
-      ConsoleWrite([result,' = ', Extra]);
     end;
 
     procedure Add(const Extra: RawUtf8; const Expected: THttpProxyUrlOptions);
