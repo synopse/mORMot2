@@ -1555,9 +1555,8 @@ type
     // - on failure the caller still owns aStream and aOnDone is not called
     function SetAsyncRequestStream(aStream: TStream;
       const aOnDone: TOnHttpStreamDone): boolean;
-    /// verified TLS client leaf certificate in DER, or empty
-    // - optionally return the cached RFC 2253 subject DN, not a re-parsed DER
-    function VerifiedClientCertificate(Subject: PRawUtf8 = nil): RawByteString;
+    /// verified TLS client leaf certificate and its cached identity
+    function VerifiedClientCertificate(Cert: PNetTlsClientCertificate = nil): boolean;
     /// original numeric TCP peer text, including ::1, or empty for non-IP
     // - reuses the saved connection string without reformatting the address
     procedure GetPeerIP(var IP: RawUtf8);
@@ -8474,16 +8473,17 @@ begin
   end;
 end;
 
-function THttpAsyncServerConnection.VerifiedClientCertificate(Subject: PRawUtf8): RawByteString;
+function THttpAsyncServerConnection.VerifiedClientCertificate(
+  Cert: PNetTlsClientCertificate): boolean;
 begin
-  if fSecure = nil then
-  begin
-    result := '';
-    if Subject <> nil then
-      Subject^ := '';
-  end
+  if fSecure <> nil then
+    result := fSecure.VerifiedClientCertificate(Cert)
   else
-    result := fSecure.VerifiedClientCertificate(Subject);
+  begin
+    if Cert <> nil then
+      Finalize(Cert^);
+    result := false;
+  end;
 end;
 
 function THttpAsyncServerConnection.GetConnectionOpaque: PHttpServerConnectionOpaque;

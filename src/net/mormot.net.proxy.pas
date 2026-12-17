@@ -842,7 +842,8 @@ type
   // - hpoAllowInsecureBasic allows cleartext Basic authentication (trusted development only)
   // - hpoDisableWebSocket rejects HTTP upgrades on reverse proxy routes with 400
   // - hpoRejectRange rejects Range headers on reverse proxy routes with 501
-  // - hpoSendRemoteIPResponseHeader emits a trusted resolved X-Remote-IP on admitted responses
+  // - hpoSendRemoteIPResponseHeader replaces upstream X-Remote-IP (including
+  // underscore aliases) with the trusted resolved address on admitted responses
   THttpProxyUrlOption = (
     hpoNoSubFolder,
     hpoNoFolderHtmlIndex,
@@ -965,7 +966,9 @@ type
     /// TDocVariant to modify upstream end-to-end headers on reverse proxy routes
     // - string or string array replaces all lines, null or [] removes them
     // - +Name appends, ?Name sets only when absent (string or nonempty string array)
-    // - $request_uri, $remote_addr, $http_* etc. are compiled at startup
+    // - $request_uri, $remote_addr, $http_*, $ssl_client_* etc. are compiled at startup
+    // - reserved TLS identity fields can only be removed or set from their
+    // matching verified client certificate variable
     // - applied after native forwarding, before existing Pascal callbacks
     property RequestHeaders: variant
       read fRequestHeaders write fRequestHeaders;
@@ -1426,7 +1429,8 @@ type
   TProxyHeaderVariable = (
     phvLiteral, phvClientIP, phvRemoteIP, phvHost, phvScheme,
     phvUri, phvPath, phvMethod, phvStripPrefix, phvRemoteUser, phvAuthScheme,
-    phvHttpHeader);
+    phvSslClientVerify, phvSslClientSubject, phvSslClientIssuer,
+    phvSslClientFingerprint, phvSslClientSerial, phvHttpHeader);
   TProxyHeaderOperation = (
     phoSet, phoAppend, phoDefault);
   TProxyHeaderPart = record
@@ -1451,6 +1455,7 @@ type
     Text: PUtf8Char;
     Len: PtrInt;
     Ref: RawUtf8; // owner for a built-in value, nil for a borrowed header slice
+    OmitEmpty: boolean; // unavailable TLS identity must not produce an empty field
   end;
   TProxyHeaderValues = record
     Headers: RawUtf8; // shared owner of all $http_* slices (no buffer copy)
@@ -2269,26 +2274,31 @@ begin
   end;
 end;
 
-function IdemHeaderSep(h, up: PUtf8Char; l: PtrInt; append: AnsiChar): boolean;
+function IdemHeaderSep(h, up: PUtf8Char; l: PtrInt; append: AnsiChar;
+  Normalize: boolean = true): PtrInt;
 var
   c: AnsiChar;
   tmp: array[0..31] of AnsiChar; // need only the beginning of each header
 begin
-  result := false;
+  result := -1;
   if l < 2 then
     exit;
-  // search StringReplaceChars(Name, '_', '-') + append
-  if l > pred(high(tmp)) then
-    l := pred(high(tmp));
-  PWord(tmp + l)^ := ord(append);
+  if l > high(tmp) - 1 then
+  begin
+    if not Normalize then
+      exit; // exact matching, not prefix matching
+    l := high(tmp) - 1;
+  end;
+  PWord(@tmp[l])^ := ord(append); // reserve two bytes for delimiter and #0
   repeat
     dec(l);
     c := h[l];
-    if c = '_' then
+    if Normalize and
+       (c = '_') then
       c := '-';
     tmp[l] := c;
   until l = 0;
-  result := IdemPCharSep(@tmp, up) >= 0;
+  result := IdemPCharSep(@tmp, up);
 end;
 
 function ProxyHeaderNameEqual(const A, B: RawUtf8): boolean;
@@ -2306,10 +2316,7 @@ var
   l: PtrInt;
 begin
   result := false;
-  l := length(Name);
-  if (l = 0) or
-     not HttpTokenValid(pointer(Name), l) then
-    exit;
+  l := length(Name); // already validated by CompileProxyHeaderPolicy
   if IdemHeaderSep(pointer(Name),
        'STATUS:|CONTENT-LENGTH:|CONTENT-TYPE:|CONTENT-ENCODING:|' +
        'ACCEPT-ENCODING:|CONNECTION:|TRANSFER-ENCODING:|KEEP-ALIVE:|' +
@@ -2319,16 +2326,42 @@ begin
        'TRUE-CLIENT-IP:|CF-CONNECTING-IP:|X-REMOTE-IP:|X-SSL-|' +
        'SSL-CLIENT-|CLIENT-CERT:|CLIENT-CERT-CHAIN:|SEC-WEBSOCKET-|' +
        'DATE:|X-POWERED-BY:|CONTENT-RANGE:|ACCEPT-RANGES:|' +
-       'LAST-MODIFIED:|WWW-AUTHENTICATE:|', l, ':') then
+       'LAST-MODIFIED:|WWW-AUTHENTICATE:|', l, ':') >= 0 then
     exit;
   result := (not Request) or
             (not ProxyHeaderNameEqual(Name, 'Server'));
 end;
 
+// only canonical names and their matching verified variable are allowed;
+// no underscore aliases, arbitrary values, append or default operations
+function ProxyTlsIdentityVariable(const Name: RawUtf8): TProxyHeaderVariable;
+begin
+  case IdemHeaderSep(pointer(Name),
+         'X-SSL-AUTHENTICATED:|SSL-CLIENT-VERIFY:|X-SSL-CLIENT-VERIFY:|' +
+         'X-SSL-CLIENT-DN:|SSL-CLIENT-S-DN:|X-SSL-CLIENT-S-DN:|' +
+         'SSL-CLIENT-I-DN:|X-SSL-CLIENT-I-DN:|' +
+         'X-SSL-CLIENT-SHA1:|SSL-CLIENT-FINGERPRINT:|X-SSL-CLIENT-FINGERPRINT:|' +
+         'SSL-CLIENT-SERIAL:|X-SSL-CLIENT-SERIAL:|',
+         length(Name), ':', {Normalize=}false) of
+    0..2:
+      result := phvSslClientVerify;
+    3..5:
+      result := phvSslClientSubject;
+    6..7:
+      result := phvSslClientIssuer;
+    8..10:
+      result := phvSslClientFingerprint;
+    11..12:
+      result := phvSslClientSerial;
+  else
+    result := phvLiteral;
+  end;
+end;
+
 // remove all spellings which a downstream consumer might map to X-Remote-IP
 procedure ProxyStripRemoteIP(var Headers: RawUtf8);
 var
-  p, e, next, kept: PUtf8Char;
+  p, e, next, kept, last: PUtf8Char;
   h: TSynTempAdder;
 begin
   p := pointer(Headers);
@@ -2336,6 +2369,7 @@ begin
     exit;
   e := p + length(Headers);
   kept := p;
+  last := nil;
   h.Init;
   while p < e do
   begin
@@ -2344,12 +2378,16 @@ begin
       next := e
     else
       inc(next);
-    if (p[0] in ['x', 'X']) and
+    if (next - p >= 12) and
+       (p[0] in ['x', 'X']) and
        (p[1] in ['-', '_']) and
        (IdemPCharSep(p + 2, 'REMOTE-IP:|REMOTE_IP:|') >= 0) then
     begin
       if p > kept then
+      begin
         h.Add(kept, p - kept);
+        last := p;
+      end;
       kept := next;
     end;
     p := next;
@@ -2357,7 +2395,15 @@ begin
   if kept <> pointer(Headers) then
   begin
     if e > kept then
-      h.Add(kept, e - kept);
+      h.Add(kept, e - kept)
+    else if (last <> nil) and
+            (e[-1] <> #10) then
+    begin
+      dec(h.Store.added); // strip LF before the removed final field(s)
+      if (h.Store.added > 0) and
+         (last[-2] = #13) then
+        dec(h.Store.added);
+    end;
     h.Done(Headers);
   end
   else
@@ -2368,7 +2414,8 @@ const
   PROXY_HEADER_VARIABLE: array[TProxyHeaderVariable] of RawUtf8 = (
     '', 'remote_addr', 'realip_remote_addr', 'http_host', 'scheme',
     'request_uri', 'request_path', 'request_method', 'strip_prefix',
-    'remote_user', 'auth_scheme', '');
+    'remote_user', 'auth_scheme', 'ssl_client_verify', 'ssl_client_s_dn',
+    'ssl_client_i_dn', 'ssl_client_fingerprint', 'ssl_client_serial', '');
 
 procedure CompileProxyHeaderTemplate(const Value, Name: RawUtf8;
   var Capture: TProxyHeaderCapturePlan; out Parts: TProxyHeaderTemplate);
@@ -2494,6 +2541,7 @@ var
   i, j: PtrInt;
   name, str: RawUtf8;
   rule: PProxyHeaderRule;
+  identity: TProxyHeaderVariable;
 begin
   Policy := nil;
   Capture := nil;
@@ -2520,8 +2568,17 @@ begin
       delete(name, 1, 1);
     if (name = '') or
        (name[1] in ['+', '?']) or
-       not ProxyHeaderNameAllowed(name, Request) then
-      EHttpProxyServer.RaiseUtf8('Reserved or invalid header % for %', [name, Path]);
+       not HttpTokenValid(pointer(name), length(name)) then
+      EHttpProxyServer.RaiseUtf8('Invalid header % for %', [name, Path]);
+    identity := phvLiteral;
+    if not ProxyHeaderNameAllowed(name, Request) then
+    begin
+      if Request and
+         (rule.Operation = phoSet) then
+        identity := ProxyTlsIdentityVariable(name);
+      if identity = phvLiteral then
+        EHttpProxyServer.RaiseUtf8('Reserved header % for %', [name, Path]);
+    end;
     for j := 0 to i - 1 do
       if ProxyHeaderNameEqual(name, Policy[j].Name) then
         EHttpProxyServer.RaiseUtf8('Duplicate header % for %', [name, Path]);
@@ -2558,6 +2615,14 @@ begin
     else
       EHttpProxyServer.RaiseUtf8(
         'Expected string, null or string array for header %', [name]);
+    if (identity <> phvLiteral) and
+       (length(rule.Values) <> 0) then
+      if (length(rule.Values) <> 1) or
+         (length(rule.Values[0]) <> 1) or
+         (rule.Values[0][0].ValueIndex < 0) or
+         (Capture[rule.Values[0][0].ValueIndex].Kind <> identity) then
+        EHttpProxyServer.RaiseUtf8('Expected $% or null for header %',
+          [PROXY_HEADER_VARIABLE[identity], name]);
     inc(rule);
   end;
 end;
@@ -2565,16 +2630,19 @@ end;
 procedure CaptureProxyHeaderValues(Ctxt: THttpServerRequest;
   const Capture: TProxyHeaderCapturePlan; var Values: TProxyHeaderValues);
 var
-  front: THttpAsyncServerConnection;
   route: THttpProxyUrl;
+  front: THttpAsyncServerConnection;
   item: ^TProxyHeaderCapture;
   dest: ^TProxyHeaderValue;
   i, q, n: PtrInt;
+  state: set of (certloaded, verified);
+  cert: TNetTlsClientCertificate; // for phvSslClientVerify..phvSslClientSerial
 begin
   // fresh managed record: the compiler knows the exact number of distinct
   // values; no template traversal or incremental allocation on the hot path
   if Capture = nil then
     exit;
+  state := [];
   n := length(Capture);
   SetLength(Values.Items, n);
   item := pointer(Capture);
@@ -2626,6 +2694,41 @@ begin
                 dest^.Ref := Ctxt.AuthenticatedUser
               else
                 dest^.Ref := route.fAuthentication[q].Scheme;
+          end;
+        end;
+      phvSslClientVerify .. phvSslClientSerial:
+        begin
+          dest^.OmitEmpty := true;
+          if (hsrSecured in Ctxt.ConnectionFlags) and
+             (Ctxt.Connection is THttpAsyncServerConnection) then
+          begin
+            if not (certloaded in state) then
+            begin
+              include(state, certloaded); // fill cert once
+              front := THttpAsyncServerConnection(Ctxt.Connection);
+              if front.VerifiedClientCertificate(@cert) then
+                include(state, verified);
+            end;
+            if not (verified in state) then
+            begin
+              if item^.Kind = phvSslClientVerify then
+                dest^.Ref := 'NONE';
+            end
+            else
+              case item^.Kind of
+                phvSslClientVerify:
+                  dest^.Ref := 'SUCCESS';
+                phvSslClientSubject:
+                  if not HasControlChars(pointer(cert.Subject), length(cert.Subject)) then
+                    dest^.Ref := cert.Subject;
+                phvSslClientFingerprint:
+                  dest^.Ref := Sha1(cert.Der);
+                phvSslClientIssuer:
+                  if not HasControlChars(pointer(cert.Issuer), length(cert.Issuer)) then
+                    dest^.Ref := cert.Issuer;
+                phvSslClientSerial:
+                  dest^.Ref := cert.Serial;
+              end;
           end;
         end;
       phvHttpHeader:
@@ -2688,6 +2791,17 @@ begin
   // a nil template is an empty value, not a removed header
   if Rule <> nil then
   begin
+    if (length(Template) = 1) and
+       (Template[0].ValueIndex >= 0) then
+    begin
+      src := @Values.Items[Template[0].ValueIndex];
+      if src^.OmitEmpty and
+         (src^.Len = 0) then
+      begin
+        result := true;
+        exit; // do not send an unavailable certificate identity field
+      end;
+    end;
     Headers.Add(Rule^.Name);
     Headers.AddDirect(':', ' ');
   end;
@@ -2998,9 +3112,9 @@ type
     Remote: TUri;
     Head: TProxyHeaderContext;
     function Start(var Upstream: TUri; const UpstreamHeaders: RawUtf8;
-      aFront: THttpAsyncServerConnection = nil): cardinal;
+      Front: THttpAsyncServerConnection = nil): cardinal;
     function StartRoute(One: THttpProxyUrl;
-      aFront: THttpAsyncServerConnection): cardinal;
+      Front: THttpAsyncServerConnection): cardinal;
   end;
 
 
@@ -3374,6 +3488,10 @@ begin
     Server.AsyncResponse(Handle, Content, ContentType, Status, Headers);
 end;
 
+const
+  HCS_PROXY = [
+    hcsBeforeSendHeaders, hcsAfterSendHeaders, hcsHeadersReceived, hcsFinished, hcsFailed];
+
 procedure THttpProxyUpstream.Reuse(Connection: THttpAsyncClientConnection);
 var
   accepted: boolean;
@@ -3384,8 +3502,7 @@ begin
       if (Connection <> nil) and
          not Server.Async.Terminated then
         accepted := Server.Clients.StartRequest(nil, PendingUri, PendingMethod,
-          PendingHeaders, '', nil, OnState, nil, [hcsBeforeSendHeaders,
-          hcsAfterSendHeaders, hcsHeadersReceived, hcsFinished, hcsFailed],
+          PendingHeaders, '', nil, OnState, nil, HCS_PROXY,
           PendingBody, PendingType, true, PendingHost, RequestPipe,
           PendingLength, [hosNonBlocking], PendingUpgrade,
           true, Connection.Handle, OnIdle) = nrOk;
@@ -3624,17 +3741,16 @@ end;
 { TAsyncProxyRequest }
 
 function TAsyncProxyRequest.Start(var Upstream: TUri;
-  const UpstreamHeaders: RawUtf8; aFront: THttpAsyncServerConnection): cardinal;
+  const UpstreamHeaders: RawUtf8; Front: THttpAsyncServerConnection): cardinal;
 var
   exchange: THttpProxyUpstream;
   affinity: THttpProxyAffinity;
-  front: THttpAsyncServerConnection;
+  conn: THttpAsyncServerConnection;
   client: THttpAsyncClientConnection;
-  origin, host: RawUtf8;
   keep, started: boolean;
   http: PHttpRequestContext;
   bodylen: Int64;
-  upgrade, requestheaders, contenttype: RawUtf8;
+  origin, host, upgrade, requestheaders, contenttype: RawUtf8;
   key, p: PUtf8Char;
   keylen, len: PtrInt;
   digest: TSha1Digest;
@@ -3649,17 +3765,17 @@ begin
     exit;
   result := HTTP_NOTIMPLEMENTED;
   http := Ctxt.ConnectionHttp;
-  if aFront <> nil then
-    http := @aFront.Http;
+  if Front <> nil then
+    http := @Front.Http;
   if http = nil then
     exit;
   keep := (Settings <> nil) and
           (hpoConnectionAffinity in Settings.Options);
-  front := THttpAsyncServerConnection(Ctxt.Connection);
+  conn := THttpAsyncServerConnection(Ctxt.Connection);
   affinity := nil;
-  if front <> nil then
-    if front.ConnectionObject is THttpProxyAffinity then
-      affinity := THttpProxyAffinity(front.ConnectionObject);
+  if conn <> nil then
+    if conn.ConnectionObject is THttpProxyAffinity then
+      affinity := THttpProxyAffinity(conn.ConnectionObject);
   if (affinity <> nil) and
      not keep then
   begin
@@ -3668,11 +3784,10 @@ begin
     exit;
   end;
   if keep and
-     ((front = nil) or
-      ((front.ConnectionObject <> nil) and
+     ((conn = nil) or
+      ((conn.ConnectionObject <> nil) and
        (affinity = nil))) then
     exit;
-
   key := nil;
   keylen := 0;
   if (hfConnectionUpgrade in http^.HeaderFlags) or
@@ -3682,7 +3797,7 @@ begin
        not (acoRelayWork in THttpAsyncServer(Ctxt.Server).Async.Options) then
       exit;
     result := HTTP_BADREQUEST;
-    if (aFront <> nil) or
+    if (Front <> nil) or
        not IsGet(Ctxt.Method) or
        (http^.ContentLength > 0) or
        (hfTransferChunked in http^.HeaderFlags) or
@@ -3759,8 +3874,8 @@ begin
       affinity := THttpProxyAffinity.Create;
       affinity.Owner := Server.Async;
       affinity.Origin := origin;
-      front.ConnectionObject := affinity;
-      front.OnIdle := affinity.OnIdle;
+      conn.ConnectionObject := affinity;
+      conn.OnIdle := affinity.OnIdle;
     end
     else if affinity.Origin <> origin then
     begin
@@ -3769,7 +3884,6 @@ begin
       exit;
     end;
   end;
-
   exchange := THttpProxyUpstream.Create;
   try
     if Settings <> nil then
@@ -3777,7 +3891,8 @@ begin
       exchange.Policy.InitEvent(Ctxt, Settings.OnDownstreamResponseHeaders,
         Route.fResponsePolicy, ResponseValues);
       exchange.BufferSize := Route.fOwner.fStreamBufferBytes;
-      exchange.SendRemoteIPResponseHeader := hpoSendRemoteIPResponseHeader in Settings.Options;
+      exchange.SendRemoteIPResponseHeader :=
+        hpoSendRemoteIPResponseHeader in Settings.Options;
     end;
     exchange.Server := Server;
     exchange.Handle := Ctxt.AsyncHandle;
@@ -3791,15 +3906,15 @@ begin
       exchange.WebSocketAccept := BinToBase64Short(@digest, SizeOf(digest));
     end;
     bodylen := -1;
-    if aFront <> nil then
+    if Front <> nil then
     begin
       if not (hfTransferChunked in http^.HeaderFlags) then
         bodylen := http^.ContentLength;
-      exchange.RequestPipe := TAsyncPipeStream.Create(Server.Async, 0,
-        exchange.Handle, exchange.BufferSize);
+      exchange.RequestPipe := TAsyncPipeStream.Create(
+        Server.Async, 0, exchange.Handle, exchange.BufferSize);
       exchange.RequestPipe.ExpectedSize := bodylen;
       result := HTTP_SERVERERROR;
-      if not aFront.SetAsyncRequestStream(exchange.RequestPipe,
+      if not Front.SetAsyncRequestStream(exchange.RequestPipe,
           exchange.RequestPipe.WriterDone) then
         exit;
       exchange.RequestPipe.Retain; // still under the frontend lock
@@ -3808,21 +3923,20 @@ begin
     if keep and
        (affinity.Handle <> 0) then
     begin
-      exchange.PendingUri := Upstream;
-      exchange.PendingMethod := Ctxt.Method;
+      exchange.PendingUri     := Upstream;
+      exchange.PendingMethod  := Ctxt.Method;
       exchange.PendingHeaders := Head.Headers;
-      exchange.PendingHost := Head.UpstreamHost;
-      exchange.PendingBody := Ctxt.InContent;
-      exchange.PendingType := contenttype;
-      exchange.PendingLength := bodylen;
+      exchange.PendingHost    := Head.UpstreamHost;
+      exchange.PendingBody    := Ctxt.InContent;
+      exchange.PendingType    := contenttype;
+      exchange.PendingLength  := bodylen;
       exchange.PendingUpgrade := upgrade;
       started := Server.Clients.QueueReuse(affinity.Handle, exchange.Reuse);
     end
     else
     begin
       started := Server.Clients.StartRequest(nil, Upstream, Ctxt.Method,
-        Head.Headers, '', nil, exchange.OnState, @client, [hcsBeforeSendHeaders,
-        hcsAfterSendHeaders, hcsHeadersReceived, hcsFinished, hcsFailed],
+        Head.Headers, '', nil, exchange.OnState, @client, HCS_PROXY,
         Ctxt.InContent, contenttype, true, Head.UpstreamHost,
         exchange.RequestPipe, bodylen, [hosNonBlocking], upgrade, keep,
         0, exchange.OnIdle) = nrOk;
@@ -3844,24 +3958,24 @@ end;
 
 // count raw bytes corresponding to a validated, decoded ASCII mount prefix
 // - never strip decoded-length bytes from an encoded request target
-function ProxyRawPrefixLength(const Target: RawUtf8; DecodedLength: PtrInt): PtrInt;
+function ProxyRawPrefixLength(Target: PUtf8Char; Length, DecodedLength: PtrInt): PtrInt;
 begin
   result := 0;
   while DecodedLength > 0 do
   begin
-    if (result >= length(Target)) or
-       (Target[result + 1] = '?') then
+    if (result >= Length) or
+       (Target[result] = '?') then
     begin
       result := -1;
       exit;
     end;
-    if Target[result + 1] = '%' then
+    if Target[result] = '%' then
       inc(result, 3)
     else
       inc(result);
     dec(DecodedLength);
   end;
-  if result > length(Target) then
+  if result > Length then
     result := -1;
 end;
 
@@ -3869,7 +3983,7 @@ const
   PROXY_BUFFERED_MAX = 8 shl 20; // per buffered request or response body
 
 function TAsyncProxyRequest.StartRoute(One: THttpProxyUrl;
-  aFront: THttpAsyncServerConnection): cardinal;
+  Front: THttpAsyncServerConnection): cardinal;
 var
   p, q, e: PUtf8Char;
   prefixlen: PtrInt;
@@ -3883,7 +3997,7 @@ begin
   Remote := One.fRemoteUri;
   prefixlen := length(One.fFastCgiPrefix);
   if One.Settings.Path <> '' then
-    prefixlen := ProxyRawPrefixLength(Ctxt.Url, prefixlen);
+    prefixlen := ProxyRawPrefixLength(pointer(Ctxt.Url), length(Ctxt.Url), prefixlen);
   if prefixlen < 0 then
     exit;
   if prefixlen < length(Ctxt.Url) then
@@ -3911,7 +4025,7 @@ begin
   if One.fResponseCapture <> nil then
     CaptureProxyHeaderValues(Ctxt, One.fResponseCapture, ResponseValues);
   Limit := PROXY_BUFFERED_MAX;
-  result := Start(Remote, '', aFront);
+  result := Start(Remote, '', Front);
 end;
 
 
@@ -4502,7 +4616,7 @@ begin
   begin
     conn := THttpAsyncServerConnection(Ctxt.Connection);
     allowed := (conn <> nil) and
-               (conn.VerifiedClientCertificate <> '');
+               conn.VerifiedClientCertificate;
     if acoAuditLog in async.Options then
       async.DoAuditLog('Authorize conn=% check=client-cert result=%',
         [Ctxt.ConnectionID, BOOL_STR[allowed]], self);
@@ -7548,7 +7662,6 @@ var
   limit: Int64;
   p, e: PUtf8Char;
   n: PtrInt;
-//  ip, headers: RawUtf8;
 begin
   // retrieve O(1) execution context
   result := HTTP_NOTFOUND; // 404 by default
@@ -7572,7 +7685,7 @@ begin
     e := PosChar(p, '?');
     if e = nil then
       e := p + length(Ctxt.Url);
-    n := ProxyRawPrefixLength(Ctxt.Url, length(one.fFastCgiPrefix));
+    n := ProxyRawPrefixLength(pointer(Ctxt.Url), length(Ctxt.Url), length(one.fFastCgiPrefix));
     if (n < 0) or
        (n > e - p) then
       exit;
@@ -7601,8 +7714,8 @@ begin
   result := one.Authenticate(THttpServerRequest(Ctxt), http, Early);
   if result <> HTTP_SUCCESS then
     exit;
-  // Reverse proxy route policies: reject before 100 Continue, body reception
-  // or upstream connect. Native handshake validation still applies when enabled.
+  // reverse proxy route policies: reject before 100 Continue, body reception
+  // or upstream connect: native handshake validation still applies when enabled
   if (one.Source = hpsAsyncProxy) and
      (http <> nil) then
   begin
