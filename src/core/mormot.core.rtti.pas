@@ -2335,6 +2335,7 @@ type
   // - rcfClassMayBeID is set e.g. for TOrm classes, which may be storing
   // not instances but IDs in published properties PtrInt
   // - rcfMultiLineStrings matches ptMultiLineStringTypes and arrays of RawUtf8
+  // - rcfHasOffsetGetProperties for records or classes with direct properties
   TRttiCustomFlag = (
     rcfIsManaged,
     rcfObjArray,
@@ -2354,7 +2355,8 @@ type
     rcfAutoCreateFields,
     rcfDisableStored,
     rcfClassMayBeID,
-    rcfMultiLineStrings);
+    rcfMultiLineStrings,
+    rcfHasOffsetGetProperties);
 
   /// define specific behaviors for a given TypeInfo/PRttIinfo
   // - as stored in TRttiCustom.Flags
@@ -8741,7 +8743,8 @@ begin
   CountNonVoid := FromNames(pointer(List), Count, NamesAsJsonArray);
   if Count = 0 then
     exit;
-  result := [rcfHasNestedProperties, rcfHasOffsetSetJsonLoadProperties];
+  result := [rcfHasNestedProperties, rcfHasOffsetSetJsonLoadProperties,
+             rcfHasOffsetGetProperties];
   SetLength(Managed, Count);
   n := 0;
   p := pointer(List);
@@ -8756,6 +8759,8 @@ begin
       Managed[n] := p;
       inc(n);
     end;
+    if p^.OffsetGet < 0 then
+      exclude(result, rcfHasOffsetGetProperties);
     if (p^.OffsetSet < 0) or
        (not Assigned(p^.Value.fJsonLoad)) then
       exclude(result, rcfHasOffsetSetJsonLoadProperties);
@@ -9294,6 +9299,7 @@ begin
     else
       ShortStringToAnsi7String(fCache.Info.Name^, fName);
     end;
+  exclude(fFlags, rcfHasOffsetGetProperties);
   fFlags := fFlags + fProps.AdjustAfterAdded;
   if (fArrayRtti <> nil) and
      (rcfIsManaged in fArrayRtti.Flags) then
@@ -9583,7 +9589,8 @@ end;
 procedure TRttiCustom.PropsClear;
 begin
   Props.InternalClear;
-  fFlags := fFlags - [rcfHasNestedProperties, rcfHasNestedManagedProperties];
+  fFlags := fFlags - [rcfHasNestedProperties, rcfHasNestedManagedProperties,
+                      rcfHasOffsetGetProperties];
 end;
 
 function TRttiCustom.PropFindByPath(var Data: pointer; FullName: PUtf8Char;

@@ -919,6 +919,25 @@ type
     end;
   end;
 
+  TMustacheObject = class(TPersistent)
+  private
+    fName: RawUtf8;
+  published
+    property Name: RawUtf8
+      read fName write fName;
+  end;
+  TMustacheObjectChild = class(TMustacheObject);
+  TMustacheObjectArray = array of TMustacheObject;
+
+  TMustacheObjectGetter = class(TMustacheObject)
+  private
+    function GetComputed: RawUtf8;
+  published
+    property Computed: RawUtf8
+      read GetComputed;
+  end;
+  TMustacheObjectGetterArray = array of TMustacheObjectGetter;
+
 const
   __TMustacheTest = 'desc,template,expected RawUtf8 data,partials variant';
   __TMustacheTests = 'tests TArray<TMustacheTest>';
@@ -944,6 +963,11 @@ const
       '"Alias":"mebr","Connected":true,"Resto":0}]}';
   RES_LOR = '- Gamegie Samsagace (false)<BR>'#13#10'- Touque Peregrin (false)<BR>'#13#10;
 
+function TMustacheObjectGetter.GetComputed: RawUtf8;
+begin
+  result := Name;
+end;
+
 procedure TTestCoreProcess.MustacheRenderer;
 var
   mustacheJson: RawByteString;
@@ -954,6 +978,8 @@ var
   helpers: TSynMustacheHelpers;
   colors: TMustacheColors;
   lor: TMustacheLOR;
+  objects: TMustacheObjectArray;
+  getters: TMustacheObjectGetterArray;
   guid: TGuid;
   spec, i: integer;
 begin
@@ -1193,6 +1219,43 @@ begin
     '{{#items}}{{url}}{{header}}{{missing}};{{/items}}');
   CheckEqual(mustache.RenderData(colors, TypeInfo(TMustacheColors)),
     '#RedColors;#GreenColors;#BlueColors;');
+
+  // direct class properties, including inherited properties and nil items
+  Rtti.RegisterObjArray(TypeInfo(TMustacheObjectArray), TMustacheObject);
+  Check(rcfHasOffsetGetProperties in Rtti.RegisterClass(TMustacheObject).Flags);
+  SetLength(objects, 3);
+  try
+    objects[0] := TMustacheObject.Create;
+    objects[0].Name := '<red>';
+    objects[2] := TMustacheObjectChild.Create;
+    objects[2].Name := 'blue';
+    mustache := TSynMustache.Parse('{{#.}}{{Name}}/{{{Name}}};{{/.}}');
+    CheckEqual(mustache.RenderData(objects, TypeInfo(TMustacheObjectArray)),
+      '&lt;red&gt;/<red>;/;blue/blue;');
+    CheckEqual(mustache.RenderData(objects, TypeInfo(TMustacheObjectArray),
+      nil, nil, nil, nil, {EscapeInvert=}true),
+      '<red>/&lt;red&gt;;/;blue/blue;');
+    mustache := TSynMustache.Parse('{{#.}}{{Name}}{{missing}};{{/.}}');
+    CheckEqual(mustache.RenderData(objects, TypeInfo(TMustacheObjectArray)),
+      '&lt;red&gt;;;blue;');
+  finally
+    ObjArrayClear(objects);
+  end;
+
+  // a getter makes the RTTI ineligible for direct rendering
+  Rtti.RegisterObjArray(TypeInfo(TMustacheObjectGetterArray), TMustacheObjectGetter);
+  Check(not (rcfHasOffsetGetProperties in
+    Rtti.RegisterClass(TMustacheObjectGetter).Flags));
+  SetLength(getters, 1);
+  try
+    getters[0] := TMustacheObjectGetter.Create;
+    getters[0].Name := 'green';
+    mustache := TSynMustache.Parse('{{#.}}{{Name}};{{/.}}');
+    CheckEqual(mustache.RenderData(getters, TypeInfo(TMustacheObjectGetterArray)),
+      'green;');
+  finally
+    ObjArrayClear(getters);
+  end;
 
   // run official {{mustache}} regression tests suite
   TRttiJson.RegisterFromText(TypeInfo(TMustacheTest), __TMustacheTest,
