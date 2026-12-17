@@ -131,6 +131,8 @@ type
     /// match the jrcJwtID "jti" claim 64-bit desobfuscated value
     // - is not decoded if joNoJwtIDCheck option was defined
     id: TSynUniqueIdentifierBits;
+    /// internal cache context: exclusions supplied to Verify()
+    cacheexcluded: TJwtClaims;
   end;
 
   /// pointer to a JWT decoded content, as processed by TJwtAbstract
@@ -192,6 +194,8 @@ type
     fCache: TSynDictionary; // TRawUtf8DynArray/TJwtContentDynArray
     procedure SetCacheTimeoutSeconds(value: integer); virtual;
     procedure SetCacheResults(res: TJwtResults);
+    procedure SetOptions(value: TJwtOptions);
+    procedure SetVerifyTimeToleranceSeconds(value: integer);
     function PayloadToJson(const DataNameValue: array of const;
       const Issuer, Subject, Audience: RawUtf8; NotBefore: TDateTime;
       ExpirationMinutes: cardinal): RawUtf8; virtual;
@@ -301,7 +305,7 @@ type
       read fAlgorithm;
     /// allow to tune the Verify and Compute method process
     property Options: TJwtOptions
-      read fOptions write fOptions;
+      read fOptions write SetOptions;
     /// the JWT Registered Claims, as implemented by this instance
     // - Verify() method will ensure all claims are defined in the payload,
     // then fill TJwtContent.reg[] with all corresponding values
@@ -313,7 +317,7 @@ type
     /// allow to relax the "exp" and "nbf" claims against current timestamp
     // - default is 30 seconds, to allow small clock sync issue between nodes
     property VerifyTimeToleranceSeconds: integer
-      read fVerifyTimeToleranceSeconds write fVerifyTimeToleranceSeconds;
+      read fVerifyTimeToleranceSeconds write SetVerifyTimeToleranceSeconds;
     /// the audience string values associated with this instance
     // - will be checked by Verify() method, and set in TJwtContent.audience
     property Audience: TRawUtf8DynArray
@@ -1029,6 +1033,22 @@ begin
   SetCacheTimeoutSeconds(fCacheTimeoutSeconds);
 end;
 
+procedure TJwtAbstract.SetOptions(value: TJwtOptions);
+begin
+  if value = fOptions then
+    exit;
+  fOptions := value;
+  fCache.DeleteAll;
+end;
+
+procedure TJwtAbstract.SetVerifyTimeToleranceSeconds(value: integer);
+begin
+  if value = fVerifyTimeToleranceSeconds then
+    exit;
+  fVerifyTimeToleranceSeconds := value;
+  fCache.DeleteAll;
+end;
+
 procedure TJwtAbstract.Verify(const Token: RawUtf8; out Jwt: TJwtContent;
   ExcludedClaims: TJwtClaims);
 var
@@ -1043,7 +1063,8 @@ begin
   fromcache := false;
   if fCache <> nil then
   begin
-    fromcache := fCache.FindAndCopy(Token, Jwt); // may have jwtNotBeforeFailed
+    fromcache := fCache.FindAndCopy(Token, Jwt) and // may have jwtNotBeforeFailed
+                 (Jwt.cacheexcluded = ExcludedClaims);
     fCache.DeleteDeprecated;
   end;
   if not fromcache then
@@ -1057,7 +1078,10 @@ begin
      (self <> nil) and
      (fCache <> nil) and
      (Jwt.result in fCacheResults) then
-    fCache.Add(Token, Jwt);
+  begin
+    Jwt.cacheexcluded := ExcludedClaims;
+    fCache.AddOrUpdate(Token, Jwt);
+  end;
 end;
 
 function TJwtAbstract.Verify(const Token: RawUtf8): TJwtResult;
