@@ -848,9 +848,13 @@ A plain key replaces all existing values. A string array sets several
 values. `null` removes the field. Prefix a key with `+` to append or
 `?` to set it only if absent. For example, `+Set-Cookie` can add a
 separate cookie field. Framing, connection, TLS identity, forwarding,
-and authentication challenge headers belong to the proxy. Use
+and authentication challenge headers belong to the proxy, with the verified TLS
+request mappings described below as the only identity-name exception. Use
 `send-remote-ip-response-header: true` instead of trying to set the reserved
-`X-Remote-IP` identity header through response-header templates. The response
+`X-Remote-IP` identity header through response-header templates. When enabled,
+the proxy removes every upstream spelling of that header (including underscore
+aliases) and emits its own resolved address, also on WebSocket upgrades.
+When disabled, upstream response headers are not filtered for this purpose. The response
 `Server` field supports replacement and removal. Rewrite outbound Host
 with `rewrite-host`.
 
@@ -861,6 +865,34 @@ with `rewrite-host`.
 | `$remote_addr`, `$realip_remote_addr` | Resolved client address and actual TCP peer. |
 | `$remote_user`, `$auth_scheme` | Identity and scheme from successful frontend HTTP authentication. |
 | `$http_<field>` | Request field with underscores treated as hyphens, e.g. `$http_user_agent`. Missing or stripped values expand to empty. |
+| `$ssl_client_verify` | `SUCCESS` for a verified frontend TLS client certificate, `NONE` on TLS without one; unavailable on cleartext. |
+| `$ssl_client_s_dn` | Verified client certificate subject DN in RFC 2253 format (UTF-8). |
+| `$ssl_client_i_dn` | Verified client certificate issuer DN in RFC 2253 format (UTF-8). |
+| `$ssl_client_fingerprint` | Lowercase hexadecimal SHA-1 fingerprint of the verified DER client certificate. |
+| `$ssl_client_serial` | Uppercase hexadecimal serial number of the verified client certificate, without separators. |
+
+For example, the WAPT identity headers can be populated without a Pascal callback:
+
+```hjson
+request-headers: {
+  X-Ssl-Authenticated: "$ssl_client_verify"
+  X-Ssl-Client-Dn: "$ssl_client_s_dn"
+  X-Ssl-Client-Sha1: "$ssl_client_fingerprint"
+  SSL-Client-I-Dn: "$ssl_client_i_dn"
+  SSL-Client-Serial: "$ssl_client_serial"
+}
+```
+
+A field whose entire value is an unavailable TLS variable is omitted, rather
+than sent empty. Other missing variables still expand to empty as before.
+Incoming TLS identity assertions are stripped before applying the policy.
+The reserved request names above, and `SSL-Client-Verify`, `SSL-Client-S-Dn`,
+`SSL-Client-Fingerprint` (also with an `X-` prefix), may only be removed or
+replaced by their corresponding single verified TLS variable. Underscore
+aliases, arbitrary literals, other variables, append/default operations and
+multiple values remain forbidden. TLS identity names remain reserved in
+response policies. No certificate identity is sent unless explicitly configured.
+
 
 Single variables can be written as `$name`. Use `${name}` to mark a
 boundary within a quoted string and `$$` for a literal dollar sign.

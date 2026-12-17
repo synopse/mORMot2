@@ -130,27 +130,26 @@ procedure TWaptRouteSettings.ForwardIdentity(Ctxt: THttpServerRequest;
   var Headers: RawUtf8);
 var
   front: THttpAsyncServerConnection;
-  subject: RawUtf8;
-  cert: RawByteString;
+  cert: TNetTlsClientCertificate;
 begin
   // The native proxy already strips incoming identity assertions and
   // generates the standard forwarding headers for every reverse route.
   if not (hsrSecured in Ctxt.ConnectionFlags) then
     exit;
   front := THttpAsyncServerConnection(Ctxt.Connection);
-  cert := front.VerifiedClientCertificate(@subject);
-  if cert = '' then
-    AppendLine(Headers, ['X-Ssl-Authenticated: NONE'], #13#10)
-  else
+  if front.VerifiedClientCertificate(@cert) then
   begin
     // Never assert SUCCESS if the cached verified identity cannot be formatted.
-    if (subject = '') or
-       HasControlChars(pointer(subject), length(subject)) then
+    if (cert.Subject = '') or
+       HasControlChars(pointer(cert.Subject), length(cert.Subject)) then
       EHttpProxyServer.RaiseUtf8('Unable to format the verified client subject', []);
     // SHA-1 is the WAPT identifier. The TLS provider verifies the certificate.
-    AppendLine(Headers, ['X-Ssl-Authenticated: SUCCESS'#13#10 +
-      'X-Ssl-Client-Dn: ', subject, #13#10'X-Ssl-Client-Sha1: ', Sha1(cert)], #13#10);
-  end;
+    AppendLine(Headers, ['X-Ssl-Authenticated: SUCCESS' +
+                   #13#10'X-Ssl-Client-Dn: ', cert.Subject,
+                   #13#10'X-Ssl-Client-Sha1: ', Sha1(cert.Der)]);
+  end
+  else
+    AppendLine(Headers, ['X-Ssl-Authenticated: NONE'])
 end;
 
 function TWaptRouteSettings.SpecialRequest(Ctxt: THttpServerRequestAbstract;
