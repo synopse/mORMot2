@@ -1291,6 +1291,10 @@ type
     function LoadConfigFile(const FileName: TFileName): RawUtf8; virtual;
     // return a new non-nil URL settings instance, owned once added
     function CreateUrlSettings: THttpProxyUrlSettings; virtual;
+    // normalize one JSON route object before either strict or tolerant decoding
+    // - return a valid JSON object (unchanged by default), or an empty string
+    // on normalization failure; override for application-specific syntax
+    function NormalizeUrlSettings(const Json: RawUtf8): RawUtf8; virtual;
     // decode one strict JSON object into a newly created route
     // - return false to skip the entry, raise on invalid configuration
     function LoadUrlSettings(One: THttpProxyUrlSettings;
@@ -1299,7 +1303,7 @@ type
     /// initialize the default settings
     constructor Create; override;
     /// opt in to strict JSON/Hjson preprocessing for all configuration files
-    // - call before LoadVirtualHosts/AddFromFile; each file gets an independent
+    // - call before loading settings; each file gets an independent
     // context rooted at its directory, seeded with the same literal definitions
     procedure EnableConfigPreprocessing(const Defines: TRawUtf8DynArray);
     /// main parsing method of all settings from a host-oriented file
@@ -1346,6 +1350,8 @@ type
     // - on error, any routes added from this file are removed
     function AddFromFile(const FileName: TFileName): integer;
     /// load URI definitions from local *.json files (also supports JSON5 or HJson)
+    // - one route per file, using tolerant RTTI decoding; skip unreadable or
+    // invalid files, without rolling back earlier additions
     // - returns the number of added THttpProxyUrl instances into Url[]
     function AddFromFiles(const settingsfolder: TFileName;
       const mask: TFileName = '*.json'): integer;
@@ -5463,6 +5469,11 @@ begin
       EHttpProxyServer.RaiseUtf8('Unknown "%" value "%"', [Name, value]);
 end;
 
+function THttpProxyServerSettings.NormalizeUrlSettings(const Json: RawUtf8): RawUtf8;
+begin
+  result := Json; // do nothing by default
+end;
+
 function THttpProxyServerSettings.LoadUrlSettings(One: THttpProxyUrlSettings;
   const Json: RawUtf8): boolean;
 var
@@ -5513,11 +5524,18 @@ var
   procedure AddObject(const Definition: RawUtf8);
   var
     one: THttpProxyUrlSettings;
+    normalized: RawUtf8;
   begin
     one := CreateUrlSettings;
     try
       try
-        if not LoadUrlSettings(one, Definition) then
+        normalized := NormalizeUrlSettings(Definition);
+        if (normalized <> Definition) and
+           ((normalized = '') or
+            (GotoNextNotSpace(pointer(normalized))^ <> '{') or
+            not IsValidJson(normalized, {strict=}true)) then
+          EHttpProxyServer.RaiseU('Invalid normalized proxy route settings');
+        if not LoadUrlSettings(one, normalized) then
           exit;
         one := AddUrl(one);
         if one = nil then
@@ -5581,24 +5599,50 @@ function THttpProxyServerSettings.AddFromFiles(
 var
   F: TSearchRec;
   fn: TFileName;
+  json: RawUtf8;
   one: THttpProxyUrlSettings;
 begin
   result := 0;
   if (settingsfolder = '') or
      (FindFirst(MakePath([settingsfolder, mask]), faAnyFile - faDirectory, F) <> 0) then
     exit;
-  repeat
-    if SearchRecValidFile(F) then
-    begin
-      MakePath([settingsfolder, F.Name], fn);
-      one := CreateUrlSettings;
-      if not JsonFileToObject(fn, one, nil, JSONPARSER_TOLERANTOPTIONS) then
-        one.Free
-      else if AddUrl(one) <> nil then
-        inc(result); // successfully added this file
-    end;
-  until FindNext(F) <> 0;
-  FindClose(F);
+  try
+    repeat
+      if SearchRecValidFile(F) then
+      begin
+        MakePath([settingsfolder, F.Name], fn);
+        one := CreateUrlSettings;
+        try
+          try
+            json := LoadConfigFile(fn);
+          except
+            on E: EPreprocException do
+              json := ''; // skip this file, as on a normalization failure
+          end;
+          // normalize route objects; let the legacy decoder handle other roots
+          // (e.g. a custom RTTI reader installed by an application)
+          if (json <> '') and
+             (GotoNextNotSpace(pointer(json))^ = '{') then
+            json := NormalizeUrlSettings(json);
+          // keep the legacy unquoted-name format, including for RawJson fields,
+          // and check the reformatting success after the normalization hook
+          if (json <> '') and
+             JsonNormalizeToObject(one, json, nil,
+               JSONPARSER_TOLERANTOPTIONS) then
+          begin
+            one := AddUrl(one);
+            if one <> nil then
+              inc(result);
+            one := nil; // AddUrl owns or has freed the instance
+          end;
+        finally
+          one.Free;
+        end;
+      end;
+    until FindNext(F) <> 0;
+  finally
+    FindClose(F);
+  end;
 end;
 
 { location selection for THttpProxyServer }

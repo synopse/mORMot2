@@ -18182,16 +18182,21 @@ type
   TTestProxyUrlSettings = class(THttpProxyUrlSettings)
   protected
     fCustomValue: integer;
+    fCustomJson: RawJson;
   published
     property CustomValue: integer
       read fCustomValue write fCustomValue;
+    property CustomJson: RawJson
+      read fCustomJson write fCustomJson;
   end;
 
   TTestProxySettings = class(THttpProxyServerSettings)
   protected
     function CreateUrlSettings: THttpProxyUrlSettings; override;
+    function NormalizeUrlSettings(const Json: RawUtf8): RawUtf8; override;
   public
-    Created: integer;
+    Created, Normalized: integer;
+    MalformedNormalization: boolean;
     constructor Create; override;
     function ShowLocation(Ctxt: THttpServerRequestAbstract; const Uri: TUriMatchName;
       Met: TUriRouterMethod; Route: THttpProxyUrl): cardinal;
@@ -18236,6 +18241,16 @@ function TTestProxySettings.CreateUrlSettings: THttpProxyUrlSettings;
 begin
   inc(Created);
   result := inherited CreateUrlSettings;
+end;
+
+function TTestProxySettings.NormalizeUrlSettings(const Json: RawUtf8): RawUtf8;
+begin
+  inc(Normalized);
+  // test a local alias without changing process-wide RTTI names
+  result := StringReplaceAll(inherited NormalizeUrlSettings(Json),
+    '"TestAlias":', '"CustomValue":');
+  if MalformedNormalization then
+    result := result + ']'; // a valid-looking route followed by an invalid suffix
 end;
 
 function TTestProxySettings.ShowLocation(Ctxt: THttpServerRequestAbstract;
@@ -18735,6 +18750,80 @@ var
     end;
   end;
 
+  procedure CheckRouteNormalization;
+  const
+    MASK = 'proxy-normalize.json';
+  var
+    parsed: TTestProxySettings;
+    legacy: TTestProxyUrlSettings;
+    name: TFileName;
+    bak: boolean;
+  begin
+    name := TempDir + MASK;
+    parsed := TTestProxySettings.Create;
+    try
+      Check(FileFromString('{Path: "/normalized", Source: "' + ORIGIN +
+        '", TestAlias: 42, CustomJson: {nested: {value: 7}}}', name));
+      CheckEqual(parsed.AddFromFile(name), 1);
+      CheckEqual(parsed.AddFromFiles(TempDir, MASK), 1);
+      CheckEqual(parsed.Normalized, 2, 'one normalization per route');
+      if Check(length(parsed.Url) = 2) then
+      begin
+        CheckEqual(TTestProxyUrlSettings(parsed.Url[0]).CustomValue, 42);
+        CheckEqual(TTestProxyUrlSettings(parsed.Url[1]).CustomValue, 42);
+        // RawJson must retain the old JsonFileToObject() representation.
+        legacy := TTestProxyUrlSettings.Create;
+        try
+          Check(JsonFileToObject(name, legacy, nil, JSONPARSER_TOLERANTOPTIONS));
+          CheckEqual(RawUtf8(legacy.CustomJson), '{nested:{value:7}}');
+          CheckEqual(RawUtf8(TTestProxyUrlSettings(parsed.Url[1]).CustomJson),
+            RawUtf8(legacy.CustomJson), 'legacy RawJson format');
+        finally
+          legacy.Free;
+        end;
+      end;
+      parsed.MalformedNormalization := true;
+      CheckEqual(parsed.AddFromFiles(TempDir, MASK), 0, 'invalid normalized suffix');
+      CheckEqual(length(parsed.Url), 2, 'no partial route');
+      parsed.MalformedNormalization := false;
+      // Directory loading must still accept pathless routes and unknown fields.
+      Check(FileFromString('{"Source":"' + ORIGIN +
+        '","TestAlias":43,"UnknownProperty":true}', name));
+      CheckEqual(parsed.AddFromFiles(TempDir, MASK), 1);
+      if Check(length(parsed.Url) = 3) then
+      begin
+        CheckEqual(parsed.Url[2].Path, '');
+        CheckEqual(TTestProxyUrlSettings(parsed.Url[2]).CustomValue, 43);
+      end;
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        try
+          parsed.AddFromFile(name);
+          Check(false, 'strict loading must reject the tolerant route');
+        except
+          on E: EHttpProxyServer do
+            Check(PosEx('entry 1', StringToUtf8(E.Message)) > 0);
+        end;
+        // Opt-in preprocessing must also work in the directory loader.
+        parsed.EnableConfigPreprocessing(nil);
+        Check(FileFromString('$$'#10'v=44'#10'$$'#10'{Source:"' + ORIGIN +
+          '",TestAlias:$(v)}', name));
+        CheckEqual(parsed.AddFromFiles(TempDir, MASK), 1);
+        if Check(length(parsed.Url) = 4) then
+          CheckEqual(TTestProxyUrlSettings(parsed.Url[3]).CustomValue, 44);
+        Check(FileFromString('{Source:$(missing)}', name));
+        CheckEqual(parsed.AddFromFiles(TempDir, MASK), 0);
+        CheckEqual(length(parsed.Url), 4, 'keep previously loaded routes');
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+      end;
+    finally
+      parsed.Free;
+      DeleteFile(name);
+    end;
+  end;
+
   procedure CheckRouteFile(KebabCase: boolean);
   const
     BAD_POLICY: array[0..21] of RawUtf8 = (
@@ -19072,6 +19161,7 @@ begin
     if not CheckFailed(url is TTestProxyUrlSettings) then
       CheckEqual(TTestProxyUrlSettings(url).CustomValue, 42);
     CheckEqual(url.HttpKeepAlive, 30); // inherited default
+    CheckRouteNormalization;
     CheckRouteFile(false); // native RTTI defaults
     CheckRouteFile(true);  // application-selected kebab-case
     CheckRouteFile(false); // verify restoration of native names
