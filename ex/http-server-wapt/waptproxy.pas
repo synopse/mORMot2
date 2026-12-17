@@ -54,7 +54,6 @@ type
   protected
     fServeFile: boolean;
     fForwardSslAuth, fWebSocket, fAllowRange: boolean;
-    function AuthorizeRequest(Ctxt: THttpServerRequestAbstract): cardinal;
     procedure ForwardIdentity(Ctxt: THttpServerRequest; var Headers: RawUtf8);
     function SpecialRequest(Ctxt: THttpServerRequestAbstract;
       const {%H-}Uri: TUriMatchName; Met: TUriRouterMethod; {%H-}Route: THttpProxyUrl): cardinal;
@@ -154,26 +153,6 @@ begin
   end;
 end;
 
-function TWaptRouteSettings.AuthorizeRequest(
-  Ctxt: THttpServerRequestAbstract): cardinal;
-var
-  front: THttpAsyncServerConnection;
-  len: PtrInt;
-begin
-  result := HTTP_SUCCESS;
-  if not ReverseProxy then
-    exit;
-  front := (Ctxt as THttpServerRequest).Connection as THttpAsyncServerConnection;
-  if (hfConnectionUpgrade in front.Http.HeaderFlags) and
-     (not fWebSocket or
-      not PropNameEquals(front.Http.Upgrade, 'websocket')) then
-    result := HTTP_BADREQUEST
-  else if not fAllowRange and
-          (FindNameValuePointer(pointer(Ctxt.InHeaders), 'RANGE:', len) <> nil) and
-          (len <> 0) then
-    result := HTTP_NOTIMPLEMENTED;
-end;
-
 function TWaptRouteSettings.SpecialRequest(Ctxt: THttpServerRequestAbstract;
   const Uri: TUriMatchName; Met: TUriRouterMethod; Route: THttpProxyUrl): cardinal;
 begin
@@ -218,6 +197,9 @@ begin
          (uri.User <> '') or
          (uri.Password <> '') then
         EHttpProxyServer.RaiseUtf8('Invalid WAPT HTTP origin for %', [Path]);
+      // preserve the WAPT-specific defaults and allow explicit native opt-outs
+      DisableWebSocket := DisableWebSocket or not fWebSocket;
+      RejectRange := RejectRange or not fAllowRange;
       RequestCallbacksHeadersOnly := true;
       if fForwardSslAuth then
         OnUpstreamRequest := ForwardIdentity;
@@ -225,7 +207,6 @@ begin
     else if fServeFile then
       OnRequest := SpecialRequest;
   end;
-  OnAuthorize := AuthorizeRequest;
 end;
 
 

@@ -730,7 +730,9 @@ The files rotate daily and can be collected by a log agent.
 | `source` | Local folder, a single file with `serve-file`, an HTTP(S) resource, CGI, or FastCGI. Required for source-based handlers. |
 | `serve-file` | Default `false`. With a fixed filename in `source`, serves that file on GET/HEAD. |
 | `reverse-proxy`, `rewrite-host`, `forward-ssl-auth` | All default `false`. Enable WAPT forwarding, override outbound Host, and export verified WAPT TLS identity, respectively. |
-| `websocket`, `allow-range` | Default `false` on WAPT reverse routes. Set `websocket: true` for WebSocket upgrades and `allow-range: true` to forward Range requests to the origin. Disallowed upgrades receive `400`. Disallowed Range requests receive `501`. |
+| `websocket`, `allow-range` | Default `false` on WAPT reverse routes. Set `websocket: true` or `allow-range: true` to enable the respective native behavior. |
+| `disable-web-socket`, `reject-range` | Native reverse-proxy opt-outs (both default `false` in the base settings class); the WAPT switches above also map to them. Disallowed upgrades receive `400` and disallowed Range requests receive `501`, before dialing the origin or accepting a body. An invalid request can be rejected earlier by the HTTP parser. Local file/cache Range handling is unaffected. |
+| `send-remote-ip-response-header` | Default `false`. On admitted requests, the proxy emits its resolved frontend address as `X-Remote-IP` on native responses, including 101 and gateway failures. Forwarded addresses are resolved according to the existing trusted-proxy/explicit remote-IP header settings. Origin/callback copies of the field and all hyphen/underscore aliases are removed on this route. No header is generated for an unmatched request, parser failure, ACL/authentication denial or route policy rejection. |
 | `max-request-bytes` | Default `0`. Sets a route body limit in bytes. Zero or negative removes the route-specific limit. Greater limits cannot override a lower native limit. |
 | `connection-affinity` | Default `false`. Opt in to one dedicated HTTP/1.1 origin socket per frontend connection for connection-bound authentication (e.g. NTLM). Never share it with another client. |
 | `return-status`, `redirect` | Terminal handlers use no `source`. Use a status from 400 to 599 for a local error, or use `redirect` with an optional 301, 302, 303, 307, or 308 status. Redirect defaults to 302. ACLs and methods still apply. |
@@ -817,7 +819,9 @@ A plain key replaces all existing values. A string array sets several
 values. `null` removes the field. Prefix a key with `+` to append or
 `?` to set it only if absent. For example, `+Set-Cookie` can add a
 separate cookie field. Framing, connection, TLS identity, forwarding,
-and authentication challenge headers belong to the proxy. The response
+and authentication challenge headers belong to the proxy. Use
+`send-remote-ip-response-header: true` instead of trying to set the reserved
+`X-Remote-IP` identity header through response-header templates. The response
 `Server` field supports replacement and removal. Rewrite outbound Host
 with `rewrite-host`.
 

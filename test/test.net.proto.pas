@@ -14348,6 +14348,9 @@ begin
     Append(Headers, 'X-Route: injected')
   else
     Append(Headers, 'X-Edited: yes');
+  if (Status <> 0) and
+     (Url = '/remote-ip/remote-ip') then
+    AppendLine(Headers, ['x-Remote-IP: 192.0.2.6'], #13#10);
 end;
 
 procedure TAsyncHttpProxyTest.ReplaceInputHeaders(Ctxt: THttpServerRequest;
@@ -14378,6 +14381,8 @@ function TAsyncHttpProxyTest.LocalEcho(Ctxt: THttpServerRequestAbstract;
 begin
   Ctxt.OutContent := Ctxt.InContent;
   Ctxt.OutContentType := BINARY_CONTENT_TYPE;
+  if Ctxt.Url = '/local-remote-ip/x' then
+    Ctxt.AddOutHeader(['X_Remote-IP: 192.0.2.9'#13#10'X-Remote-IP: 192.0.2.10']);
   result := HTTP_SUCCESS;
 end;
 
@@ -14470,6 +14475,9 @@ begin
     // validate a large binary upload without sending it back over both sockets
     Ctxt.OutContent := FormatUtf8('%:%', [length(Ctxt.InContent),
       crc32cHash(Ctxt.InContent)]);
+  if Ctxt.Url = '/base/remote-ip' then
+    Ctxt.AddOutHeader(['X-Remote-IP: 192.0.2.1'#13#10'x-remote-ip: 192.0.2.2'#13#10 +
+      'X_Remote_IP: 192.0.2.3'#13#10'X-Remote_IP: 192.0.2.4'#13#10'X_Remote-IP: 192.0.2.5']);
   if Ctxt.Url = '/base/range' then
   begin
     // Let the origin HTTP engine apply Range to the full representation.
@@ -14554,6 +14562,25 @@ var
     result.WaitStarted;
   end;
 
+  procedure CheckRemoteIPHeader(const Headers, Expected: RawUtf8);
+  var
+    value: RawUtf8;
+    len: PtrInt;
+  begin
+    if Expected = '' then
+      Check(FindNameValue(pointer(Headers), 'X-REMOTE-IP:') = nil, 'no response IP')
+    else
+    begin
+      Check(GetHeader(Headers, 'X-REMOTE-IP', value));
+      CheckEqual(value, Expected, 'resolved response IP');
+      Check(FindNameValuePointerUnique(pointer(Headers), 'X-REMOTE-IP:', len) <> nil,
+        'exactly one response IP');
+    end;
+    Check(FindNameValue(pointer(Headers), 'X_REMOTE_IP:') = nil, 'no underscore alias');
+    Check(FindNameValue(pointer(Headers), 'X_REMOTE-IP:') = nil, 'no mixed alias');
+    Check(FindNameValue(pointer(Headers), 'X-REMOTE_IP:') = nil, 'no mixed alias');
+  end;
+
   procedure CheckPeerAddressCache;
   var
     addr: TNetAddr;
@@ -14610,6 +14637,7 @@ var
       CheckEqual(c.HeaderGetValue('X-ORIGIN-X-REAL-IP'), Ip);
       CheckEqual(c.HeaderGetValue('X-ORIGIN-X-FORWARDED-FOR'), Chain);
       CheckEqual(c.HeaderGetValue('X-TEST-REMOTE'), Ip);
+      CheckRemoteIPHeader(c.Headers, Ip);
       CheckEqual(c.HeaderGetValue('X-TEST-PEER'), LOOPBACK);
       CheckEqual(c.HeaderGetValue('X-ORIGIN-X-FORWARDED-PROTO'), 'http');
       CheckEqual(c.HeaderGetValue('X-LEAKED-IDENTITY'), '');
@@ -14635,13 +14663,19 @@ var
       begin
         AllowedIPs := LOOPBACK;
         ResponseHeaders := _Json(POLICY);
+        SendRemoteIPResponseHeader := true;
       end;
       with cfg.AddAsyncProxy(target, '/alternate') do
       begin
         AllowedIPs := LOOPBACK;
         ResponseHeaders := _Json(POLICY);
+        SendRemoteIPResponseHeader := true;
       end;
-      cfg.AddAsyncProxy(target, '/denied').AllowedIPs := '198.51.100.42';
+      with cfg.AddAsyncProxy(target, '/denied') do
+      begin
+        AllowedIPs := '198.51.100.42';
+        SendRemoteIPResponseHeader := true;
+      end;
       with cfg.AddAsyncProxy(target, '/tls-auth') do
       begin
         Authentication := _Json('{"mode":"basic","realm":"tls",' +
@@ -14702,6 +14736,7 @@ var
       end;
       CheckEqual(c.Get('/denied/get', 5000, XFF + '198.51.100.42'), HTTP_FORBIDDEN,
         'AllowedIPs still checks TCP peer');
+      CheckRemoteIPHeader(c.Headers, '');
       CheckEqual(c.Get('/tls-auth/get', 5000, XFF + '198.51.100.42'#13#10 +
         'X-Forwarded-Proto: https'#13#10'Authorization: Basic cmVhZGVyOnNlY3JldA=='),
         HTTP_FORBIDDEN, 'forwarded scheme cannot authorize cleartext Basic');
@@ -15539,6 +15574,40 @@ var
     end;
   end;
 
+  procedure CheckRejectedRange;
+  var
+    c: THttpSocket;
+    request, status: RawUtf8;
+    i: integer;
+  begin
+    for i := 0 to 2 do
+    begin
+      c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
+      if not Check(c <> nil) then
+        exit;
+      try
+        c.CreateSockIn;
+        if i = 0 then
+          request := 'GET /wire-restricted/range HTTP/1.1'#13#10'Host: localhost'#13#10
+        else
+          request := 'POST /wire-restricted/range HTTP/1.1'#13#10'Host: localhost'#13#10 +
+            'Expect: 100-continue'#13#10;
+        if i = 1 then
+          Append(request, 'Content-Length: 4'#13#10)
+        else if i = 2 then
+          Append(request, 'Transfer-Encoding: chunked'#13#10);
+        c.SndLow(request + 'Range: bytes=1-3'#13#10#13#10);
+        c.SockRecvLn(status);
+        Check(PosEx(' 501 ', status) > 0, 'Range rejected before body or 100 Continue');
+        if Check(c.GetHeader(true)) then
+          CheckRemoteIPHeader(c.Http.Headers, '');
+        Check(not (neRead in listener.Sock.WaitFor(50, [neRead])), 'no upstream dial');
+      finally
+        c.Free;
+      end;
+    end;
+  end;
+
   procedure CheckWebSocket(Mode: integer; aTls: PNetTlsContext = nil;
     Affinity: boolean = false; HeaderCallbacks: boolean = false);
   const
@@ -15594,7 +15663,9 @@ var
       if not Check(c <> nil) then
         exit;
       c.CreateSockIn;
-      if Affinity then
+      if Mode = 6 then
+        request := 'GET /wire-restricted/ws' + UPGRADE
+      else if Affinity then
         request := 'GET /wire-affinity/ws' + UPGRADE
       else if HeaderCallbacks then
       begin
@@ -15604,11 +15675,18 @@ var
       end
       else
         request := 'GET /wire-buffered/ws' + UPGRADE;
-      if Mode = 5 then
+      if Mode in [5, 6] then
       begin
         c.SndLow(request + #13#10);
         c.SockRecvLn(status);
-        Check(PosEx(' 403 ', status) > 0, 'upgrade denied by route callback');
+        if Mode = 5 then
+          Check(PosEx(' 403 ', status) > 0, 'upgrade denied by route callback')
+        else
+        begin
+          Check(PosEx(' 400 ', status) > 0, 'upgrade denied by DisableWebSocket');
+          if Check(c.GetHeader(true)) then
+            CheckRemoteIPHeader(c.Http.Headers, '');
+        end;
         Check(not (neRead in listener.Sock.WaitFor(0, [neRead])), 'no upstream dial');
         exit;
       end;
@@ -15657,7 +15735,10 @@ var
       CheckEqual(length(req), n + 3, 'no frame sent before upstream 101');
       case Mode of
         0:
-          reply := Join([SWITCH + ACCEPT + #13#10, SERVERFRAME]);
+          reply := Join([SWITCH + ACCEPT +
+            'X-Remote-IP: 192.0.2.1'#13#10'x-remote-ip: 192.0.2.2'#13#10 +
+            'X_Remote_IP: 192.0.2.3'#13#10'X-Remote_IP: 192.0.2.4'#13#10 +
+            'X_Remote-IP: 192.0.2.5'#13#10#13#10, SERVERFRAME]);
         1:
           reply := 'HTTP/1.1 403 Forbidden'#13#10'Content-Length: 0'#13#10#13#10;
         2:
@@ -15684,6 +15765,7 @@ var
       Check(hfConnectionUpgrade in c.Http.HeaderFlags);
       CheckEqual(c.Http.HeaderGetValue('SEC-WEBSOCKET-ACCEPT'),
         's3pPLMBiTxaQ9kYGzzhZRbK+xOo=');
+      CheckRemoteIPHeader(c.Http.Headers, '127.0.0.1');
       CheckEqual(c.SockInRead(length(SERVERFRAME)), SERVERFRAME, 'upstream buffered frame');
       SetLength(part, length(CLIENTFRAME));
       if not Check(peer.RecvAll(5000, pointer(part), length(part)) = nrOk) then
@@ -15821,7 +15903,22 @@ begin
       RewriteHost := true; // explicit nginx-like origin authority
       OnDownstreamResponseHeaders := env.EditHeaders;
     end;
+    with settings.AddAsyncProxy(uri, 'remote-ip') do
+    begin
+      SendRemoteIPResponseHeader := true;
+      OnDownstreamResponseHeaders := env.EditHeaders;
+    end;
+    with settings.AddAsyncProxy(uri, 'remote-ip-buffered') do
+    begin
+      SendRemoteIPResponseHeader := true;
+      OnUpstreamRequest := env.ForwardStream; // force buffering for this test
+    end;
     settings.AddEvent(env.LocalEcho, 'local-echo').Methods := [urmPost];
+    with settings.AddEvent(env.LocalEcho, 'local-remote-ip') do
+    begin
+      Methods := [urmPost];
+      SendRemoteIPResponseHeader := true;
+    end;
     with settings.AddAsyncProxy(uri, 'limit-buffered') do
       MaxRequestBytes := 4;
     with settings.AddAsyncProxy(uri, 'limit-large') do
@@ -15869,6 +15966,7 @@ begin
     begin
       Path := '/auth-buffered/*';
       StripPrefix := '/auth-buffered';
+      SendRemoteIPResponseHeader := true;
       Authentication := _Json('{"mode":"basic","realm":"buffered",' +
         '"users":{"reader":"secret"}}');
       AllowInsecureBasic := true;
@@ -15880,6 +15978,7 @@ begin
     begin
       Path := '/negotiate-buffered/*';
       StripPrefix := '/negotiate-buffered';
+      SendRemoteIPResponseHeader := true;
       Authentication := _Json('{"mode":"negotiate-test"}');
       RequestHeaders := _Json('{"X-Policy-URI":"$remote_user|$auth_scheme|' +
         '$http_authorization|$http_x_remote_user"}');
@@ -15910,17 +16009,31 @@ begin
     listener := TCrtSocket.Bind('127.0.0.1:0');
     if not Check(listener <> nil, 'buffered origin listener') then
       exit;
-    settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire-buffered');
     settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port,
-      'wire-affinity').ConnectionAffinity := true;
+      'wire-buffered').SendRemoteIPResponseHeader := true;
+    with settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire-affinity') do
+    begin
+      ConnectionAffinity := true;
+      SendRemoteIPResponseHeader := true;
+    end;
+    with settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire-restricted') do
+    begin
+      DisableWebSocket := true;
+      RejectRange := true;
+      SendRemoteIPResponseHeader := true;
+    end;
     with settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire-callbacks') do
     begin
+      SendRemoteIPResponseHeader := true;
       RequestCallbacksHeadersOnly := true;
       OnAuthorize := env.AuthorizeStream;
       OnUpstreamRequest := env.ForwardStream;
     end;
     with settings.AddAsyncProxy('http://127.0.0.1:' + env.RefusedPort, 'down-buffered') do
+    begin
       ResponseHeaders := _Json('{"X-Policy-Error":"$request_uri","Server":null}');
+      SendRemoteIPResponseHeader := true;
+    end;
     proxy := THttpProxyServer.Create(settings);
     proxy.Start;
     CheckEqual(proxy.Server.Async.Sockets.ReadMaxBytes, 64 shl 10);
@@ -15929,17 +16042,21 @@ begin
     if not Check(client <> nil, 'routed proxy client') then
       exit;
     CheckEqual(client.Get('/auth-buffered/get', 5000), HTTP_UNAUTHORIZED);
+    CheckRemoteIPHeader(client.Headers, '');
     CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), 'Basic realm="buffered"');
     CheckEqual(client.Get('/auth-buffered/get', 5000,
       'Authorization: Basic cmVhZGVyOnNlY3JldA=='#13#10'X-Remote-User: forged'),
       HTTP_SUCCESS);
     CheckEqual(client.HeaderGetValue('X-ORIGIN-POLICY-URI'), 'reader|Basic||');
     CheckEqual(client.HeaderGetValue('X-AUTH-TEST'), 'reader|Basic');
+    CheckRemoteIPHeader(client.Headers, '127.0.0.1');
     CheckEqual(client.Get('/negotiate-buffered/get', 5000), HTTP_UNAUTHORIZED);
+    CheckRemoteIPHeader(client.Headers, '');
     CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), 'Negotiate');
     CheckEqual(client.Get('/negotiate-buffered/get', 5000,
       'Authorization: Negotiate ZmFrZQ=='#13#10'X-Remote-User: forged'), HTTP_SUCCESS);
     CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), 'Negotiate ZmluYWw=');
+    CheckRemoteIPHeader(client.Headers, '127.0.0.1');
     CheckEqual(client.HeaderGetValue('X-ORIGIN-POLICY-URI'),
       'machine$@EXAMPLE.COM|Negotiate||');
     CheckEqual(client.HeaderGetValue('X-AUTH-TEST'), 'machine$@EXAMPLE.COM|Negotiate');
@@ -16027,8 +16144,30 @@ begin
     CheckEqual(client.HeaderGetValue('X-ORIGIN-REQUEST'),
       'HEAD /base/head?q=six', 'routed HEAD method/path');
     CheckEqual(proxy.Server.Async.Accepted, 1, 'one frontend keep-alive connection');
+    CheckEqual(client.Get('/remote-ip/remote-ip', 5000,
+      'X-Remote-IP: 192.0.2.7'#13#10'X-Forwarded-For: 192.0.2.8'), HTTP_SUCCESS);
+    CheckRemoteIPHeader(client.Headers, '127.0.0.1');
+    CheckEqual(client.HeaderGetValue('X-EDITED'), 'yes', 'other callback headers kept');
+    CheckEqual(client.Post('/remote-ip/remote-ip', 'streamed', BINARY_CONTENT_TYPE, 5000),
+      HTTP_SUCCESS);
+    CheckRemoteIPHeader(client.Headers, '127.0.0.1');
+    CheckEqual(client.Content, 'streamed');
+    CheckEqual(client.Post('/remote-ip-buffered/remote-ip', 'buffered',
+      BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
+    CheckRemoteIPHeader(client.Headers, '127.0.0.1');
+    CheckEqual(client.Content, 'buffered');
+    CheckEqual(client.Post('/local-remote-ip/x', 'local', BINARY_CONTENT_TYPE, 5000),
+      HTTP_SUCCESS);
+    CheckRemoteIPHeader(client.Headers, '127.0.0.1');
+    CheckEqual(client.Get('/api/get', 5000), HTTP_SUCCESS);
+    CheckRemoteIPHeader(client.Headers, ''); // no leak to route with default false
+    CheckEqual(client.Get('/api/remote-ip', 5000), HTTP_SUCCESS);
+    CheckEqual(client.HeaderGetValue('X-REMOTE-IP'), '192.0.2.1',
+      'default false preserves origin field');
+    CheckEqual(proxy.Server.Async.Accepted, 1, 'same frontend socket across policies');
     CheckEqual(client.Get('/down-buffered/failure', 5000), HTTP_BADGATEWAY);
     CheckEqual(client.HeaderGetValue('X-POLICY-ERROR'), '/down-buffered/failure');
+    CheckRemoteIPHeader(client.Headers, '127.0.0.1');
     CheckHeaderPolicies('/policy-buffered');
     CheckRequestLimits;
     CheckPeerAddressCache;
@@ -16073,6 +16212,8 @@ begin
     CheckWebSocket(3);
     CheckWebSocket(4);
     CheckWebSocket(5, nil, false, true); // denied before dialing the origin
+    CheckWebSocket(6); // native per-route upgrade policy
+    CheckRejectedRange; // native per-route range policy; no 100 Continue
     CheckWebSocket(0, nil, true);
     CheckRejectedStream;
     CheckPipeline;
@@ -16274,10 +16415,15 @@ begin
     with settings.AddAsyncProxy(target, '/protected') do
     begin
       RequireClientCertificate := true;
+      SendRemoteIPResponseHeader := true;
       OnUpstreamRequest := env.ForwardIdentity;
     end;
     Check(FileFromString('protected package', fileName));
-    settings.AddFolder(folder, '/files').RequireClientCertificate := true;
+    with settings.AddFolder(folder, '/files') do
+    begin
+      RequireClientCertificate := true;
+      SendRemoteIPResponseHeader := true;
+    end;
     settings.AddAsyncProxy(target); // public fallback must not receive /files POST
     proxy := THttpProxyServer.Create(settings);
     proxy.Start;
@@ -16309,7 +16455,9 @@ begin
       'honor explicitly configured RemoteIPHeader');
     CheckEqual(c.Get('/blocked/test', 5000), HTTP_FORBIDDEN, 'callback ACL');
     CheckEqual(c.Get('/protected/test', 5000, FORGED), HTTP_UNAUTHORIZED);
+    CheckEqual(c.HeaderGetValue('X-REMOTE-IP'), '', 'no response IP on certificate denial');
     CheckEqual(c.Get('/files/package.txt', 5000, FORGED), HTTP_UNAUTHORIZED);
+    CheckEqual(c.HeaderGetValue('X-REMOTE-IP'), '', 'no response IP on local certificate denial');
     CheckEqual(c.Post('/files/package.txt', 'x', TEXT_CONTENT_TYPE, 5000),
       HTTP_NOTALLOWED, 'protected route reserves unlisted methods');
     {$ifdef USE_OPENSSL}
@@ -16360,6 +16508,7 @@ begin
     CheckEqual(c.Content, Sha1(clientCert.Save(cccCertOnly, '', ccfBinary)),
        'exact certificate identity on protected route');
     CheckEqual(c.HeaderGetValue('X-ORIGIN-DN'), 'CN=proxy ACL agent');
+    CheckEqual(c.HeaderGetValue('X-REMOTE-IP'), '127.0.0.1', 'verified TLS response IP');
     Check(env.LocalCertificate = serverCert.Save(cccCertOnly, '', ccfBinary),
       'local server certificate must not be the authenticated client leaf');
     CheckEqual(env.LocalCertHash, 'SHA256');
@@ -16373,6 +16522,7 @@ begin
     CheckEqual(c.HeaderGetValue('X-ORIGIN-DN'), 'CN=proxy ACL agent');
     CheckEqual(c.Get('/files/package.txt', 5000), HTTP_SUCCESS);
     CheckEqual(c.Content, 'protected package');
+    CheckEqual(c.HeaderGetValue('X-REMOTE-IP'), '127.0.0.1', 'local TLS response IP');
     FreeAndNil(c);
     code := 0;
     try
@@ -18622,6 +18772,7 @@ var
         json := '[{"path":"/async/*","source":"' + ORIGIN +
           '","reverse-proxy":true,"custom-value":42,"strip-prefix":"/async",' +
           '"max-request-bytes":4294967296,' +
+          '"disable-web-socket":true,"reject-range":true,"send-remote-ip-response-header":true,' +
           '"methods":["get","post"],"options":["no-folder-html-index","publish-sha-256"],' +
           '"mem-cache":{"max-size-kb":64,"timeout-sec":30}},' +
           '{"path":"/other","source":"' + ORIGIN + '"}]'
@@ -18629,6 +18780,7 @@ var
         json := '[{"Path":"/async/*","Source":"' + ORIGIN +
           '","ReverseProxy":true,"CustomValue":42,"StripPrefix":"/async",' +
           '"MaxRequestBytes":4294967296,' +
+          '"DisableWebSocket":true,"RejectRange":true,"SendRemoteIPResponseHeader":true,' +
           '"Methods":["urmGet","urmPost"],"Options":["hpoNoFolderHtmlIndex","hpoPublishSha256"],' +
           '"MemCache":{"MaxSizeKB":64,"TimeoutSec":30}},' +
           '{"Path":"/other","Source":"' + ORIGIN + '"}]';
@@ -18637,6 +18789,10 @@ var
       if Check(length(parsed.Url) = 3) then
       begin
         Check(parsed.Url[1].ReverseProxy, 'native JSON reverse proxy flag');
+        Check(parsed.Url[1].DisableWebSocket and parsed.Url[1].RejectRange and
+          parsed.Url[1].SendRemoteIPResponseHeader, 'native JSON boolean policies');
+        Check(not (parsed.Url[2].DisableWebSocket or parsed.Url[2].RejectRange or
+          parsed.Url[2].SendRemoteIPResponseHeader), 'backward-compatible defaults');
         CheckEqual(parsed.Url[1].MaxRequestBytes, Int64(1) shl 32);
         CheckEqual(parsed.Url[2].MaxRequestBytes, 0);
         Check(parsed.Url[1].Methods = [urmGet, urmPost], 'HTTP method names');
@@ -18873,11 +19029,13 @@ begin
     settings.Server.ServerName := 'proxyfactory';
     settings.DiskCache.Path := cache;
     url := settings.AddFolder(root, 'static');
+    url.SendRemoteIPResponseHeader := true;
+    url.RejectRange := true; // does not change local-file range handling
     url.Options := [hpoPublishMd5, hpoPublishSha256];
     url.RejectCsv := '*.secret';
     url := settings.AddFolder(root, 'flat');
     url.Options := [hpoNoSubFolder, hpoNoFolderHtmlIndex];
-    settings.AddProxy(ORIGIN, 'remote');
+    settings.AddProxy(ORIGIN, 'remote').SendRemoteIPResponseHeader := true;
     settings.AddProxy('http://127.0.0.1:8882/files', 'noslash');
     url := settings.AddProxy(ORIGIN, 'slow');
     if fOwner.MultiThread then
@@ -18933,6 +19091,7 @@ begin
     CheckEqual(clt.Content, HELLO, 'static');
     Expect('GET', '/static/hello.txt', HTTP_SUCCESS);
     CheckEqual(clt.Content, HELLO, 'static again');
+    CheckEqual(clt.HeaderGetValue('X-REMOTE-IP'), '127.0.0.1');
     validator := clt.HeaderGetValue('ETAG');
     if validator <> '' then
       validator := 'If-None-Match: ' + validator
@@ -18993,6 +19152,7 @@ begin
     // local folder: hpoNoSubFolder and hpoNoFolderHtmlIndex
     Expect('GET', '/flat/hello.txt', HTTP_SUCCESS);
     CheckEqual(clt.Content, HELLO, 'flat');
+    CheckEqual(clt.HeaderGetValue('X-REMOTE-IP'), '', 'no route IP leak');
     Expect('GET', '/flat/sub/inner.txt', HTTP_FORBIDDEN);
     Expect('GET', '/flat/', HTTP_NOTFOUND);
     // remote URI: a small resource is retrieved once, then served from cache
@@ -19003,6 +19163,7 @@ begin
     CheckEqual(proxyget, gets + 1, 'remote small get');
     Expect('GET', '/remote/small.txt', HTTP_SUCCESS);
     CheckEqual(clt.Content, proxysmall, 'remote small again');
+    CheckEqual(clt.HeaderGetValue('X-REMOTE-IP'), '127.0.0.1');
     CheckEqual(proxyget, gets + 1, 'remote small cached');
     Expect('HEAD', '/remote/small.txt', HTTP_SUCCESS);
     CheckEqual(clt.Content, '', 'remote head has no body');
@@ -19103,6 +19264,7 @@ begin
     Check(PosEx('hello.txt', clt.Content) > 0, 'static index with no slash');
     Expect('GET', '/static/local.bin', HTTP_PARTIALCONTENT, 'Range: bytes=10-109');
     Check(EqualBuf(clt.Content, copy(local, 11, 100)), 'static range');
+    CheckEqual(clt.HeaderGetValue('X-REMOTE-IP'), '127.0.0.1');
     // remote URI: range and conditional requests on a cached resource
     Expect('GET', '/remote/big.bin', HTTP_PARTIALCONTENT, 'Range: bytes=10-109');
     Check(EqualBuf(clt.Content, copy(proxybig, 11, 100)), 'remote range');

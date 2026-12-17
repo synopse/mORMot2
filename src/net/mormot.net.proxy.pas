@@ -886,6 +886,7 @@ type
     fDisabled, fAsyncProxy, fRequireClientCertificate: boolean;
     fRewriteHost, fAllowInsecureBasic, fRequestCallbacksHeadersOnly: boolean;
     fConnectionAffinity: boolean;
+    fDisableWebSocket, fRejectRange, fSendRemoteIPResponseHeader: boolean;
     fOptions: THttpProxyUrlOptions;
     fMethods: TUriRouterMethods;
     fReturnStatus, fCacheControlMaxAgeSec: integer;
@@ -966,6 +967,21 @@ type
     // - a different origin or authority requires a new frontend connection
     property ConnectionAffinity: boolean
       read fConnectionAffinity write fConnectionAffinity;
+    /// reject HTTP upgrades on this reverse-proxy route with 400
+    // - false (default) retains the native WebSocket handshake/relay behavior
+    property DisableWebSocket: boolean
+      read fDisableWebSocket write fDisableWebSocket;
+    /// reject any Range request header on this reverse-proxy route with 501
+    // - false (default) lets the origin select the representation
+    // - does not affect local files or cached HTTP(S) sources
+    property RejectRange: boolean
+      read fRejectRange write fRejectRange;
+    /// emit a trusted X-Remote-IP response header on admitted requests
+    // - false (default) leaves existing response header behavior unchanged
+    // - uses the resolved frontend address, not client or origin assertions
+    // - applies to native route responses, including reverse proxy 101/errors
+    property SendRemoteIPResponseHeader: boolean
+      read fSendRemoteIPResponseHeader write fSendRemoteIPResponseHeader;
     /// maximum accepted request body size, in bytes, for this route
     // - <= 0 disables the route limit, but not listener or transport limits
     // - applies before 100 Continue or upstream connect, including chunked
@@ -2286,6 +2302,44 @@ begin
             (not IdemPChar(pointer(n), 'SERVER:'));
 end;
 
+// remove all spellings which a downstream consumer might map to X-Remote-IP
+procedure ProxyStripRemoteIP(var Headers: RawUtf8);
+var
+  p, e, next, kept: PUtf8Char;
+  h: TSynTempAdder;
+begin
+  if Headers = '' then
+    exit;
+  p := pointer(Headers);
+  e := p + length(Headers);
+  kept := p;
+  h.Init;
+  while p < e do
+  begin
+    next := PosChar(p, e - p, #10);
+    if next = nil then
+      next := e
+    else
+      inc(next);
+    if IdemPCharSep(p,
+         'X-REMOTE-IP:|X_REMOTE_IP:|X-REMOTE_IP:|X_REMOTE-IP:|') >= 0 then
+    begin
+      if p > kept then
+        h.Add(kept, p - kept);
+      kept := next;
+    end;
+    p := next;
+  end;
+  if kept <> pointer(Headers) then
+  begin
+    if e > kept then
+      h.Add(kept, e - kept);
+    h.Done(Headers);
+  end
+  else
+    h.Store.Done;
+end;
+
 function ProxyHeaderNameEqual(const A, B: RawUtf8): boolean;
   {$ifdef HASINLINE} inline; {$endif}
 begin
@@ -2890,7 +2944,7 @@ type
     Server: THttpAsyncServer;
     Handle: TConnectionAsyncHandle;
     Limit, BufferSize: integer;
-    StreamResponse, Affinity: boolean;
+    StreamResponse, Affinity, SendRemoteIPResponseHeader: boolean;
     RequestPipe, Pipe: TAsyncPipeStream;
     PendingUri: TUri;
     PendingMethod, PendingHeaders, PendingHost, PendingType, PendingUpgrade: RawUtf8;
@@ -3390,6 +3444,8 @@ begin
   if (len <> length(WebSocketAccept)) or
      not CompareMem(p, @WebSocketAccept[1], len) then
     exit;
+  if SendRemoteIPResponseHeader then // HTTP 101 bypasses PrepareResponseHeaders
+    ProxyStripRemoteIP(Policy.Headers);
   result := Server.AsyncUpgrade(Handle, Connection, Policy.Headers);
 end;
 
@@ -3705,6 +3761,7 @@ begin
       exchange.Policy.InitEvent(Ctxt, Settings.OnDownstreamResponseHeaders,
         Route.fResponsePolicy, ResponseValues);
       exchange.BufferSize := Route.fOwner.fStreamBufferBytes;
+      exchange.SendRemoteIPResponseHeader := Settings.SendRemoteIPResponseHeader;
     end;
     exchange.Server := Server;
     exchange.Handle := Ctxt.AsyncHandle;
@@ -6025,8 +6082,6 @@ begin
     ParseProxyForwardedFor(self, Headers, RemoteIP, ForwardedFor);
 end;
 
-
-
 constructor THttpProxyServer.Create(aSettings: THttpProxyServerSettings);
 begin
   inherited Create; // call TSynAutoCreateFields
@@ -6266,6 +6321,8 @@ begin
     s := fSettings.Url[i];
     if s.Disabled then
       continue;
+    if s.SendRemoteIPResponseHeader then
+      responsepolicies := true;
     if not VarIsEmptyOrNull(s.ResponseHeaders) then
     begin
       responsepolicies := true;
@@ -7263,24 +7320,40 @@ var
   one: THttpProxyUrl;
   values: TProxyHeaderValues;
   headers: RawUtf8;
+  remoteip: boolean;
 begin
   result := true;
   // this virtual method is called for all routes or the favicon
   one := Ctxt.RouteOpaque;
   if (one = nil) or
-     (PtrArrayFind(fUrl, one) < 0) or // ensure is a true THttpProxyUrl
-     (one.fResponsePolicy = nil) then
+     (PtrArrayFind(fUrl, one) < 0) then // ensure is a true THttpProxyUrl
     exit;
+  remoteip := one.Settings.SendRemoteIPResponseHeader;
+  if (one.fResponsePolicy = nil) and
+     not remoteip then
+    exit;
+  headers := Ctxt.OutCustomHeaders;
+  if remoteip then
+    ProxyStripRemoteIP(headers); // origin, cache or callback cannot assert it
   if ProxyPolicyFind(one.fResponsePolicy, 'Server', 6) >= 0 then
     include(Http.HeadCustom, hhServer); // don't reinsert Server after removal
   // the upstream callback already applied its response policy
   if (one.Source = hpsAsyncProxy) and
      (rfAsynchronous in Http.ResponseFlags) then
+  begin
+    if remoteip then
+    begin
+      result := length(headers) + length(Http.ResponseHeaders) + 2 <=
+        fServer.HeadersMaximumSize;
+      if result then
+        Ctxt.OutCustomHeaders := headers;
+    end;
     exit;
+  end;
   if one.fResponseCapture <> nil then
     CaptureProxyHeaderValues(Ctxt, one.fResponseCapture, values);
-  headers := Ctxt.OutCustomHeaders;
-  // verified frontend response headers are appended by SetupResponse, not edited
+  // SetupResponse appends verified request-local headers; for a response
+  // without an authenticated binding, merge them before applying the policy
   if (Ctxt.AuthenticationOpaque = nil) and
      (Http.ResponseHeaders <> '') then
     AppendLine(headers, [Http.ResponseHeaders]);
@@ -7288,10 +7361,11 @@ begin
     fServer.HeadersMaximumSize, headers);
   if not result then
     exit;
-  if Ctxt.AuthenticationOpaque <> nil then
-    result := length(headers) + length(Http.ResponseHeaders) + 2 <= fServer.HeadersMaximumSize
-  else
+  if Ctxt.AuthenticationOpaque = nil then
     Http.ResponseHeaders := '';
+  if remoteip or
+     (Ctxt.AuthenticationOpaque <> nil) then
+    result := length(headers) + length(Http.ResponseHeaders) + 2 <= fServer.HeadersMaximumSize;
   if result then
     Ctxt.OutCustomHeaders := headers;
 end;
@@ -7326,6 +7400,20 @@ begin
   result := ExecuteRoute(Ctxt, true);
 end;
 
+function ComputeResponseHeader(http: PHttpRequestContext; ip: RawUtf8): boolean;
+begin
+  result := false;
+  if http = nil then
+    exit;
+  if ip = '' then
+    ip := IP4local
+  else if HasControlChars(pointer(ip), length(ip)) then
+    exit;
+  ProxyStripRemoteIP(http^.ResponseHeaders);
+  AppendLine(http^.ResponseHeaders, ['X-Remote-IP: ', ip]);
+  result := true;
+end;
+
 function THttpProxyServer.ExecuteRoute(Ctxt: THttpServerRequestAbstract;
   Early: boolean): cardinal;
 var
@@ -7337,6 +7425,7 @@ var
   limit: Int64;
   p, e: PUtf8Char;
   n: PtrInt;
+//  ip, headers: RawUtf8;
 begin
   // retrieve O(1) execution context
   result := HTTP_NOTFOUND; // 404 by default
@@ -7384,11 +7473,30 @@ begin
     exit;
   // PrepareDirect has no ConnectionHttp during early dispatch
   http := nil;
-  if Ctxt.Connection.InheritsFrom(THttpAsyncServerConnection) then
+  if Ctxt.Connection is THttpAsyncServerConnection then
     http := @THttpAsyncServerConnection(Ctxt.Connection).Http;
   result := one.Authenticate(THttpServerRequest(Ctxt), http, Early);
   if result <> HTTP_SUCCESS then
     exit;
+  // Reverse proxy route policies: reject before 100 Continue, body reception
+  // or upstream connect. Native handshake validation still applies when enabled.
+  if (one.Source = hpsAsyncProxy) and
+     (http <> nil) then
+  begin
+    if one.Settings.DisableWebSocket and
+       ((hfConnectionUpgrade in http^.HeaderFlags) or
+        (http^.Upgrade <> '')) then
+    begin
+      result := HTTP_BADREQUEST;
+      exit;
+    end;
+    if one.Settings.RejectRange and
+       (FindNameValuePointer(pointer(http^.Headers), 'RANGE:', n) <> nil) then
+    begin
+      result := HTTP_NOTIMPLEMENTED;
+      exit;
+    end;
+  end;
   // select opaque content before either streaming or buffered body reception
   if Early and
      (one.Source = hpsAsyncProxy) and
@@ -7440,6 +7548,16 @@ begin
     result := HTTP_PAYLOADTOOLARGE;
     exit;
   end;
+  // gets exactly one trusted response identity
+  if one.Settings.SendRemoteIPResponseHeader and
+     (not Early or stream) then
+    if not ComputeResponseHeader(http,
+             THttpAsyncServerConnection(Ctxt.Connection).RemoteIP) or
+       (length(http^.ResponseHeaders) > fServer.HeadersMaximumSize) then
+    begin
+      result := HTTP_SERVERERROR;
+      exit;
+    end;
   if Early then
   begin
     if (one.Source = hpsAsyncProxy) and
