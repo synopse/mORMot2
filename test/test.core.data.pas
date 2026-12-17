@@ -7744,6 +7744,7 @@ procedure TTestCoreProcess._TDocVariant;
   begin
     inf := TypeInfo(TDocFlags);
     r := Rtti[inf];
+    Check(r = Rtti.RegisterType(inf), 'Rtti[]');
     bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
     try
       TSynLog.Family.ExceptionIgnoreCurrentThread := true;

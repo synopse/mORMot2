@@ -5459,7 +5459,7 @@ begin
     exit;
   if not _SafeArray(Fields.Values[i], values) then
     EHttpProxyServer.RaiseUtf8('Expected an array for "%"', [Name]);
-  r := Rtti[Info];
+  r := Rtti.RegisterType(Info);
   for j := 0 to values^.Count - 1 do
     if (not VariantToUtf8(values^.Values[j], value)) or
        // RTTI set parser ignores unknown names; fail closed here
@@ -5479,7 +5479,7 @@ var
   w: TTextWriter;
   temp: TTextWriterStackBuffer;
 begin
-  r := Rtti[TypeInfo(THttpProxyUrlOptions)];
+  r := Rtti.RegisterType(TypeInfo(THttpProxyUrlOptions));
   parser.Init({strict=}true, nil);
   p := GotoNextNotSpace(pointer(Json)) + 1; // skip initial '{'
   w := TTextWriter.CreateOwnedStream(temp);

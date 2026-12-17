@@ -10399,7 +10399,7 @@ begin
   if (aTypeInfo = nil) or
      (aTypeInfo^.Kind <> rkSet) then
     EDocVariant.RaiseU('GetSetFromBooleans expects set RTTI');
-  r := Rtti[aTypeInfo];
+  r := Rtti.RegisterType(aTypeInfo);
   if (r.Size = 0) or
      (r.Cache.EnumMax >= ENUM_MAX) then
     EDocVariant.RaiseU('GetSetFromBooleans expects a set up to 64 bits');
