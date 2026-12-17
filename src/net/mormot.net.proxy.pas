@@ -2579,7 +2579,7 @@ begin
           if item^.Kind = phvHost then
             dest^.Ref := front.Http.Host
           else
-            dest^.Ref := front.PeerIP;
+            front.GetPeerIP(dest^.Ref);
         end;
       phvScheme:
         if hsrSecured in Ctxt.ConnectionFlags then
@@ -6076,7 +6076,7 @@ begin
   peer := @Connection.Peer;
   if not (peer.Family in [nfIP4, nfIP6]) then
     exit;
-  RemoteIP := Connection.PeerIP;
+  Connection.GetPeerIP(RemoteIP);
   ForwardedFor := RemoteIP;
   if IsTrustedProxy(peer^) then
     ParseProxyForwardedFor(self, Headers, RemoteIP, ForwardedFor);

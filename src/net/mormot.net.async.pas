@@ -1518,7 +1518,6 @@ type
     fResolvedForwardedFor: RawUtf8; // optional verified per-request chain
     fPeer: TIpAddr;                 // immutable until Recycle()
     procedure SavePeerAddress(const aRemoteIP: TNetAddr);
-    function GetPeerIP: RawUtf8;
     procedure AfterCreate; override;
     procedure BeforeDestroy; override;
     procedure HttpInit;
@@ -1559,13 +1558,12 @@ type
     /// verified TLS client leaf certificate in DER, or empty
     // - optionally return the cached RFC 2253 subject DN, not a re-parsed DER
     function VerifiedClientCertificate(Subject: PRawUtf8 = nil): RawByteString;
+    /// original numeric TCP peer text, including ::1, or empty for non-IP
+    // - reuses the saved connection string without reformatting the address
+    procedure GetPeerIP(var IP: RawUtf8);
     /// binary address returned by accept(), never modified by HTTP headers
     property Peer: TIpAddr
       read fPeer;
-    /// original numeric TCP peer text, including ::1, or empty for non-IP
-    // - reuses the saved connection string without reformatting the address
-    property PeerIP: RawUtf8
-      read GetPeerIP;
     /// verified forwarding chain supplied by OnResolveRemoteIP for this request
     property ResolvedForwardedFor: RawUtf8
       read fResolvedForwardedFor;
@@ -8419,26 +8417,26 @@ begin
   end;
 end;
 
-function THttpAsyncServerConnection.GetPeerIP: RawUtf8;
+procedure THttpAsyncServerConnection.GetPeerIP(var IP: RawUtf8);
 begin
-  result := fOriginalRemoteIP;
+  IP := fOriginalRemoteIP;
   case fPeer.Family of
     nfIP4:
-      if result = '' then
+      if IP = '' then
         if fPeer.Ip4 = cLocalhost32 then
-          result := IP4local
+          IP := IP4local
         else
-          result := '0.0.0.0';
+          IP := '0.0.0.0';
     nfIP6:
       // IP6Text() aliases ::1 to IPv4 loopback, and :: to empty
-      if (result = '') or
-         (pointer(result) = pointer(IP4local)) then
+      if (IP = '') or
+         (pointer(IP) = pointer(IP4local)) then
         if IpAddrIsLoopback(fPeer) then
-          result := '::1'
+          IP := '::1'
         else
-          result := '::';
+          IP := '::';
   else
-    result := '';
+    IP := '';
   end;
 end;
 

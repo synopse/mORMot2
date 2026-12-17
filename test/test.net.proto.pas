@@ -14586,6 +14586,7 @@ var
     addr: TNetAddr;
     conn: THttpAsyncServerConnection;
     ip6: TNetIP6;
+    ip: RawUtf8;
     peer: TIpAddr;
   begin
     addr.Clear;
@@ -14594,7 +14595,8 @@ var
     try
       peer := conn.Peer;
       Check(peer.Family = nfIP4);
-      CheckEqual(conn.PeerIP, '127.0.0.1');
+      conn.GetPeerIP(ip);
+      CheckEqual(ip, '127.0.0.1');
       CheckEqual(peer.Ip4, cLocalhost32);
       FillChar(ip6, SizeOf(ip6), 0);
       PByteArray(@ip6)^[15] := 1;
@@ -14602,13 +14604,15 @@ var
       conn.Recycle(addr);
       peer := conn.Peer;
       Check(peer.Family = nfIP6);
-      CheckEqual(conn.PeerIP, '::1');
+      conn.GetPeerIP(ip);
+      CheckEqual(ip, '::1');
       Check(IsEqual(peer.Ip6.b, ip6.b), 'cached IPv6 peer bytes');
       Check(addr.SetIP4Port(ToIP4('192.0.2.1'), 12345) = nrOk);
       conn.Recycle(addr);
       peer := conn.Peer;
       Check(peer.Family = nfIP4);
-      CheckEqual(conn.PeerIP, '192.0.2.1');
+      conn.GetPeerIP(ip);
+      CheckEqual(ip, '192.0.2.1');
       CheckEqual(peer.Ip4, ToIP4('192.0.2.1'));
     finally
       conn.Free;
@@ -18892,7 +18896,7 @@ var
           try
             try
               parsed.AddFromFile(name);
-              Check(false, 'invalid header policy should raise');
+              CheckUtf8(false, 'invalid header policy % should raise', [BAD_POLICY[j]]);
             except
               on E: EHttpProxyServer do
                 Check(PosEx('entry 1', StringToUtf8(E.Message)) > 0);
