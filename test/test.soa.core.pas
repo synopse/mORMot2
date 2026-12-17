@@ -318,14 +318,17 @@ type
     function Guid(i1, i2, i3, i4, i5, i6, i7, i8: integer;
       const g: TGuid): RawUtf8;
   end;
+  {$endif OSDARWINARM}
 
-  /// a HFA record is passed by value on aarch64: not supported on stack yet
+  {$ifndef HASNOSTATICRTTI}
+  /// a HFA record after all integer registers: on the stack as a pointer,
+  // but passed by value on aarch64-darwin so not supported there yet
   IStackHfa = interface(IInvokable)
     ['{C4A71F09-6B3E-4D25-8E90-1F5D2A7B3C66}']
     function Hfa(i1, i2, i3, i4, i5, i6, i7, i8: integer;
       const p: TCoords3): RawUtf8;
   end;
-  {$endif OSDARWINARM}
+  {$endif HASNOSTATICRTTI}
 
   TServiceStackParams = class(TInterfacedObject, IStackParams)
   public
@@ -1933,6 +1936,22 @@ begin
   // small records and HFA are passed by value on the stack: not supported yet
   CheckRaised(FactoryGet, [TypeInfo(IStackGuid)], EInterfaceFactory, 'guid');
   CheckRaised(FactoryGet, [TypeInfo(IStackHfa)], EInterfaceFactory, 'hfa');
+  {$else}
+  {$ifndef HASNOSTATICRTTI}
+  // a HFA with no integer register left should go on the stack as a pointer
+  // - SizeInFPR = 2..4 used to overflow ParamRegs[] on SysV x64 and aarch64
+  with TInterfaceFactory.Get(TypeInfo(IStackHfa)).Methods[0] do
+    if CheckEqual(length(Args), 11, 'hfa args') then
+      with Args[9] do
+      begin
+        CheckEqualShort(ParamName^, 'p');
+        Check(vIsHFA in ValueKindAsm, 'hfa');
+        Check(vIsOnStack in ValueKindAsm, 'hfa stack');
+        CheckEqual(RegisterIdent, 0, 'hfa reg');
+        CheckEqual(FPRegisterIdent, 0, 'hfa fpreg');
+        Check(RawExecute = reRefStack, 'hfa ref');
+      end;
+  {$endif HASNOSTATICRTTI}
   {$endif OSDARWINARM}
 end;
 
