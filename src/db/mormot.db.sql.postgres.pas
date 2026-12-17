@@ -351,7 +351,6 @@ type
     fOwner: TSqlDBPostgresAsync;
     fName: RawUtf8;
     fOnThreadStart: TOnNotifyThread;
-    fProcessing: boolean;
     procedure Execute; override;
   public
     /// initialize the thread
@@ -371,6 +370,8 @@ type
     fStatements: array of TSqlDBPostgresAsyncStatement;
     fThread: TSqlDBPostgresAsyncThread;
     fTasks: TSynQueue;
+    fWakeUp: TSynEvent;
+    fWaiting: boolean; // guarded by the owner lock
     procedure DoExecuteAsyncError;
   public
     /// initialize the execution engine
@@ -1462,6 +1463,11 @@ begin
       fOwner.Connection.PipelineSync; // required e.g. for TFB benchmarks
     if asoForceConnectionFlush in task.Options then
       fOwner.Connection.Flush; // may be needed on modified libpq
+    if fOwner.fWaiting then
+    begin
+      fOwner.fWaiting := false;
+      fOwner.fWakeUp.SetEvent;
+    end;
   except
     // on fatal error don't go any further and notify the pending callbacks
     fOwner.DoExecuteAsyncError;
@@ -1500,12 +1506,42 @@ begin
 end;
 
 procedure TSqlDBPostgresAsyncThread.Execute;
+
+  procedure WaitForInput;
+  var
+    sock: TNetSocket;
+  begin
+    sock := fOwner.fConnection.Socket;
+    fOwner.Unlock; // allow producers to use the same PGconn
+    try
+      sock.WaitFor(10, [neRead, neError]); // recheck libpq/TLS buffers and shutdown
+    finally
+      fOwner.Lock;
+    end;
+  end;
+
+  function WaitForResult: boolean;
+  var
+    c: PPGconn;
+  begin
+    c := fOwner.fConnection.fPGConn;
+    while not Terminated do
+    begin
+      // PQgetResult would flush then block if no complete result is buffered
+      if (PQ.isBusy(c) = 0) or
+         (PQ.flush(c) < 0) or
+         (PQ.consumeInput(c) = 0) or
+         (PQ.isBusy(c) = 0) then
+        break; // let PQgetResult handle any result or error
+      WaitForInput;
+    end;
+    result := not Terminated;
+  end;
+
 var
-  res: TNetEvents;
   task: TSqlDBPostgresAsyncTask;
   {%H-}log: ISynLog;
 begin
-  fProcessing := true;
   SetCurrentThreadName('=%', [fName]);
   SynDBLog.EnterLocal(log, self, 'Execute');
   try
@@ -1518,32 +1554,35 @@ begin
         except
           fOnThreadStart := nil;
         end;
-      // wait to have some data pending on the input socket for a task
-      repeat
-        if fOwner.fConnection = nil then
-          res := [neClosed]
-        else
-          res := fOwner.fConnection.Socket.WaitFor(-1, [neRead, neError]);
-        if Terminated or
-           (neRead in res) then
-          break;
-        SleepHiRes(10); // loop on broken or not yet established connection
-      until Terminated;
-      if Terminated then
-        break;
-      if not fOwner.fTasks.Pending then // happens e.g. during statement parsing
-        continue; // no sleep(): just loop to WaitFor() syscall again
-      // handle incoming responses from PostgreSQL
-      task.OnFinished := nil;
+      fOwner.Lock;
       try
-        fOwner.Lock; // faster to maintain the lock over the whole loop
+        if not fOwner.fTasks.Pending then
+        begin
+          // between bursts prefer a single wakeup when the next reply arrives
+          if not Terminated and
+             fOwner.fConnection.IsConnected then
+            WaitForInput;
+          if not Terminated and
+             not fOwner.fTasks.Pending then
+          begin
+            fOwner.fWaiting := true;
+            fOwner.Unlock;
+            try
+              fOwner.fWakeUp.WaitForEver; // next submission or shutdown
+            finally
+              fOwner.Lock;
+            end;
+          end;
+        end;
+        task.OnFinished := nil;
+        task.Statement := nil;
         try
           while not Terminated and
+                fOwner.fTasks.Pending and
+                WaitForResult and
                 fOwner.fTasks.Pop(task) do
           begin
             task.Statement.GetPipelineResult;
-            if Terminated then
-              break;
             try
               task.OnFinished(task.Statement, task.Context);
             except
@@ -1551,25 +1590,25 @@ begin
             end;
             task.OnFinished := nil; // was notified
             task.Statement.ReleaseRows;
-            if asoForcePipelineSync in task.Options then
+            if (asoForcePipelineSync in task.Options) and
+               WaitForResult then
               fOwner.fConnection.CheckPipelineSync;
-            // warning: won't check for the socket state witin the loop: some
-            // results may be pending at TLS level, but not at socket/TCP level
           end;
-        finally
-          fOwner.Unlock;
+        except
+          on E: Exception do
+          begin
+            // on fatal DB error don't go any further and notify the callbacks
+            if Assigned(log) and
+               (task.Statement <> nil) then
+              log.Log(sllWarning, 'Execute: % during %',
+                [PClass(E)^, task.Statement.Sql], self);
+            if Assigned(task.OnFinished) then
+              fOwner.fTasks.Push(task); // task.OnFinished() was never called
+            fOwner.DoExecuteAsyncError;
+          end;
         end;
-      except
-        on E: Exception do
-        begin
-          // on fatal DB error don't go any further and notify the callbacks
-          if Assigned(log) then
-            log.Log(sllWarning, 'Execute: % during %',
-              [PClass(E)^, task.Statement.Sql], self);
-          if Assigned(task.OnFinished) then
-            fOwner.fTasks.Push(task); // task.OnFinished() was never called
-          fOwner.DoExecuteAsyncError;
-        end;
+      finally
+        fOwner.Unlock;
       end;
     until Terminated;
   except
@@ -1577,7 +1616,6 @@ begin
       SynDBLog.Add.Log(sllWarning, 'Execute raised % -> terminate thread %',
         [PClass(E)^, fName], self);
   end;
-  fProcessing := false;
   log := nil;
 end;
 
@@ -1588,13 +1626,19 @@ constructor TSqlDBPostgresAsync.Create(Owner: TSqlDBPostgresConnection);
 begin
   inherited Create;
   fTasks := TSynQueue.Create(TypeInfo(TSqlDBPostgresAsyncTasks));
+  fWakeUp := TSynEvent.Create;
   fConnection := TSqlDBPostgresConnection.Create(Owner.Properties);
 end;
 
 destructor TSqlDBPostgresAsync.Destroy;
 begin
-  if Assigned(fThread) then
+  if fThread <> nil then
+  begin
     fThread.Terminate;
+    fWakeUp.SetEvent;
+    fThread.Free;
+    fThread := nil;
+  end;
   if fTasks.Pending then
   begin
     // notify shutdown (paranoid)
@@ -1602,21 +1646,13 @@ begin
       'Destroy: tasks queue not void - missing FlushIfNeeded call?', self);
     DoExecuteAsyncError;
   end;
-  inherited Destroy;
   ObjArrayClear(fStatements, {continueonexcept=}true);
   if fTasks.Pending then // should never happen
     SynDBLog.Add.Log(sllWarning, 'Destroy: tasks=%', [fTasks.Count], self);
-  if Assigned(fConnection) then
-  begin
-    fConnection.ExitPipelineMode;
-    FreeAndNil(fConnection); // will break PQ.socket and release fThread.Execute
-  end;
-  if Assigned(fThread) then
-  begin
-    SleepHiRes(5500, fThread.fProcessing, false);
-    fThread.Free;
-  end;
+  FreeAndNil(fConnection);
+  FreeAndNil(fWakeUp);
   FreeAndNil(fTasks);
+  inherited Destroy;
 end;
 
 function TSqlDBPostgresAsync.Prepare(const Sql: RawUtf8; ExpectResults: boolean;
@@ -1632,6 +1668,10 @@ begin
     try
       if fThread = nil then
       begin
+        if not Assigned(PQ.isBusy) or
+           not Assigned(PQ.consumeInput) then
+          ESqlDBPostgres.RaiseUtf8('%.Prepare: missing async support in %',
+            [self, PQ.LibraryPath]);
         fConnection.Connect;
         fConnection.EnterPipelineMode;
         fThread := TSqlDBPostgresAsyncThread.Create(self);

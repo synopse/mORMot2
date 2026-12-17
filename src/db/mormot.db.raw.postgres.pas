@@ -223,6 +223,8 @@ type
       resultFormat: integer): integer; cdecl;
     getResult: function(conn: PPGconn): PPGresult; cdecl;
     socket: function(conn: PPGconn): integer; cdecl;
+    isBusy: function(conn: PPGconn): integer; cdecl;
+    consumeInput: function(conn: PPGconn): integer; cdecl;
   public
     /// try to dynamically load the libpq library
     // - raise an ESqlDBPostgres if the expected library is not found
@@ -336,7 +338,7 @@ end;
 { ************ PostgreSQL Client Library Loading }
 
 const
-  PQ_ENTRIES: array[0..36] of PAnsiChar = ( // will be prefixed by 'PQ' chars
+  PQ_ENTRIES: array[0..38] of PAnsiChar = ( // will be prefixed by 'PQ' chars
     'libVersion',
     'isthreadsafe',
     'setdbLogin',
@@ -374,7 +376,9 @@ const
     'sendPrepare',
     'sendQueryPrepared',
     'getResult',
-    'socket'
+    'socket',
+    'isBusy',
+    'consumeInput'
     );
   PQ_ENTRIES_FIRST_OPTIONAL = 26;
 

@@ -83,6 +83,7 @@ uses
   test.orm.extdb           in '.\test.orm.extdb.pas',
   test.db.duckdb           in '.\test.db.duckdb.pas',
   test.db.oracle           in '.\test.db.oracle.pas',
+  test.db.postgres         in '.\test.db.postgres.pas',
   test.orm.threads         in '.\test.orm.threads.pas',
   test.orm.network         in '.\test.orm.network.pas',
   test.soa.core            in '.\test.soa.core.pas',
@@ -124,6 +125,7 @@ begin
     Param('oraclemb',     'an Oracle AL32UTF8 database #server for charset tests');
     Param('oracleusr',    'the Oracle #user for --oraclesb/--oraclemb');
     Param('oraclepwd',    'the Oracle #password for --oraclesb/--oraclemb');
+    Param('pgpipeline',   'PostgreSQL #host:port for libpq pipeline tests');
     Option('fullthreads', 'force extensive test.core.threads coverage');
     Option('wsheartbeatwire', 'run real-time WebSocket heartbeat integration tests');
     Param('ntp',          'a NTP/SNTP #server name/IP instead of time.google.com');
@@ -193,6 +195,7 @@ begin
     TTestDuckDB,
     TTestQuack,
     TTestOracleCharset,
+    TTestPostgresPipeline,
     TTestClientServerAccess,
     TTestMultiThreadProcess
   ]);
