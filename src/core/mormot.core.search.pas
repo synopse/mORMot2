@@ -3812,8 +3812,8 @@ begin
     end
     else if aText > txtend then
       break;
-    // Android64 may use tagged pointers with the top bit set (e.g. B400...).
-    // A valid retry address must not be tested as a signed PtrInt.
+    // Android64 may use tagged pointers with the top bit set (e.g. B400...):
+    // a valid retry address must not be tested as a signed PtrInt
     if (txtretry <> nil) and
        (txtretry <= txtend + 1) then
     begin

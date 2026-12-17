@@ -57,6 +57,7 @@ type
   // - as defined in RFC 5280 appendix A, and available via TXName.Names[]
   // - corresponding Relative Distinguished Name (RDN) text follows most
   // identifiers, e.g. xaCN for 'CN' - see also TextToXa() and XA_TEXT[]
+  // - should match TXAttrOs as defined in mormot.core.os.Security.pas
   TXAttr = (
     xaNone,
     xaDC,   // domainComponent (0.9.2342.19200300.100.1.25)
@@ -242,22 +243,11 @@ type
 /// convert a X.501 name ASN.1 binary as a single line Distinguished Name text
 function XNameAsDN(const Der: TAsnObject): RawUtf8;
 
-/// format a DER X.501 name in RFC 2253 order, with unescaped UTF-8 bytes
-// - matches OpenSSL XN_FLAG_RFC2253 without ASN1_STRFLGS_ESC_MSB for XA_TEXT[]
-// - unknown attributes or non-text values are preserved as #hex DER values
-// - returns '' on malformed DER; does not change TXName.AsDNText() ordering
-function XNameAsRfc2253(const Der: TAsnObject): RawUtf8;
-
 /// normalize a X.501 name text into lowercase, removing unneeded spaces
 // - d^ should have at least send-s+4 bytes available
 // - store a 32-bit big-endian length followed by the normalized UTF-8
 // - returns the total number of bytes written, including the length prefix
 function XNameNormalize(s, send, d: PUtf8Char): PtrInt;
-
-/// append an escaped X.501 name text according to RFC 4514 rules
-// - Rfc2253 selects OpenSSL-style boundary escaping and uppercase hex
-procedure XNameRfc4514(var tmp: TSynTempAdder; p, pend: PUtf8Char;
-  Rfc2253: boolean = false);
 
 function ToText(e: TXExtension): PShortString; overload;
 function ToText(u: TXKeyUsage): PShortString; overload;
@@ -493,32 +483,6 @@ const
   ASN1_OID_X509_CRL_REASON  = '2.5.29.21';
   ASN1_OID_X509_CRL_INVDATE = '2.5.29.24';
   ASN1_OID_X509_CRL_ISSUER  = '2.5.29.29';
-
-  /// the standard text of each known X.501 Type Name, e.g. 'DC', 'OU' or 'O'
-  // - follow RFC 4514 recommended string representation and common LDAP
-  // descriptors as per RFC 4519 - use numerical OID for any other attributes
-  XA_TEXT: array[TXAttr] of RawUtf8 = (
-     '',
-     'DC',                  // domainComponent (0.9.2342.19200300.100.1.25)
-     'UID',                 // userID (0.9.2342.19200300.100.1.1)
-     'CN',                  // commonName (2.5.4.3)
-     'serialNumber',        // serialNumber (2.5.4.5)
-     'C',                   // countryName (2.5.4.6)
-     'L',                   // localityName (2.5.4.7)
-     'ST',                  // stateOrProvinceName (2.5.4.8)
-     'street',              // streetAddress (2.5.4.9)
-     'O',                   // organizationName (2.5.4.10)
-     'OU',                  // organizationalUnitName (2.5.4.11)
-     'title',               // title (2.5.4.12)
-     'telephoneNumber',     // telephoneNumber (2.5.4.20)
-     'name',                // name (2.5.4.41)
-     'SN',                  // surname (2.5.4.4)
-     'GN',                  // givenName (2.5.4.42)
-     'initials',            // initials (2.5.4.43)
-     'generationQualifier', // generationQualifier (2.5.4.44)
-     'dnQualifier',         // distinguishedNameQualifier (2.5.4.46)
-     'pseudonym',           // pseudonym (2.5.4.65)
-     'emailAddress');       // emailAddress (1.2.840.113549.1.9.1) - from PKCS#9
 
 function XsaToSeq(xsa: TXSignatureAlgorithm): TAsnObject;
 function OidToXsa(const oid: RawUtf8; out xsa: TXSignatureAlgorithm): boolean;
@@ -1371,7 +1335,7 @@ end;
 
 function TextToXa(const Rdn: RawUtf8): TXAttr;
 begin
-  result := TXAttr(FindPropName(@XA_TEXT[succ(low(result))], Rdn, ord(high(result))) + 1);
+  result := TXAttr(FindPropName(@XA_TEXT[succ(low(TXAttrOs))], Rdn, high(TXAttrOs)) + 1);
 end;
 
 function XsaToSeq(xsa: TXSignatureAlgorithm): TAsnObject;
@@ -1479,24 +1443,13 @@ end;
 
 var
   // fast OID binary comparison search - initialized at unit startup
-  XA_OID_ASN:  array[TXAttr] of TAsnObject;
   XE_OID_ASN:  array[TXExtension] of TAsnObject;
   XCE_OID_ASN: array[TXCrlExtension] of TAsnObject;
   XKU_OID_ASN: array[TXExtendedKeyUsage] of TAsnObject;
 
 function OidToXa(bin: pointer; len: PtrInt): TXAttr;
-var
-  p: PPUtf8Char;
 begin
-  p := @XA_OID_ASN[succ(low(result))];
-  if len > 0 then
-    for result := succ(low(result)) to high(result) do
-      if (PStrLen(p^ - _STRLEN)^ = len) and
-         CompareMemSmall(p^, bin, len) then
-        exit
-      else
-        inc(p);
-  result := xaNone;
+  result := TXAttr(AsnNameAttributeIndex(bin, len));
 end;
 
 function OidToXe(bin: pointer; len: PtrInt): TXExtension;
@@ -1628,7 +1581,7 @@ begin
       one := '';
       repeat
         GetNextItemTrimed(p, ',', v);
-        AsnAddRdn(tmp, XA_OID_ASN[a], v);
+        AsnAddRdn(tmp, XA_OID_ASN[TXAttrOs(a)], v);
       until p = nil;
     end;
     for o := 0 to high(Other) do
@@ -1645,179 +1598,6 @@ begin
   if fCachedAsn = '' then
     ComputeAsn;
   result := fCachedAsn;
-end;
-
-const
-  RFC4514_ESC = [',', '+', '"', '\', '<', '>', ';'];
-
-procedure XNameRfc4514(var tmp: TSynTempAdder; p, pend: PUtf8Char;
-  Rfc2253: boolean);
-var
-  c: AnsiChar;
-  trailingspaces: integer;
-  first: PUtf8Char;
-begin
-  if Rfc2253 then
-  begin
-    // X509_NAME_print_ex(RFC2253 and not ESC_MSB): only the first/last
-    // space is escaped, controls use uppercase hex, and UTF-8 is preserved
-    first := p;
-    while p < pend do
-    begin
-      c := p^;
-      if (c < ' ') or
-         (c = #127) then
-      begin
-        tmp.Add('\');
-        tmp.AddByteHexUpper(byte(c));
-      end
-      else
-      begin
-        if (c in RFC4514_ESC) or
-           ((p = first) and
-            (c in [' ', '#'])) or
-           ((p = pend - 1) and
-            (c = ' ')) then
-          tmp.Add('\');
-        tmp.Add(c);
-      end;
-      inc(p);
-    end;
-    exit;
-  end;
-  trailingspaces := 0;
-  while (p < pend) and
-        (pend[-1] = ' ') do
-  begin
-    dec(pend);
-    inc(trailingspaces);   // escaped eventually below
-  end;
-  if (p < pend) and
-     (p^ = '#') then
-    tmp.AddDirect('\')     // escape one leading #
-  else
-    while (p < pend) and
-          (p^ = ' ') do
-    begin
-      tmp.AddDirect('\', ' ');
-      inc(p);              // escape leading spaces
-      if p = pend then
-        break;
-    end;
-  while p < pend do
-  begin
-    if p^ < ' ' then
-    begin
-      tmp.AddDirect('\');   // \xx control char
-      tmp.AddByteHex(ord(p^));
-    end
-    else
-    begin
-      if p^ in RFC4514_ESC then
-        tmp.AddDirect('\'); // escape , + " \ < > ;
-      tmp.Add(p^);          // assume UTF-8
-    end;
-    inc(p);
-  end;
-  while trailingspaces > 0 do
-  begin
-    tmp.AddShort('\ ');    // escape trailing spaces
-    dec(trailingspaces);
-  end;
-end;
-
-// decode just the Name with our existing bounded DER reader: do not construct
-// a TX509 or ICryptCert (its signature/key algorithm is irrelevant here)
-function XNameAsRfc2253(const Der: TAsnObject): RawUtf8;
-var
-  input, seq, rdn, entry, oid, value, raw: TAsnBuffer;
-  rdns, entries: array of TAsnBuffer;
-  i, k, typ, rdns_, entries_: PtrInt;
-  xa: TXAttr;
-  text: RawUtf8;
-  tmp: TSynTempAdder;
-begin
-  FastAssignNew(result);
-  input.Data := pointer(Der);
-  input.Len := length(Der);
-  if (AsnNextDer(input, seq) <> ASN1_SEQ) or
-     (input.Len <> 0) then
-    exit;
-  // match OpenSSL XN_FLAG_DN_REV: traverse the Name in reverse entry order
-  rdns_ := 0;
-  while seq.Len > 0 do
-  begin
-    if (AsnNextDer(seq, rdn) <> ASN1_SETOF) or
-       (rdn.Len = 0) then
-      exit;
-    if rdns_ = length(rdns) then
-      SetLength(rdns, NextGrow(rdns_));
-    rdns[rdns_] := rdn;
-    inc(rdns_);
-  end;
-  dec(rdns_);
-  tmp.Init;
-  try
-    for i := rdns_ downto 0 do // reverse order
-    begin
-      rdn := rdns[i];
-      if i <> rdns_ then
-        tmp.Add(',');
-      entries_ := 0;
-      while rdn.Len > 0 do
-      begin
-        if AsnNextDer(rdn, entry) <> ASN1_SEQ then
-          exit;
-        if entries_ = length(entries) then
-          SetLength(entries, NextGrow(entries_));
-        entries[entries_] := entry;
-        inc(entries_);
-      end;
-      dec(entries_);
-      // preserve the multivalued RDN grouping, reversing its entry order too
-      for k := entries_ downto 0 do
-      begin
-        entry := entries[k];
-        if (AsnNextDer(entry, oid) <> ASN1_OBJID) or
-           (oid.Len = 0) then
-          exit;
-        raw := entry; // keep the entire value TLV for unknown attributes/types
-        typ := AsnNextDer(entry, value);
-        if (entry.Len <> 0) or
-           (entry.Data = raw.Data) then
-          exit;
-        if k <> entries_ then
-          tmp.Add('+');
-        xa := OidToXa(oid.Data, oid.Len);
-        if xa = xaNone then
-        begin
-          if not AsnDecOidAdd(oid.Data, oid.Len, tmp) then
-            exit; // invalid OID
-        end
-        else
-          tmp.Add(XA_TEXT[xa]);
-        tmp.Add('=');
-        if (xa = xaNone) or
-           (typ > 255) or
-           not (byte(typ) in ASN1_TEXT) then
-        begin
-          tmp.Add('#');
-          mormot.core.text.BinToHex(raw.Data, tmp.Add(raw.Len * 2), raw.Len);
-        end
-        else
-        begin
-          SetAsnText(text, typ, value.Data, value.Len);
-          XNameRfc4514(tmp, pointer(text), PUtf8Char(pointer(text)) + length(text),
-            {Rfc2253=}true);
-        end;
-      end;
-    end;
-    FastSetString(result, tmp.Buffer, tmp.Size);
-    if not IsValidUtf8(result) then
-      FastAssignNew(result);
-  finally
-    tmp.Store.Done;
-  end;
 end;
 
 procedure TXName.ComputeText;
@@ -1864,7 +1644,7 @@ begin
             tmp.AddDirect(',');
           xa := OidToXa(oid.Data, oid.Len);
           if xa <> xaNone then   // known attribute e.g. CN=Toto
-            tmp.Add(XA_TEXT[xa])
+            tmp.Add(XA_TEXT[TXAttrOs(xa)])
           else                   // as OID text e.g. 1.2.3.4=Something
           if not AsnDecOidAdd(oid.Data, oid.Len, tmp) then
             tmp.AddDirect('?');
@@ -1992,9 +1772,9 @@ begin
       exit;
     xa := TextToXa(n);
     if xa = xaNone then
-      AsnEncOidVar(pointer(n), oid) // 1.2.3.4=value
+      AsnEncOidVar(pointer(n), oid)    // 1.2.3.4=value
     else
-      oid := XA_OID_ASN[xa];        // DC=value
+      oid := XA_OID_ASN[TXAttrOs(xa)]; // DC=value
     if oid = '' then
       exit;
     // parse the attribute value
@@ -2002,7 +1782,7 @@ begin
     while not (p^ in [#0, ',', '+']) do
     begin
       if p^ = '\' then // unescape as expected by RFC 4514
-        if p[1] in RFC4514_ESC + [' ', '#', '=', ''''] then
+        if p[1] in ASN1_NAME_ESC + [' ', '#', '=', ''''] then
           inc(p)
         else
         begin
@@ -5268,15 +5048,12 @@ end;
 
 procedure InitializeUnit;
 var
-  a: TXAttr;
   o: TXExtension;
   c: TXCrlExtension;
   k: TXExtendedKeyUsage;
   xsa: TXSignatureAlgorithm;
   caa: TCryptAsymAlgo;
 begin
-  for a := succ(low(a)) to high(a) do
-    AsnEncOidVar(XA_OID[a], XA_OID_ASN[a]);
   for o := succ(low(o)) to high(o) do
     AsnEncOidVar(XE_OID[o], XE_OID_ASN[o]);
   for c := succ(low(c)) to high(c) do
@@ -5305,9 +5082,6 @@ begin
   CryptStoreX509 := TCryptStoreAlgoX509.Create('x509-pki');
   // use our class for X.509 parsing - unless mormot.crypt.openssl is included
   X509Parse := @TX509Parse;
-  {$ifdef OSWINDOWS}
-  WinX509NameToRfc2253 := @XNameAsRfc2253;
-  {$endif OSWINDOWS}
 end;
 
 

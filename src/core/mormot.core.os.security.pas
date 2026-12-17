@@ -2298,6 +2298,87 @@ function AsnNextBuffer(var Input, Value: TAsnBuffer): integer; overload;
 // - BIT STRING unused bits are still skipped, as in AsnNextBuffer()
 function AsnNextDer(var Input, Value: TAsnBuffer): integer;
 
+{ shared X.501 attribute tables for mormot.core.os.security and mormot.crypt.x509 }
+type
+  /// same ordinal range as mormot.crypt.x509.TXAttr
+  TXAttrOs = 0..20;
+
+const
+  /// the OID of all known TX509Name attributes, as defined in RFC 5280 A.1
+  XA_OID: array[TXAttrOs] of PUtf8Char = (
+    '',                           // xaNone
+    '0.9.2342.19200300.100.1.25', // xaDC  domainComponent
+    '0.9.2342.19200300.100.1.1',  // xaUID userID
+    '2.5.4.3',                    // xaCN  commonName
+    '2.5.4.5',                    // xaSER serialNumber
+    '2.5.4.6',                    // xaC   countryName
+    '2.5.4.7',                    // xaL   localityName
+    '2.5.4.8',                    // xaST  stateOrProvinceName
+    '2.5.4.9',                    // xaSA  streetAddress
+    '2.5.4.10',                   // xaO   organizationName
+    '2.5.4.11',                   // xaOU  organizationalUnitName
+    '2.5.4.12',                   // xaT   title
+    '2.5.4.20',                   // xaTN  telephoneNumber
+    '2.5.4.41',                   // xaN   name
+    '2.5.4.4',                    // xaSN  surname
+    '2.5.4.42',                   // xaGN  givenName
+    '2.5.4.43',                   // xaI   initials
+    '2.5.4.44',                   // xaGQ  generationQualifier
+    '2.5.4.46',                   // xaQ   distinguishedNameQualifier
+    '2.5.4.65',                   // xaP   pseudonym
+    '1.2.840.113549.1.9.1');      // xaE   emailAddress
+
+  /// the standard text of each known X.501 Type Name, e.g. 'DC', 'OU' or 'O'
+  // - follow RFC 4514 recommended string representation and common LDAP
+  // descriptors as per RFC 4519 - use numerical OID for any other attributes
+  XA_TEXT: array[TXAttrOs] of RawUtf8 = (
+     '',
+     'DC',                  // domainComponent (0.9.2342.19200300.100.1.25)
+     'UID',                 // userID (0.9.2342.19200300.100.1.1)
+     'CN',                  // commonName (2.5.4.3)
+     'serialNumber',        // serialNumber (2.5.4.5)
+     'C',                   // countryName (2.5.4.6)
+     'L',                   // localityName (2.5.4.7)
+     'ST',                  // stateOrProvinceName (2.5.4.8)
+     'street',              // streetAddress (2.5.4.9)
+     'O',                   // organizationName (2.5.4.10)
+     'OU',                  // organizationalUnitName (2.5.4.11)
+     'title',               // title (2.5.4.12)
+     'telephoneNumber',     // telephoneNumber (2.5.4.20)
+     'name',                // name (2.5.4.41)
+     'SN',                  // surname (2.5.4.4)
+     'GN',                  // givenName (2.5.4.42)
+     'initials',            // initials (2.5.4.43)
+     'generationQualifier', // generationQualifier (2.5.4.44)
+     'dnQualifier',         // distinguishedNameQualifier (2.5.4.46)
+     'pseudonym',           // pseudonym (2.5.4.65)
+     'emailAddress');       // emailAddress (1.2.840.113549.1.9.1) - from PKCS#9
+
+  ASN1_NAME_ESC = [',', '+', '"', '\', '<', '>', ';'];
+
+var
+  /// binary ASN.1 OID of a known X.501 attribute index
+  XA_OID_ASN: array[TXAttrOs] of TAsnObject;
+
+/// low-level XA_OID_ASN[] index (0 = unknown), matching TXAttr enumeration
+function AsnNameAttributeIndex(Bin: pointer; Len: PtrInt): PtrInt;
+
+/// format a certificate serial number as compact uppercase hexadecimal
+// - Reverse is true for the little-endian Windows CRYPT_INTEGER_BLOB
+// - leading zero padding is removed, preserving at least one byte
+function AsnSerialToHex(Bin: PByte; Len: PtrInt;
+  Reverse: boolean = false): RawUtf8;
+
+/// append escaped X.501 Name text according to RFC 4514 / RFC 2253
+procedure XNameRfc4514(var tmp: TSynTempAdder; p, pend: PUtf8Char;
+  Rfc2253: boolean = false);
+
+/// format a DER X.501 Name in RFC 2253 order, preserving UTF-8
+// - no X.509 certificate parsing or cryptographic engine involved
+// - unknown attributes/non-text values are preserved as #hex DER
+// - returns empty on malformed DER
+function XNameAsRfc2253(const Der: TAsnObject): RawUtf8;
+
 /// parse the next ASN.1 value as buffer and len, from TAsnObject input
 // - returns the ASN.1 value type, and pointers to the ASN.1 raw value itself
 function AsnNextBuffer(var Pos: integer; const Buffer: TAsnObject;
@@ -3081,13 +3162,6 @@ procedure WinCryptBinaryAppendAsText(Data: pointer; DataLen: cardinal;
 // - returns returns empty Der on invalid input
 function WinCryptTextToBinary(const Pem: RawUtf8;
   Flags: cardinal = CRYPT_STRING_BASE64HEADER): RawByteString;
-
-var
-  /// optional native X.501 name formatter, registered by mormot.crypt.x509
-  // - input is the DER Name, e.g. PCCERT_CONTEXT.pCertInfo.Subject, not a certificate
-  // - RFC 2253 order and UTF-8 escaping, as used by nginx ssl_client_s_dn
-  // - nil if mormot.crypt.x509 was not linked: no dependency on crypt or net units
-  WinX509NameToRfc2253: function(const Der: TAsnObject): RawUtf8;
 
 /// decode one PEM block at Pos using CryptStringToBinaryA()
 // - start with Pos=1, advances to the end of the block, false at end of input
@@ -4352,7 +4426,7 @@ end;
 
 const
   // TRawAcl.AclRevision should be ACL_REVISION, unless the ACL contains an
-  // object-specific ACE, in which case this value must be ACL_REVISION_DS.
+  // object-specific ACE, in which case this value must be ACL_REVISION_DS
   ACL_REVISION    = 2;
   ACL_REVISION_DS = 4;
   // see https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-acl
@@ -5256,7 +5330,7 @@ begin
             break;
           end;
         if result = sctPadding then
-          exit; // unknown @Reference.
+          exit; // unknown @Reference
         p := s;
         while not (s^ in SDDL_END_IDENT) do
           inc(s);
@@ -8030,6 +8104,234 @@ begin
   result := AsnNextBuffer(Input, Value);
 end;
 
+procedure InitializeAsnName;
+var
+  a: TXAttrOs;
+begin
+  for a := succ(low(a)) to high(a) do
+    AsnEncOidVar(XA_OID[a], XA_OID_ASN[a]);
+end;
+
+function AsnNameAttributeIndex(Bin: pointer; Len: PtrInt): PtrInt;
+var
+  p: PPUtf8Char;
+begin
+  p := @XA_OID_ASN[1];
+  if Len > 0 then
+    for result := 1 to high(XA_OID_ASN) do
+      if (PStrLen(p^ - _STRLEN)^ = Len) and
+         CompareMemSmall(p^, Bin, Len) then
+        exit
+      else
+        inc(p);
+  result := 0;
+end;
+
+function AsnSerialToHex(Bin: PByte; Len: PtrInt; Reverse: boolean): RawUtf8;
+var
+  step: PtrInt;
+  tmp: TSynTempAdder;
+begin
+  result := '';
+  if (Bin = nil) or
+     (Len <= 0) then
+    exit;
+  step := 1;
+  if Reverse then
+  begin
+    inc(Bin, Len - 1);
+    step := -1;
+  end;
+  while (Len > 1) and
+        (Bin^ = 0) do
+  begin
+    inc(Bin, step);
+    dec(Len);
+  end;
+  tmp.Init;
+  repeat
+    tmp.AddByteHexUpper(Bin^);
+    inc(Bin, step);
+    dec(Len);
+  until Len = 0;
+  tmp.Done(result);
+end;
+
+procedure XNameRfc4514(var tmp: TSynTempAdder; p, pend: PUtf8Char;
+  Rfc2253: boolean);
+var
+  c: AnsiChar;
+  trailingspaces: integer;
+  first: PUtf8Char;
+begin
+  if Rfc2253 then
+  begin
+    // X509_NAME_print_ex(RFC2253 and not ESC_MSB): only the first/last
+    // space is escaped, controls use uppercase hex, and UTF-8 is preserved
+    first := p;
+    while p < pend do
+    begin
+      c := p^;
+      if (c < ' ') or
+         (c = #127) then
+      begin
+        tmp.Add('\');
+        tmp.AddByteHexUpper(byte(c));
+      end
+      else
+      begin
+        if (c in ASN1_NAME_ESC) or
+           ((p = first) and
+            (c in [' ', '#'])) or
+           ((p = pend - 1) and
+            (c = ' ')) then
+          tmp.Add('\');
+        tmp.Add(c);
+      end;
+      inc(p);
+    end;
+    exit;
+  end;
+  trailingspaces := 0;
+  while (p < pend) and
+        (pend[-1] = ' ') do
+  begin
+    dec(pend);
+    inc(trailingspaces);   // escaped eventually below
+  end;
+  if (p < pend) and
+     (p^ = '#') then
+    tmp.AddDirect('\')     // escape one leading #
+  else
+    while (p < pend) and
+          (p^ = ' ') do
+    begin
+      tmp.AddDirect('\', ' ');
+      inc(p);              // escape leading spaces
+      if p = pend then
+        break;
+    end;
+  while p < pend do
+  begin
+    if p^ < ' ' then
+    begin
+      tmp.AddDirect('\');   // \xx control char
+      tmp.AddByteHex(ord(p^));
+    end
+    else
+    begin
+      if p^ in ASN1_NAME_ESC then
+        tmp.AddDirect('\'); // escape , + " \ < > ;
+      tmp.Add(p^);          // assume UTF-8
+    end;
+    inc(p);
+  end;
+  while trailingspaces > 0 do
+  begin
+    tmp.AddShort('\ ');    // escape trailing spaces
+    dec(trailingspaces);
+  end;
+end;
+
+// decode just the Name with our existing bounded DER reader: do not construct
+// a TX509 or ICryptCert (its signature/key algorithm is irrelevant here)
+function XNameAsRfc2253(const Der: TAsnObject): RawUtf8;
+var
+  input, seq, rdn, entry, oid, value, raw: TAsnBuffer;
+  rdns, entries: array of TAsnBuffer;
+  i, k, typ, rdns_, entries_: PtrInt;
+  xa: PtrInt;
+  text: RawUtf8;
+  tmp: TSynTempAdder;
+begin
+  FastAssignNew(result);
+  input.Data := pointer(Der);
+  input.Len := length(Der);
+  if (AsnNextDer(input, seq) <> ASN1_SEQ) or
+     (input.Len <> 0) then
+    exit;
+  // match OpenSSL XN_FLAG_DN_REV: traverse the Name in reverse entry order
+  rdns_ := 0;
+  while seq.Len > 0 do
+  begin
+    if (AsnNextDer(seq, rdn) <> ASN1_SETOF) or
+       (rdn.Len = 0) then
+      exit;
+    if rdns_ = length(rdns) then
+      SetLength(rdns, NextGrow(rdns_));
+    rdns[rdns_] := rdn;
+    inc(rdns_);
+  end;
+  dec(rdns_);
+  tmp.Init;
+  try
+    for i := rdns_ downto 0 do // reverse order
+    begin
+      rdn := rdns[i];
+      if i <> rdns_ then
+        tmp.Add(',');
+      entries_ := 0;
+      while rdn.Len > 0 do
+      begin
+        if AsnNextDer(rdn, entry) <> ASN1_SEQ then
+          exit;
+        if entries_ = length(entries) then
+          SetLength(entries, NextGrow(entries_));
+        entries[entries_] := entry;
+        inc(entries_);
+      end;
+      dec(entries_);
+      // preserve the multivalued RDN grouping, reversing its entry order too
+      for k := entries_ downto 0 do
+      begin
+        entry := entries[k];
+        if (AsnNextDer(entry, oid) <> ASN1_OBJID) or
+           (oid.Len = 0) then
+          exit;
+        raw := entry; // keep the entire value TLV for unknown attributes/types
+        typ := AsnNextDer(entry, value);
+        if (entry.Len <> 0) or
+           (entry.Data = raw.Data) then
+          exit;
+        if k <> entries_ then
+          tmp.Add('+');
+        xa := AsnNameAttributeIndex(oid.Data, oid.Len);
+        if xa = 0 then
+        begin
+          if not AsnDecOidAdd(oid.Data, oid.Len, tmp) then
+            exit; // invalid OID
+        end
+        else
+          tmp.Add(XA_TEXT[xa]);
+        tmp.Add('=');
+        if (xa = 0) or
+           (typ > 255) or
+           not (byte(typ) in ASN1_TEXT) then
+        begin
+          tmp.Add('#');
+          while raw.Len > 0 do
+          begin
+            tmp.AddByteHexUpper(PByte(raw.Data)^);
+            inc(PByte(raw.Data));
+            dec(raw.Len);
+          end;
+        end
+        else
+        begin
+          SetAsnText(text, typ, value.Data, value.Len);
+          XNameRfc4514(tmp, pointer(text), PUtf8Char(pointer(text)) + length(text),
+            {Rfc2253=}true);
+        end;
+      end;
+    end;
+    if not Assigned(DoValidUtf8) or // from mormot.core.unicode.pas
+       DoValidUtf8(tmp.Buffer, tmp.Size) then
+      tmp.Done(result);
+  finally
+    tmp.Store.Done;
+  end;
+end;
+
 function AsnNextBuffer(var Pos: integer; const Buffer: TAsnObject;
   var Value: TAsnBuffer): integer;
 var
@@ -8797,8 +9099,8 @@ begin
     Blob.cbData, 0, nil, @result, size));
 end;
 
-// Decrypt PBES2/PBKDF2/AES-CBC using Windows, including the default encrypted
-// PKCS#8 emitted by mORMot and OpenSSL. No mormot.crypt unit is needed here.
+// decrypt PBES2/PBKDF2/AES-CBC using Windows, including the default encrypted
+// PKCS#8 emitted by mORMot and OpenSSL: no mormot.crypt.* unit needed here
 function WinCryptDecryptPkcs8(const Der: RawByteString;
   const Password: SpiUtf8): RawByteString;
 var
@@ -9072,7 +9374,7 @@ begin
     desc.ulVersion := 0;
     desc.cBuffers := 1;
     desc.pBuffers := @buf;
-    // Unique current-user KSP container, no overwrite and no export policy.
+    // unique current-user KSP container, no overwrite and no export policy
     WinPemCheck('NCryptImportKey(PKCS#8)', fApi.ImportKey(fProvider, nil,
       'PKCS8_PRIVATEKEY', @desc, fKey, pointer(pkcs8), length(pkcs8),
       NCRYPT_SILENT_FLAG));
@@ -9080,7 +9382,7 @@ begin
     info.pwszContainerName := pointer(container);
     info.pwszProvName := pointer(provider);
     // dwProvType=0 and dwKeySpec=0 identify a native CNG key; the
-    // acquisition API (not the provider info) returns CERT_NCRYPT_KEY_SPEC.
+    // acquisition API (not the provider info) returns CERT_NCRYPT_KEY_SPEC
     info.dwFlags := NCRYPT_SILENT_FLAG;
     WinPemCheckBool('CertSetCertificateContextProperty',
       CertSetCertificateContextProperty(fCertificate, CERT_KEY_PROV_INFO_PROP_ID,
@@ -9101,10 +9403,10 @@ begin
     if (acquired = nil) or
        (keyspec <> CERT_NCRYPT_KEY_SPEC) then
       WinPemInvalid('CNG private key');
-    // Schannel/LSASS may build its outgoing chain outside our process. Cache
+    // SChannel/LSASS may build its outgoing chain outside our process: cache
     // only supplied, signature-linked, non-self-signed intermediates in the
-    // current user's CA store, never in ROOT or in the client trust store.
-    // These are public shared cache entries; do not remove them at shutdown.
+    // current user's CA store, never in ROOT or in the client trust store -
+    // these are public shared cache entries; do not remove them at shutdown
     for i := 1 to high(chain) do
     begin
       cert := chain[i];
@@ -9134,7 +9436,7 @@ end;
 
 destructor TWinCertIdentity.Destroy;
 begin
-  // The caller must release all Schannel contexts and credentials first.
+  // caller must release all Schannel contexts and credentials first
   if fCertificate <> nil then
     CertFreeCertificateContext(fCertificate);
   if fStore <> nil then
@@ -10511,13 +10813,16 @@ begin
   result := WinVerifyExeSignature(FileName, CheckRevocation) = wvsValid;
 end;
 
+{$endif OSWINDOWS}
 
 initialization
+  InitializeAsnName;
 
 finalization
+  {$ifdef OSWINDOWS}
   RawTokenOpenSafe.Done;
+  {$endif OSWINDOWS}
 
-{$endif OSWINDOWS}
 
 
 end.

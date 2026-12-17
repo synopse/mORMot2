@@ -4858,8 +4858,7 @@ var
 begin
   used := count.L and AES_MOD;
   inc(count.V, len);
-
-  // Complete a pending block from the previous call.
+  // complete a pending block from the previous call
   if used <> 0 then
   begin
     n := MinPtrInt(len, SizeOf(TAesBlock) - used);
@@ -4868,11 +4867,9 @@ begin
     dec(len, n);
     inc(used, n);
     if used = SizeOf(TAesBlock) then
-      GcmAvxAuth(@gf_t4k, pending, SizeOf(TAesBlock),
-        @state.txt_ghv);
+      GcmAvxAuth(@gf_t4k, pending, SizeOf(TAesBlock), @state.txt_ghv);
   end;
-
-  // Authenticate complete blocks directly.
+  // authenticate complete blocks directly
   if len >= SizeOf(TAesBlock) then
   begin
     n := len and not PtrInt(AES_MOD);
@@ -4880,8 +4877,7 @@ begin
     inc(p, n);
     dec(len, n);
   end;
-
-  // Leave an incomplete block for the next call or Final().
+  // Leave an incomplete block for the next call or Final()
   if len <> 0 then
     MoveFast(p^, pending^, len);
 end;
@@ -9946,7 +9942,7 @@ begin
     transform(buf, p^);
     inc(p);
   end;
-  // Handle any remaining bytes of data.
+  // handle any remaining bytes of data
   MoveFast(p^, in_, len and 63);
 end;
 
