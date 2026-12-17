@@ -2287,7 +2287,7 @@ var
   tmp: array[0..31] of AnsiChar; // need only the beginning of each header
 begin
   result := false;
-  if l < 3 then
+  if l < 2 then
     exit;
   // search StringReplaceChars(Name, '_', '-') + append
   if l > pred(high(tmp)) then
@@ -2343,9 +2343,9 @@ var
   p, e, next, kept: PUtf8Char;
   h: TSynTempAdder;
 begin
-  if Headers = '' then
-    exit;
   p := pointer(Headers);
+  if p = nil then
+    exit;
   e := p + length(Headers);
   kept := p;
   h.Init;
@@ -2356,7 +2356,9 @@ begin
       next := e
     else
       inc(next);
-    if IdemHeaderSep(p, 'X-REMOTE-IP:', next - p, #0) then
+    if (p[0] in ['x', 'X']) and
+       (p[1] in ['-', '_']) and
+       (IdemPCharSep(p + 2, 'REMOTE-IP:|REMOTE_IP:|') >= 0) then
     begin
       if p > kept then
         h.Add(kept, p - kept);
