@@ -259,6 +259,8 @@ type
   // - performance is somewhat higher than TSynMustacheContextVariant because
   // less computation is needed for filling transient TDocVariant instances
   TSynMustacheContextData = class(TSynMustacheContext)
+  private
+    function TryRenderRecordList(First: PSynMustacheTag; Count: PtrInt): boolean;
   protected
     fContext: array of record
       Data: pointer;
@@ -1135,6 +1137,83 @@ begin
       end;
 end;
 
+function TSynMustacheContextData.TryRenderRecordList(
+  First: PSynMustacheTag; Count: PtrInt): boolean;
+var
+  fields: array[0..31] of PRttiCustomProp; // larger sections use RenderContext
+  path, name: PUtf8Char;
+  len: PtrInt;
+  item: TRttiCustom;
+  t: PSynMustacheTag;
+  p: PRttiCustomProp;
+  row: PAnsiChar;
+  i: PtrInt;
+begin
+  result := false;
+  with fContext[fContextCount - 1] do
+  begin
+    if (fPathDelim <> '.') or
+       (Count > length(fields)) or
+       (Info.Kind <> rkDynArray) then
+      exit;
+    item := Info.ArrayRtti;
+    if (item = nil) or
+       (item.Kind <> rkRecord) or
+       (item.Props.CountNonVoid = 0) or
+       (item.ClassType <> TRttiJson) or
+       (Info.ClassType <> TRttiJson) then
+      exit; // respect overridden ValueByPath/ValueIterate
+    // Resolve direct fields once, before writing anything. Keep the shared
+    // template untouched and let RenderContext handle more complex sections.
+    t := First;
+    for i := 0 to Count - 1 do
+    begin
+      case t^.Kind of
+        mtText:
+          p := nil;
+        mtVariable,
+        mtVariableUnescape,
+        mtVariableUnescapeAmp:
+          begin
+            path := pointer(t^.Value);
+            if (path = nil) or
+               (path^ in ['-', '.']) then
+              exit;
+            len := GetNextItemTrimedBuffer(path, fPathDelim, name);
+            if (path <> nil) or
+               (len > 254) then // ValueByPath uses a ShortString
+              exit;
+            p := item.Props.Find(name, len);
+            if (p = nil) or
+               (p^.Value = nil) or
+               (p^.OffsetGet < 0) then
+              exit;
+          end;
+      else
+        exit;
+      end;
+      fields[i] := p;
+      inc(t);
+    end;
+    while GotoNextListItem do
+    begin
+      row := Info.ValueIterate(Data, ListCurrent, Temp.Data, item);
+      t := First;
+      for i := 0 to Count - 1 do
+      begin
+        p := fields[i];
+        if p = nil then
+          fWriter.AddNoJsonEscape(t^.TextStart, t^.TextLen)
+        else
+          p^.Value.ValueWriteText(row + p^.OffsetGet, fWriter,
+            (t^.Kind = mtVariable) xor fEscapeInvert);
+        inc(t);
+      end;
+    end;
+  end;
+  result := true;
+end;
+
 function TSynMustacheContextData.GetDataFromContext(const ValueName: RawUtf8;
   out rc: TRttiCustom; out d: pointer): boolean;
 var
@@ -1866,8 +1945,11 @@ begin
             end;
           msList:
             begin
-              while Context.GotoNextListItem do
-                RenderContext(Context, TagStart + 1, t^.SectionOppositeIndex - 1);
+              if (Context.ClassType <> TSynMustacheContextData) or
+                 not TSynMustacheContextData(Context).TryRenderRecordList(
+                   @fTags[TagStart + 1], t^.SectionOppositeIndex - TagStart - 1) then
+                while Context.GotoNextListItem do
+                  RenderContext(Context, TagStart + 1, t^.SectionOppositeIndex - 1);
               TagStart := t^.SectionOppositeIndex;
               // ignore whole section since we just rendered it as a list
               continue;
