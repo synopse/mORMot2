@@ -4045,14 +4045,13 @@ begin
         fOwner.InternalUpdateEvent(oeUpdate, fStoredClassProps.TableIndex,
           rec.IDValue, SetValueJson, nil, nil);
       end;
-      if (fTrackChangesFieldBitsOffset <> 0) and
-         (ndx <> 0) then
+      if fTrackChangesFieldBitsOffset <> 0 then
       begin
         FillZero(upd);
-        FieldBitSet(upd, ndx - 1);
+        FieldBitSet(upd, P.PropertyIndex);
         InternalTrackChangeUpdated(rec, upd);
       end;
-  end;
+    end;
     fModified := true;
     result := true;
   finally
