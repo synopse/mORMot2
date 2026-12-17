@@ -10391,7 +10391,7 @@ function TDocVariantData.GetSetFromBooleans(aTypeInfo: PRttiInfo;
   out aEnabled; out aDisabled; aDeleteFoundEntries: boolean): integer;
 var
   r: TRttiCustom;
-  i, ndx: PtrInt;
+  j, ndx: PtrInt;
   v: PVarData;
   enabled, disabled, bit: QWord;
   found: array[0..ENUM_MAX - 1] of integer;
@@ -10409,30 +10409,30 @@ begin
   enabled := 0;
   disabled := 0;
   result := 0;
-  for i := 0 to VCount - 1 do
+  for j := 0 to VCount - 1 do
   begin
-    ndx := r.GetEnumFromText(pointer(VName[i]), length(VName[i]));
+    ndx := r.GetEnumFromText(pointer(VName[j]), length(VName[j]));
     if (ndx < PtrInt(r.Cache.EnumMin)) or
        (ndx > PtrInt(r.Cache.EnumMax)) then
       continue;
     bit := QWord(1) shl ndx;
     if ((enabled or disabled) and bit) <> 0 then
-      EDocVariant.RaiseUtf8('Duplicate set option "%"', [VName[i]]);
-    v := VarDataFromVariant(VValue[i]);
+      EDocVariant.RaiseUtf8('Duplicate set option "%"', [VName[j]]);
+    v := VarDataFromVariant(VValue[j]);
     if v^.VType <> varBoolean then
-      EDocVariant.RaiseUtf8('Expected a boolean for "%"', [VName[i]]);
+      EDocVariant.RaiseUtf8('Expected a boolean for "%"', [VName[j]]);
     if v^.VBoolean then
       enabled := enabled or bit
     else
       disabled := disabled or bit;
-    found[result] := i;
+    found[result] := j;
     inc(result);
   end;
   MoveFast(enabled, aEnabled, r.Size);
   MoveFast(disabled, aDisabled, r.Size);
   if aDeleteFoundEntries then
-    for i := result - 1 downto 0 do
-      Delete(found[i]); // keep the earlier indexes valid
+    for j := result - 1 downto 0 do
+      Delete(found[j]); // keep the earlier indexes valid
 end;
 
 function TDocVariantData.GetAsDocVariant(const aName: RawUtf8;
