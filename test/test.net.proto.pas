@@ -18888,13 +18888,28 @@ var
   var
     parsed: TTestProxySettings;
     route: THttpProxyUrlSettings;
-    name: TFileName;
+    nameindex: integer;
     proxy, cert, cache, rew, prefix, arrayvalue, custom, customflag, raw: RawUtf8;
     bak: boolean;
 
-    procedure Add(const Extra: RawUtf8; const Expected: THttpProxyUrlOptions);
+    function NewFile(const Extra: RawUtf8): TFileName;
+    var
+      content: RawUtf8;
     begin
-      Check(FileFromString(prefix + Extra + '}', name));
+      // on Windows 11, accessing the same file in a loop fails sometimes with
+      // error 43 - ensure we use a transient genuine file for each test
+      result := MakeString([TempDir, 'proxy-', InterlockedIncrement(nameindex)]);
+      Join([prefix, Extra, '}'], content);
+      Check(FileFromString(content, result), result);
+      CheckEqual(StringFromFile(result), content, Extra);
+      ConsoleWrite([result,' = ', Extra]);
+    end;
+
+    procedure Add(const Extra: RawUtf8; const Expected: THttpProxyUrlOptions);
+    var
+      name: TFileName;
+    begin
+      name := NewFile(Extra);
       try
         CheckEqual(parsed.AddFromFile(name), 1);
       except
@@ -18904,14 +18919,16 @@ var
       end;
       route := parsed.Url[high(parsed.Url)];
       Check(route.Options = Expected, 'route option overlay');
+      DeleteFile(name);
     end;
 
     procedure Invalid(const Extra: RawUtf8);
     var
       count: integer;
+      name: TFileName;
     begin
       count := length(parsed.Url);
-      Check(FileFromString(prefix + Extra + '}', name));
+      name := NewFile(Extra);
       try
         parsed.AddFromFile(name);
         CheckUtf8(false, 'invalid route options % should raise', [Extra]);
@@ -18920,10 +18937,11 @@ var
           Check(Pos('entry 1', E.Message) > 0, 'file entry context');
       end;
       CheckEqual(length(parsed.Url), count, 'invalid options never add routes');
+      DeleteFile(name);
     end;
 
   begin
-    name := TempDir + 'proxy-options.json';
+    nameindex := 0;
     parsed := TTestProxySettings.Create;
     bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
     try
@@ -18994,7 +19012,6 @@ var
       TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
       Rtti.ByClass[TTestProxyUrlSettings].Props.NameChangeCase(scNoTrim, true, true);
       parsed.Free;
-      DeleteFile(name);
     end;
   end;
 
