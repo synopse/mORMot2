@@ -2602,6 +2602,9 @@ procedure THttpMultiPartStream.AddFileContent(const name, filename: RawUtf8;
   const encoding: RawUtf8);
 begin
   Add(name, content, contenttype, filename, encoding);
+  if (content = '') and
+     (filename <> '') then
+    Append(#13#10); // AddFile would append this CRLF after the file stream
 end;
 
 procedure THttpMultiPartStream.AddFile(const name: RawUtf8;
