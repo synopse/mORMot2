@@ -4319,8 +4319,9 @@ procedure ConsoleWaitForEnterKey(doCheckSynchronize: boolean = false);
 function ConsoleReadBody: RawByteString;
 
 var
-  /// local RTL wrapper - mormot.core.unicode.pas would inject its own process
+  // local RTL wrappers - mormot.core.unicode.pas would inject its own process
   DoWideCharToUtf8Temp: function(w: PWideChar; wc: PtrInt; var u: TSynTempBuffer): PUtf8Char;
+  DoValidUtf8: function(source: PUtf8Char; len: PtrInt): boolean;
 
 {$ifdef OSWINDOWS}
 

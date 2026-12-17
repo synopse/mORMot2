@@ -12816,6 +12816,7 @@ begin
   IdemPropNameUSameLen[false]         := @IdemPropNameUSameLenNotNull;
   IdemPropNameUSameLen[true]          := @mormot.core.base.CompareMem;
   DoWideCharToUtf8Temp                := @_DoWideCharToUtf8Temp;
+  DoValidUtf8                         := @IsValidUtf8Pas;
   // setup basic/global Unicode conversion engines
   WinAnsiConvert         := TSynAnsiFixedWidth.Create(CP_WINANSI);
   Utf8AnsiConvert        := TSynAnsiUtf8.Create(CP_UTF8);
