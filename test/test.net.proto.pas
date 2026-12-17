@@ -39,6 +39,7 @@ uses
   mormot.crypt.core,
   mormot.crypt.secure,
   mormot.crypt.factory,
+  mormot.crypt.x509,
   mormot.net.tftp.client,
   mormot.net.tftp.server,
   {$ifdef OSPOSIX}
@@ -62,7 +63,6 @@ uses
   mormot.net.acme,
   {$ifdef OSWINDOWS}
   mormot.lib.sspi,
-  mormot.crypt.x509,
   {$endif OSWINDOWS}
   {$ifdef SCHANNEL_VERIFY}
   mormot.crypt.openssl,
@@ -405,7 +405,7 @@ type
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
     function GetRawLocal(SignHashName: PRawUtf8): RawByteString;
-    function VerifiedClientCertificate(Subject: PRawUtf8): RawByteString;
+    function VerifiedClientCertificate(Cert: PNetTlsClientCertificate): boolean;
     function Receive(Buffer: pointer; var Length: integer): TNetResult; virtual;
     function ReceivePending: integer;
     function Send(Buffer: pointer; var Length: integer): TNetResult; virtual;
@@ -476,11 +476,11 @@ begin
     SignHashName^ := '';
 end;
 
-function TFakeNetTls.VerifiedClientCertificate(Subject: PRawUtf8): RawByteString;
+function TFakeNetTls.VerifiedClientCertificate(Cert: PNetTlsClientCertificate): boolean;
 begin
-  result := '';
-  if Subject <> nil then
-    Subject^ := '';
+  if Cert <> nil then
+    Finalize(Cert^);
+  result := false;
 end;
 
 function TFakeNetTls.Receive(Buffer: pointer; var Length: integer): TNetResult;
@@ -14477,7 +14477,8 @@ begin
       crc32cHash(Ctxt.InContent)]);
   if Ctxt.Url = '/base/remote-ip' then
     Ctxt.AddOutHeader(['X-Remote-IP: 192.0.2.1'#13#10'x-remote-ip: 192.0.2.2'#13#10 +
-      'X_Remote_IP: 192.0.2.3'#13#10'X-Remote_IP: 192.0.2.4'#13#10'X_Remote-IP: 192.0.2.5']);
+      'X_Remote_IP: 192.0.2.3'#13#10'X-Remote_IP: 192.0.2.4'#13#10 +
+      'X-Remote-IP-Note: kept'#13#10'X_Remote-IP: 192.0.2.5']);
   if Ctxt.Url = '/base/range' then
   begin
     // Let the origin HTTP engine apply Range to the full representation.
@@ -15742,7 +15743,8 @@ var
           reply := Join([SWITCH + ACCEPT +
             'X-Remote-IP: 192.0.2.1'#13#10'x-remote-ip: 192.0.2.2'#13#10 +
             'X_Remote_IP: 192.0.2.3'#13#10'X-Remote_IP: 192.0.2.4'#13#10 +
-            'X_Remote-IP: 192.0.2.5'#13#10#13#10, SERVERFRAME]);
+            'X-Remote-IP-Note: kept'#13#10'X_Remote-IP: 192.0.2.5'#13#10#13#10,
+            SERVERFRAME]);
         1:
           reply := 'HTTP/1.1 403 Forbidden'#13#10'Content-Length: 0'#13#10#13#10;
         2:
@@ -15770,6 +15772,7 @@ var
       CheckEqual(c.Http.HeaderGetValue('SEC-WEBSOCKET-ACCEPT'),
         's3pPLMBiTxaQ9kYGzzhZRbK+xOo=');
       CheckRemoteIPHeader(c.Http.Headers, '127.0.0.1');
+      CheckEqual(c.Http.HeaderGetValue('X-REMOTE-IP-NOTE'), 'kept');
       CheckEqual(c.SockInRead(length(SERVERFRAME)), SERVERFRAME, 'upstream buffered frame');
       SetLength(part, length(CLIENTFRAME));
       if not Check(peer.RecvAll(5000, pointer(part), length(part)) = nrOk) then
@@ -16149,6 +16152,7 @@ begin
       'X-Remote-IP: 192.0.2.7'#13#10'X-Forwarded-For: 192.0.2.8'), HTTP_SUCCESS);
     CheckRemoteIPHeader(client.Headers, '127.0.0.1');
     CheckEqual(client.HeaderGetValue('X-EDITED'), 'yes', 'other callback headers kept');
+    CheckEqual(client.HeaderGetValue('X-REMOTE-IP-NOTE'), 'kept');
     CheckEqual(client.Post('/remote-ip/remote-ip', 'streamed', BINARY_CONTENT_TYPE, 5000),
       HTTP_SUCCESS);
     CheckRemoteIPHeader(client.Headers, '127.0.0.1');
@@ -16165,6 +16169,7 @@ begin
     CheckEqual(client.Get('/api/remote-ip', 5000), HTTP_SUCCESS);
     CheckEqual(client.HeaderGetValue('X-REMOTE-IP'), '192.0.2.1',
       'default false preserves origin field');
+    CheckEqual(client.HeaderGetValue('X-REMOTE-IP-NOTE'), 'kept');
     CheckEqual(proxy.Server.Async.Accepted, 1, 'same frontend socket across policies');
     CheckEqual(client.Get('/down-buffered/failure', 5000), HTTP_BADGATEWAY);
     CheckEqual(client.HeaderGetValue('X-POLICY-ERROR'), '/down-buffered/failure');
@@ -16316,8 +16321,15 @@ begin
     Ctxt.AddOutHeader(['X-Origin-Proto: ', value]);
   if GetHeader(Ctxt.InHeaders, 'X-SSL-CLIENT-DN', value) then
     Ctxt.AddOutHeader(['X-Origin-Dn: ', value]);
+  if GetHeader(Ctxt.InHeaders, 'X-SSL-AUTHENTICATED', value) then
+    Ctxt.AddOutHeader(['X-Origin-Verify: ', value]);
+  if GetHeader(Ctxt.InHeaders, 'SSL-CLIENT-I-DN', value) then
+    Ctxt.AddOutHeader(['X-Origin-Issuer: ', value]);
+  if GetHeader(Ctxt.InHeaders, 'SSL-CLIENT-SERIAL', value) then
+    Ctxt.AddOutHeader(['X-Origin-Serial: ', value]);
   if GetHeader(Ctxt.InHeaders, 'SSL_CLIENT_S_DN', value) or
      GetHeader(Ctxt.InHeaders, 'X_SSL-AUTHENTICATED', value) or
+     GetHeader(Ctxt.InHeaders, 'SSL_CLIENT_SERIAL', value) or
      GetHeader(Ctxt.InHeaders, 'X-REMOTE-IP', value) or
      GetHeader(Ctxt.InHeaders, 'CLIENT-CERT', value) then
     Ctxt.OutContent := 'untrusted identity reached the backend'
@@ -16331,20 +16343,18 @@ end;
 procedure THttpProxyAclTest.ForwardIdentity(Ctxt: THttpServerRequest;
   var Headers: RawUtf8);
 var
-  cert: RawByteString;
+  cert: TNetTlsClientCertificate;
   tls: INetTls;
-  subject: RawUtf8;
 begin
   tls := THttpAsyncServerConnection(Ctxt.Connection).Secure;
   if tls <> nil then
     LocalCertificate := tls.GetRawLocal(@LocalCertHash);
-  subject := 'stale';
-  cert := THttpAsyncServerConnection(Ctxt.Connection).VerifiedClientCertificate(@subject);
-  if cert = '' then
+  if not THttpAsyncServerConnection(Ctxt.Connection).VerifiedClientCertificate(@cert) then
     exit;
   if Headers <> '' then
     Append(Headers, #13#10);
-  Append(Headers, ['X-Ssl-Client-Sha1: ', Sha1(cert), #13#10'X-Ssl-Client-Dn: ', subject]);
+  Append(Headers, ['X-Ssl-Client-Sha1: ', Sha1(cert.Der),
+             #13#10'X-Ssl-Client-Dn: ', cert.Subject]);
 end;
 
 procedure TNetworkProtocols.DoHttpProxyAcl(Sender: TObject);
@@ -16353,7 +16363,14 @@ const
            'X-Ssl-Client-Sha1: forged'#13#10'X_SSL-AUTHENTICATED: SUCCESS'#13#10 +
            'X-Ssl-Client-Dn: forged'#13#10 +
            'SSL_CLIENT_S_DN: forged'#13#10'X-Remote-IP: forged'#13#10 +
-           'Client-Cert: :Zm9yZ2Vk:';
+           'X-Ssl-Authenticated: SUCCESS'#13#10'SSL-Client-I-Dn: forged'#13#10 +
+           'SSL_Client_Serial: forged'#13#10'Client-Cert: :Zm9yZ2Vk:';
+  SERIAL_BE: array[0..3] of byte = (0, $12, $AB, $CD);
+  SERIAL_LE: array[0..3] of byte = ($CD, $AB, $12, 0);
+  TLS_POLICY = '{"X-Ssl-Authenticated":"$ssl_client_verify",' +
+    '"X-Ssl-Client-Dn":"${ssl_client_s_dn}",' +
+    '"X-Ssl-Client-Sha1":"$ssl_client_fingerprint",' +
+    '"SSL-Client-I-Dn":"$ssl_client_i_dn","SSL-Client-Serial":"$ssl_client_serial"}';
 var
   env: THttpProxyAclTest;
   settings: THttpProxyServerSettings;
@@ -16366,6 +16383,7 @@ var
   {$ifdef USE_OPENSSL}
   algo: TCryptCertAlgo;
   ca, serverCert, clientCert, otherCA, untrusted: ICryptCert;
+  parsedCert: TX509;
   tls: TNetTlsContext;
   caFile, serverFile, serverKey, clientKey: TFileName;
   code: integer;
@@ -16391,6 +16409,14 @@ begin
   proxy := nil;
   c := nil;
   raw := nil;
+  CheckEqual(XNameAsRfc2253(HexToBin('3010310E300C06035504030C05416C696365')),
+    'CN=Alice');
+  CheckEqual(XNameAsRfc2253(HexToBin('3010310E300C06035504030C05416C69636500')), '');
+  CheckEqual(XNameAsRfc2253(HexToBin('300B3109300706035504030C00')), 'CN=');
+  CheckEqual(AsnSerialToHex(@SERIAL_BE, SizeOf(SERIAL_BE)), '12ABCD');
+  CheckEqual(AsnSerialToHex(@SERIAL_LE, SizeOf(SERIAL_LE), true), '12ABCD');
+  CheckEqual(AsnSerialToHex(@SERIAL_BE, 1), '00');
+  CheckEqual(AsnSerialToHex(nil, 0), '');
   folder := EnsureDirectoryExists(TempDir + 'proxy-acl' + PathDelim);
   fileName := folder + 'package.txt';
   try
@@ -16413,6 +16439,8 @@ begin
       OnAuthorize := env.Reject;
     with settings.AddAsyncProxy(target, '/public') do
       OnUpstreamRequest := env.ForwardIdentity;
+    with settings.AddAsyncProxy(target, '/tls-template') do
+      RequestHeaders := _Json(TLS_POLICY);
     with settings.AddAsyncProxy(target, '/protected') do
     begin
       SetOptions([hpoRequireClientCertificate, hpoSendRemoteIPResponseHeader]);
@@ -16452,6 +16480,12 @@ begin
     CheckEqual(c.Content, 'anonymous', 'client identity aliases are stripped');
     CheckEqual(c.HeaderGetValue('X-ORIGIN-IP'), '192.0.2.1',
       'honor explicitly configured RemoteIPHeader');
+    CheckEqual(c.Get('/tls-template/test', 5000, FORGED), HTTP_SUCCESS);
+    CheckEqual(c.Content, 'anonymous', 'cleartext has no TLS identity');
+    Check(FindNameValue(pointer(c.Headers), 'X-ORIGIN-VERIFY:') = nil);
+    Check(FindNameValue(pointer(c.Headers), 'X-ORIGIN-DN:') = nil);
+    Check(FindNameValue(pointer(c.Headers), 'X-ORIGIN-ISSUER:') = nil);
+    Check(FindNameValue(pointer(c.Headers), 'X-ORIGIN-SERIAL:') = nil);
     CheckEqual(c.Get('/blocked/test', 5000), HTTP_FORBIDDEN, 'callback ACL');
     CheckEqual(c.Get('/protected/test', 5000, FORGED), HTTP_UNAUTHORIZED);
     CheckEqual(c.HeaderGetValue('X-REMOTE-IP'), '', 'no response IP on certificate denial');
@@ -16496,6 +16530,12 @@ begin
     CheckEqual(c.HeaderGetValue('X-ORIGIN-DN'), '');
     CheckEqual(c.HeaderGetValue('X-ORIGIN-IP'), '127.0.0.1');
     CheckEqual(c.HeaderGetValue('X-ORIGIN-PROTO'), 'https');
+    CheckEqual(c.Get('/tls-template/test', 5000, FORGED), HTTP_SUCCESS);
+    CheckEqual(c.Content, 'anonymous', 'no fingerprint on anonymous TLS');
+    CheckEqual(c.HeaderGetValue('X-ORIGIN-VERIFY'), 'NONE');
+    Check(FindNameValue(pointer(c.Headers), 'X-ORIGIN-DN:') = nil);
+    Check(FindNameValue(pointer(c.Headers), 'X-ORIGIN-ISSUER:') = nil);
+    Check(FindNameValue(pointer(c.Headers), 'X-ORIGIN-SERIAL:') = nil);
     CheckEqual(c.Get('/protected/socket.io', 5000,
       'Connection: Upgrade'#13#10'Upgrade: websocket'#13#10 + FORGED),
       HTTP_UNAUTHORIZED, 'anonymous WebSocket upgrade is denied');
@@ -16519,6 +16559,24 @@ begin
     CheckEqual(c.Content, Sha1(clientCert.Save(cccCertOnly, '', ccfBinary)),
       'exact certificate identity on buffered route');
     CheckEqual(c.HeaderGetValue('X-ORIGIN-DN'), 'CN=proxy ACL agent');
+    CheckEqual(c.Get('/tls-template/test', 5000, FORGED), HTTP_SUCCESS);
+    CheckEqual(c.HeaderGetValue('X-ORIGIN-VERIFY'), 'SUCCESS');
+    CheckEqual(c.HeaderGetValue('X-ORIGIN-DN'), 'CN=proxy ACL agent');
+    CheckEqual(c.Content, Sha1(clientCert.Save(cccCertOnly, '', ccfBinary)));
+    parsedCert := TX509.Create;
+    try
+      Check(parsedCert.LoadFromDer(clientCert.Save(cccCertOnly, '', ccfBinary)));
+      CheckEqual(c.HeaderGetValue('X-ORIGIN-ISSUER'), 'CN=proxy ACL CA');
+      CheckEqual(c.HeaderGetValue('X-ORIGIN-SERIAL'),
+        AsnSerialToHex(pointer(parsedCert.Signed.SerialNumber),
+          length(parsedCert.Signed.SerialNumber)));
+    finally
+      parsedCert.Free;
+    end;
+    CheckEqual(c.Post('/tls-template/test', 'streamed', BINARY_CONTENT_TYPE, 5000),
+      HTTP_SUCCESS);
+    CheckEqual(c.HeaderGetValue('X-ORIGIN-VERIFY'), 'SUCCESS');
+    CheckEqual(c.Content, Sha1(clientCert.Save(cccCertOnly, '', ccfBinary)));
     CheckEqual(c.Get('/files/package.txt', 5000), HTTP_SUCCESS);
     CheckEqual(c.Content, 'protected package');
     CheckEqual(c.HeaderGetValue('X-REMOTE-IP'), '127.0.0.1', 'local TLS response IP');
@@ -16527,7 +16585,7 @@ begin
     try
       c := OpenTls(untrusted);
       if c <> nil then
-        code := c.Get('/public/test', 5000);
+        code := c.Get('/tls-template/test', 5000);
     except
       on Exception do
         code := 0; // the TLS alert can be read after the TLS 1.3 handshake
@@ -18942,7 +19000,7 @@ var
 
   procedure CheckRouteFile(KebabCase: boolean);
   const
-    BAD_POLICY: array[0..21] of RawUtf8 = (
+    BAD_POLICY: array[0..31] of RawUtf8 = (
       '{"X_Forwarded_For":"spoof"}', '{"Content-Length":null}',
       '{"Sec-WebSocket-Key":"bad"}', '{"X-A":["ok",1]}',
       '{"X-A":"$unknown"}', '{"X-A":"a\r\nX-B: bad"}',
@@ -18951,7 +19009,17 @@ var
       '{"+X-A":null}', '{"?X-A":[]}', '{"++X-A":"bad"}',
       '{"+X_Forwarded_For":"bad"}', '{"?Content-Encoding":"bad"}',
       '{"X-A":"${request_uri"}', '{"X-A":"$http_"}', '{"X-A":"$"}',
-      '{"X-A":"${request_uri!}"}', '{"X-A":"$9"}', '{"X-A":"\u007f"}');
+      '{"X-A":"${request_uri!}"}', '{"X-A":"$9"}', '{"X-A":"\u007f"}',
+      '{"X-Ssl-Authenticated":"SUCCESS"}',
+      '{"X-Ssl-Authenticated":"$http_x_ssl_authenticated"}',
+      '{"X-Ssl-Authenticated":"$ssl_client_s_dn"}',
+      '{"X_SSL-Authenticated":"$ssl_client_verify"}',
+      '{"+X-Ssl-Authenticated":"$ssl_client_verify"}',
+      '{"?X-Ssl-Authenticated":"$ssl_client_verify"}',
+      '{"X-Ssl-Authenticated":["$ssl_client_verify","$ssl_client_verify"]}',
+      '{"X-Ssl-Authenticated:bad":"$ssl_client_verify"}',
+      '{"X-Ssl-Authenticated-Extra":"$ssl_client_verify"}',
+      '{"X-Unrecognized":"$ssl_client_unknown"}');
   var
     parsed: TTestProxySettings;
     route: THttpProxyUrlSettings;
@@ -19111,6 +19179,23 @@ var
           end;
           CheckEqual(length(parsed.Url), 4, 'invalid header policy leaves routes unchanged');
         end;
+        Check(FileFromString('{"path":"/invalid","source":"' + ORIGIN +
+          '","reverse-proxy":true,"response-headers":' +
+          '{"X-Ssl-Authenticated":"$ssl_client_verify"}}', name));
+        bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+        TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+        try
+          try
+            parsed.AddFromFile(name);
+            Check(false, 'TLS identity response header must remain reserved');
+          except
+            on E: EHttpProxyServer do
+              Check(PosEx('entry 1', StringToUtf8(E.Message)) > 0);
+          end;
+        finally
+          TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+        end;
+        CheckEqual(length(parsed.Url), 4, 'invalid TLS response policy rolled back');
         Check(FileFromString('['#10'{'#10'path: "/rollback"'#10 +
           'source: "' + ORIGIN + '"'#10'}'#10'{'#10 +
           'path: "/invalid"'#10'source: "' + ORIGIN + '"'#10 +
@@ -21480,8 +21565,9 @@ end;
 function TRunCase.DoHugeRequest(Ctxt: THttpServerRequestAbstract): cardinal;
 var
   tls: INetTls;
-  cert: RawByteString;
-  hash, subject: RawUtf8;
+  identity: TNetTlsClientCertificate;
+  hash, serial: RawUtf8;
+  verified: boolean;
   digest: THash512Rec;
   deadline: Int64;
 begin
@@ -21492,23 +21578,38 @@ begin
     Test.Check(tls.GetAcceptState(@deadline) = tasReady,
       'TLS accepted before HTTP dispatch');
     Test.CheckEqual(deadline, 0, 'TLS accept deadline cleared');
-    cert := tls.GetRawLocal(@hash);
-    fLocalCertMatches := (cert = Server.Save(cccCertOnly, '', ccfBinary)) and
-      (HashForChannelBinding(cert, hash, digest) = 32);
+    identity.Der := tls.GetRawLocal(@hash);
+    fLocalCertMatches :=
+      (identity.Der = Server.Save(cccCertOnly, '', ccfBinary)) and
+      (HashForChannelBinding(identity.Der, hash, digest) = 32);
     // Exercise both server providers, including the TLS 1.3 key-update case.
-    subject := 'stale';
-    cert := tls.VerifiedClientCertificate(@subject);
+    identity.Der := 'stale';
+    identity.Subject := 'stale';
+    identity.Issuer := 'stale';
+    identity.Serial := 'stale';
+    verified := tls.VerifiedClientCertificate(@identity);
     if (Client = nil) or (stfOneWayTls in Flags) or (stfEachInvalid in Flags) then
     begin
-      Test.Check(cert = '', 'no verified client DER');
-      Test.CheckEqual(subject, '', 'no verified client DN');
+      Test.Check(not verified, 'no verified client');
+      Test.Check(identity.Der = '', 'no verified client DER');
+      Test.CheckEqual(identity.Subject, '', 'no verified client subject');
+      Test.CheckEqual(identity.Issuer, '', 'no verified client issuer');
+      Test.CheckEqual(identity.Serial, '', 'no verified client serial');
     end
     else if stfExpected in Flags then
     begin
-      Test.Check(cert = Client.Save(cccCertOnly, '', ccfBinary), 'verified client DER');
-      Test.CheckEqual(subject, XNameAsRfc2253(Client.GetSubject('DER')),
-        'cached verified client DN');
-      Test.Check(subject <> '', 'verified client subject was not formatted');
+      Test.Check(verified, 'verified client');
+      Test.Check(identity.Der = Client.Save(cccCertOnly, '', ccfBinary), 'verified client DER');
+      Test.CheckEqual(identity.Subject, XNameAsRfc2253(Client.GetSubject('DER')),
+        'cached verified client subject DN');
+      Test.CheckEqual(identity.Issuer, XNameAsRfc2253(Client.GetIssuer('DER')),
+        'cached verified client issuer DN');
+      serial := HumanHexToBin(Client.GetSerial);
+      Test.CheckEqual(identity.Serial, AsnSerialToHex(pointer(serial), length(serial)),
+        'cached verified client serial');
+      Test.Check(identity.Subject <> '', 'verified client subject was not formatted');
+      Test.Check(identity.Issuer <> '', 'verified client issuer was not formatted');
+      Test.Check(identity.Serial <> '', 'verified client serial was not formatted');
     end;
   end;
   if Ctxt.Url <> '/huge' then

@@ -8069,10 +8069,12 @@ begin
   // validate XName 500 normalization and escaping
   Check(TextToXa('') = xaNone);
   for a1 := succ(low(a1)) to high(a1) do
-    Check(TextToXa(XA_TEXT[a1]) = a1);
+    Check(TextToXa(XA_TEXT[TXAttrOs(a1)]) = a1);
   Check(TextToXa('der') = xaNone);
   for a1 := succ(low(a1)) to high(a1) do
-    Check((TextToXa(LowerCase(XA_TEXT[a1]))) = a1);
+    Check((TextToXa(LowerCase(XA_TEXT[TXAttrOs(a1)]))) = a1);
+  CheckEqual(ord(low(TXAttrOs)), ord(low(TXAttr)), 'low(TXAttr)');
+  CheckEqual(ord(high(TXAttrOs)), ord(high(TXAttr)), 'high(TXAttr)');
   CheckXNorm('', '');
   CheckXNorm(' ', '');
   CheckXNorm('   ', '');
