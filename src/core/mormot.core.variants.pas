@@ -1790,6 +1790,15 @@ type
     // - will call Delete() on the found entry, if aDeleteFoundEntry is true
     function GetValueEnumerate(const aName: RawUtf8; aTypeInfo: PRttiInfo;
       out aValue; aDeleteFoundEntry: boolean = false): boolean;
+    /// retrieve boolean properties matching the items of an RTTI set
+    // - aEnabled/aDisabled receive the matching true/false items (or empty sets)
+    // using the current RTTI enumeration names
+    // - aTypeInfo should be the set type (up to ENUM_MAX bits)
+    // - returns the number of matching properties, ignoring unrelated names
+    // - raises EDocVariant for invalid types, non-boolean or duplicate aliases
+    // - optionally deletes all matching properties, only after validation
+    function GetSetFromBooleans(aTypeInfo: PRttiInfo;
+      out aEnabled; out aDisabled; aDeleteFoundEntries: boolean = false): integer;
     /// returns a JSON object containing all properties matching the
     // first characters of the supplied property name
     // - returns null if the document is not a dvObject
@@ -10376,6 +10385,54 @@ begin
   if aDeleteFoundEntry then
     Delete(ndx);
   result := true;
+end;
+
+function TDocVariantData.GetSetFromBooleans(aTypeInfo: PRttiInfo;
+  out aEnabled; out aDisabled; aDeleteFoundEntries: boolean): integer;
+var
+  r: TRttiCustom;
+  i, ndx: PtrInt;
+  v: PVarData;
+  enabled, disabled, bit: QWord;
+  found: array[0..ENUM_MAX - 1] of integer;
+begin
+  if (aTypeInfo = nil) or
+     (aTypeInfo^.Kind <> rkSet) then
+    EDocVariant.RaiseU('GetSetFromBooleans expects set RTTI');
+  r := Rtti[aTypeInfo];
+  if (r.Size = 0) or
+     (r.Cache.EnumMax >= ENUM_MAX) then
+    EDocVariant.RaiseU('GetSetFromBooleans expects a set up to 64 bits');
+  if (cardinal(VType) <> DocVariantVType) or
+     not IsObject then
+    EDocVariant.RaiseU('GetSetFromBooleans expects an object');
+  enabled := 0;
+  disabled := 0;
+  result := 0;
+  for i := 0 to VCount - 1 do
+  begin
+    ndx := r.GetEnumFromText(pointer(VName[i]), length(VName[i]));
+    if (ndx < PtrInt(r.Cache.EnumMin)) or
+       (ndx > PtrInt(r.Cache.EnumMax)) then
+      continue;
+    bit := QWord(1) shl ndx;
+    if ((enabled or disabled) and bit) <> 0 then
+      EDocVariant.RaiseUtf8('Duplicate set option "%"', [VName[i]]);
+    v := VarDataFromVariant(VValue[i]);
+    if v^.VType <> varBoolean then
+      EDocVariant.RaiseUtf8('Expected a boolean for "%"', [VName[i]]);
+    if v^.VBoolean then
+      enabled := enabled or bit
+    else
+      disabled := disabled or bit;
+    found[result] := i;
+    inc(result);
+  end;
+  MoveFast(enabled, aEnabled, r.Size);
+  MoveFast(disabled, aDisabled, r.Size);
+  if aDeleteFoundEntries then
+    for i := result - 1 downto 0 do
+      Delete(found[i]); // keep the earlier indexes valid
 end;
 
 function TDocVariantData.GetAsDocVariant(const aName: RawUtf8;

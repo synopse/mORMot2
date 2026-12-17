@@ -7701,7 +7701,92 @@ begin
   CheckDepth('{"a":"' + deep + '","b":2}', MAX_DEPTH, EMBEDDED);
 end;
 
+type
+  TDocFlag = (dfFirstFlag, dfSecondFlag, dfThirdFlag);
+  TDocFlags = set of TDocFlag;
+  TDocWideFlag = (
+    df00, df01, df02, df03, df04, df05, df06, df07,
+    df08, df09, df10, df11, df12, df13, df14, df15,
+    df16, df17, df18, df19, df20, df21, df22, df23,
+    df24, df25, df26, df27, df28, df29, df30, df31,
+    df32, df33, df34, df35, df36, df37, df38, df39,
+    df40, df41, df42, df43, df44, df45, df46, df47,
+    df48, df49, df50, df51, df52, df53, df54, df55,
+    df56, df57, df58, df59, df60, df61, df62, df63);
+  TDocWideFlags = set of TDocWideFlag;
+
 procedure TTestCoreProcess._TDocVariant;
+
+  procedure CheckSetFromBooleans;
+  var
+    doc: TDocVariantData;
+    inf: PRttiInfo;
+    r: TRttiCustom;
+    enabled, disabled: TDocFlags;
+    wideenabled, widedisabled: TDocWideFlags;
+    json: RawUtf8;
+    bak: boolean;
+
+    procedure ExpectInvalid(const Input: RawUtf8);
+    begin
+      doc.Clear;
+      Check(doc.InitJson(Input, JSON_FAST));
+      json := doc.ToJson;
+      try
+        doc.GetSetFromBooleans(inf, enabled, disabled, true);
+        CheckUtf8(false, 'invalid boolean aliases %', [Input]);
+      except
+        on E: EDocVariant do
+          CheckEqual(doc.ToJson, json, 'validation before deletion');
+      end;
+    end;
+
+  begin
+    inf := TypeInfo(TDocFlags);
+    r := Rtti[inf];
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    try
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      Check(doc.InitJson('{"dfFirstFlag":true,"other":12,"SecondFlag":false}', JSON_FAST));
+      CheckEqual(doc.GetSetFromBooleans(inf, enabled, disabled), 2);
+      Check(enabled = [dfFirstFlag]);
+      Check(disabled = [dfSecondFlag]);
+      CheckEqual(doc.Count, 3);
+      CheckEqual(doc.GetSetFromBooleans(inf, enabled, disabled, true), 2);
+      CheckEqual(doc.ToJson, '{"other":12}');
+      CheckEqual(doc.GetSetFromBooleans(inf, enabled, disabled, true), 0);
+      Check((enabled = []) and (disabled = []));
+      doc.Clear;
+      r.EnumSetNameChangeCase(scLowerCaseFirst);
+      Check(doc.InitJson('{"firstFlag":false,"thirdFlag":true}', JSON_FAST));
+      CheckEqual(doc.GetSetFromBooleans(inf, enabled, disabled, true), 2);
+      Check(enabled = [dfThirdFlag]);
+      Check(disabled = [dfFirstFlag]);
+      CheckEqual(doc.ToJson, '{}');
+      doc.Clear;
+      r.EnumSetNameChangeCase(scKebabCase);
+      Check(doc.InitJson('{"first-flag":true,"second-flag":false}', JSON_FAST));
+      CheckEqual(doc.GetSetFromBooleans(inf, enabled, disabled, true), 2);
+      Check(enabled = [dfFirstFlag]);
+      Check(disabled = [dfSecondFlag]);
+      ExpectInvalid('{"first-flag":true,"second-flag":"false"}');
+      ExpectInvalid('{"first-flag":true,"second-flag":0}');
+      ExpectInvalid('{"first-flag":true,"second-flag":null}');
+      ExpectInvalid('{"first-flag":true,"dfFirstFlag":false}');
+      ExpectInvalid('{"first-flag":true,"first-flag":false}');
+      doc.Clear;
+      Check(doc.InitJson('{"df00":false,"df63":true}', JSON_FAST));
+      CheckEqual(doc.GetSetFromBooleans(TypeInfo(TDocWideFlags),
+        wideenabled, widedisabled, true), 2);
+      Check(wideenabled = [df63]);
+      Check(widedisabled = [df00]);
+      CheckEqual(doc.ToJson, '{}');
+    finally
+      r.EnumSetNameChangeCase(scNoTrim);
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+      doc.Clear;
+    end;
+  end;
 
   procedure CheckDoc(var Doc: TDocVariantData; ExpectedYear: integer = 1972);
   var
@@ -8147,6 +8232,7 @@ var
   lRefreshed: boolean;
   uu: TRawUtf8DynArray;
 begin
+  CheckSetFromBooleans;
   Check(GetBoolean('true'));
   Check(GetBoolean('TRue'));
   Check(GetBoolean('yes'));
