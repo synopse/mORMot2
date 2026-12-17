@@ -5927,7 +5927,7 @@ var
   s, d, dmax: PUtf8Char;
   c: AnsiChar;
   neg, float: boolean;
-  tmp: array[byte] of AnsiChar;
+  tmp: TByteToAnsiChar;
 begin
   s := P;
   c := s^;

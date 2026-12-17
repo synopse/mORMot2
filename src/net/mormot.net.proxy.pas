@@ -191,7 +191,6 @@ type
   protected
     fHttpServer: THttpAsyncServer;
     fLog: TSynLogClass;
-    fAddr: TNetAddr;
     fAddrRes: TNetResult;
     fLayer: TNetLayer;
     fTerminated: boolean;
@@ -200,6 +199,7 @@ type
     fSafe: TLightLock; // protect fPending[]
     fPendingCount: integer;
     fPending: TConnectionAsyncHandleDynArray; // to check for timeouts
+    fAddr: TNetAddr;
     procedure DoLog(Level: TSynLogLevel; Fmt: PUtf8Char;
       const Args: array of const; Instance: TObject);
   public
@@ -2275,19 +2275,48 @@ begin
   end;
 end;
 
+function IdemHeaderSep(h, up: PUtf8Char; l: PtrInt; append: AnsiChar): boolean;
+var
+  c: AnsiChar;
+  tmp: array[0..31] of AnsiChar; // need only the beginning of each header
+begin
+  result := false;
+  if l < 3 then
+    exit;
+  // search StringReplaceChars(Name, '_', '-') + append
+  if l > pred(high(tmp)) then
+    l := pred(high(tmp));
+  PWord(tmp + l)^ := ord(append);
+  repeat
+    dec(l);
+    c := h[l];
+    if c = '_' then
+      c := '-';
+    tmp[l] := c;
+  until l = 0;
+  result := IdemPCharSep(@tmp, up) >= 0;
+end;
+
+function ProxyHeaderNameEqual(const A, B: RawUtf8): boolean;
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  result := (length(A) = length(B)) and
+            StrIEqual(pointer(A), pointer(B));
+end;
+
 // only end-to-end fields whose representation is the same on both HTTP
 // transports can be configured. Reserve underscore aliases too: some upstream
 // applications map both spellings to the same CGI environment variable
 function ProxyHeaderNameAllowed(const Name: RawUtf8; Request: boolean): boolean;
 var
-  n: RawUtf8;
+  l: PtrInt;
 begin
   result := false;
-  if (Name = '') or
-     not HttpTokenValid(pointer(Name), length(Name)) then
+  l := length(Name);
+  if (l = 0) or
+     not HttpTokenValid(pointer(Name), l) then
     exit;
-  n := StringReplaceChars(Name, '_', '-') + ':';
-  if IdemPCharSep(pointer(n),
+  if IdemHeaderSep(pointer(Name),
        'STATUS:|CONTENT-LENGTH:|CONTENT-TYPE:|CONTENT-ENCODING:|' +
        'ACCEPT-ENCODING:|CONNECTION:|TRANSFER-ENCODING:|KEEP-ALIVE:|' +
        'PROXY-CONNECTION:|TE:|TRAILER:|UPGRADE:|PROXY-AUTHENTICATE:|' +
@@ -2296,10 +2325,10 @@ begin
        'TRUE-CLIENT-IP:|CF-CONNECTING-IP:|X-REMOTE-IP:|X-SSL-|' +
        'SSL-CLIENT-|CLIENT-CERT:|CLIENT-CERT-CHAIN:|SEC-WEBSOCKET-|' +
        'DATE:|X-POWERED-BY:|CONTENT-RANGE:|ACCEPT-RANGES:|' +
-       'LAST-MODIFIED:|WWW-AUTHENTICATE:|') >= 0 then
+       'LAST-MODIFIED:|WWW-AUTHENTICATE:|', l, ':') then
     exit;
   result := (not Request) or
-            (not IdemPChar(pointer(n), 'SERVER:'));
+            (not ProxyHeaderNameEqual(Name, 'Server'));
 end;
 
 // remove all spellings which a downstream consumer might map to X-Remote-IP
@@ -2321,8 +2350,7 @@ begin
       next := e
     else
       inc(next);
-    if IdemPCharSep(p,
-         'X-REMOTE-IP:|X_REMOTE_IP:|X-REMOTE_IP:|X_REMOTE-IP:|') >= 0 then
+    if IdemHeaderSep(p, 'X-REMOTE-IP:', next - p, #0) then
     begin
       if p > kept then
         h.Add(kept, p - kept);
@@ -2337,14 +2365,7 @@ begin
     h.Done(Headers);
   end
   else
-    h.Store.Done;
-end;
-
-function ProxyHeaderNameEqual(const A, B: RawUtf8): boolean;
-  {$ifdef HASINLINE} inline; {$endif}
-begin
-  result := (length(A) = length(B)) and
-            StrIEqual(pointer(A), pointer(B));
+    h.Store.Done; // keep Headers untouched
 end;
 
 const
@@ -3266,15 +3287,14 @@ function THttpProxyAffinity.OnIdle(Connection: TAsyncConnection;
   nowsec: TAsyncConnectionSec): boolean;
 var
   front: THttpAsyncServerConnection absolute Connection;
-  upstream: TAsyncConnection;
-  client: THttpAsyncClientConnection absolute upstream;
+  client: THttpAsyncClientConnection;
 begin
   result := false;
   if (Handle = 0) or
      (front.Http.State <> hrsGetCommand) or
      (front.PendingWrite <> 0) then
     exit;
-  case Owner.ConnectionFindAndTryLock(Handle, upstream, false, false) of
+  case Owner.ConnectionFindAndTryLock(Handle, TAsyncConnection(client), false, false) of
     nrOk:
       try
         result := client.IsClosed or
