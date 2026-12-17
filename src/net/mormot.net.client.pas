@@ -7931,7 +7931,10 @@ begin
   inherited Create;
   if not fServerUri.From(aServerAddress) then
     EJsonClient.RaiseUtf8('Unexpected %.Create(%)', [self, aServerAddress]);
-  fBaseUri := IncludeTrailingUriDelimiter(aBaseUri);
+  fBaseUri := aBaseUri;
+  if aBaseUri = '' then
+    fBaseUri := fServerUri.Root;
+  fBaseUri := IncludeTrailingUriDelimiter(fBaseUri);
   fKeepAlive := aKeepAlive;
   fHttp := TSimpleHttpClient.Create(aOnlyUseSocket);
   fDefaultHeaders := ('Accept: ' + JSON_CONTENT_TYPE);
