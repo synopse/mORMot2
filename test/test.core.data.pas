@@ -1180,6 +1180,20 @@ begin
   html := mustache.RenderData(lor, TypeInfo(TMustacheLOR));
   checkEqual(html, RES_LOR, 'RenderData2Empty');
 
+  // direct record fields, escaping and fallback to the enclosing context
+  colors.items[0].name := '<red>';
+  mustache := TSynMustache.Parse(
+    '{{#items}}{{Name}}/{{{name}}}/{{&name}};{{/items}}');
+  CheckEqual(mustache.RenderData(colors, TypeInfo(TMustacheColors)),
+    '&lt;red&gt;/<red>/<red>;green/green/green;blue/blue/blue;');
+  CheckEqual(mustache.RenderData(colors, TypeInfo(TMustacheColors),
+    nil, nil, nil, nil, {EscapeInvert=}true),
+    '<red>/&lt;red&gt;/&lt;red&gt;;green/green/green;blue/blue/blue;');
+  mustache := TSynMustache.Parse(
+    '{{#items}}{{url}}{{header}}{{missing}};{{/items}}');
+  CheckEqual(mustache.RenderData(colors, TypeInfo(TMustacheColors)),
+    '#RedColors;#GreenColors;#BlueColors;');
+
   // run official {{mustache}} regression tests suite
   TRttiJson.RegisterFromText(TypeInfo(TMustacheTest), __TMustacheTest,
     JSONPARSER_TOLERANTOPTIONS, []);
