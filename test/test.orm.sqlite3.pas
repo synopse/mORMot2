@@ -3105,6 +3105,14 @@ type
     TrackedFields: TFieldBits;
   end;
 
+  TOrmTrackedUnique = class(TOrmTracked)
+  protected
+    fCode: integer;
+  published
+    property Code: integer
+      read fCode write fCode stored AS_UNIQUE;
+  end;
+
 procedure TTestSqliteMemory.StorageTrackChanges;
 var
   db: TRestServerDB;
@@ -3112,12 +3120,13 @@ var
   storage: TRestStorageInMemory;
   r: TOrmTracked;
   i, ndx: integer;
+  values: TSqlVarDynArray;
 begin
-  db := TRestServerDB.CreateWithOwnModel([TOrmTracked],
+  db := TRestServerDB.CreateWithOwnModel([TOrmTracked, TOrmTrackedUnique],
     SQLITE_MEMORY_DATABASE_NAME);
   try
     db.Server.CreateMissingTables;
-    mem := TRestServerFullMemory.CreateWithOwnModel([TOrmTracked]);
+    mem := TRestServerFullMemory.CreateWithOwnModel([TOrmTracked, TOrmTrackedUnique]);
     try
       storage := TRestOrmServerFullMemory(mem.OrmInstance).GetStorage(TOrmTracked);
       if not Check(storage <> nil) then
@@ -3188,6 +3197,37 @@ begin
         Check(storage.TrackChangesAndFlush);
         Check(db.Orm.Retrieve(99, r));
         CheckEqual(r.Y, 42);
+      finally
+        r.Free;
+      end;
+      // a unique field makes partial updates replace the stored instance
+      storage := TRestOrmServerFullMemory(mem.OrmInstance).GetStorage(TOrmTrackedUnique);
+      if not Check(storage <> nil) then
+        exit;
+      ndx := mem.Model.GetTableIndexExisting(TOrmTrackedUnique);
+      storage.TrackChanges(@TOrmTrackedUnique(nil).TrackedFields, db.Orm);
+      CheckEqual(storage.EngineAdd(ndx, '{"ID":1,"Code":1}'), 1);
+      Check(storage.TrackChangesAndFlush);
+      Check(storage.EngineUpdate(ndx, 1, '{"X":10}'));
+      Check(storage.EngineUpdate(ndx, 1, '{"Y":20}'));
+      // both update paths must also preserve an unflushed insert
+      CheckEqual(storage.EngineAdd(ndx, '{"ID":2,"Code":2}'), 2);
+      Check(storage.EngineUpdate(ndx, 2, '{"X":20}'));
+      CheckEqual(storage.EngineAdd(ndx, '{"ID":3,"Code":3}'), 3);
+      SetLength(values, 3);
+      for i := 0 to high(values) do
+      begin
+        values[i].VType := ftInt64;
+        values[i].VInt64 := 3;
+      end;
+      Check(storage.UpdateOne(3, values));
+      Check(storage.TrackChangesAndFlush);
+      CheckEqual(db.Orm.TableRowCount(TOrmTrackedUnique), 3, 'pending inserts');
+      r := TOrmTrackedUnique.Create;
+      try
+        Check(db.Orm.Retrieve(1, r));
+        CheckEqual(r.X, 10, 'first pending update');
+        CheckEqual(r.Y, 20);
       finally
         r.Free;
       end;
