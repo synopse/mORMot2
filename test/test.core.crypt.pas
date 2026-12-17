@@ -1547,6 +1547,149 @@ procedure TTestCoreCrypto._JWT;
     end;
   end;
 
+  procedure TestCachePolicy;
+  var
+    j, signer: TJwtHS256;
+    jwt: TJwtContent;
+    tok: RawUtf8;
+  begin
+    j := TJwtHS256.Create('secret', 0, [jrcAudience], ['svc'], 1);
+    signer := nil;
+    try
+      signer := TJwtHS256.Create('secret', 0, [jrcAudience], ['svc']);
+      j.CacheTimeoutSeconds := 60;
+      j.CacheResults := [jwtValid, jwtUnknownAudience, jwtMissingClaim];
+      tok := j.Compute(['probe', 'ok'], '', '', 'other');
+      // cache both acceptance and rejection under different exclusions
+      j.Verify(tok, jwt, [jrcAudience]);
+      Check(jwt.result = jwtValid, 'excluded aud');
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtUnknownAudience, 'cached excluded aud');
+      j.Verify(tok, jwt, [jrcAudience]);
+      Check(jwt.result = jwtValid, 'cached rejected aud');
+      j.Verify(tok, jwt, [jrcAudience]);
+      Check(jwt.result = jwtValid);
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtUnknownAudience);
+      // changing options must invalidate both cached failures and successes
+      j.Options := [joAllowUnexpectedAudience];
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtValid, 'relaxed options');
+      j.Options := [];
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtUnknownAudience, 'strict options');
+      // same signing key, but the token has no required expiration claim
+      tok := signer.Compute(['probe', 'ok'], '', '', 'svc');
+      j.Verify(tok, jwt, [jrcExpirationTime]);
+      Check(jwt.result = jwtValid, 'excluded exp');
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtMissingClaim, 'cached missing exp');
+      j.Verify(tok, jwt, [jrcExpirationTime]);
+      Check(jwt.result = jwtValid, 'cached rejected exp');
+      // result-only verification must not hide custom claims from full Verify
+      tok := j.Compute(['probe', 'ok'], '', '', 'svc');
+      Check(j.Verify(tok) = jwtValid);
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtValid);
+      CheckEqual(jwt.data.U['probe'], 'ok', 'cached excluded data');
+      j.Verify(tok, jwt, [jrcData]);
+      Check(jwt.result = jwtValid);
+      CheckEqual(jwt.data.Count, 0);
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtValid);
+      CheckEqual(jwt.data.U['probe'], 'ok');
+    finally
+      signer.Free;
+      j.Free;
+    end;
+    j := TJwtHS256.Create('secret', 0, [jrcJwtID], []);
+    try
+      j.Options := [joNoJwtIDGenerate];
+      tok := j.Compute(['jti', 'invalid']);
+      j.Options := [];
+      j.CacheTimeoutSeconds := 60;
+      j.Verify(tok, jwt, [jrcJwtID]);
+      Check(jwt.result = jwtValid, 'excluded jti');
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtInvalidID, 'cached excluded jti');
+    finally
+      j.Free;
+    end;
+  end;
+
+  procedure TestCacheTemporality;
+  var
+    j, signer: TJwtHS256;
+    jwt: TJwtContent;
+    tok, wrong, exp, iat, wrongiat: RawUtf8;
+    nbf: TUnixTime;
+    deadline: Int64;
+  begin
+    j := TJwtHS256.Create('secret', 0, [jrcNotBefore], []);
+    signer := nil;
+    try
+      signer := TJwtHS256.Create('other secret', 0, [jrcNotBefore], []);
+      j.Options := [joAllowUnexpectedClaims]; // also test optional exp/iat
+      j.VerifyTimeToleranceSeconds := 0;
+      Check(jwtNotBeforeFailed in j.CacheResults);
+      j.CacheResults := j.CacheResults +
+        [jwtExpired, jwtInvalidIssuedAt, jwtInvalidSignature];
+      j.CacheTimeoutSeconds := 60;
+      // all tokens share one time boundary, without any policy change
+      nbf := UnixTimeUtc + 3;
+      tok := j.Compute([], '', '', '', UnixTimeToDateTime(nbf));
+      wrong := signer.Compute([], '', '', '', UnixTimeToDateTime(nbf));
+      exp := j.Compute(['exp', nbf - 1], '', '', '',
+        UnixTimeToDateTime(nbf - 10));
+      iat := j.Compute(['iat', nbf], '', '', '',
+        UnixTimeToDateTime(nbf - 10));
+      wrongiat := signer.Compute(['iat', nbf], '', '', '',
+        UnixTimeToDateTime(nbf - 10));
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtNotBeforeFailed);
+      j.Verify(wrong, jwt);
+      Check(jwt.result = jwtNotBeforeFailed);
+      j.Verify(wrong, jwt);
+      Check(jwt.result = jwtNotBeforeFailed, 'cached nbf');
+      j.Verify(exp, jwt);
+      Check(jwt.result = jwtValid);
+      j.Verify(iat, jwt);
+      Check(jwt.result = jwtInvalidIssuedAt);
+      j.Verify(wrongiat, jwt);
+      Check(jwt.result = jwtInvalidIssuedAt);
+      // wait for the real timestamp transition, bounded if the clock jumps
+      deadline := mormot.core.os.GetTickCount64 + 10000;
+      while (UnixTimeUtc < nbf) and
+            (mormot.core.os.GetTickCount64 < deadline) do
+        SleepHiRes(10);
+      Check(UnixTimeUtc >= nbf, 'timestamp transition');
+      j.Verify(wrong, jwt);
+      Check(jwt.result = jwtInvalidSignature, 'cached nbf invalid signature');
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtValid, 'cached nbf valid signature');
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtValid);
+      j.Verify(exp, jwt);
+      Check(jwt.result = jwtExpired, 'cached token expired');
+      j.Verify(wrongiat, jwt);
+      Check(jwt.result = jwtInvalidSignature, 'cached iat invalid signature');
+      j.Verify(iat, jwt);
+      Check(jwt.result = jwtValid, 'cached iat valid signature');
+      // tolerance changes must flush even non-temporal cached rejections
+      j.VerifyTimeToleranceSeconds := 120;
+      wrong := signer.Compute([], '', '', '',
+        UnixTimeToDateTime(UnixTimeUtc + 60));
+      j.Verify(wrong, jwt);
+      Check(jwt.result = jwtInvalidSignature);
+      j.VerifyTimeToleranceSeconds := 0;
+      j.Verify(wrong, jwt);
+      Check(jwt.result = jwtNotBeforeFailed, 'cached signature after tolerance');
+    finally
+      signer.Free;
+      j.Free;
+    end;
+  end;
+
 const
   JWT_RSA: array[0..5] of TJwtRsaClass = (
     TJwtRs256,
@@ -1793,6 +1936,8 @@ begin
   end;
   {$endif USE_OPENSSL}
   TestAudienceParsing;
+  TestCachePolicy;
+  TestCacheTemporality;
 end;
 
 type
