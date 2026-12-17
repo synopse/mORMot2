@@ -330,7 +330,9 @@ type
     property CacheTimeoutSeconds: integer
       read fCacheTimeoutSeconds write SetCacheTimeoutSeconds;
     /// which TJwtContent.result should be stored in in-memory cache
-    // - default is [jwtValid] but you may also include jwtInvalidSignature
+    // - default is [jwtValid, jwtNotBeforeFailed]
+    // - cached temporal failures are rechecked before signature verification
+    // - you may also include jwtInvalidSignature
     // if signature checking uses a lot of resources
     // - only used if CacheTimeoutSeconds>0
     property CacheResults: TJwtResults
@@ -1067,16 +1069,27 @@ begin
                  (Jwt.cacheexcluded = ExcludedClaims);
     fCache.DeleteDeprecated;
   end;
-  if not fromcache then
-    Parse(Token, Jwt, @headpayload, @signature, ExcludedClaims);
-  if Jwt.result in [jwtValid, jwtNotBeforeFailed] then
-    if CheckAgainstActualTimestamp(Jwt) and
-       not fromcache then
-      // depending on the algorithm used
-      Jwt.result := CheckSignature(@headpayload, signature{%H-});
-  if not fromcache and
-     (self <> nil) and
-     (fCache <> nil) and
+  if fromcache then
+    case Jwt.result of
+      jwtValid:
+        begin
+          CheckAgainstActualTimestamp(Jwt);
+          exit;
+        end;
+      jwtNotBeforeFailed,
+      jwtExpired,
+      jwtInvalidIssuedAt:
+        if not CheckAgainstActualTimestamp(Jwt) then
+          exit;
+    else
+      exit;
+    end;
+  // a cached temporal rejection has not necessarily been authenticated
+  Parse(Token, Jwt, @headpayload, @signature, ExcludedClaims);
+  if (Jwt.result = jwtValid) and
+     CheckAgainstActualTimestamp(Jwt) then
+    Jwt.result := CheckSignature(@headpayload, signature{%H-});
+  if (fCache <> nil) and
      (Jwt.result in fCacheResults) then
   begin
     Jwt.cacheexcluded := ExcludedClaims;
