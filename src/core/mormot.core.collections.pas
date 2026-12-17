@@ -1194,10 +1194,17 @@ begin
 end;
 
 function TIListParent.TryFromJson(const Json: RawJson): boolean;
+var
+  duplicates: integer;
 begin
   result := fDynArray.LoadFromJson(Json);
-  if fHasher <> nil then
-    fHasher^.ForceReHash;
+  if fHasher = nil then
+    exit;
+  fHasher^.ForceReHash(@duplicates);
+  if duplicates = 0 then
+    exit;
+  Clear; // do not leave duplicate items without a hash entry
+  result := false;
 end;
 
 function TIListParent.ToBinary: RawByteString;
@@ -1206,10 +1213,17 @@ begin
 end;
 
 function TIListParent.TryFromBinary(const Binary: RawByteString): boolean;
+var
+  duplicates: integer;
 begin
   result := fDynArray.LoadFromBinary(Binary);
-  if fHasher <> nil then
-    fHasher^.ForceReHash;
+  if fHasher = nil then
+    exit;
+  fHasher^.ForceReHash(@duplicates);
+  if duplicates = 0 then
+    exit;
+  Clear; // do not leave duplicate items without a hash entry
+  result := false;
 end;
 
 function TIListParent.Data: PDynArray;

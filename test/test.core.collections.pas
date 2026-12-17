@@ -270,6 +270,33 @@ begin
   CheckEqual(li.IndexOf(2), 1);
   CheckEqual(li.Add(2), 1);
   CheckEqual(li.Count, 5);
+  CheckEqual(li.IndexOf(7), -1);
+  Check(li.TryFromJson('[]'));
+  CheckEqual(li.Count, 0);
+  CheckEqual(li.IndexOf(2), -1);
+  CheckEqual(li.Add(2), 0);
+  Check(not li.TryFromJson('[1,3,3,7]'));
+  CheckEqual(li.Count, 0);
+  CheckEqual(li.IndexOf(3), -1);
+  CheckEqual(li.Add(3), 0);
+  CheckEqual(li.Add(3), 0);
+  CheckEqual(li.Count, 1);
+  Check(li.TryFromBinary(bin));
+  CheckEqual(li.IndexOf(5), 4);
+  // serialize duplicates from a regular list
+  li := Collections.NewList<integer>;
+  Check(li.TryFromJson('[1,3,3,7]'));
+  CheckEqual(li.Count, 4);
+  bin := li.ToBinary;
+  li := Collections.NewList<integer>([loCreateUniqueIndex]);
+  CheckEqual(li.Add(42), 0);
+  Check(not li.TryFromBinary(bin));
+  CheckEqual(li.Count, 0);
+  CheckEqual(li.IndexOf(42), -1);
+  CheckEqual(li.IndexOf(3), -1);
+  CheckEqual(li.Add(3), 0);
+  CheckEqual(li.Add(3), 0);
+  CheckEqual(li.Count, 1);
   // manual IList<double> validation
   ld := Collections.NewList<double>;
   for d in ld do
