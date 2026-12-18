@@ -1597,6 +1597,14 @@ begin
         checks(false, Client, 'Retrieve');
         CheckEqual(V.ID, 6, 'check RETRIEVE/GET');
         check(Client.Orm.Delete(TOrmPeople, V.ID), 'check DELETE');
+        check(not Client.Server.Orm.RetrieveBlobFields(V));
+        Client.DB.Lock;
+        try
+          with (Client.Server.OrmInstance as TRestOrmServerDB).StatementCache do
+            Check(not Cache[LastPrepared].Timer.Processing, 'RetrieveBlobFields');
+        finally
+          Client.DB.UnLock;
+        end;
         check(not Client.Orm.Retrieve(V.ID, V), 'now this record must not be available');
         check(Client.Orm.Add(V, true) > 0, 'check ADD/PUT');
         checks(false, Client, 'check created value is well retrieved');
