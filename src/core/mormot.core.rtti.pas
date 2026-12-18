@@ -10470,21 +10470,21 @@ const
   _TypeNames: PAnsiChar = // fast brute force search in L1 cache
     #7'RawUtf8'#5'array'#6'TArray'#6'record'#5'TGuid'#6'PtrInt'#7'PtrUInt' +
     #6'string'#7'integer'#8'cardinal'#7'longint'#8'longword'#9'TFileName' +
-    #7'RawBlob'#13'RawByteString'#4'byte'#4'word'#7'boolean' +
+    #13'RawByteString'#4'byte'#4'word'#7'boolean' +
     #9'TDateTime'#11'TDateTimeMS'#5'TDate'#6'double'#8'currency'#6'single' +
     #5'Int64'#5'QWord'#7'variant' +
     {$ifdef UNICODE} #13'UnicodeString' {$else} #10'AnsiString' {$endif};
-  _TypeParser: array[0 .. 28] of TRttiParserType = (
+  _TypeParser: array[0 .. 27] of TRttiParserType = (
     ptNone, ptRawUtf8, ptArray, ptArray, ptRecord, ptGuid,
     {$ifdef CPU64} ptInt64, ptQWord, {$else} ptInteger, ptCardinal, {$endif}
     ptString, ptInteger, ptCardinal, ptInteger, ptCardinal, ptString,
-    ptRawByteString, ptRawByteString, ptByte, ptWord, ptBoolean,
+    ptRawByteString, ptByte, ptWord, ptBoolean,
     ptDateTime, ptDateTimeMS, ptDateTime, ptDouble, ptCurrency, ptSingle,
     ptInt64, ptQWord, ptVariant, ptString);
 
 function KnownParserType(Name: PUtf8Char; NameLen: PtrInt): TRttiParserType;
   {$ifdef HASINLINE} inline; {$endif}
-begin
+begin // note: SpiUtf8/RawBlob <> ptRawUtf8/ptRawByteString can't show here
   result := _TypeParser[FindShortStringListNoTrim(@_TypeNames[0],
     pred(high(_TypeParser)), Name, NameLen) + 1]; // most used simple types
 end;

@@ -2488,13 +2488,17 @@ var
     spi: TRttiCustom;
     pt: TRttiParserType;
   begin
+    // validate type registration from name
     spi := Rtti.RegisterType(TypeInfo(SpiUtf8));
     Check(rcfSpi in spi.Flags);
-    Check(spi <> PT_RTTI[ptRawUtf8], 'spi');
-    Check(Rtti.RegisterTypeFromName('SpiUtf8', @pt) = spi);
+    Check(spi <> PT_RTTI[ptRawUtf8], 'not spi');
+    Check(Rtti.RegisterTypeFromName('SpiUtf8', @pt) = spi, 'spi');
     Check(pt = ptRawUtf8);
     Check(Rtti.RegisterTypeFromName('mormot.core.base.spiutf8') = spi);
     Check(Rtti.RegisterTypeFromName('RawUtf8') = PT_RTTI[ptRawUtf8]);
+    Check(Rtti.RegisterTypeFromName('RawBlob') = Rtti.RegisterType(TypeInfo(RawBlob)), 'RawBlob');
+    Check(Rtti.RegisterTypeFromName('TFileName') = PT_RTTI[ptString], 'TFileName');
+    // validate TDirectJsonRecord serialization
     Rtti.RegisterFromText(TypeInfo(TDirectJsonRecord), 'I integer S SpiUtf8');
     rc := Rtti.RegisterFromText(TypeInfo(TDirectJsonRecords), 'I integer S SpiUtf8');
     Check(rcfHasOffsetGetProperties in rc.Flags);
