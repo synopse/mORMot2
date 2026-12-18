@@ -3204,7 +3204,7 @@ begin
         // other operations must return HTTP_SUCCESS
         firstAdd := batch.DeleteCount;
         afterAdd := firstAdd + batch.AddCount;
-        for i := 0 to high(results) do
+        for i := 0 to length(results) - 1 do
         begin
           if (i >= firstAdd) and
              (i < afterAdd) then
@@ -3238,8 +3238,8 @@ end;
 
 function TRestStorageInMemory.FindWhereComplex(Stmt: TSelectStatement;
   const OnFind: TOnFindWhereEqual; Dest: pointer; out Found: PtrInt): boolean;
-var
-  conditions: array of record
+type
+  TCondition = record
     Prop: TOrmPropInfo; // nil for ID <> ...
     Rec: TOrm;
     IDValue: TID;
@@ -3247,14 +3247,17 @@ var
     Comp: TWhereCompareSet;
     CaseInsensitive: boolean;
   end;
+var
+  cond: array of TCondition;
+  c: ^TCondition;
   indices: TIntegerDynArray;
   lo, hi, id: Int64;
-  i, j, ndx, n, first, after, step, candidate, offset, limit: PtrInt;
+  i, j, k, ndx, n, first, after, step, candidate, offset, limit: PtrInt;
   rec: TOrm;
   info: TOrmPropInfo;
   w: PSelectStatementWhere;
-  unique: TRestStorageInMemoryUnique;
   ordered, empty, checkID: boolean;
+  single: TCondition;
 
   procedure RestrictTo(aIndex: PtrInt); {$ifdef FPC} inline; {$endif}
   begin
@@ -3266,33 +3269,24 @@ var
       candidate := aIndex;
   end;
 
-  function Matches(aRec: TOrm): boolean;
+  function MatchCondition(aRec: TOrm; const C: TCondition): boolean;
   var
-    k: PtrInt;
     cmp: integer;
   begin
-    result := false;
-    for k := 0 to n - 1 do
-      with conditions[k] do
-      begin
-        if Op in [opIsNull, opIsNotNull] then
-        begin
-          if Prop.IsValueVoid(aRec) <> (Op = opIsNull) then
-            exit;
-          continue;
-        end;
-        if Prop = nil then
-          cmp := CompareInt64(aRec.IDValue, IDValue)
-        else
-          cmp := Prop.CompareValue(aRec, Rec, CaseInsensitive);
-        if not WhereCompare(cmp, Comp) then
-          exit;
-      end;
-    result := true;
+    if C.Op in [opIsNull, opIsNotNull] then
+      result := C.Prop.IsValueVoid(aRec) = (C.Op = opIsNull)
+    else
+    begin
+      if C.Prop = nil then
+        cmp := CompareInt64(aRec.IDValue, C.IDValue)
+      else
+        cmp := C.Prop.CompareValue(aRec, C.Rec, C.CaseInsensitive);
+      result := WhereCompare(cmp, C.Comp);
+    end;
   end;
 
 begin
-  // simple AND conditions, optionally ordered by ID; nil OnFind counts rows
+  // simple AND cond, optionally ordered by ID; OnFind=nil would count rows
   result := false;
   Found := 0;
   ordered := Stmt.OrderByField <> nil;
@@ -3304,11 +3298,12 @@ begin
     exit;
   lo := 0;
   hi := High(Int64);
+  rec := nil;
   empty := false;
   candidate := -1;
   n := 0;
   try
-    for i := 0 to high(Stmt.Where) do
+    for i := 0 to length(Stmt.Where) - 1 do
     begin
       w := @Stmt.Where[i];
       if w^.JoinedOR or w^.NotClause or
@@ -3316,13 +3311,12 @@ begin
            opLessThanOrEqualTo, opGreaterThan, opGreaterThanOrEqualTo,
            opIsNull, opIsNotNull]) then
         exit;
-      info := nil;
       if w^.Field = 0 then
       begin
+        // intersect ID bounds
         if not ToInt64(w^.Value, id) or
            (id <= 0) then
           exit;
-        // intersect ID bounds without overflowing at Low/High(Int64)
         case w^.Operation of
           opEqualTo:
             begin
@@ -3357,41 +3351,21 @@ begin
       end
       else
       begin
+        // check if the field has a O(1) hash index
         if cardinal(w^.Field) > cardinal(fStoredClassRecordProps.Fields.Count) then
           exit;
         info := fStoredClassRecordProps.Fields.List[w^.Field - 1];
         if not (info.OrmFieldType in COPIABLE_FIELDS) then
           exit;
-      end;
-      // prepare each remaining condition once, with its own value instance
-      if n = 0 then
-        SetLength(conditions, length(Stmt.Where));
-      j := n;
-      inc(n);
-      with conditions[j] do
-      begin
-        Prop := info;
-        Op := w^.Operation;
-        Comp := WHERE_COMPARE[w^.Operation];
-        CaseInsensitive := true;
-        if info = nil then
-          IDValue := id
-        else if not (Op in [opIsNull, opIsNotNull]) then
+        if (w^.Operation = opEqualTo) and
+           FieldBitGet(fStoredClassRecordProps.IsUniqueFieldsBits, w^.Field - 1) then
         begin
-          Rec := NewOrmInstance;
-          info.SetValueVar(Rec, w^.Value, false);
-          if FieldBitGet(fStoredClassRecordProps.IsUniqueFieldsBits, w^.Field - 1) then
-            if Op in [opEqualTo, opNotEqualTo] then
-            begin
-              unique := fUniquePerField[w^.Field - 1];
-              CaseInsensitive := unique.CaseInsensitive;
-              if Op = opEqualTo then
-                RestrictTo(unique.Find(Rec));
-            end;
+          info.SetValueVar(fSearchRec, w^.Value, false);
+          RestrictTo(fUniquePerField[w^.Field - 1].Find(fSearchRec));
         end;
       end;
     end;
-    result := true; // if we reached here, we can execute this query
+    result := true;
     if empty or
        (lo > hi) or
        (fCount = 0) then
@@ -3400,19 +3374,73 @@ begin
       RestrictTo(IDToIndex(lo));
     if empty then
       exit;
+    if candidate >= 0 then
+    begin
+      rec := fValue[candidate];
+      if (rec.IDValue < lo) or
+         (rec.IDValue > hi) or
+         (Assigned(OnFind) and
+          (Stmt.Offset > 0)) then
+        exit;
+    end;
+    // prepare only residual conditions
+    for i := 0 to length(Stmt.Where) - 1 do
+    begin
+      info := nil;
+      w := @Stmt.Where[i];
+      if w^.Field = 0 then
+        if w^.Operation <> opNotEqualTo then
+          continue
+        else
+          ToInt64(w^.Value, id)
+      else
+      begin
+        info := fStoredClassRecordProps.Fields.List[w^.Field - 1];
+        if (w^.Operation = opEqualTo) and
+           FieldBitGet(fStoredClassRecordProps.IsUniqueFieldsBits, w^.Field - 1) then
+          continue;
+      end;
+      if candidate >= 0 then
+        c := @single
+      else
+      begin
+        if n = 0 then
+          SetLength(cond, length(Stmt.Where));
+        c := @cond[n];
+        inc(n);
+      end;
+      c^.Prop := info;
+      c^.Op := w^.Operation;
+      c^.Comp := WHERE_COMPARE[w^.Operation];
+      c^.CaseInsensitive := true;
+      if info = nil then
+        c^.IDValue := id
+      else if not (c^.Op in [opIsNull, opIsNotNull]) then
+      begin
+        if candidate >= 0 then
+          c^.Rec := fSearchRec
+        else
+          c^.Rec := NewOrmInstance;
+        info.SetValueVar(c^.Rec, w^.Value, false);
+        if FieldBitGet(fStoredClassRecordProps.IsUniqueFieldsBits, w^.Field - 1) then
+          if c^.Op = opNotEqualTo then
+            c^.CaseInsensitive := fUniquePerField[w^.Field - 1].CaseInsensitive;
+      end;
+      if (candidate >= 0) and
+         not MatchCondition(rec, c^) then
+        exit;
+    end;
+    if candidate >= 0 then
+    begin
+      if Assigned(OnFind) then
+        OnFind(Dest, rec, candidate);
+      Found := 1;
+      exit;
+    end;
     first := 0;
     after := fCount;
     checkID := false;
-    if candidate >= 0 then
-    begin
-      id := fValue[candidate].IDValue;
-      if (id < lo) or
-         (id > hi) then
-        exit;
-      first := candidate;
-      after := candidate + 1;
-    end
-    else if not fUnSortedID then
+    if not fUnSortedID then
     begin
       if lo <> 0 then
         first := IDToIndexSorted(lo, false);
@@ -3477,8 +3505,13 @@ begin
            (id > hi) then
           continue;
       end;
-      if (n <> 0) and
-         not Matches(rec) then
+      k := 0;
+      while k < n do
+        if MatchCondition(rec, cond[k]) then
+          inc(k)
+        else
+          break;
+      if k < n then
         continue;
       if offset > 0 then
         dec(offset)
@@ -3493,7 +3526,7 @@ begin
     end;
   finally
     for i := 0 to n - 1 do
-      conditions[i].Rec.Free;
+      cond[i].Rec.Free;
   end;
 end;
 
@@ -4581,7 +4614,7 @@ begin
           i := IDToIndex(Value.IDValue);
           if i < 0 then
             exit;
-          for f := 0 to high(BlobFields) do
+          for f := 0 to length(BlobFields) - 1 do
             BlobFields[f].CopyValue(fValue[i], Value);
           result := true;
         finally
@@ -4641,7 +4674,7 @@ begin
         if (i < 0) or
            not RecordCanBeUpdated(Table, Value.IDValue, oeUpdate) then
           exit;
-        for f := 0 to high(BlobFields) do
+        for f := 0 to length(BlobFields) - 1 do
           BlobFields[f].CopyValue(Value, fValue[i]);
         if fOwner <> nil then
           fOwner.InternalUpdateEvent(oeUpdateBlob, fStoredClassProps.TableIndex,
@@ -5404,7 +5437,7 @@ begin
       ConsolidateShards;
   finally
     inherited Destroy;
-    for i := 0 to high(fShards) do
+    for i := 0 to length(fShards) - 1 do
     begin
       rest := fShards[i];
       if rest = nil then
@@ -5413,7 +5446,7 @@ begin
         ERestStorage.RaiseUtf8('%.Destroy: %.RefCount=%',
           [self, rest.RefCount]);
       IInterface(rest)._Release; // manual reference counting
-      for j := i + 1 to high(fShards) do
+      for j := i + 1 to length(fShards) - 1 do
         if fShards[j] = rest then
           fShards[j] := nil; // same instance re-used in fShards[]
     end;
@@ -5599,7 +5632,7 @@ begin
   try
     SetLength(id, fShardLast + 1);
     SetLength(idn, fShardLast + 1);
-    for i := 0 to high(IDs) do
+    for i := 0 to length(IDs) - 1 do
     begin
       ndx := ((IDs[i] - 1) div fShardRange) - fShardOffset; // inlined ShardFromID()
       if (ndx >= cardinal(fShardLast)) or
@@ -5611,7 +5644,7 @@ begin
       AddInt64(id[ndx], idn[ndx], IDs[i]);
     end;
     result := true;
-    for i := 0 to high(id) do
+    for i := 0 to length(id) - 1 do
       if id[i] <> nil then
       begin
         sql := Int64DynArrayToCsv(pointer(id[i]), idn[i], 'ID in (', ')');
@@ -5649,7 +5682,7 @@ var
 begin
   result := 0;
   fRest.InternalLog('TableRowCount(%) may take a while', [fStoredClass], sllWarning);
-  for i := 0 to high(fShards) do
+  for i := 0 to length(fShards) - 1 do
     // no StorageLock protection to avoid blocking
     if fShards[i] <> nil then
       inc(result, fShards[i].TableRowCount(fStoredClass));
@@ -5846,7 +5879,7 @@ var
   i: PtrInt;
 begin
   try
-    for i := 0 to high(fShardBatch) do
+    for i := 0 to length(fShardBatch) - 1 do
       if fShardBatch[i] <> nil then
         if fShards[i].BatchSend(fShardBatch[i]) <> HTTP_SUCCESS then
           InternalLog('InternalBatchStop(%): %.BatchSend failed for shard #%',
