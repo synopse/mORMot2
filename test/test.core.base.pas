@@ -9875,6 +9875,14 @@ begin
   Check(UnQuoteSqlStringVar('"one "" two', U) = nil);
   Check(not IsValidEmail(''));
   Check(IsValidEmail('test@synopse.info'));
+  Check(not IsValidEmail(PUtf8Char(nil)));
+  Check(not IsValidEmail('a@b.de, c@d.de'));
+  Check(not IsValidEmail('a@b.de '));
+  Check(not IsValidEmail('a@b.de>x'));
+  Check(not IsValidEmail('a@b.de'#13#10'x'));
+  Check(not IsValidEmail('a@b.de'#10'x'));
+  Check(not IsValidEmail('a@b.de'#9));
+  Check(not IsValidEmail('a@b.de;'));
   Check(not IsValidEmail('test @synopse.info'));
   Check(not IsValidEmail('test@ synopse.info'));
   Check(not IsValidEmail('test@synopse'));
@@ -12574,6 +12582,9 @@ begin
     Msg := '';
     Check(Process(0, 'test@synopse.info', Msg));
     Check(Msg = '');
+    Msg := '';
+    Check(not Process(0, 'a@b.de, c@d.de', Msg));
+    Check(Msg <> '');
     Msg := '';
     Check(not Process(0, 'test@ synopse.info', Msg));
     Check(Msg <> '');

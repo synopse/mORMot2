@@ -6957,6 +6957,7 @@ var
 begin
   s := sBegin;
   subdomains := 1;
+  c := #0;
   if P <> nil then
     repeat
       c := P^;
@@ -7038,6 +7039,7 @@ begin
       end;
     until false;
   result := (s = sSubDomain) and
+            (c = #0) and
             (subdomains >= 2);
 end;
 
