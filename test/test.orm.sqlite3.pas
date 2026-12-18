@@ -1976,6 +1976,7 @@ begin
               ClientDist.Free;
             end;
             aStatic.UpdateFile; // force People.data file content write
+            Check(not aStatic.Modified);
             aStatic.ReloadFromFile;
             check(aStatic.Retrieve(11, V), 'reload from people.data');
             check(V.FirstName = 'Jane1');
@@ -1985,6 +1986,7 @@ begin
             aStatic.BinaryFile := false;
             aStatic.Modified := true;
             aStatic.UpdateFile; // force People.json file content write
+            Check(not aStatic.Modified);
             aStatic.ReloadFromFile;
             check(aStatic.Retrieve(11, V), 'reload from people.json');
             check(V.FirstName = 'Jane1');
@@ -3156,6 +3158,94 @@ var
     end;
   end;
 
+  procedure CheckSnapshots;
+  var
+    orm: TRestOrmServerFullMemory;
+    other: TRestStorageInMemory;
+    fn, tmp, blocked: TFileName;
+    previous: RawByteString;
+    binary, failed: boolean;
+  begin
+    orm := TRestOrmServerFullMemory(mem.OrmInstance);
+    other := orm.GetStorage(TOrmTracked);
+    for binary := false to true do
+    begin
+      if binary then
+        fn := WorkDir + 'fullmemory-snapshot.data'
+      else
+        fn := WorkDir + 'fullmemory-snapshot.json';
+      tmp := fn + '.tmp';
+      blocked := fn + '.blocked';
+      DeleteFile(fn);
+      DeleteFile(tmp);
+      RemoveDir(tmp);
+      RemoveDir(blocked);
+      try
+        orm.FileName := fn;
+        orm.BinaryFile := binary;
+        orm.UpdateToFile;
+        Check(FileExists(fn));
+        Check(not storage.Modified);
+        Check(not other.Modified);
+        previous := StringFromFile(fn);
+        Check(previous <> '');
+        if not binary then
+        begin
+          // an unchanged flush must not even try to open the temporary file
+          if Check(CreateDir(tmp)) then
+          try
+            orm.UpdateToFile;
+            CheckEqual(StringFromFile(fn), previous);
+            Check(storage.EngineUpdate(ndx, 1, '{"X":7}'));
+            failed := false;
+            try
+              orm.UpdateToFile;
+            except
+              failed := true;
+            end;
+            Check(failed, 'snapshot creation failure');
+            Check(storage.Modified);
+            CheckEqual(StringFromFile(fn), previous);
+          finally
+            RemoveDir(tmp);
+          end;
+          // replacement failure after serializing and consuming dirty flags
+          if Check(CreateDir(blocked)) then
+          try
+            other.Modified := true;
+            orm.FileName := blocked;
+            failed := false;
+            try
+              orm.UpdateToFile;
+            except
+              failed := true;
+            end;
+            Check(failed, 'snapshot replacement failure');
+            Check(storage.Modified);
+            Check(other.Modified);
+            Check(not FileExists(blocked + '.tmp'));
+          finally
+            orm.FileName := fn;
+            RemoveDir(blocked);
+          end;
+          orm.UpdateToFile;
+          Check(not storage.Modified);
+          Check(not other.Modified);
+        end;
+        // round-trip both file formats with the existing records
+        orm.LoadFromFile;
+        CheckEqual(other.Count, 1);
+        CheckEqual(storage.Count, 1);
+        CheckQuery('select X from TrackedUnique where ID=1', [7]);
+      finally
+        orm.FileName := '';
+        DeleteFile(fn);
+        DeleteFile(tmp);
+        DeleteFile(blocked + '.tmp');
+      end;
+    end;
+  end;
+
 begin
   db := TRestServerDB.CreateWithOwnModel([TOrmTracked, TOrmTrackedUnique],
     SQLITE_MEMORY_DATABASE_NAME);
@@ -3419,6 +3509,7 @@ begin
         CheckEqual(storage.Count, 0);
         Check(not storage.FindMax(0, maxid));
         CheckEqual(storage.EngineAdd(ndx, '{"Code":1}'), 1);
+        CheckSnapshots;
       finally
         r.Free;
       end;

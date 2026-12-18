@@ -4777,6 +4777,7 @@ end;
 procedure TRestStorageInMemory.UpdateFile;
 var
   F: TStream;
+  tmp: TFileName;
   start: Int64;
 begin
   if (self = nil) or
@@ -4786,17 +4787,33 @@ begin
   QueryPerformanceMicroSeconds(start);
   StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'UpdateFile' {$endif});
   try
-    DeleteFile(FileName); // always overwrite previous file
-    if fCount > 0 then
+    if not fModified or
+       (FileName = '') then
+      exit; // another thread may have persisted the table
+    if fCount = 0 then
     begin
-      F := TFileStreamEx.Create(FileName, fmCreate);
+      if FileExists(FileName) and
+         not DeleteFile(FileName) then
+        ERestStorage.RaiseUtf8('%.UpdateFile: cannot delete %', [self, FileName]);
+    end
+    else
+    begin
+      tmp := FileName + '.tmp';
       try
-        if BinaryFile then
-          SaveToBinary(F)
-        else
-          SaveToJson(F, {expandedjson=} true);
-      finally
-        F.Free;
+        F := TFileStreamEx.Create(tmp, fmCreate);
+        try
+          if BinaryFile then
+            SaveToBinary(F)
+          else
+            SaveToJson(F, {expandedjson=} true);
+        finally
+          F.Free;
+        end;
+        if not ReplaceFile(tmp, FileName) then
+          ERestStorage.RaiseUtf8('%.UpdateFile: cannot replace %', [self, FileName]);
+      except
+        DeleteFile(tmp);
+        raise;
       end;
     end;
     fModified := false;
