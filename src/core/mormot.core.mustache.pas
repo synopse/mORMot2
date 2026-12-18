@@ -2665,7 +2665,7 @@ begin
      not VarIsStr(a^.Values[1]) then
     exit;
   VariantToTempUtf8(a^.Values[1], k);
-  v := a^.GetPVariantByPathP(k.Text);
+  v := o^.GetPVariantByPathP(k.Text);
   TempUtf8Done(k);
   if v = nil then
     Result := a^.Values[2] // return default
