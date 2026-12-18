@@ -852,6 +852,8 @@ type
     // - use internally fast O(1) hashed search algorithm
     // - warning: this method should be protected via StorageLock/StorageUnlock
     function IDToIndex(ID: TID): PtrInt;
+    /// retrieve the index in Items[] of a >= or > ID - using O(1) or O(log(n))
+    function IDToIndexSorted(ID: TID; Strict: boolean): PtrInt;
     /// retrieve all IDs stored at once
     // - will make a thread-safe copy, for unlocked use
     procedure GetAllIDs(out ID: TIDDynArray);
@@ -990,16 +992,16 @@ type
       FoundLimit, FoundOffset: integer;
       CaseInsensitive: boolean = true): PtrInt; overload;
     /// comparison lookup of the WhereValue in a field, specified by name
-    // - this method won't use any index but brute force using the comparison
-    // function over each stored item to implement < <= <> > >= search
+    // - uses a fast range lookup for > >= on sorted IDs, otherwise brute force
+    // comparison over each stored item to implement < <= <> > >= search
     // - warning: this method should be protected via StorageLock/StorageUnlock
     function FindWhere(WhereField: integer; const WhereValue: RawUtf8;
       WhereOp: TSelectStatementOperator; const OnFind: TOnFindWhereEqual;
       Dest: pointer; FoundLimit, FoundOffset: integer;
       CaseInsensitive: boolean = true): PtrInt; overload;
     /// comparison lookup of the WhereValue in a field, specified by name
-    // - this method won't use any index but brute force using the comparison
-    // function over each stored item to implement < <= <> > >= search
+    // - uses a fast range lookup for > >= on sorted IDs, otherwise brute force
+    // comparison over each stored item to implement < <= <> > >= search
     // - warning: this method should be protected via StorageLock/StorageUnlock
     function FindWhere(const WhereFieldName, WhereValue: RawUtf8;
       WhereOp: TSelectStatementOperator; const OnFind: TOnFindWhereEqual;
@@ -2360,6 +2362,32 @@ begin
     result := -1;
 end;
 
+function TRestStorageInMemory.IDToIndexSorted(ID: TID; Strict: boolean): PtrInt;
+var
+  lo, hi, mid: PtrInt;
+begin
+  // first search for the exact ID using the main O(1) hash index
+  result := IDToIndex(ID);
+  if result >= 0 then
+  begin
+    if Strict then
+      inc(result);
+    exit;
+  end;
+  // not existing ID: O(log(n)) binary search for the insertion position
+  lo := 0;
+  hi := fCount;
+  while lo < hi do
+  begin
+    mid := (lo + hi) shr 1;
+    if fValue[mid].IDValue < ID then
+      lo := mid + 1
+    else
+      hi := mid;
+  end;
+  result := lo;
+end;
+
 function TRestStorageInMemory.AddOne(Rec: TOrm; ForceID: boolean;
   const SentData: RawUtf8; ExistingIndex: PPtrInt): TID;
 var
@@ -2534,8 +2562,6 @@ begin
   begin
     rec := fValue[aIndex];
     id := rec.IDValue;
-    if id = fMaxID then
-      fMaxID := 0; // recompute
     if fOwner <> nil then
       // notify BEFORE deletion
       fOwner.InternalUpdateEvent(oeDelete, fStoredClassProps.TableIndex,
@@ -2546,8 +2572,13 @@ begin
           [self, aIndex, fUnique[f].PropInfo.Name]);
     if fValues.FindHashedAndDelete(rec) <> aIndex then
       ERestStorage.RaiseUtf8('%.DeleteOne(%) failed', [self, aIndex]);
-    if fMaxID = 0 then
-      if (fCount > 0) and not fUnSortedID then
+    if fCount = 0 then
+    begin
+      fMaxID := 0;
+      fUnSortedID := false;
+    end
+    else if id = fMaxID then
+      if not fUnSortedID then
         fMaxID := fValue[fCount - 1].IDValue
       else
         fMaxID := FindMaxID(pointer(fValue), fCount);
@@ -2577,20 +2608,15 @@ begin
   try
     for i := 0 to n do
     begin
-      if IDs[i] = fMaxID then
-        fMaxID := 0; // force recompute
       ndx[i] := IDToIndex(IDs[i]);
       if ndx[i] < 0 then
         exit;
     end;
     QuickSortInteger(pointer(ndx), 0, n); // slightly faster in reverse order
     for i := n downto 0 do
-      DeleteOne(ndx[i]);
-    if fMaxID = 0 then
-      if (fCount > 0) and not fUnSortedID then
-        fMaxID := fValue[fCount - 1].IDValue
-      else
-        fMaxID := FindMaxID(pointer(fValue), fCount);
+      if (i = n) or
+         (ndx[i] <> ndx[i + 1]) then // ignore duplicate IDs
+        DeleteOne(ndx[i]);
     result := true;
   finally
     StorageUnLock;
@@ -2879,8 +2905,7 @@ function TRestStorageInMemory.FindWhere(WhereField: integer;
   FoundLimit, FoundOffset: integer; CaseInsensitive: boolean): PtrInt;
 var
   P: TOrmPropInfo;
-  cmp: integer;
-  i: integer;
+  cmp, i: integer;
   id: Int64;
   comp: set of (cNeg, cZero, cPos); // from WhereOp
   found: boolean;
@@ -2914,19 +2939,37 @@ begin
   else
     exit; // unsupported operation
   end;
-  // generic search using fast CompareValue() overridden methods
+  // optimized search of ID >= ## or ID > ## conditions
   if FoundLimit <= 0 then
     FoundLimit := maxInt;
   if WhereField = 0 then
-    if ToInt64(WhereValue, id) then
-      P := nil // will search v^.IDValue
-    else
-      exit
+  begin
+    if not ToInt64(WhereValue, id) then
+      exit;
+    if not fUnSortedID and
+       (WhereOp in [opGreaterThan, opGreaterThanOrEqualTo]) then
+    begin
+      i := IDToIndexSorted(id, WhereOp = opGreaterThan);
+      if FoundOffset > 0 then
+        inc(i, FoundOffset);
+      while i < fCount do
+      begin
+        OnFind(Dest, fValue[i], i);
+        inc(result);
+        if result >= FoundLimit then
+          break;
+        inc(i);
+      end;
+      exit;
+    end;
+    P := nil; // will search v^.IDValue
+  end
   else
   begin
     P := fStoredClassRecordProps.Fields.List[WhereField - 1];
     P.SetValueVar(fSearchRec, WhereValue, false); // private copy for comparison
   end;
+  // generic search using fast CompareValue() overridden methods
   v := pointer(fValue);
   for i := 0 to fCount - 1 do
   begin
@@ -3408,7 +3451,8 @@ begin
         MS := TRawByteStringStream.Create;
         try
           if fOwner <> nil then
-            ForceAjax := ForceAjax or not fOwner.Owner.NoAjaxJson;
+            ForceAjax := ForceAjax or
+                         not fOwner.Owner.NoAjaxJson;
           StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'GetJsonValues' {$endif});
           try
             // save rows as JSON, with appropriate search according to Where.*

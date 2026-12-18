@@ -3119,7 +3119,9 @@ var
   mem: TRestServerFullMemory;
   storage: TRestStorageInMemory;
   r: TOrmTracked;
-  i, ndx: integer;
+  i, ndx, found: integer;
+  maxid: Int64;
+  ids: TIDDynArray;
   values: TSqlVarDynArray;
 begin
   db := TRestServerDB.CreateWithOwnModel([TOrmTracked, TOrmTrackedUnique],
@@ -3173,6 +3175,26 @@ begin
         Check(storage.TrackChangesAndFlush);
         CheckEqual(db.Orm.TableRowCount(TOrmTracked), 3);
         Check(storage.TrackChangesAndFlush, 'idle non-empty storage');
+        // sorted ID ranges, with existing and missing IDs and LIMIT/OFFSET
+        CheckEqual(storage.SearchIndex('ID', '2', true, opGreaterThan), 2);
+        CheckEqual(storage.SearchIndex('ID', '2', true, opGreaterThanOrEqualTo), 1);
+        CheckEqual(storage.SearchCount('ID', '0', true, opGreaterThan), 3);
+        CheckEqual(storage.SearchCount('ID', '4', true, opGreaterThanOrEqualTo), 0);
+        CheckEqual(storage.SearchCount('ID', '3', true, opGreaterThan), 0);
+        found := -1;
+        CheckEqual(storage.SearchEvent(0, '1', storage.DoIndexEvent, @found,
+          1, 1, true, opGreaterThan), 1);
+        CheckEqual(found, 2);
+        CheckEqual(storage.SearchEvent(0, '1', storage.DoNothingEvent, nil,
+          1, 2, true, opGreaterThan), 0);
+        // a rejected bulk delete must not change the maximum ID
+        SetLength(ids, 2);
+        ids[0] := 3;
+        ids[1] := 4;
+        Check(not storage.EngineDeleteWhere(ndx, '', ids));
+        CheckEqual(storage.Count, 3);
+        Check(storage.FindMax(0, maxid));
+        CheckEqual(maxid, 3);
         Check(storage.EngineUpdate(ndx, 3, '{"Y":31}'));
         Check(storage.TrackChangesAndFlush, 'update after clean records');
         for i := 1 to 3 do
@@ -3183,12 +3205,17 @@ begin
             CheckEqual(r.Y, 31)
           else
             CheckEqual(r.Y, i * 10);
-          Check(storage.EngineDelete(ndx, i));
           if i = 1 then
           begin
+            ids[0] := i;
+            ids[1] := i;
+            Check(storage.EngineDeleteWhere(ndx, '', ids), 'duplicate IDs');
+            CheckEqual(storage.Count, 2);
             Check(storage.TrackChangesAndFlush, 'delete with clean records');
             CheckEqual(db.Orm.TableRowCount(TOrmTracked), 2);
-          end;
+          end
+          else
+            Check(storage.EngineDelete(ndx, i));
         end;
         CheckEqual(storage.Count, 0);
         Check(storage.TrackChangesAndFlush, 'delete all rows');
@@ -3246,6 +3273,22 @@ begin
         CheckEqual(r.X, 3, 'pending insert UpdateOne');
         CheckEqual(r.Y, 3);
         CheckEqual(TOrmTrackedUnique(r).Code, 3);
+        Check(storage.EngineDelete(ndx, 2));
+        // missing ID inside a sorted range
+        CheckEqual(storage.SearchIndex('ID', '2', true, opGreaterThan), 1);
+        CheckEqual(storage.SearchIndex('ID', '2', true, opGreaterThanOrEqualTo), 1);
+        CheckEqual(storage.EngineAdd(ndx, '{"ID":2,"Code":2}'), 2);
+        // unsorted IDs must keep the original storage order
+        CheckEqual(storage.SearchIndex('ID', '2', true, opGreaterThanOrEqualTo), 1);
+        CheckEqual(storage.SearchCount('ID', '1', true, opGreaterThan), 2);
+        SetLength(ids, 3);
+        ids[0] := 1;
+        ids[1] := 2;
+        ids[2] := 3;
+        Check(storage.EngineDeleteWhere(ndx, '', ids));
+        CheckEqual(storage.Count, 0);
+        Check(not storage.FindMax(0, maxid));
+        CheckEqual(storage.EngineAdd(ndx, '{"Code":1}'), 1);
       finally
         r.Free;
       end;
