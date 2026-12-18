@@ -2496,7 +2496,14 @@ var
     Check(pt = ptRawUtf8);
     Check(Rtti.RegisterTypeFromName('mormot.core.base.spiutf8') = spi);
     Check(Rtti.RegisterTypeFromName('RawUtf8') = PT_RTTI[ptRawUtf8]);
-    Check(Rtti.RegisterTypeFromName('RawBlob') = Rtti.RegisterType(TypeInfo(RawBlob)), 'RawBlob');
+    rc := Rtti.RegisterTypeFromName('RawBlob');
+    Check(rc = Rtti.RegisterType(TypeInfo(RawBlob)));
+    Check(rcfIsRawBlob in rc.Cache.Flags);
+    CheckEqual(rc.Cache.CodePage, CP_RAWBYTESTRING);     // = type RawByteString
+    CheckEqual(rc.Info^.AnsiStringCodePage, CP_RAWBLOB); // internal usage
+    rc := Rtti.RegisterTypeFromName('RawByteString');
+    Check(not (rcfIsRawBlob in rc.Cache.Flags));
+    Check(rc.Cache.CodePage = CP_RAWBYTESTRING);
     Check(Rtti.RegisterTypeFromName('TFileName') = PT_RTTI[ptString], 'TFileName');
     // validate TDirectJsonRecord serialization
     Rtti.RegisterFromText(TypeInfo(TDirectJsonRecord), 'I integer S SpiUtf8');
