@@ -6667,7 +6667,12 @@ type
   /// the execution state of a TExternalProcess instance
   TExternalProcessState = (epsNotStarted, epsRunning, epsExited, epsFailed);
   TExternalProcessFlag = (fOutputEof, fTerminated, fAborted, fKilling,
-    fThreaded, fZombie, fKeepOutput, fKeepError);
+    fThreaded, fZombie, fKeepOutput, fKeepError,
+    fOutputCallbackFailed, fErrorCallbackFailed);
+
+  /// background output callbacks which raised an exception
+  TExternalProcessCallbackFailure = (epcfOutput, epcfError);
+  TExternalProcessCallbackFailures = set of TExternalProcessCallbackFailure;
 
   /// execute an external process with redirected standard input and output
   // - stdin/stdout/stderr redirection is defined by the Start() options, by
@@ -6797,9 +6802,15 @@ type
     // - returns the exit code, or -1 on timeout
     // - also waits for the end of output, so for any child process which
     // inherited the process stdout or stderr
+    // - see CallbackFailures for any background callback exception
     function WaitFor(waitms: cardinal = INFINITE): integer;
     /// check if the process is still running
     function Running: boolean;
+    /// background callbacks which failed so far (both streams may fail)
+    // - failed callbacks are no longer called, but their pipes are drained
+    // - WaitFor() and ExitCode still report the child process status
+    // - check after WaitFor() has completed to get the final callback status
+    function CallbackFailures: TExternalProcessCallbackFailures;
     /// the exit code of the process, once ended
     // - is -1 before, and negative if the process was terminated by a signal
     // on POSIX, following the RTL WaitProcess() function convention
@@ -6826,10 +6837,13 @@ type
     // - should be set before Start(), and is called from the background thread
     // - the content is not appended to the ReadAvailable buffer, and the
     // function result is ignored
+    // - on exception, further output for this callback is discarded and
+    // CallbackFailures records the failure; the other stream is unaffected
     property OnOutput: TOnRedirect
       read fOnOutput write fOnOutput;
     /// optional callback receiving the stderr content, with roStderrPipe
     // - should be set before Start(), and is called from the background thread
+    // - callback exceptions are handled as for OnOutput
     property OnError: TOnRedirect
       read fOnError write fOnError;
   end;
@@ -14021,7 +14035,7 @@ begin
         NotifyThreadEnded(); // release the TSynLog thread number
     end;
   finally
-    fOwner.SetFlag(fOutputEof); // e.g. on OnOutput exception: don't WaitFor EOF
+    fOwner.SetFlag(fOutputEof); // also on unexpected pump exception
     LockedInc32(@fOwner.fThreadDone); // with a barrier: last access to fOwner
   end;
 end;
@@ -14048,6 +14062,15 @@ end;
 function TExternalProcess.IsSet(f: TExternalProcessFlag): boolean;
 begin
   result := LockedHas32(fInternalFlags, cardinal(1) shl ord(f));
+end;
+
+function TExternalProcess.CallbackFailures: TExternalProcessCallbackFailures;
+begin
+  result := [];
+  if IsSet(fOutputCallbackFailed) then
+    include(result, epcfOutput);
+  if IsSet(fErrorCallbackFailed) then
+    include(result, epcfError);
 end;
 
 constructor TExternalProcess.Create;
@@ -14158,12 +14181,20 @@ end;
 procedure TExternalProcess.DoOutput(p: pointer; len: PtrInt; iserror: boolean);
 var
   cb: TOnRedirect;
+  failed: TExternalProcessFlag;
   u: RawUtf8;
+  abort: boolean;
 begin
   if iserror then
-    cb := fOnError
+  begin
+    cb := fOnError;
+    failed := fErrorCallbackFailed;
+  end
   else
+  begin
     cb := fOnOutput;
+    failed := fOutputCallbackFailed;
+  end;
   if (iserror and IsSet(fKeepError)) or
      (not iserror and IsSet(fKeepOutput)) then
   begin
@@ -14177,10 +14208,19 @@ begin
       fOutputSafe.UnLock;
     end;
   end;
-  if Assigned(cb) then
+  if Assigned(cb) and
+     not IsSet(failed) then
   begin
     FastSetString(u, p, len);
-    if cb(u, fPid) and
+    try
+      abort := cb(u, fPid);
+    except
+      if not IsSet(fThreaded) then
+        raise; // synchronous RunRedirect() keeps its exception behavior
+      SetFlag(failed);
+      exit; // do not stop draining either pipe
+    end;
+    if abort and
        not IsSet(fKilling) then
       SetFlag(fAborted); // only used by Redirect()
   end;

@@ -229,6 +229,7 @@ type
     procedure DoRunRedirect(Dummy: TObject);
     /// test TExternalProcess class
     procedure CheckStdinContent;
+    procedure CheckExternalProcessCallbacks;
     procedure DoTExternalProcess(Sender: TObject);
   published
     /// test RecordCopy(), TRttiMap and TRttiFilter
@@ -4027,11 +4028,12 @@ type
   TRunRedirectTest = class
   public
     Output: RawUtf8;
-    Calls: integer;
-    FirstCallEmpty, AbortOnText: boolean;
+    Calls, Bytes: integer;
+    FirstCallEmpty, AbortOnText, RaiseOnText: boolean;
     SeenPid: cardinal;
     ThreadIndex: PtrInt;
     function OnOutput(const text: RawByteString; pid: cardinal): boolean;
+    function OnCount(const text: RawByteString; pid: cardinal): boolean;
   end;
 
 function TRunRedirectTest.OnOutput(const text: RawByteString; pid: cardinal): boolean;
@@ -4044,6 +4046,112 @@ begin
   Output := Output + text;
   result := AbortOnText and
             (text <> '');
+end;
+
+function TRunRedirectTest.OnCount(const text: RawByteString; pid: cardinal): boolean;
+begin
+  inc(Calls);
+  inc(Bytes, length(text));
+  SeenPid := pid;
+  ThreadIndex := TSynLog.ThreadIndex;
+  if RaiseOnText then
+    raise Exception.Create('test output callback failure');
+  result := false;
+end;
+
+// reuse the thread number recycling test for callback failure scenarios
+procedure TTestCoreBase.CheckExternalProcessCallbacks;
+const
+  DATA_SIZE = 1 shl 18; // above the normal pipe capacity
+  {$ifdef OSWINDOWS}
+  ECHO = 'cmd /c echo hi';
+  BOTH = 'cmd /d /c "type mormot-callback.tmp & ' +
+         'type mormot-callback.tmp >&2 & exit /b 3"';
+  {$else}
+  ECHO = 'echo hi';
+  BOTH = 'cat mormot-callback.tmp; cat mormot-callback.tmp >&2; exit 3';
+  {$endif OSWINDOWS}
+var
+  p: TExternalProcess;
+  r, e: TRunRedirectTest;
+  data: RawByteString;
+  fn: TFileName;
+  expected: TExternalProcessCallbackFailures;
+  i, code: integer;
+  ndx: PtrInt;
+begin
+  fn := WorkDir + 'mormot-callback.tmp';
+  SetLength(data, DATA_SIZE);
+  FillCharFast(pointer(data)^, DATA_SIZE, ord('x'));
+  if CheckFailed(FileFromString(data, fn), 'callback data') then
+    exit;
+  r := TRunRedirectTest.Create;
+  e := TRunRedirectTest.Create;
+  try
+    ndx := 0;
+    for i := 0 to 19 do
+    begin
+      // 17 short successful runs and 3 failure runs, no extra Start() calls
+      expected := [];
+      r.RaiseOnText := (i = 1) or (i = 3);
+      e.RaiseOnText := (i = 2) or (i = 3);
+      if r.RaiseOnText then
+        include(expected, epcfOutput);
+      if e.RaiseOnText then
+        include(expected, epcfError);
+      r.Calls := 0;
+      e.Calls := 0;
+      r.Bytes := 0;
+      e.Bytes := 0;
+      p := TExternalProcess.Create;
+      try
+        p.OnOutput := r.OnCount;
+        if expected = [] then
+        begin
+          if CheckFailed(p.Start(ECHO), 'threadnumber') then
+            exit;
+          CheckEqual(p.WaitFor(10000), 0, 'threadnumber');
+          Check(p.CallbackFailures = [], 'no callback failure');
+        end
+        else
+        begin
+          p.OnError := e.OnCount;
+          if CheckFailed(p.Start(BOTH, '', WorkDir,
+              RUN_PROCESS - [roStderrMerge] + [roStderrPipe]), 'callbacks') then
+            exit;
+          code := p.WaitFor(10000);
+          if CheckFailed(code = 3, 'callback failure must not block child') then
+          begin
+            p.Kill; // fail quickly on regression, do not wait for graceful exit
+            exit;
+          end;
+          CheckEqual(p.ExitCode, 3, 'callback exitcode');
+          CheckEqual(p.WaitFor(0), 3, 'callback wait again');
+          Check(p.CallbackFailures = expected, 'callback failures');
+          if r.RaiseOnText then
+            CheckEqual(r.Calls, 1, 'failed stdout callback suppressed')
+          else
+            CheckEqual(r.Bytes, DATA_SIZE, 'healthy stdout drained');
+          if e.RaiseOnText then
+            CheckEqual(e.Calls, 1, 'failed stderr callback suppressed')
+          else
+            CheckEqual(e.Bytes, DATA_SIZE, 'healthy stderr drained');
+          CheckEqual(p.ReadAvailable, '', 'callback stdout not buffered');
+          CheckEqual(p.ReadErrorAvailable, '', 'callback stderr not buffered');
+        end;
+        Check(r.SeenPid = p.Pid, 'callback pid');
+      finally
+        p.Free;
+      end;
+      if i = 0 then
+        ndx := r.ThreadIndex;
+    end;
+    Check(r.ThreadIndex < ndx + 10, 'threadnumber reused');
+  finally
+    e.Free;
+    r.Free;
+    DeleteFile(fn);
+  end;
 end;
 
 procedure TTestCoreBase.CheckStdinContent;
@@ -4341,7 +4449,6 @@ var
   bg, pid, hfd: cint;
   fds: TFilDes;
   files, i: integer;
-  ndx: PtrInt;
 begin
   CheckStdinContent;
   // basic execution with stdout and exit code
@@ -4437,27 +4544,7 @@ begin
     p.Free;
     r.Free;
   end;
-  // the background thread releases its TSynLog thread number when it ends
-  r := TRunRedirectTest.Create;
-  try
-    ndx := 0;
-    for i := 0 to 19 do
-    begin
-      p := TExternalProcess.Create;
-      try
-        p.OnOutput := r.OnOutput;
-        Check(p.Start('echo hi'), 'threadnumber');
-        CheckEqual(p.WaitFor(10000), 0, 'threadnumber');
-      finally
-        p.Free;
-      end;
-      if i = 0 then
-        ndx := r.ThreadIndex;
-    end;
-    Check(r.ThreadIndex < ndx + 10, 'threadnumber reused');
-  finally
-    r.Free;
-  end;
+  CheckExternalProcessCallbacks;
   // explicit arguments are neither parsed nor given to the shell
   p := TExternalProcess.Create;
   try
@@ -4779,7 +4866,6 @@ var
   start: Int64;
   pid: cardinal;
   files, i, timeout: integer;
-  ndx: PtrInt;
   sec: TPipeSecurity;
   rd, wr: THandle;
 begin
@@ -4880,27 +4966,7 @@ begin
     p.Free;
     r.Free;
   end;
-  // the background thread releases its TSynLog thread number when it ends
-  r := TRunRedirectTest.Create;
-  try
-    ndx := 0;
-    for i := 0 to 19 do
-    begin
-      p := TExternalProcess.Create;
-      try
-        p.OnOutput := r.OnOutput;
-        Check(p.Start('cmd /c echo hi'), 'threadnumber');
-        CheckEqual(p.WaitFor(10000), 0, 'threadnumber');
-      finally
-        p.Free;
-      end;
-      if i = 0 then
-        ndx := r.ThreadIndex;
-    end;
-    Check(r.ThreadIndex < ndx + 10, 'threadnumber reused');
-  finally
-    r.Free;
-  end;
+  CheckExternalProcessCallbacks;
   // explicit arguments are quoted as CommandLineToArgvW() expects: cmd
   // "echo" shows the command line as it was received
   p := TExternalProcess.Create;

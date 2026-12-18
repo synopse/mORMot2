@@ -1046,6 +1046,8 @@ end;
 
 procedure TJwtAbstract.SetVerifyTimeToleranceSeconds(value: integer);
 begin
+  if value < 0 then
+    value := 0; // normalize
   if value = fVerifyTimeToleranceSeconds then
     exit;
   fVerifyTimeToleranceSeconds := value;
