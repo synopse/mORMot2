@@ -572,7 +572,7 @@ var
   trans, batch, UseDirect: boolean;
   mode: TDeleteMode;
   time: RawUtf8;
-  rate: QWord;
+  rate, elapsed: QWord;
   i: PtrInt;
   {%H-}log: ISynLog;
 begin
@@ -584,6 +584,7 @@ begin
       log := TSynLog.Enter('% Insert%',
         [Owner.CurrentMethodInfo^.IdentTestName, _ID[Num[1]]], self);
       RunWrites(trans, batch);
+      RunTimer.Pause; // NotifyTestSpeed stops a copy, not the supplied timer
       NotifyTestSpeed('insert%',
         [_ID[Num[1]]], Stat.NumberOfElements, 0, @RunTimer);
       time := RunTimer.LastTime;
@@ -636,6 +637,7 @@ begin
     Orm.Retrieve(Res[i], Value);
     ValueCheck(i);
   end;
+  RunTimer.Pause;
   NotifyTestSpeed('read one', Stat.NumberOfElements, 0, @RunTimer);
   Stat.fReadOneByOneTime := RunTimer.LastTime;
   Stat.fReadOneByOneRate := RunTimer.PerSec(Stat.NumberOfElements);
@@ -652,6 +654,7 @@ begin
           (PInt64(@Value.Amount)^ = (i + 1) * 100) and
           (Value.LastChange >= ChangeStart));
   end;
+  RunTimer.Pause;
   NotifyTestSpeed('read unique', Stat.NumberOfElements, 0, @RunTimer);
   Stat.fReadOneByNameTime := RunTimer.LastTime;
   Stat.fReadOneByNameRate := RunTimer.PerSec(Stat.NumberOfElements);
@@ -675,6 +678,7 @@ begin
       ValueCheck(i);
       inc(i);
     end;
+    RunTimer.Pause;
     CheckEqual(i, Stat.NumberOfElements, 'FillOne');
     if UseDirect then
     begin
@@ -696,7 +700,10 @@ begin
   for mode := low(TDeleteMode) to high(TDeleteMode) do
   begin
     BenchmarkDelete(self, Orm, Res, Stat.NumberOfElements, mode, RunTimer);
-    NotifyTestSpeed('%', [DELETE_NAMES[mode]], DELETE_COUNT, 0, @RunTimer);
+    elapsed := NotifyTestSpeed('%', [DELETE_NAMES[mode]], DELETE_COUNT,
+      0, @RunTimer);
+    // BenchmarkDelete already paused the timer, before its validation queries.
+    CheckEqual(elapsed, RunTimer.TimeInMicroSec, 'delete timing');
     rate := RunTimer.PerSec(DELETE_COUNT);
     case mode of
       dmOne:   Stat.fDeleteOneRate := rate;
@@ -950,20 +957,18 @@ var
     main: TTestDatabaseBenchmark;
     n: integer;
   begin
-    elapsed := Timer.StopInMicroSec;
-    NotifyTestSpeed('% (% rows)', [Name, Count], Operations, 0, @Timer);
+    Timer.Pause;
+    elapsed := NotifyTestSpeed('% (% rows)', [Name, Count], Operations, 0, @Timer);
+    CheckEqual(elapsed, Timer.TimeInMicroSec, 'read-mostly timing');
     main := TTestDatabaseBenchmark(Owner);
     n := length(main.ReadMostly);
     SetLength(main.ReadMostly, n + 1);
-    with main.ReadMostly[n] do
-    begin
-      Engine := EngineName;
-      Operation := Name;
-      Rows := Count;
-      Rate := Timer.PerSec(Operations);
-      Nanoseconds := (elapsed * 1000) div Operations;
-      Latency := Timer.ByCount(Operations);
-    end;
+    main.ReadMostly[n].Engine := EngineName;
+    main.ReadMostly[n].Operation := Name;
+    main.ReadMostly[n].Rows := Count;
+    main.ReadMostly[n].Rate := Timer.PerSec(Operations);
+    main.ReadMostly[n].Nanoseconds := (elapsed * 1000) div Operations;
+    main.ReadMostly[n].Latency := Timer.ByCount(Operations);
   end;
 
 begin
@@ -1587,7 +1592,7 @@ var
     for i := 0 to high(Rates) do
     begin
       Data[n].Cells[i].Value := Rates[i];
-      Data[n].Cells[i].Text := Grouped(Rates[i]);
+      Data[n].Cells[i].Text := Grouped(Data[n].Cells[i].Value);
     end;
   end;
 
@@ -1619,18 +1624,17 @@ var
                   Data[n].Size := size;
                   SetLength(Data[n].Cells, length(Operations));
                 end;
-                with Data[n].Cells[j] do
-                  if ShowLatency then
-                  begin
-                    Value := Nanoseconds;
-                    Text := ReadMostly[i].Latency;
-                  end
-                  else
-                  begin
-                    Value := Rate;
-                    Text := Grouped(Rate);
-                    Detail := ReadMostly[i].Latency + '/op';
-                  end;
+                if ShowLatency then
+                begin
+                  Data[n].Cells[j].Value := ReadMostly[i].Nanoseconds;
+                  Data[n].Cells[j].Text := ReadMostly[i].Latency;
+                end
+                else
+                begin
+                  Data[n].Cells[j].Value := ReadMostly[i].Rate;
+                  Data[n].Cells[j].Text := Grouped(Data[n].Cells[j].Value);
+                  Data[n].Cells[j].Detail := ReadMostly[i].Latency + '/op';
+                end;
                 break;
               end;
     end;
