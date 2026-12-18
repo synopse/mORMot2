@@ -231,11 +231,21 @@ type
     Rate, Nanoseconds: Int64;
   end;
 
+  TStorageStat = record
+    Engine, FileName: RawUtf8;
+    Rows: integer;
+    Legacy: boolean;
+    MainBytes, WalBytes, ShmBytes, ClosedBytes: Int64;
+  end;
+
   TTestDatabaseBenchmark = class(TSynTestsLogged)
   public
     Ini: RawUtf8;
     Stats: TSynObjectList;
     ReadMostly: array of TReadMostlyStat;
+    Storage: array of TStorageStat;
+    procedure AddStorage(const Engine: RawUtf8; const FileName: TFileName;
+      Rows: integer; Legacy: boolean; MainBytes, WalBytes, ShmBytes: Int64);
     constructor Create(const Ident: string = ''); override;
     destructor Destroy; override;
     procedure SaveStats;
@@ -602,8 +612,17 @@ begin
             break; // still need Client for Read tests
           end;
       end;
-      inc(Num[1]);
       ClientFree;
+      // The third insertion run has all rows, before any deletion.
+      if (Num = '3') and
+         ((dbIsFile in Flags) or
+          ((dbInMemory in Flags) and not (dbInMemoryVirtual in Flags))) then
+      begin
+        Check(mormot.core.os.FileSize(DBFileName) > 0, 'persisted file');
+        Main.AddStorage(Stat.Engine, DBFileName, Stat.NumberOfElements,
+          {legacy=}true, 0, 0, 0);
+      end;
+      inc(Num[1]);
     end;
   // Read tests
   log := TSynLog.Enter('% Read One',
@@ -896,7 +915,8 @@ var
   i, k, q, n, expected: integer;
   mode: TDeleteMode;
   ids: TIDDynArray;
-  where: RawUtf8;
+  where, EngineName: RawUtf8;
+  mainbytes, walbytes, shmbytes: Int64;
 
   function OpenServer: TRestServer;
   begin
@@ -937,15 +957,7 @@ var
     SetLength(main.ReadMostly, n + 1);
     with main.ReadMostly[n] do
     begin
-      if Native then
-        if Binary then
-          Engine := 'Native binary'
-        else
-          Engine := 'Native JSON'
-      else if Wal then
-        Engine := 'SQLite WAL'
-      else
-        Engine := 'SQLite in memory';
+      Engine := EngineName;
       Operation := Name;
       Rows := Count;
       Rate := Timer.PerSec(Operations);
@@ -955,6 +967,15 @@ var
   end;
 
 begin
+  if Native then
+    if Binary then
+      EngineName := 'Native binary'
+    else
+      EngineName := 'Native JSON'
+  else if Wal then
+    EngineName := 'SQLite WAL'
+  else
+    EngineName := 'SQLite in memory';
   EnsureDirectoryExists(Executable.ProgramFilePath + 'db', nil, {noexpand=}true);
   if Native or Wal then
   begin
@@ -1075,10 +1096,20 @@ begin
     end;
     if Native or Wal then
     begin
-      FreeAndNil(Server);
+      // Actual file sizes, outside timings and before any deletion.
+      mainbytes := mormot.core.os.FileSize(fn);
+      walbytes := mormot.core.os.FileSize(fn + '-wal');
+      shmbytes := mormot.core.os.FileSize(fn + '-shm');
+      FreeAndNil(Server); // SQLite may checkpoint and remove its sidecars
+      Check(mormot.core.os.FileSize(fn) > 0, 'persisted file');
+      TTestDatabaseBenchmark(Owner).AddStorage(EngineName, fn, Count,
+        {legacy=}false, mainbytes, walbytes, shmbytes);
+      if Native then
+        CheckEqual(mormot.core.os.FileSize(fn), mainbytes, 'unchanged snapshot');
       Timer.Start;
       Server := OpenServer;
       Report('reopen', 1);
+      CheckEqual(Server.Orm.TableRowCount(TOrmSample), Count);
       Check(Server.Orm.Retrieve(UPDATES, V));
       Check(V.Amount = -UPDATES);
       Check(Server.Orm.Retrieve(Count, V));
@@ -1338,6 +1369,26 @@ begin
   Stats.Free;
 end;
 
+procedure TTestDatabaseBenchmark.AddStorage(const Engine: RawUtf8;
+  const FileName: TFileName; Rows: integer; Legacy: boolean;
+  MainBytes, WalBytes, ShmBytes: Int64);
+var
+  n: integer;
+begin
+  n := length(Storage);
+  SetLength(Storage, n + 1);
+  Storage[n].Engine := Engine;
+  Storage[n].FileName := StringToUtf8(ExtractFileName(FileName));
+  Storage[n].Rows := Rows;
+  Storage[n].Legacy := Legacy;
+  Storage[n].MainBytes := MainBytes;
+  Storage[n].WalBytes := WalBytes;
+  Storage[n].ShmBytes := ShmBytes;
+  Storage[n].ClosedBytes := mormot.core.os.FileSize(FileName) +
+    mormot.core.os.FileSize(FileName + '-wal') +
+    mormot.core.os.FileSize(FileName + '-shm');
+end;
+
 procedure TTestDatabaseBenchmark.SaveStats;
 type
   TReportCell = record
@@ -1586,6 +1637,68 @@ var
     ReportTable(Title, Note, Operations, ShowLatency);
   end;
 
+  procedure StorageTable(Original: boolean);
+  var
+    i, n, j, k, size: integer;
+    bytesperrow: Int64;
+    fraction: RawUtf8;
+
+    procedure Cell(col: integer; bytes: Int64);
+    begin
+      Data[n].Cells[col].Value := bytes;
+      Data[n].Cells[col].Text := Grouped(bytes);
+    end;
+
+  begin
+    Data := nil;
+    for k := low(READ_MOSTLY_SIZES) to high(READ_MOSTLY_SIZES) do
+    begin
+      size := READ_MOSTLY_SIZES[k];
+      for i := 0 to high(Storage) do
+        if (Storage[i].Legacy = Original) and
+           (Original or (Storage[i].Rows = size)) then
+          with Storage[i] do
+          begin
+            n := length(Data);
+            SetLength(Data, n + 1);
+            Data[n].Engine := Engine + ' (' + FileName + ')';
+            Data[n].Size := Rows;
+            if Original then
+              SetLength(Data[n].Cells, 2)
+            else
+            begin
+              SetLength(Data[n].Cells, 6);
+              Cell(0, MainBytes);
+              Cell(1, WalBytes);
+              Cell(2, ShmBytes);
+              Cell(3, MainBytes + WalBytes + ShmBytes);
+            end;
+            j := high(Data[n].Cells);
+            Cell(j - 1, ClosedBytes);
+            bytesperrow := (ClosedBytes * 100 + Rows div 2) div Rows;
+            fraction := Int64ToUtf8(bytesperrow mod 100);
+            if length(fraction) = 1 then
+              fraction := '0' + fraction;
+            Data[n].Cells[j].Value := bytesperrow;
+            Data[n].Cells[j].Text := Grouped(bytesperrow div 100) + '.' + fraction;
+          end;
+      if Original then
+        break;
+    end;
+    if Original then
+      ReportTable('Original insertion benchmark',
+        'Actual .3.db files, after close and before deletion. ' +
+        'InMemoryStatic uses compressed binary, not JSON. Shorter bars are better.',
+        ['Closed bytes', 'Bytes/row'])
+    else
+      ReportTable('Read-mostly benchmark',
+        'Different, simpler dataset and temporary files removed after testing. ' +
+        'Sizes before and after close; zero means no sidecar bytes. ' +
+        'Bytes/row is based on the closed total. Shorter bars are better.',
+        ['Main open', 'WAL open', 'SHM open', 'Open total',
+         'Closed total', 'Bytes/row']);
+  end;
+
 var
   i: integer;
 begin
@@ -1609,6 +1722,8 @@ begin
       '<a href="#read">Read speed</a><a href="#delete">Deletion</a>');
     if length(ReadMostly) <> 0 then
       Html.AddShort('<a href="#readmostly">Read-mostly</a>');
+    if length(Storage) <> 0 then
+      Html.AddShort('<a href="#storage">Storage footprint</a>');
     Html.AddShort('</nav><section id="insert"><h2>Insertion speed</h2>');
     for i := 0 to Stats.Count - 1 do
       with TStat(Stats.List[i]) do
@@ -1663,6 +1778,13 @@ begin
         'Reopening SQLite does not imply loading all rows into memory. ' +
         'A dash means not measured.',
         ['initial snapshot', 'modified snapshot', 'unchanged flush', 'reopen'], true);
+      Html.AddShort('</section>');
+    end;
+    if length(Storage) <> 0 then
+    begin
+      Html.AddShort('<section id="storage"><h2>Storage footprint</h2>');
+      StorageTable(true);
+      StorageTable(false);
       Html.AddShort('</section>');
     end;
     Html.AddShort('</body></html>');
