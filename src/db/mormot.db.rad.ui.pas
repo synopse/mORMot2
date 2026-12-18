@@ -671,7 +671,7 @@ begin
               if (n > 1) and
                  (n = fields.Count) then // found all matching fields
               begin
-                RecNo := r;
+                RecNo := r + 1;
                 exit;
               end;
             end;

@@ -6852,6 +6852,10 @@ begin
     CheckSame(ds.Fields[4].AsFloat, 7.1256789);
     Check(ds.Locate('id', 6, []));
     CheckEqual(ds.Fields[0].AsInteger, 6);
+    Check(ds.Locate('id;name', VarArrayOf([3, 'c']), []));
+    CheckEqual(ds.RecNo, 3);
+    Check(not ds.Locate('id;name', VarArrayOf([3, 'f']), []));
+    CheckEqual(ds.RecNo, 3);
   finally
     ds.Free;
   end;
