@@ -42,6 +42,7 @@ uses
   mormot.core.base,
   mormot.core.data,
   mormot.core.text,
+  mormot.core.fmt,
   mormot.core.buffers,
   mormot.core.datetime,
   mormot.core.os,
@@ -215,10 +216,17 @@ type
       read fCreatedAt write fCreatedAt;
   end;
 
+  TReadMostlyStat = record
+    Engine, Operation, Latency: RawUtf8;
+    Rows: integer;
+    Rate, Nanoseconds: Int64;
+  end;
+
   TTestDatabaseBenchmark = class(TSynTestsLogged)
   public
     Ini: RawUtf8;
     Stats: TSynObjectList;
+    ReadMostly: array of TReadMostlyStat;
     constructor Create(const Ident: string = ''); override;
     destructor Destroy; override;
     procedure SaveStats;
@@ -380,6 +388,7 @@ implementation
 
 const
   VOIDINDEX = 150; // to identify potential issues with "" values
+  READ_MOSTLY_SIZES: array[0..1] of integer = (1000, 10000);
 
 {$ifdef USEFIREBIRDEMB}
 
@@ -828,8 +837,33 @@ var
   end;
 
   procedure Report(const Name: RawUtf8; Operations: integer);
+  var
+    elapsed: Int64;
+    main: TTestDatabaseBenchmark;
+    n: integer;
   begin
+    elapsed := Timer.StopInMicroSec;
     NotifyTestSpeed('% (% rows)', [Name, Count], Operations, 0, @Timer);
+    main := TTestDatabaseBenchmark(Owner);
+    n := length(main.ReadMostly);
+    SetLength(main.ReadMostly, n + 1);
+    with main.ReadMostly[n] do
+    begin
+      if Native then
+        if Binary then
+          Engine := 'Native binary'
+        else
+          Engine := 'Native JSON'
+      else if Wal then
+        Engine := 'SQLite WAL'
+      else
+        Engine := 'SQLite in memory';
+      Operation := Name;
+      Rows := Count;
+      Rate := Timer.PerSec(Operations);
+      Nanoseconds := (elapsed * 1000) div Operations;
+      Latency := Timer.ByCount(Operations);
+    end;
   end;
 
 begin
@@ -976,9 +1010,11 @@ begin
 end;
 
 procedure TTestReadMostlyEngine.RunSizes(Native, Binary, Wal: boolean);
+var
+  i: integer;
 begin
-  RunWorkload(1000, Native, Binary, Wal);
-  RunWorkload(10000, Native, Binary, Wal);
+  for i := low(READ_MOSTLY_SIZES) to high(READ_MOSTLY_SIZES) do
+    RunWorkload(READ_MOSTLY_SIZES[i], Native, Binary, Wal);
 end;
 
 procedure TTestReadMostlyEngine.NativeJson;
@@ -1207,250 +1243,331 @@ end;
 
 procedure TTestDatabaseBenchmark.SaveStats;
 type
-  TStatArray = array[0..1000] of TStat;
+  TReportCell = record
+    Value: Int64;
+    Text, Detail: RawUtf8;
+  end;
+  TReportRow = record
+    Engine: RawUtf8;
+    Size: integer;
+    Cells: array of TReportCell;
+  end;
+  TReportRows = array of TReportRow;
+const
+  HTML_HEAD = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>mORMot database benchmark</title><style>' +
+    'body{font:15px/1.5 system-ui,sans-serif;color:#172b3b;background:#f3f6f9;' +
+      'margin:0 auto;padding:24px;max-width:1260px}' +
+    'h1{font-size:28px;margin:0}h2{font-size:21px;margin:32px 0 4px}' +
+    'h3{font-size:17px;margin:24px 0 6px}p{margin:6px 0 14px;color:#526577}' +
+    'nav{display:flex;flex-wrap:wrap;gap:16px;margin:18px 0}' +
+    'a{color:#145c85}section{scroll-margin:12px}' +
+    '.table-wrap{overflow-x:auto;background:white;border:1px solid #d6e0e8;' +
+      'border-radius:8px;margin:12px 0 22px}' +
+    'table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}' +
+    'th,td{padding:9px 14px;border-bottom:1px solid #e8edf2;text-align:right}' +
+    'thead th{background:#e5edf4;vertical-align:bottom;min-width:105px}' +
+    'th:first-child{text-align:left;white-space:nowrap;min-width:175px}' +
+    'thead th:first-child{width:24%}' +
+    'tbody th{font-weight:500}tr:nth-child(even){background:#f8fafc}' +
+    '.group th{background:#e5edf4;font-weight:650}' +
+    '.value{font-weight:600;white-space:nowrap}' +
+    '.detail{font-size:12px;color:#526577;white-space:nowrap}' +
+    '.track{background:#e7edf3;height:6px;border-radius:3px;margin-top:5px}' +
+    '.bar{display:block;height:100%;background:#29789e;border-radius:3px}' +
+    '.latency .bar{background:#8272b0}' +
+    '.na{color:#8796a3}small{font-size:12px;font-weight:400;color:#526577}' +
+    '@media(max-width:600px){body{padding:12px}th,td{padding:8px 10px}}' +
+    '</style></head><body>'#13#10;
 var
-  Stat: ^TStatArray;
-  mode, s, txt: RawUtf8;
-  m, nCat, col1len: integer;
-  max, Cat1, Cat2, Eng1, Eng2, Eng: RawUtf8;
-  Rows: TRawUtf8DynArray;
-  Doc, Cons: RawUtf8;
+  Html, Doc, Cons: TTextWriter;
+  s, Intro: RawUtf8;
+  Data: TReportRows;
 
-  procedure SetCategories(const Title: RawUtf8; const Cat: array of RawUtf8);
+  function Grouped(Value: Int64): RawUtf8;
   var
     i: integer;
   begin
-    mode := UrlEncode(Title);
-    s := s + '<h1>' + copy(Title, 1, posEx(' (', Title) - 1) + '</h1>'#13#10;
-    max := Int32ToUtf8(m);
-    nCat := length(Cat);
-    Cat1 := '';
-    Cat2 := '';
-    SetLength(Rows, Stats.Count + 1);
-    Rows[0] := '<td>&nbsp;</td>';
-    Cons := Cons + #13#10 + Title + #13#10 + RawUtf8OfChar(' ', col1len + 2);
-    for i := 0 to high(Cat) do
+    result := Int64ToUtf8(Value);
+    i := length(result) - 2;
+    while i > 1 do
     begin
-      Rows[0] := Rows[0] + '<td><b>' + Cat[i] + '</b></td>';
-      Cat1 := Cat1 + UrlEncode(Cat[i]) + '|';
-      Cat2 := Cat2 + UrlEncode(Cat[high(Cat) - i]) + '|';
-      Cons := Cons + Cat[i];
-      if i <> high(Cat) then
-        Cons := Cons + RawUtf8OfChar(' ', 12 - length(Cat[i]));
+      insert(',', result, i);
+      dec(i, 3);
     end;
-    Cons := Cons + #13#10;
-    SetLength(Cat1, length(Cat1) - 1);
-    SetLength(Cat2, length(Cat2) - 1);
-    Eng1 := '';
-    Eng2 := '';
-    for i := 0 to Stats.Count - 1 do
-    begin
-      Eng := Stat[i].Engine;
-     { j := PosEx(' ',Eng);
-      if j>0 then begin
-        Delete(Eng,j,1);
-        insert('<br>',Eng,j);
-      end;}
-      Rows[i + 1] := '<td><b>' + Eng + '</b></td>';
-      Eng1 := Eng1 + UrlEncode(Stat[i].Engine) + '|';
-      Eng2 := Eng2 + UrlEncode(Stat[Stats.Count - 1 - i].Engine) + '|';
-    end;
-    SetLength(Eng1, length(Eng1) - 1);
-    SetLength(Eng2, length(Eng2) - 1);
   end;
 
-  procedure Pic1(const Leg: RawUtf8; n: integer);
+  procedure ReportTable(const Title, Note: RawUtf8;
+    const Categories: array of RawUtf8; Latency: boolean = false;
+    Legacy: boolean = false);
   var
-    i: integer;
+    i, j, lastsize, col1len, width: integer;
+    maxima: TInt64DynArray;
+    labeltext: RawUtf8;
   begin
-    txt := 'http://chart.apis.google.com/chart?chtt=' + mode + '&chxl=1:|' +
-     Leg + '&chxt=x,y&chbh=a&chs=600x500&cht=bhg&chco=';
-  //  for i := 1 to 5 do txt := txt+IntToHex($309F30+i*$010101,3)+',';
-  //  txt[length(txt)] := '&';
-  //    '3D7930,3D8930,309F30,6070F0,5070E0,40C355,65D055,80C1A2,F05050,F0A280'+
-    txt := txt + '3D7930,3D8930,309F30,40C355&';
-    //,6070F0,5070E0,65D055,80C1A2,3D7930,3D8930,F05050,F04050,F04040,F01040,F0A280&';
-    txt := txt + 'chxr=0,0,' + max + '&chds=';
-    for i := 1 to n do
-      txt := txt + '0,' + max + ',';
-    txt[length(txt)] := '&';
-    txt := txt + 'chd=t:';
-  end;
-
-  procedure PicEnd(const Legend: RawUtf8);
-  begin
-    txt[length(txt)] := '&';
-    s := s + '<p><img src=' + txt + 'chdl=' + Legend + '></p>'#13#10;
-    txt := '';
-  end;
-
-  procedure SetValues(var Rows: RawUtf8; const eng: RawUtf8; const v: array of const);
-  var
-    j: integer;
-    fmt, s: RawUtf8;
-  begin
-    for j := 2 to length(v) do
-      fmt := fmt + '%,';
-    fmt := fmt + '%|';
-    txt := txt + FormatUtf8(fmt, v);
-    fmt := '';
-    for j := 1 to length(v) do
-      fmt := fmt + '<td>%</td>';
-    Rows := Rows + FormatUtf8(fmt, v);
-    fmt := eng + RawUtf8OfChar(' ', col1len - length(eng) + 2);
-    for j := 0 to high(v) do
+    if length(Data) = 0 then
+      exit;
+    SetLength(maxima, length(Categories));
+    col1len := 0;
+    for i := 0 to high(Data) do
     begin
-      VarRecToUtf8(@v[j], s);
-      if j <> high(v) then
-        s := s + RawUtf8OfChar(' ', 12 - length(s));
-      fmt := fmt + s;
+      if length(Data[i].Engine) > col1len then
+        col1len := length(Data[i].Engine);
+      for j := 0 to high(Categories) do
+        if Data[i].Cells[j].Value > maxima[j] then
+          maxima[j] := Data[i].Cells[j].Value;
     end;
-    Cons := Cons + fmt + #13#10;
+    if not Legacy then
+    begin
+      Html.AddShort('<h3>');
+      AddHtmlEscapeUtf8(Html, Title);
+      Html.AddShort('</h3>');
+    end;
+    Html.AddShort('<p>');
+    AddHtmlEscapeUtf8(Html, Note);
+    Html.AddShort('</p><div class="table-wrap');
+    if Latency then
+      Html.AddShort(' latency');
+    Html.AddShort('"><table><thead><tr><th scope="col">Engine</th>');
+    for j := 0 to high(Categories) do
+    begin
+      Html.AddShort('<th scope="col">');
+      AddHtmlEscapeUtf8(Html, Categories[j]);
+      Html.AddShort('</th>');
+    end;
+    Html.AddShort('</tr></thead><tbody>'#13#10);
+    lastsize := -1;
+    for i := 0 to high(Data) do
+    begin
+      if (Data[i].Size > 0) and
+         (Data[i].Size <> lastsize) then
+      begin
+        lastsize := Data[i].Size;
+        Html.AddShort('<tr class="group"><th colspan="');
+        Html.Add(length(Categories) + 1);
+        Html.AddShort('">');
+        Html.AddString(Grouped(lastsize));
+        Html.AddShort(' records</th></tr>'#13#10);
+      end;
+      Html.AddShort('<tr><th scope="row">');
+      AddHtmlEscapeUtf8(Html, Data[i].Engine);
+      Html.AddShort('</th>');
+      for j := 0 to high(Categories) do
+        with Data[i].Cells[j] do
+          if Text = '' then
+            Html.AddShort('<td class="na">&mdash;</td>')
+          else
+          begin
+            width := 0;
+            if maxima[j] > 0 then
+              width := (Value * 1000) div maxima[j];
+            if (width = 0) and
+               (Value > 0) then
+              width := 1;
+            Html.AddShort('<td><div class="value">');
+            AddHtmlEscapeUtf8(Html, Text);
+            Html.AddShort('</div>');
+            if Detail <> '' then
+            begin
+              Html.AddShort('<div class="detail">');
+              AddHtmlEscapeUtf8(Html, Detail);
+              Html.AddShort('</div>');
+            end;
+            Html.AddShort('<div class="track" aria-hidden="true">' +
+              '<span class="bar" style="width:');
+            Html.Add(width div 10);
+            Html.Add('.');
+            Html.Add(width mod 10);
+            Html.AddShort('%"></span></div></td>');
+          end;
+      Html.AddShort('</tr>'#13#10);
+    end;
+    Html.AddShort('</tbody></table></div>'#13#10);
+    if not Legacy then
+      exit;
+    // Keep the existing plain-text/forum and wiki table exports.
+    Cons.AddCR;
+    Cons.AddString(Title);
+    Cons.AddCR;
+    Cons.AddChars(' ', col1len + 2);
+    Doc.AddShort('|%30');
+    for j := 0 to high(Categories) do
+    begin
+      Cons.AddString(Categories[j]);
+      Cons.AddChars(' ', 14 - length(Categories[j]));
+      Doc.AddShort('%15');
+    end;
+    Cons.AddCR;
+    Doc.AddShort(#13#10'|');
+    for j := 0 to high(Categories) do
+    begin
+      Doc.AddShort('|{\b ');
+      Doc.AddString(Categories[j]);
+      Doc.Add('}');
+    end;
+    Doc.AddCR;
+    for i := 0 to high(Data) do
+    begin
+      Cons.AddString(Data[i].Engine);
+      Cons.AddChars(' ', col1len - length(Data[i].Engine) + 2);
+      Doc.AddShort('|{\b ');
+      Doc.AddString(Data[i].Engine);
+      Doc.Add('}');
+      for j := 0 to high(Categories) do
+      begin
+        labeltext := Int64ToUtf8(Data[i].Cells[j].Value);
+        Cons.AddString(labeltext);
+        Cons.AddChars(' ', 14 - length(labeltext));
+        Doc.Add('|');
+        Doc.Add(Data[i].Cells[j].Value);
+      end;
+      Cons.AddCR;
+      Doc.AddCR;
+    end;
+    Doc.AddShort('|%'#13#10);
   end;
 
-  procedure Table;
+  procedure AddRate(const Engine: RawUtf8; const Rates: array of integer);
   var
-    i: integer;
+    i, n: integer;
   begin
-    s := s + '<p><table>';
-    for i := 0 to High(Rows) do
-      s := s + '<tr align=center>' + Rows[i] + '</tr>'#13#10;
-    s := s + '</table></p>';
-    Doc := Doc + '|%30';
-    for i := 1 to nCat do
-      Doc := Doc + '%15';
-    Doc := Doc + #13#10;
-    for i := 0 to High(Rows) do
+    n := length(Data);
+    SetLength(Data, n + 1);
+    Data[n].Engine := Engine;
+    SetLength(Data[n].Cells, length(Rates));
+    for i := 0 to high(Rates) do
     begin
-      Doc := Doc + StringReplaceAll(Rows[i], [
-        '</td>', '',
-        '</tr>', '',
-        '<tr align=center>', '',
-        '</b>', '}',
-        '</td>', '',
-        '<b>', '{\b ',
-        '<td>', '|',
-        '&nbsp;', '']) + #13#10;
+      Data[n].Cells[i].Value := Rates[i];
+      Data[n].Cells[i].Text := Grouped(Rates[i]);
     end;
-    Doc := Doc + '|%'#13#10;
+  end;
+
+  procedure ReadMostlyTable(const Title, Note: RawUtf8;
+    const Operations: array of RawUtf8; ShowLatency: boolean = false);
+  var
+    i, j, k, size, n: integer;
+  begin
+    Data := nil;
+    // Group by dataset size, retaining the same engine order and scale.
+    for k := low(READ_MOSTLY_SIZES) to high(READ_MOSTLY_SIZES) do
+    begin
+      size := READ_MOSTLY_SIZES[k];
+      for i := 0 to high(ReadMostly) do
+        with ReadMostly[i] do
+          if Rows = size then
+            for j := 0 to high(Operations) do
+              if Operation = Operations[j] then
+              begin
+                n := 0;
+                while (n < length(Data)) and
+                      ((Data[n].Size <> size) or
+                       (Data[n].Engine <> Engine)) do
+                  inc(n);
+                if n = length(Data) then
+                begin
+                  SetLength(Data, n + 1);
+                  Data[n].Engine := Engine;
+                  Data[n].Size := size;
+                  SetLength(Data[n].Cells, length(Operations));
+                end;
+                with Data[n].Cells[j] do
+                  if ShowLatency then
+                  begin
+                    Value := Nanoseconds;
+                    Text := ReadMostly[i].Latency;
+                  end
+                  else
+                  begin
+                    Value := Rate;
+                    Text := Grouped(Rate);
+                    Detail := ReadMostly[i].Latency + '/op';
+                  end;
+                break;
+              end;
+    end;
+    ReportTable(Title, Note, Operations, ShowLatency);
   end;
 
 var
-  i, j: integer;
+  i: integer;
 begin
-  // introducting text
-  Stat := pointer(Stats.List);
   FormatUtf8('Running tests using Synopse mORMot framework %, ' +
     'compiled with %, against SQLite %, on %, at %.',
     [SYNOPSE_FRAMEWORK_VERSION, COMPILER_VERSION, SQLite3.libversion,
-     OSVersionText, NowToString], s);
-  Cons := '[code]'#13#10 + s + #13#10#13#10;
-  s := '<p>' + s + '</p>';
-  // compute max Insertion rate value for charts
-  m := 0;
-  col1len := 0;
-  for i := 0 to Stats.Count - 1 do
-    with Stat[i] do
+     OSVersionText, NowToString], Intro);
+  Doc := nil;
+  Cons := nil;
+  Html := TTextWriter.CreateOwnedStream;
+  try
+    Doc := TTextWriter.CreateOwnedStream;
+    Cons := TTextWriter.CreateOwnedStream;
+    Cons.AddShort('[code]'#13#10);
+    Cons.AddString(Intro);
+    Cons.AddShort(#13#10#13#10);
+    Html.AddString(HTML_HEAD);
+    Html.AddShort('<h1>mORMot database benchmark</h1><p>');
+    AddHtmlEscapeUtf8(Html, Intro);
+    Html.AddShort('</p><nav><a href="#insert">Insertion</a>' +
+      '<a href="#read">Read speed</a>');
+    if length(ReadMostly) <> 0 then
+      Html.AddShort('<a href="#readmostly">Read-mostly</a>');
+    Html.AddShort('</nav><section id="insert"><h2>Insertion speed</h2>');
+    for i := 0 to Stats.Count - 1 do
+      with TStat(Stats.List[i]) do
+        AddRate(Engine, [InsertRate, InsertBatchRate, InsertTransactionRate,
+          InsertBatchTransactionRate]);
+    ReportTable('Insertion speed (rows/second)',
+      'Rows/second (higher is better). Each column has its own linear scale.',
+      ['Direct', 'Batch', 'Trans', 'Batch Trans'], false, true);
+    Data := nil;
+    Html.AddShort('</section><section id="read"><h2>Read speed</h2>');
+    for i := 0 to Stats.Count - 1 do
+      with TStat(Stats.List[i]) do
+        AddRate(Engine, [ReadOneByOneRate,
+          {$ifdef UNIK} ReadOneByNameRate, {$endif}
+          ReadAllVirtualRate, ReadAllDirectRate]);
+    ReportTable('Read speed (rows/second)',
+      'Rows/second (higher is better). Each column has its own linear scale.',
+      ['By one', {$ifdef UNIK} 'By name', {$endif} 'All Virtual', 'All Direct'],
+      false, true);
+    Html.AddShort('</section>');
+    if length(ReadMostly) <> 0 then
     begin
-      if InsertRate > m then
-        m := InsertRate;
-      if InsertBatchRate > m then
-        m := InsertBatchRate;
-      if InsertTransactionRate > m then
-        m := InsertTransactionRate;
-      if InsertBatchTransactionRate > m then
-        m := InsertBatchTransactionRate;
-      j := length(Engine);
-      if j > col1len then
-        col1len := j;
+      Html.AddShort('<section id="readmostly"><h2>Read-mostly workloads</h2>' +
+        '<p>Each query counts as one operation, regardless of returned rows. ' +
+        'Within each column, bars share the same scale for both dataset sizes.</p>');
+      ReadMostlyTable('Indexed reads and pagination',
+        'Operations/second (higher is better), with mean latency per operation.',
+        ['retrieve ID', 'indexed AND', {$ifdef UNIK} 'unique AND', {$endif}
+         'ID pagination']);
+      ReadMostlyTable('Non-indexed scans',
+        'Queries/second (higher is better), with mean latency per query.',
+        ['scan AND', 'scan OR']);
+      ReadMostlyTable('Updates',
+        'Retrieve + update operations/second (higher is better), with mean latency.',
+        ['retrieve and update']);
+      ReadMostlyTable('Snapshots and reopening',
+        'Mean latency per operation (lower is better). ' +
+        'Reopening SQLite does not imply loading all rows into memory. ' +
+        'A dash means not measured.',
+        ['initial snapshot', 'modified snapshot', 'unchanged flush', 'reopen'], true);
+      Html.AddShort('</section>');
     end;
-  // Insertion Categories
-  SetCategories('Insertion speed (rows/second)',
-    ['Direct', 'Batch', 'Trans', 'Batch Trans']);
-  // Insertion per-Engine Values and Chart
-  Pic1(Cat2, 5);
-  for i := 0 to Stats.Count - 1 do
-    with Stat[i] do
-      SetValues(Rows[i + 1], Engine, [InsertRate, InsertBatchRate,
-        InsertTransactionRate, InsertBatchTransactionRate]);
-  Table;
-  PicEnd(Eng1);
-  // Insertion per-Category Chart
-  Pic1(Eng2, Stats.Count);
-  for i := 0 to Stats.Count - 1 do
-    txt := txt + Int32ToUtf8(Stat[i].InsertRate) + ',';
-  txt[length(txt)] := '|';
-  for i := 0 to Stats.Count - 1 do
-    txt := txt + Int32ToUtf8(Stat[i].InsertBatchRate) + ',';
-  txt[length(txt)] := '|';
-  for i := 0 to Stats.Count - 1 do
-    txt := txt + Int32ToUtf8(Stat[i].InsertTransactionRate) + ',';
-  txt[length(txt)] := '|';
-  for i := 0 to Stats.Count - 1 do
-    txt := txt + Int32ToUtf8(Stat[i].InsertBatchTransactionRate) + ',';
-  PicEnd(Cat1);
-  // compute max Reading rate value for charts
-  m := 0;
-  for i := 0 to Stats.Count - 1 do
-    with Stat[i] do
-    begin
-      if ReadOneByOneRate > m then
-        m := ReadOneByOneRate;
-      {$ifdef UNIK}
-      if ReadOneByNameRate > m then
-        m := ReadOneByNameRate;
-      {$endif UNIK}
-      if ReadAllVirtualRate > m then
-        m := ReadAllVirtualRate;
-      if ReadAllDirectRate > m then
-        m := ReadAllDirectRate;
-    end;
-  // Reading Categories
-  SetCategories('Read speed (rows/second)',
-    ['By one',
-     {$ifdef UNIK}
-     'By name',
-     {$endif UNIK}
-     'All Virtual',
-     'All Direct']);
-  // Reading per-Engine Values and Chart
-  {$ifdef UNIK}
-  Pic1(Cat2, 4);
-  {$else}
-  Pic1(Cat2, 3);
-  {$endif UNIK}
-  for i := 0 to Stats.Count - 1 do
-    with Stat[i] do
-      SetValues(Rows[i + 1], Engine, [ReadOneByOneRate, 
-       {$ifdef UNIK} ReadOneByNameRate, {$endif}
-        ReadAllVirtualRate, ReadAllDirectRate]);
-  Table;
-  PicEnd(Eng1);
-  // Reading per-Category Chart
-  Pic1(Eng2, Stats.Count);
-  for i := 0 to Stats.Count - 1 do
-    txt := txt + Int32ToUtf8(Stat[i].ReadOneByOneRate) + ',';
-  txt[length(txt)] := '|';
-  {$ifdef UNIK}
-  for i := 0 to Stats.Count - 1 do
-    txt := txt + Int32ToUtf8(Stat[i].ReadOneByNameRate) + ',';
-  txt[length(txt)] := '|';
-  {$endif UNIK}
-  for i := 0 to Stats.Count - 1 do
-    txt := txt + Int32ToUtf8(Stat[i].ReadAllVirtualRate) + ',';
-  txt[length(txt)] := '|';
-  for i := 0 to Stats.Count - 1 do
-    txt := txt + Int32ToUtf8(Stat[i].ReadAllDirectRate) + ',';
-  PicEnd(Cat1);
-  // save to local files
-  FileFromString(Doc, ChangeFileExt(Executable.ProgramFileName, '.doc'));
-  FileFromString(Cons + '[/code]',
-    ChangeFileExt(Executable.ProgramFileName, '.txt'));
-  s := '<html><body>'#13#10 + s;
-  FileFromString(s, ChangeFileExt(Executable.ProgramFileName, '.htm'));
-  FileFromString(s, FormatString('%%-%%.html',
-    [EnsureDirectoryExists(Executable.ProgramFilePath + 'reports'),
-     DateTimeToFileShort(Now), COMP_TEXT, OS_TEXT]));
+    Html.AddShort('</body></html>');
+    Cons.AddShort('[/code]');
+    FileFromString(Doc.Text, ChangeFileExt(Executable.ProgramFileName, '.doc'));
+    FileFromString(Cons.Text, ChangeFileExt(Executable.ProgramFileName, '.txt'));
+    Html.SetText(s);
+    FileFromString(s, ChangeFileExt(Executable.ProgramFileName, '.htm'));
+    FileFromString(s, FormatString('%%-%%.html',
+      [EnsureDirectoryExists(Executable.ProgramFilePath + 'reports'),
+       DateTimeToFileShort(Now), COMP_TEXT, OS_TEXT]));
+  finally
+    Cons.Free;
+    Doc.Free;
+    Html.Free;
+  end;
 end;
 
 procedure TTestDatabaseBenchmark.DirectDatabaseAccess;
