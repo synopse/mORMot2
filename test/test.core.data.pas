@@ -2485,10 +2485,20 @@ var
     getters: TMustacheObjectGetterArray;
     json: RawUtf8;
     i: integer;
+    spi: TRttiCustom;
+    pt: TRttiParserType;
   begin
+    spi := Rtti.RegisterType(TypeInfo(SpiUtf8));
+    Check(rcfSpi in spi.Flags);
+    Check(spi <> PT_RTTI[ptRawUtf8], 'spi');
+    Check(Rtti.RegisterTypeFromName('SpiUtf8', @pt) = spi);
+    Check(pt = ptRawUtf8);
+    Check(Rtti.RegisterTypeFromName('mormot.core.base.spiutf8') = spi);
+    Check(Rtti.RegisterTypeFromName('RawUtf8') = PT_RTTI[ptRawUtf8]);
     Rtti.RegisterFromText(TypeInfo(TDirectJsonRecord), 'I integer S SpiUtf8');
     rc := Rtti.RegisterFromText(TypeInfo(TDirectJsonRecords), 'I integer S SpiUtf8');
     Check(rcfHasOffsetGetProperties in rc.Flags);
+    Check(rc.Props.Find('S')^.Value = spi);
     SetLength(rec, 2);
     Check(IsRecordDefaultOrVoid(@rec[0], TypeInfo(TDirectJsonRecord)));
     rec[0].I := 1;
@@ -2504,6 +2514,9 @@ var
       [woHideSensitivePersonalInformation]);
     CheckEqual(json,
       '{"fieldCount":2,"rowCount":2,"values":["I","S",1,"***",2,"***"]}');
+    SaveJson(rec, TypeInfo(TDirectJsonRecords), [], json,
+      [woHideSensitivePersonalInformation]);
+    CheckEqual(json, '[{"I":1,"S":"***"},{"I":2,"S":"***"}]');
     // hidden property names also require the generic path
     rc.Props.NameChange('S', '');
     try

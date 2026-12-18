@@ -10470,15 +10470,15 @@ const
   _TypeNames: PAnsiChar = // fast brute force search in L1 cache
     #7'RawUtf8'#5'array'#6'TArray'#6'record'#5'TGuid'#6'PtrInt'#7'PtrUInt' +
     #6'string'#7'integer'#8'cardinal'#7'longint'#8'longword'#9'TFileName' +
-    #7'RawBlob'#13'RawByteString'#7'SpiUtf8'#4'byte'#4'word'#7'boolean' +
+    #7'RawBlob'#13'RawByteString'#4'byte'#4'word'#7'boolean' +
     #9'TDateTime'#11'TDateTimeMS'#5'TDate'#6'double'#8'currency'#6'single' +
     #5'Int64'#5'QWord'#7'variant' +
     {$ifdef UNICODE} #13'UnicodeString' {$else} #10'AnsiString' {$endif};
-  _TypeParser: array[0 .. 29] of TRttiParserType = (
+  _TypeParser: array[0 .. 28] of TRttiParserType = (
     ptNone, ptRawUtf8, ptArray, ptArray, ptRecord, ptGuid,
     {$ifdef CPU64} ptInt64, ptQWord, {$else} ptInteger, ptCardinal, {$endif}
     ptString, ptInteger, ptCardinal, ptInteger, ptCardinal, ptString,
-    ptRawByteString, ptRawByteString, ptRawUtf8, ptByte, ptWord, ptBoolean,
+    ptRawByteString, ptRawByteString, ptByte, ptWord, ptBoolean,
     ptDateTime, ptDateTimeMS, ptDateTime, ptDouble, ptCurrency, ptSingle,
     ptInt64, ptQWord, ptVariant, ptString);
 
