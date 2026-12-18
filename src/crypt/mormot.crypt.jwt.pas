@@ -1124,35 +1124,44 @@ end;
 
 function TJwtAbstract.CheckAgainstActualTimestamp(var Jwt: TJwtContent): boolean;
 var
-  nowunix, unix, tolerance: cardinal;
+  nowunix, unix, tolerance: PtrUInt; // assume 64-bit only in 2038
 begin
   if [jrcExpirationTime, jrcNotBefore, jrcIssuedAt] * Jwt.claims <> [] then
   begin
     result := false;
     tolerance := fVerifyTimeToleranceSeconds;
     nowunix := GetCurrentUnixTime; // validate against actual timestamp
-    // ToCardinal(..., {tolerant=}true) since RFC 7519 allows fractional dates
+    // tolerant GetCardinal() since RFC 7519 allows fractional dates
     if jrcExpirationTime in Jwt.claims then
-      if not ToCardinal(Jwt.reg[jrcExpirationTime], unix, 0, true) or
+    begin
+      unix := GetCardinal(pointer(Jwt.reg[jrcExpirationTime]));
+      if (unix < UNIXTIME_MINIMAL) or
          (nowunix > {%H-}unix + tolerance) then
       begin
         Jwt.result := jwtExpired;
         exit;
       end;
+    end;
     if jrcNotBefore in Jwt.claims then
-      if not ToCardinal(Jwt.reg[jrcNotBefore], unix, 0, true) or
+    begin
+      unix := GetCardinal(pointer(Jwt.reg[jrcNotBefore]));
+      if (unix < UNIXTIME_MINIMAL) or
          (nowunix + tolerance < unix) then
       begin
         Jwt.result := jwtNotBeforeFailed;
         exit;
       end;
+    end;
     if jrcIssuedAt in Jwt.claims then
-      if not ToCardinal(Jwt.reg[jrcIssuedAt], unix, 0, true) or
+    begin
+      unix := GetCardinal(pointer(Jwt.reg[jrcIssuedAt]));
+      if (unix < UNIXTIME_MINIMAL) or
          (nowunix + tolerance < unix)then
       begin
         Jwt.result := jwtInvalidIssuedAt;
         exit;
       end;
+    end;
   end;
   result := true;
   Jwt.result := jwtValid;
