@@ -21512,7 +21512,7 @@ type
   TSChannelTestFlags = set of (
    stfExpected, stfCallbacks, stfRejectEach, stfDisableTls13, stfOneWayTls,
    stfOpenSslServer, stfEachInvalid, stfHugeContent, stfKeyUpdate,
-   stfSchannelClient, stfPemServer, stfPemEncrypted);
+   stfSchannelClient, stfPemServer, stfPemEncrypted, stfRequireTls13);
 
   TRunCase = class
   public
@@ -21705,6 +21705,9 @@ begin
       secure := NewOpenSslNetTls;
     end;
     secure.AfterConnection(socket, tls, 'localhost');
+    if stfRequireTls13 in Flags then
+      Test.CheckUtf8(PosEx('TLSv1.3', tls.CipherName) <> 0,
+        'expected TLS 1.3, negotiated %', [tls.CipherName]);
     if Intermediate <> nil then
     begin
       // Inspect the actual TLS Certificate message: the OpenSSL client did
@@ -22019,7 +22022,7 @@ var
   previous: TNewNetTls;
   algo: TCryptCertAlgo;
   store: TWinCertStore;
-  ca, unknownca, intermediate, chained: ICryptCert;
+  ca, unknownca, intermediate, chained, intermediate13, chained13: ICryptCert;
   server, valid, unknown, expired, wrongusage: ICryptCert;
   {$endif SCHANNEL_VERIFY}
 begin
@@ -22103,8 +22106,22 @@ begin
       [stfExpected, stfPemServer, stfPemEncrypted, stfDisableTls13]);
     RunCase('19023', sttFile, server, ca, unknown,
       [stfPemServer, stfDisableTls13]);
+    // issue #964: wire chain from the private store, with the legacy API
     RunCase('19024', sttFile, chained, ca, valid,
       [stfExpected, stfPemServer, stfDisableTls13], intermediate);
+    if SChannelEnableTls13 and
+       (wsTls13 in WindowsSpecs) and
+       (OpenSslVersion >= $10101000) then
+    begin
+      // use a fresh chain to avoid sharing any issuer cache with 19024
+      intermediate13 := algo.Generate([cuCA, cuKeyCertSign],
+        'mORMot PEM TLS 1.3 intermediate', ca);
+      Check(intermediate13 <> nil, 'intermediate13');
+      chained13 := algo.Generate([cuTlsServer], 'localhost', intermediate13);
+      Check(chained13 <> nil, 'chained13');
+      RunCase('19025', sttFile, chained13, ca, valid,
+        [stfExpected, stfPemServer, stfRequireTls13], intermediate13);
+    end;
     // validate many TLS records (huge POST) over TLS 1.2
     RunCase('19003', sttFile, server, ca, valid,
       [stfExpected, stfHugeContent, stfDisableTls13]);

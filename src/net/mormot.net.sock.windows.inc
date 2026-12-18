@@ -3141,6 +3141,9 @@ begin
   if clientauth then
     LoadClientTrust(Context);
   flags := SCH_CRED_CACHE_ONLY_URL_RETRIEVAL_ON_CREATE; // no blocking OS calls
+  if fPemIdentity <> nil then
+    // issue #964: send the private store's chain with either credential API
+    flags := flags or SCH_CRED_MEMORY_STORE_CERT;
   if Context.VirtualHostCredential then
     flags := flags or SCH_CRED_DISABLE_RECONNECTS; // no stale host credentials
   if clientauth then

@@ -3185,7 +3185,8 @@ type
   /// owns a Windows TLS identity imported from a PEM leaf/chain and private key
   // - requires Windows 7+ with Microsoft Software KSP
   // - owns a unique persisted current-user CNG key and a private memory store
-  // - caches supplied non-root intermediates in CurrentUser\CA for Schannel
+  // - keeps the supplied chain in the private store, never in system stores
+  // - Schannel callers should set SCH_CRED_MEMORY_STORE_CERT
   // - free only after all CredHandles/CtxtHandles using Certificate are released
   // - Certificate and Store are borrowed; callers must not close them
   TWinCertIdentity = class
@@ -9316,8 +9317,6 @@ constructor TWinCertIdentity.CreatePem(const CertificateChain,
   PrivateKey: RawByteString; const Password: SpiUtf8);
 var
   chain: array of PCCERT_CONTEXT;
-  cert: PCCERT_CONTEXT;
-  ca: HCERTSTORE;
   der, pkcs8: RawByteString;
   labeltext, uuid: RawUtf8;
   provider, container: SynUnicode;
@@ -9338,7 +9337,6 @@ begin
      not Assigned(fApi.ImportKey) then
     WinPemInvalid('CNG support unavailable');
   pos := 1;
-  ca := nil;
   try
     fStore := CertOpenStore(PAnsiChar(CERT_STORE_PROV_MEMORY),
       X509_ASN_ENCODING or PKCS_7_ASN_ENCODING, nil, 0, nil);
@@ -9403,34 +9401,11 @@ begin
     if (acquired = nil) or
        (keyspec <> CERT_NCRYPT_KEY_SPEC) then
       WinPemInvalid('CNG private key');
-    // SChannel/LSASS may build its outgoing chain outside our process: cache
-    // only supplied, signature-linked, non-self-signed intermediates in the
-    // current user's CA store, never in ROOT or in the client trust store -
-    // these are public shared cache entries; do not remove them at shutdown
-    for i := 1 to high(chain) do
-    begin
-      cert := chain[i];
-      if WinPemIssuedBy(cert, cert) then
-        continue;
-      if ca = nil then
-      begin
-        ca := CertOpenStore(PAnsiChar(CERT_STORE_PROV_SYSTEM_W), 0, nil,
-          CERT_SYSTEM_STORE_CURRENT_USER, PWideChar(SynUnicode('CA')));
-        if ca = nil then
-          WinPemCheck('CertOpenStore(CurrentUser CA)', GetLastError);
-      end;
-      WinPemCheckBool('CertAddEncodedCertificateToStore(CurrentUser CA)',
-        CertAddEncodedCertificateToStore(ca, X509_ASN_ENCODING,
-          pointer(cert^.pbCertEncoded), cert^.cbCertEncoded,
-          CERT_STORE_ADD_USE_EXISTING, nil));
-    end;
   finally
     FillZero(pkcs8);
     for i := 0 to high(chain) do
       if chain[i] <> nil then
         CertFreeCertificateContext(chain[i]);
-    if ca <> nil then
-      CertCloseStore(ca, CERT_CLOSE_STORE_DEFAULT);
   end;
 end;
 

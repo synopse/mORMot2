@@ -1120,7 +1120,7 @@ type
     // - on SChannel server, accepts a .pfx / PKCS#12 file with its private key,
     // or a leaf-first PEM certificate chain if PrivateKeyFile is supplied
     // - PEM needs Windows 7+ and a writable current-user CNG key store;
-    // non-root chain certificates are cached in CurrentUser\CA for Schannel
+    // supplied chain certificates are kept in a private memory store
     CertificateFile: RawUtf8;
     /// input: PEM/PFX content of a certificate to be loaded
     // - on OpenSSL client or server, calls SSL_CTX_use_certificate() API
