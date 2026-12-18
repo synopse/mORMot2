@@ -625,6 +625,34 @@ flags. Use the listener's `log` object to configure access logging when
 enabled. On a virtual-host listener, add an explicit route for
 `/favicon.ico`. The built-in global favicon route is skipped.
 
+**IP banning and blacklists.** Add `ban-40x-ip` to `server.options` to
+temporarily ban IPv4 peers on HTTP errors (400 or above 401, excluding
+internal status codes). The following optional listener settings control
+banning across all virtual hosts:
+
+| Server setting | Role |
+| --- | --- |
+| `ban-40x-seconds` | Temporary ban duration in seconds, default 4, rounded to a power of two. |
+| `ban-40x-max-per-second` | Maximum temporary bans remembered per second, default 1024. Set to 0 to disable temporary bans. |
+| `black-list-uri` | HTTP(S) URI of a text IPv4/CIDR blacklist, empty by default. Independent of `ban-40x-ip`. |
+| `black-list-uri-reload-min` | Blacklist refresh interval in minutes, default 1440 (daily). Set to 0 for a single load. |
+
+For example, merge these fields into the existing `server` block:
+
+```hjson
+server: {
+  options: [enable-logging, ban-40x-ip]
+  ban-40x-seconds: 4
+  ban-40x-max-per-second: 1024
+  black-list-uri: "https://example.org/ipv4-blacklist.txt"
+  black-list-uri-reload-min: 1440
+}
+```
+
+Banning applies to the TCP peer, not the address resolved from
+`X-Forwarded-For`. Take care when enabling it behind a shared ingress
+proxy or NAT. These settings currently support IPv4 only.
+
 | Host setting | Role |
 | --- | --- |
 | `names` | Required nonempty array of exact DNS names. Names must be unique across the listener, ignoring case. Include them in the certificate SANs. |
