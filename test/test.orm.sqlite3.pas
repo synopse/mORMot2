@@ -3123,6 +3123,29 @@ var
   maxid: Int64;
   ids: TIDDynArray;
   values: TSqlVarDynArray;
+
+  procedure CheckQuery(const SQL: RawUtf8; const expected: array of integer);
+  var
+    t: TOrmTableJson;
+    json: RawUtf8;
+    rows: PtrInt;
+    j: integer;
+  begin
+    rows := -1;
+    json := storage.EngineList(ndx, SQL, true, @rows);
+    if not Check(json <> '') then
+      exit;
+    CheckEqual(rows, length(expected));
+    t := TOrmTableJson.Create('', json);
+    try
+      if CheckEqual(t.RowCount, length(expected)) then
+        for j := 0 to high(expected) do
+          CheckEqual(t.GetAsInteger(j + 1, 0), expected[j]);
+    finally
+      t.Free;
+    end;
+  end;
+
 begin
   db := TRestServerDB.CreateWithOwnModel([TOrmTracked, TOrmTrackedUnique],
     SQLITE_MEMORY_DATABASE_NAME);
@@ -3175,6 +3198,23 @@ begin
         Check(storage.TrackChangesAndFlush);
         CheckEqual(db.Orm.TableRowCount(TOrmTracked), 3);
         Check(storage.TrackChangesAndFlush, 'idle non-empty storage');
+        // SQL OFFSET applies to matching rows, including without a WHERE clause
+        CheckQuery('select ID from Tracked limit 1 offset 1', [2]);
+        CheckQuery('select ID from Tracked limit 10 offset 1', [2, 3]);
+        CheckQuery('select ID from Tracked limit 1 offset 3', []);
+        CheckQuery('select ID from Tracked limit 1 offset 99', []);
+        CheckQuery('select ID from Tracked offset 1', [2, 3]);
+        CheckQuery('select ID from Tracked where ID in (1,99,2,3) limit 1 offset 1', [2]);
+        CheckQuery('select ID from Tracked where ID in (1,99,2,3) limit 1 offset 3', []);
+        CheckQuery('select ID from Tracked where Y is not null limit 1 offset 1', [2]);
+        CheckQuery('select count(*) from Tracked where ID=2', [1]);
+        CheckQuery('select count(*) from Tracked where ID<>2', [2]);
+        CheckQuery('select count(*) from Tracked where ID>2', [1]);
+        CheckQuery('select count(*) from Tracked where ID>=2', [2]);
+        CheckQuery('select count(*) from Tracked where ID<2', [1]);
+        CheckQuery('select count(*) from Tracked where ID<=2', [2]);
+        CheckQuery('select count(*) from Tracked where Y>=20', [2]);
+        CheckQuery('select count(*) from Tracked where ID>3', [0]);
         // sorted ID ranges, with existing and missing IDs and LIMIT/OFFSET
         CheckEqual(storage.SearchIndex('ID', '2', true, opGreaterThan), 2);
         CheckEqual(storage.SearchIndex('ID', '2', true, opGreaterThanOrEqualTo), 1);
@@ -3257,6 +3297,8 @@ begin
       CheckEqual(storage.EngineAdd(ndx, '{"ID":2,"Code":2}'), 2);
       Check(storage.EngineUpdate(ndx, 2, '{"X":20}'));
       CheckEqual(storage.EngineAdd(ndx, '{"ID":3,"Code":3}'), 3);
+      // IS NULL follows the existing in-memory IsValueVoid() convention
+      CheckQuery('select ID from TrackedUnique where Y is null limit 1 offset 1', [3]);
       SetLength(values, 3);
       for i := 0 to high(values) do
       begin

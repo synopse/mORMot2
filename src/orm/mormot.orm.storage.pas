@@ -3258,7 +3258,7 @@ end;
 function TRestStorageInMemory.GetJsonValues(Stream: TStream; Expand: boolean;
   Stmt: TSelectStatement): PtrInt;
 var
-  ndx, KnownRowsCount, j: PtrInt;
+  ndx, KnownRowsCount, j, offset: PtrInt;
   id: Int64;
   wr: TOrmWriter;
   IsNull, withID: boolean;
@@ -3275,16 +3275,21 @@ begin
       ' our in-memory engine only supports a single WHERE clause operation',
       [self, fStoredClass, length(Stmt.Where)]);
   tmp := fTempBuffer; // aBufSize=65500 is ignored if tmp<>nil
+  offset := Stmt.Offset;
+  if offset < 0 then
+    offset := 0;
   if Stmt.Where = nil then
-    // no WHERE statement -> get all rows -> guess rows count
+  begin
+    // no WHERE statement -> compute the exact number of returned rows
+    if offset > fCount then
+      offset := fCount;
+    KnownRowsCount := fCount - offset;
     if (Stmt.Limit > 0) and
-       (fCount > Stmt.Limit) then
+       (KnownRowsCount > Stmt.Limit) then
       KnownRowsCount := Stmt.Limit
     else
-    begin
-      KnownRowsCount := fCount;
       tmp := nil; // 64KB heap buffer when getting all rows - 8KB otherwise
-    end
+  end
   else
     KnownRowsCount := 0;
   Stmt.SelectFieldBits(bits, withID);
@@ -3296,8 +3301,8 @@ begin
       wr.Add('[');
     if Stmt.Where = nil then
     begin
-      // no WHERE statement -> all rows
-      for ndx := 0 to KnownRowsCount - 1 do
+      // no WHERE statement -> consecutive rows
+      for ndx := offset to offset + KnownRowsCount - 1 do
       begin
         if Expand then
           wr.AddCR; // for better readability
@@ -3321,8 +3326,7 @@ begin
               GetJsonValuesEvent, wr, Stmt.Limit, Stmt.Offset);
         opIn:
           // only handle  ID IN (..)  syntax by now
-          if (Stmt.Where[0].Field <> 0) or
-             (Stmt.Offset > 0) then
+          if Stmt.Where[0].Field <> 0 then
             goto err
           else
             with _Safe(Stmt.Where[0].ValueVariant, dvArray)^ do
@@ -3331,14 +3335,17 @@ begin
                 begin
                   j := IDToIndex(id);
                   if j >= 0 then
-                  begin
-                    fValue[j].GetJsonValues(wr);
-                    wr.AddComma;
-                    inc(result);
-                    if (Stmt.Limit > 0) and
-                       (result >= Stmt.Limit) then
-                      break;
-                  end;
+                    if offset > 0 then
+                      dec(offset)
+                    else
+                    begin
+                      fValue[j].GetJsonValues(wr);
+                      wr.AddComma;
+                      inc(result);
+                      if (Stmt.Limit > 0) and
+                         (result >= Stmt.Limit) then
+                        break;
+                    end;
                 end
                 else
                   goto err;
@@ -3350,14 +3357,17 @@ begin
             IsNull := Stmt.Where[0].Operation = opIsNull;
             for ndx := 0 to fCount - 1 do
               if Prop.IsValueVoid(fValue[ndx]) = IsNull then
-              begin
-                fValue[ndx].GetJsonValues(wr);
-                wr.AddComma;
-                inc(result);
-                if (Stmt.Limit > 0) and
-                  (result >= Stmt.Limit) then
-                  break;
-              end;
+                if offset > 0 then
+                  dec(offset)
+                else
+                begin
+                  fValue[ndx].GetJsonValues(wr);
+                  wr.AddComma;
+                  inc(result);
+                  if (Stmt.Limit > 0) and
+                     (result >= Stmt.Limit) then
+                    break;
+                end;
           end
           else
             goto err;
@@ -3483,14 +3493,21 @@ begin
               // was e.g. "SELECT Count(*) FROM TableName WHERE ..."
               StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'Count' {$endif});
               try
-                ResCount := FindWhereEqual(Stmt.Where[0].Field,
-                  Stmt.Where[0].Value, DoNothingEvent, nil, 0, 0);
-                case Stmt.Where[0].Operation of
-                  opEqualTo:
-                    SetCount(ResCount);
-                  opNotEqualTo:
-                    SetCount(TableRowCount(fStoredClass) - ResCount);
-                end;
+                with Stmt.Where[0] do
+                  case Operation of
+                    opEqualTo:
+                      SetCount(FindWhereEqual(Field, Value,
+                        DoNothingEvent, nil, 0, 0));
+                    opNotEqualTo:
+                      SetCount(TableRowCount(fStoredClass) -
+                        FindWhereEqual(Field, Value, DoNothingEvent, nil, 0, 0));
+                    opLessThan,
+                    opLessThanOrEqualTo,
+                    opGreaterThan,
+                    opGreaterThanOrEqualTo:
+                      SetCount(FindWhere(Field, Value, Operation,
+                        DoNothingEvent, nil, 0, 0));
+                  end;
               finally
                 StorageUnLock;
               end;
