@@ -2544,7 +2544,10 @@ begin
     if fValues.FindHashedAndDelete(rec) <> aIndex then
       ERestStorage.RaiseUtf8('%.DeleteOne(%) failed', [self, aIndex]);
     if fMaxID = 0 then
-      fMaxID := FindMaxID(pointer(fValue), fCount);
+      if (fCount > 0) and not fUnSortedID then
+        fMaxID := fValue[fCount - 1].IDValue
+      else
+        fMaxID := FindMaxID(pointer(fValue), fCount);
     if (fTrackChangesFieldBitsOffset <> 0) and
        not Int64ScanExists(pointer(fTrackChangesDeleted), fTrackChangesDeletedCount, id) then
       AddInt64(fTrackChangesDeleted, fTrackChangesDeletedCount, id);
@@ -2580,7 +2583,10 @@ begin
     for i := n downto 0 do
       DeleteOne(ndx[i]);
     if fMaxID = 0 then
-      fMaxID := FindMaxID(pointer(fValue), fCount);
+      if (fCount > 0) and not fUnSortedID then
+        fMaxID := fValue[fCount - 1].IDValue
+      else
+        fMaxID := FindMaxID(pointer(fValue), fCount);
     result := true;
   finally
     StorageUnLock;
