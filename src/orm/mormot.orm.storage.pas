@@ -760,6 +760,8 @@ type
     procedure SetBinaryFile(aBinary: boolean);
     procedure GetJsonValuesEvent(aDest: pointer; aRec: TOrm; aIndex: integer);
     function IDToIndexSorted(ID: TID; Strict: boolean): PtrInt;
+    function FindWhereComplex(Stmt: TSelectStatement;
+      const OnFind: TOnFindWhereEqual; Dest: pointer; out Found: PtrInt): boolean;
     procedure SearchFieldIDEvent(aDest: pointer; aRec: TOrm; aIndex: integer);
     /// used to create the JSON content from a SELECT parsed command
     // - WhereField index follows FindWhereEqual / TSelectStatement.WhereField
@@ -2906,8 +2908,7 @@ var
   P: TOrmPropInfo;
   cmp, i: integer;
   id: Int64;
-  comp: set of (cNeg, cZero, cPos); // from WhereOp
-  found: boolean;
+  comp: TWhereCompareSet;
   v: POrm;
 begin
   // prepare the search
@@ -2917,28 +2918,15 @@ begin
      (fCount = 0) or
      (FoundOffset > fCount) then
     exit;
-  case WhereOp of
-    opEqualTo:
-      begin
-        // redirect to the optimized FindWhereEqual() method
-        result := FindWhereEqual(WhereField, WhereValue, OnFind, Dest,
-          FoundLimit, FoundOffset, CaseInsensitive);
-        exit;
-      end;
-    // CompareValue() operations
-    opNotEqualTo:
-      comp := [cNeg, cPos];
-    opLessThan:
-      comp := [cNeg];
-    opLessThanOrEqualTo:
-      comp := [cNeg, cZero];
-    opGreaterThan:
-      comp := [cPos];
-    opGreaterThanOrEqualTo:
-      comp := [cPos, cZero];
-  else
-    exit; // unsupported operation
+  if WhereOp = opEqualTo then
+  begin
+    result := FindWhereEqual(WhereField, WhereValue, OnFind, Dest,
+      FoundLimit, FoundOffset, CaseInsensitive);
+    exit;
   end;
+  comp := WHERE_COMPARE[WhereOp];
+  if comp = [] then // unsupported operation
+    exit;
   // optimized search of ID >= ## or ID > ## conditions
   if FoundLimit <= 0 then
     FoundLimit := maxInt;
@@ -2977,14 +2965,7 @@ begin
       cmp := CompareInt64(v^.IDValue, id{%H-})
     else
       cmp := P.CompareValue(v^, fSearchRec, CaseInsensitive); // fast override
-    if cmp < 0 then
-      found := cNeg in comp
-    else if cmp > 0 then
-      found := cPos in comp
-    else
-      // cmp = 0 -> opEqualTo has been handled above
-      found := cZero in comp;
-    if found then
+    if WhereCompare(cmp, comp) then
       if FoundOffset > 0 then
         // omit first FoundOffset rows
         dec(FoundOffset)
@@ -3255,6 +3236,267 @@ begin
   end;
 end;
 
+function TRestStorageInMemory.FindWhereComplex(Stmt: TSelectStatement;
+  const OnFind: TOnFindWhereEqual; Dest: pointer; out Found: PtrInt): boolean;
+var
+  conditions: array of record
+    Prop: TOrmPropInfo; // nil for ID <> ...
+    Rec: TOrm;
+    IDValue: TID;
+    Op: TSelectStatementOperator;
+    Comp: TWhereCompareSet;
+    CaseInsensitive: boolean;
+  end;
+  indices: TIntegerDynArray;
+  lo, hi, id: Int64;
+  i, j, ndx, n, first, after, step, candidate, offset, limit: PtrInt;
+  rec: TOrm;
+  info: TOrmPropInfo;
+  w: PSelectStatementWhere;
+  unique: TRestStorageInMemoryUnique;
+  ordered, empty, checkID: boolean;
+
+  procedure RestrictTo(aIndex: PtrInt); {$ifdef FPC} inline; {$endif}
+  begin
+    if (aIndex < 0) or
+       ((candidate >= 0) and
+        (candidate <> aIndex)) then
+      empty := true
+    else
+      candidate := aIndex;
+  end;
+
+  function Matches(aRec: TOrm): boolean;
+  var
+    k: PtrInt;
+    cmp: integer;
+  begin
+    result := false;
+    for k := 0 to n - 1 do
+      with conditions[k] do
+      begin
+        if Op in [opIsNull, opIsNotNull] then
+        begin
+          if Prop.IsValueVoid(aRec) <> (Op = opIsNull) then
+            exit;
+          continue;
+        end;
+        if Prop = nil then
+          cmp := CompareInt64(aRec.IDValue, IDValue)
+        else
+          cmp := Prop.CompareValue(aRec, Rec, CaseInsensitive);
+        if not WhereCompare(cmp, Comp) then
+          exit;
+      end;
+    result := true;
+  end;
+
+begin
+  // simple AND conditions, optionally ordered by ID; nil OnFind counts rows
+  result := false;
+  Found := 0;
+  ordered := Stmt.OrderByField <> nil;
+  if (ordered and
+      ((length(Stmt.OrderByField) <> 1) or
+       (Stmt.OrderByField[0] <> 0))) or
+     Stmt.WhereHasParenthesis or
+     Stmt.WhereHasSubFields then
+    exit;
+  lo := 0;
+  hi := High(Int64);
+  empty := false;
+  candidate := -1;
+  n := 0;
+  try
+    for i := 0 to high(Stmt.Where) do
+    begin
+      w := @Stmt.Where[i];
+      if w^.JoinedOR or w^.NotClause or
+         not (w^.Operation in [opEqualTo, opNotEqualTo, opLessThan,
+           opLessThanOrEqualTo, opGreaterThan, opGreaterThanOrEqualTo,
+           opIsNull, opIsNotNull]) then
+        exit;
+      info := nil;
+      if w^.Field = 0 then
+      begin
+        if not ToInt64(w^.Value, id) or
+           (id <= 0) then
+          exit;
+        // intersect ID bounds without overflowing at Low/High(Int64)
+        case w^.Operation of
+          opEqualTo:
+            begin
+              if id > lo then
+                lo := id;
+              if id < hi then
+                hi := id;
+            end;
+          opGreaterThan:
+            if id = High(Int64) then
+              empty := true
+            else if id >= lo then
+              lo := id + 1;
+          opGreaterThanOrEqualTo:
+            if id > lo then
+              lo := id;
+          opLessThan:
+            if id = 0 then
+              empty := true
+            else if id <= hi then
+              hi := id - 1;
+          opLessThanOrEqualTo:
+            if id < hi then
+              hi := id;
+          opNotEqualTo:
+            ; // checked during traversal
+        else
+          exit;
+        end;
+        if w^.Operation <> opNotEqualTo then
+          continue;
+      end
+      else
+      begin
+        if cardinal(w^.Field) > cardinal(fStoredClassRecordProps.Fields.Count) then
+          exit;
+        info := fStoredClassRecordProps.Fields.List[w^.Field - 1];
+        if not (info.OrmFieldType in COPIABLE_FIELDS) then
+          exit;
+      end;
+      // prepare each remaining condition once, with its own value instance
+      if n = 0 then
+        SetLength(conditions, length(Stmt.Where));
+      j := n;
+      inc(n);
+      with conditions[j] do
+      begin
+        Prop := info;
+        Op := w^.Operation;
+        Comp := WHERE_COMPARE[w^.Operation];
+        CaseInsensitive := true;
+        if info = nil then
+          IDValue := id
+        else if not (Op in [opIsNull, opIsNotNull]) then
+        begin
+          Rec := NewOrmInstance;
+          info.SetValueVar(Rec, w^.Value, false);
+          if FieldBitGet(fStoredClassRecordProps.IsUniqueFieldsBits, w^.Field - 1) then
+            if Op in [opEqualTo, opNotEqualTo] then
+            begin
+              unique := fUniquePerField[w^.Field - 1];
+              CaseInsensitive := unique.CaseInsensitive;
+              if Op = opEqualTo then
+                RestrictTo(unique.Find(Rec));
+            end;
+        end;
+      end;
+    end;
+    result := true; // if we reached here, we can execute this query
+    if empty or
+       (lo > hi) or
+       (fCount = 0) then
+      exit;
+    if lo = hi then
+      RestrictTo(IDToIndex(lo));
+    if empty then
+      exit;
+    first := 0;
+    after := fCount;
+    checkID := false;
+    if candidate >= 0 then
+    begin
+      id := fValue[candidate].IDValue;
+      if (id < lo) or
+         (id > hi) then
+        exit;
+      first := candidate;
+      after := candidate + 1;
+    end
+    else if not fUnSortedID then
+    begin
+      if lo <> 0 then
+        first := IDToIndexSorted(lo, false);
+      if hi <> High(Int64) then
+        after := IDToIndexSorted(hi, true);
+    end
+    else
+    begin
+      checkID := (lo <> 0) or
+                 (hi <> High(Int64));
+      if ordered and
+         Assigned(OnFind) then
+        fValues.CreateOrderedIndex(indices, nil);
+    end;
+    offset := 0;
+    limit := maxInt;
+    if Assigned(OnFind) then
+    begin
+      offset := Stmt.Offset;
+      if Stmt.Limit > 0 then
+        limit := Stmt.Limit;
+    end;
+    step := 1;
+    if ordered and
+       (0 in Stmt.OrderByFieldDesc) then
+      step := -1;
+    if not checkID and
+       (n = 0) then
+    begin
+      // pure sorted ID range (or single indexed candidate)
+      if not Assigned(OnFind) then
+      begin
+        Found := after - first;
+        exit;
+      end;
+      if offset > 0 then
+      begin
+        if offset >= after - first then
+          exit;
+        if step < 0 then
+          dec(after, offset)
+        else
+          inc(first, offset);
+        offset := 0;
+      end;
+    end;
+    if step < 0 then
+      j := after - 1
+    else
+      j := first;
+    for i := first to after - 1 do
+    begin
+      ndx := j;
+      if indices <> nil then
+        ndx := indices[j];
+      inc(j, step);
+      rec := fValue[ndx];
+      if checkID then
+      begin
+        id := rec.IDValue;
+        if (id < lo) or
+           (id > hi) then
+          continue;
+      end;
+      if (n <> 0) and
+         not Matches(rec) then
+        continue;
+      if offset > 0 then
+        dec(offset)
+      else
+      begin
+        if Assigned(OnFind) then
+          OnFind(Dest, rec, ndx);
+        inc(Found);
+        if Found >= limit then
+          break;
+      end;
+    end;
+  finally
+    for i := 0 to n - 1 do
+      conditions[i].Rec.Free;
+  end;
+end;
+
 function TRestStorageInMemory.GetJsonValues(Stream: TStream; Expand: boolean;
   Stmt: TSelectStatement): PtrInt;
 var
@@ -3270,10 +3512,6 @@ label
 begin
   // exact same format as TOrmTable.GetJsonValues()
   result := 0;
-  if length(Stmt.Where) > 1 then
-    ERestStorage.RaiseUtf8('%.GetJsonValues on % with Stmt.Where[]=%:' +
-      ' our in-memory engine only supports a single WHERE clause operation',
-      [self, fStoredClass, length(Stmt.Where)]);
   tmp := fTempBuffer; // aBufSize=65500 is ignored if tmp<>nil
   offset := Stmt.Offset;
   if offset < 0 then
@@ -3299,7 +3537,17 @@ begin
   try
     if Expand then
       wr.Add('[');
-    if Stmt.Where = nil then
+    if (length(Stmt.Where) > 1) or
+       (Stmt.OrderByField <> nil) then
+    begin
+      if not FindWhereComplex(Stmt, GetJsonValuesEvent, wr, result) then
+      begin
+        wr.CancelAll;
+        result := 0;
+        exit;
+      end;
+    end
+    else if Stmt.Where = nil then
     begin
       // no WHERE statement -> consecutive rows
       for ndx := offset to offset + KnownRowsCount - 1 do
@@ -3445,13 +3693,15 @@ begin
     end
   else
   begin
-    // parse SQL SELECT with a single where clause
+    // parse a simple SQL SELECT
     Stmt := TSelectStatement.Create(SQL,
       fStoredClassRecordProps.Fields.IndexByName,
       fStoredClassRecordProps.SimpleFieldSelect);
     try
       if (Stmt.SqlStatement = '') or // parsing failed
-         (length(Stmt.Where) > 1) or // only a SINGLE expression is allowed yet
+         (Stmt.GroupByField <> nil) or
+         Stmt.WhereHasSubFields or
+         ((length(Stmt.Where) = 1) and Stmt.Where[0].NotClause) or
          not PropNameEquals(Stmt.TableName, fStoredClassRecordProps.SqlTableName) then
         // invalid request -> return ''
         exit;
@@ -3493,21 +3743,27 @@ begin
               // was e.g. "SELECT Count(*) FROM TableName WHERE ..."
               StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'Count' {$endif});
               try
-                with Stmt.Where[0] do
-                  case Operation of
-                    opEqualTo:
-                      SetCount(FindWhereEqual(Field, Value,
-                        DoNothingEvent, nil, 0, 0));
-                    opNotEqualTo:
-                      SetCount(TableRowCount(fStoredClass) -
-                        FindWhereEqual(Field, Value, DoNothingEvent, nil, 0, 0));
-                    opLessThan,
-                    opLessThanOrEqualTo,
-                    opGreaterThan,
-                    opGreaterThanOrEqualTo:
-                      SetCount(FindWhere(Field, Value, Operation,
-                        DoNothingEvent, nil, 0, 0));
-                  end;
+                if length(Stmt.Where) > 1 then
+                begin
+                  if FindWhereComplex(Stmt, nil, nil, ResCount) then
+                    SetCount(ResCount);
+                end
+                else
+                  with Stmt.Where[0] do
+                    case Operation of
+                      opEqualTo:
+                        SetCount(FindWhereEqual(Field, Value,
+                          DoNothingEvent, nil, 0, 0));
+                      opNotEqualTo:
+                        SetCount(TableRowCount(fStoredClass) -
+                          FindWhereEqual(Field, Value, DoNothingEvent, nil, 0, 0));
+                      opLessThan,
+                      opLessThanOrEqualTo,
+                      opGreaterThan,
+                      opGreaterThanOrEqualTo:
+                        SetCount(FindWhere(Field, Value, Operation,
+                          DoNothingEvent, nil, 0, 0));
+                    end;
               finally
                 StorageUnLock;
               end;

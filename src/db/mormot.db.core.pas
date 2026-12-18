@@ -1140,6 +1140,7 @@ type
     // - may be a TDocVariant for the IN operator
     ValueVariant: variant;
   end;
+  PSelectStatementWhere = ^TSelectStatementWhere;
 
   /// the recognized WHERE expressions for TSelectStatement
   TSelectStatementWhereDynArray = array of TSelectStatementWhere;
@@ -1232,6 +1233,31 @@ type
   end;
 
 function ToText(Op: TSelectStatementOperator): PShortString; overload;
+
+type
+  /// match Compare() integer results <0 =0 >0
+  TWhereCompare = (cNeg, cZero, cPos);
+  /// reduce TSelectStatementOperator to match Compare() integer results
+  TWhereCompareSet = set of TWhereCompare;
+
+const
+  WHERE_COMPARE: array[TSelectStatementOperator] of TWhereCompareSet = (
+    [cZero],       // opEqualTo
+    [cNeg, cPos],  // opNotEqualTo
+    [cNeg],        // opLessThan
+    [cNeg, cZero], // opLessThanOrEqualTo
+    [cPos],        // opGreaterThan
+    [cPos, cZero], // opGreaterThanOrEqualTo
+    [],            // opIn
+    [],            // opIsNull
+    [],            // opIsNotNull
+    [],            // opLike
+    [],            // opContains
+    []);           // opFunction
+
+/// wrapper function to quickly evaluate a TSelectStatementOperator result
+function WhereCompare(const cmp: integer; const comp: TWhereCompareSet): boolean;
+  {$ifdef HASINLINE}inline;{$endif}
 
 // backward compatibility types redirections
 {$ifndef PUREMORMOT2}
@@ -3801,6 +3827,16 @@ end;
 function ToText(Op: TSelectStatementOperator): PShortString;
 begin
   result := GetEnumName(TypeInfo(TSelectStatementOperator), ord(Op));
+end;
+
+function WhereCompare(const cmp: integer; const comp: TWhereCompareSet): boolean;
+begin
+  if cmp < 0 then
+    result := cNeg in comp
+  else if cmp > 0 then
+    result := cPos in comp
+  else
+    result := cZero in comp;
 end;
 
 

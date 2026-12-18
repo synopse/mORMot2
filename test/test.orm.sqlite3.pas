@@ -3215,6 +3215,24 @@ begin
         CheckQuery('select count(*) from Tracked where ID<=2', [2]);
         CheckQuery('select count(*) from Tracked where Y>=20', [2]);
         CheckQuery('select count(*) from Tracked where ID>3', [0]);
+        // compound AND filters and ID ordering
+        CheckQuery('select ID from Tracked order by ID asc', [1, 2, 3]);
+        CheckQuery('select ID from Tracked order by ID desc limit 2 offset 1', [2, 1]);
+        CheckQuery('select ID from Tracked order by ID desc limit 1 offset 3', []);
+        CheckQuery('select ID from Tracked where ID>1 and ID<=3', [2, 3]);
+        CheckQuery('select ID from Tracked where ID<3 and ID>=1 order by ID desc', [2, 1]);
+        CheckQuery('select ID from Tracked where ID>=3 and ID<3', []);
+        CheckQuery('select ID from Tracked where ID>9223372036854775807 and ID<=3', []);
+        CheckQuery('select count(*) from Tracked where ID>1 and ID<=3', [2]);
+        CheckQuery('select ID from Tracked where X>=2 and X<3', [2]);
+        CheckQuery('select ID from Tracked where ID>=2 and X<>3 and Y>=20', [2]);
+        CheckQuery('select ID from Tracked where ID=2 and Y>20', []);
+        CheckQuery('select ID from Tracked where ID<>2 and Y>=10 order by ID desc', [3, 1]);
+        CheckQuery('select ID from Tracked where Y>=20 order by ID desc limit 1 offset 1', [2]);
+        CheckQuery('select count(*) from Tracked where X>=2 and Y<=30 limit 1', [2]);
+        Check(storage.EngineList(ndx, 'select ID from Tracked where ID=1 or ID=3') = '');
+        Check(storage.EngineList(ndx, 'select count(*) from Tracked where ID=1 or ID=3') = '');
+        Check(storage.EngineList(ndx, 'select ID from Tracked order by X') = '');
         // sorted ID ranges, with existing and missing IDs and LIMIT/OFFSET
         CheckEqual(storage.SearchIndex('ID', '2', true, opGreaterThan), 2);
         CheckEqual(storage.SearchIndex('ID', '2', true, opGreaterThanOrEqualTo), 1);
@@ -3299,6 +3317,11 @@ begin
       CheckEqual(storage.EngineAdd(ndx, '{"ID":3,"Code":3}'), 3);
       // IS NULL follows the existing in-memory IsValueVoid() convention
       CheckQuery('select ID from TrackedUnique where Y is null limit 1 offset 1', [3]);
+      CheckQuery('select ID from TrackedUnique where Code=2 and Y is null', [2]);
+      CheckQuery('select ID from TrackedUnique where Code=2 and ID=3', []);
+      CheckQuery('select ID from TrackedUnique where Code=2 and Code=3', []);
+      CheckQuery('select ID from TrackedUnique where X>=0 and Y is null order by ID desc',
+        [3, 2]);
       SetLength(values, 3);
       for i := 0 to high(values) do
       begin
@@ -3328,6 +3351,12 @@ begin
         // unsorted IDs must keep the original storage order
         CheckEqual(storage.SearchIndex('ID', '2', true, opGreaterThanOrEqualTo), 1);
         CheckEqual(storage.SearchCount('ID', '1', true, opGreaterThan), 2);
+        CheckQuery('select ID from TrackedUnique order by ID asc', [1, 2, 3]);
+        CheckQuery('select ID from TrackedUnique order by ID desc', [3, 2, 1]);
+        CheckQuery('select ID from TrackedUnique where ID>1 and ID<=3', [3, 2]);
+        CheckQuery('select ID from TrackedUnique where ID>1 and X>=0 order by ID',
+          [2, 3]);
+        CheckQuery('select count(*) from TrackedUnique where ID>1 and X>=0', [2]);
         SetLength(ids, 3);
         ids[0] := 1;
         ids[1] := 2;
