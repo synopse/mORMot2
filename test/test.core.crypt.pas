@@ -1355,6 +1355,19 @@ const
     '  "y": "jXcwlHhI85VOfxOvNyPT2Ws9v-URY9R3yj04A5MUBZA"'#10 +
     '}'#10;
 
+type
+  TJwtHS256Test = class(TJwtHS256)
+  protected
+    function GetCurrentUnixTime: TUnixTime; override;
+  public
+    CurrentTime: TUnixTime;
+  end;
+
+function TJwtHS256Test.GetCurrentUnixTime: TUnixTime;
+begin
+  result := CurrentTime;
+end;
+
 procedure TTestCoreCrypto._JWT;
 
   procedure test(one: TJwtAbstract; nofree: boolean = false);
@@ -1619,13 +1632,13 @@ procedure TTestCoreCrypto._JWT;
 
   procedure TestCacheTemporality;
   var
-    j, signer: TJwtHS256;
+    j: TJwtHS256Test;
+    signer: TJwtHS256;
     jwt: TJwtContent;
     tok, wrong, exp, iat, wrongiat: RawUtf8;
     nbf: TUnixTime;
-    deadline: Int64;
   begin
-    j := TJwtHS256.Create('secret', 0, [jrcNotBefore], []);
+    j := TJwtHS256Test.Create('secret', 0, [jrcNotBefore], []);
     signer := nil;
     try
       signer := TJwtHS256.Create('other secret', 0, [jrcNotBefore], []);
@@ -1636,7 +1649,8 @@ procedure TTestCoreCrypto._JWT;
         [jwtExpired, jwtInvalidIssuedAt, jwtInvalidSignature];
       j.CacheTimeoutSeconds := 60;
       // all tokens share one time boundary, without any policy change
-      nbf := UnixTimeUtc + 3;
+      j.CurrentTime := UnixTimeUtc;
+      nbf := j.CurrentTime + 3;
       tok := j.Compute([], '', '', '', UnixTimeToDateTime(nbf));
       wrong := signer.Compute([], '', '', '', UnixTimeToDateTime(nbf));
       exp := j.Compute(['exp', nbf - 1], '', '', '',
@@ -1657,12 +1671,8 @@ procedure TTestCoreCrypto._JWT;
       Check(jwt.result = jwtInvalidIssuedAt);
       j.Verify(wrongiat, jwt);
       Check(jwt.result = jwtInvalidIssuedAt);
-      // wait for the real timestamp transition, bounded if the clock jumps
-      deadline := mormot.core.os.GetTickCount64 + 10000;
-      while (UnixTimeUtc < nbf) and
-            (mormot.core.os.GetTickCount64 < deadline) do
-        SleepHiRes(10);
-      Check(UnixTimeUtc >= nbf, 'timestamp transition');
+      // advance the verification clock without waiting or changing policy
+      j.CurrentTime := nbf;
       j.Verify(wrong, jwt);
       Check(jwt.result = jwtInvalidSignature, 'cached nbf invalid signature');
       j.Verify(tok, jwt);
@@ -1678,7 +1688,7 @@ procedure TTestCoreCrypto._JWT;
       // tolerance changes must flush even non-temporal cached rejections
       j.VerifyTimeToleranceSeconds := 120;
       wrong := signer.Compute([], '', '', '',
-        UnixTimeToDateTime(UnixTimeUtc + 60));
+        UnixTimeToDateTime(j.CurrentTime + 60));
       j.Verify(wrong, jwt);
       Check(jwt.result = jwtInvalidSignature);
       j.VerifyTimeToleranceSeconds := 0;

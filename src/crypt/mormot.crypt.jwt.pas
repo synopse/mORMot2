@@ -199,6 +199,7 @@ type
     function PayloadToJson(const DataNameValue: array of const;
       const Issuer, Subject, Audience: RawUtf8; NotBefore: TDateTime;
       ExpirationMinutes: cardinal): RawUtf8; virtual;
+    function GetCurrentUnixTime: TUnixTime; virtual; // for testing
     function CheckAgainstActualTimestamp(var Jwt: TJwtContent): boolean;
     procedure ParsePayload(P: PUtf8Char; var Jwt: TJwtContent;
       excluded: TJwtClaims);
@@ -1116,6 +1117,11 @@ begin
   FastAssignNew(result);
 end;
 
+function TJwtAbstract.GetCurrentUnixTime: TUnixTime;
+begin
+  result := UnixTimeUtc;
+end;
+
 function TJwtAbstract.CheckAgainstActualTimestamp(var Jwt: TJwtContent): boolean;
 var
   nowunix, unix, tolerance: cardinal;
@@ -1124,7 +1130,7 @@ begin
   begin
     result := false;
     tolerance := fVerifyTimeToleranceSeconds;
-    nowunix := UnixTimeUtc; // validate against actual timestamp
+    nowunix := GetCurrentUnixTime; // validate against actual timestamp
     // ToCardinal(..., {tolerant=}true) since RFC 7519 allows fractional dates
     if jrcExpirationTime in Jwt.claims then
       if not ToCardinal(Jwt.reg[jrcExpirationTime], unix, 0, true) or
