@@ -680,8 +680,8 @@ type
     fHasher: TDynArrayHasher;
     fOwner: TRestStorageInMemory;
     fPropInfo: TOrmPropInfo;
-    fCaseInsensitive: boolean;
     fLastFindHashCode: cardinal;
+    fCaseInsensitive: boolean;
   public
     /// initialize a hash for a record array field
     // - aField maps the "stored AS_UNIQUE" published property
@@ -3240,12 +3240,12 @@ function TRestStorageInMemory.FindWhereComplex(Stmt: TSelectStatement;
   const OnFind: TOnFindWhereEqual; Dest: pointer; out Found: PtrInt): boolean;
 type
   TCondition = record
-    Prop: TOrmPropInfo; // nil for ID <> ...
+    Prop: TOrmPropInfo; // nil for ID comparisons
     Rec: TOrm;
     IDValue: TID;
     Op: TSelectStatementOperator;
     Comp: TWhereCompareSet;
-    CaseInsensitive: boolean;
+    CaseInsensitive, JoinedOR: boolean;
   end;
 var
   cond: array of TCondition;
@@ -3256,7 +3256,7 @@ var
   rec: TOrm;
   info: TOrmPropInfo;
   w: PSelectStatementWhere;
-  ordered, empty, checkID: boolean;
+  ordered, empty, checkID, hasOR: boolean;
   single: TCondition;
 
   procedure RestrictTo(aIndex: PtrInt); {$ifdef FPC} inline; {$endif}
@@ -3285,8 +3285,31 @@ var
     end;
   end;
 
+  function MatchOr(aRec: TOrm): boolean;
+  var
+    k: PtrInt;
+  begin
+    // AND has precedence over OR: stop at the first matching AND group
+    result := true;
+    k := 0;
+    while k < n do
+      if MatchCondition(aRec, cond[k]) then
+      begin
+        inc(k);
+        if (k = n) or
+           cond[k].JoinedOR then
+          exit;
+      end
+      else
+        // skip the rest of this failed AND group
+        repeat
+          inc(k);
+        until (k = n) or cond[k].JoinedOR;
+    result := false;
+  end;
+
 begin
-  // simple AND cond, optionally ordered by ID; OnFind=nil would count rows
+  // simple AND/OR cond, optionally ordered by ID; OnFind=nil would count rows
   result := false;
   Found := 0;
   ordered := Stmt.OrderByField <> nil;
@@ -3296,6 +3319,14 @@ begin
      Stmt.WhereHasParenthesis or
      Stmt.WhereHasSubFields then
     exit;
+  // ID bounds and unique indexes may restrict the whole query only without OR
+  hasOR := false;
+  for i := 1 to length(Stmt.Where) - 1 do
+    if Stmt.Where[i].JoinedOR then
+    begin
+      hasOR := true;
+      break;
+    end;
   lo := 0;
   hi := High(Int64);
   rec := nil;
@@ -3306,17 +3337,20 @@ begin
     for i := 0 to length(Stmt.Where) - 1 do
     begin
       w := @Stmt.Where[i];
-      if w^.JoinedOR or w^.NotClause or
+      if w^.NotClause or
          not (w^.Operation in [opEqualTo, opNotEqualTo, opLessThan,
            opLessThanOrEqualTo, opGreaterThan, opGreaterThanOrEqualTo,
            opIsNull, opIsNotNull]) then
         exit;
       if w^.Field = 0 then
       begin
-        // intersect ID bounds
-        if not ToInt64(w^.Value, id) or
+        if (w^.Operation in [opIsNull, opIsNotNull]) or
+           not ToInt64(w^.Value, id) or
            (id <= 0) then
           exit;
+        if hasOR then
+          continue;
+        // intersect ID bounds
         case w^.Operation of
           opEqualTo:
             begin
@@ -3357,7 +3391,8 @@ begin
         info := fStoredClassRecordProps.Fields.List[w^.Field - 1];
         if not (info.OrmFieldType in COPIABLE_FIELDS) then
           exit;
-        if (w^.Operation = opEqualTo) and
+        if not hasOR and
+           (w^.Operation = opEqualTo) and
            FieldBitGet(fStoredClassRecordProps.IsUniqueFieldsBits, w^.Field - 1) then
         begin
           info.SetValueVar(fSearchRec, w^.Value, false);
@@ -3383,20 +3418,22 @@ begin
           (Stmt.Offset > 0)) then
         exit;
     end;
-    // prepare only residual conditions
+    // prepare only residual conditions (all conditions for OR)
     for i := 0 to length(Stmt.Where) - 1 do
     begin
       info := nil;
       w := @Stmt.Where[i];
       if w^.Field = 0 then
-        if w^.Operation <> opNotEqualTo then
+        if not hasOR and
+           (w^.Operation <> opNotEqualTo) then
           continue
         else
           ToInt64(w^.Value, id)
       else
       begin
         info := fStoredClassRecordProps.Fields.List[w^.Field - 1];
-        if (w^.Operation = opEqualTo) and
+        if not hasOR and
+           (w^.Operation = opEqualTo) and
            FieldBitGet(fStoredClassRecordProps.IsUniqueFieldsBits, w^.Field - 1) then
           continue;
       end;
@@ -3413,6 +3450,7 @@ begin
       c^.Op := w^.Operation;
       c^.Comp := WHERE_COMPARE[w^.Operation];
       c^.CaseInsensitive := true;
+      c^.JoinedOR := w^.JoinedOR;
       if info = nil then
         c^.IDValue := id
       else if not (c^.Op in [opIsNull, opIsNotNull]) then
@@ -3423,7 +3461,7 @@ begin
           c^.Rec := NewOrmInstance;
         info.SetValueVar(c^.Rec, w^.Value, false);
         if FieldBitGet(fStoredClassRecordProps.IsUniqueFieldsBits, w^.Field - 1) then
-          if c^.Op = opNotEqualTo then
+          if c^.Op in [opEqualTo, opNotEqualTo] then
             c^.CaseInsensitive := fUniquePerField[w^.Field - 1].CaseInsensitive;
       end;
       if (candidate >= 0) and
@@ -3505,14 +3543,22 @@ begin
            (id > hi) then
           continue;
       end;
-      k := 0;
-      while k < n do
-        if MatchCondition(rec, cond[k]) then
-          inc(k)
-        else
-          break;
-      if k < n then
-        continue;
+      if hasOR then
+      begin
+        if not MatchOr(rec) then
+          continue;
+      end
+      else
+      begin
+        k := 0;
+        while k < n do
+          if MatchCondition(rec, cond[k]) then
+            inc(k)
+          else
+            break;
+        if k < n then
+          continue;
+      end;
       if offset > 0 then
         dec(offset)
       else
