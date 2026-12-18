@@ -553,9 +553,12 @@ Storage.LoadFromFile('backup.json');
 | Feature | Static | Virtual |
 |---------|--------|---------|
 | SQL JOINs | No | Yes |
-| Speed | Faster | Slightly slower |
-| Memory | Dedicated | Shared with SQLite3 |
-| Use case | Simple CRUD | Complex queries |
+| Single-table SELECT | AND/OR filters, ID ordering, pagination | SQLite3 SQL dialect |
+| Speed | Native access, hash indexes and ID ranges | SQLite3 virtual table processing |
+| Memory | In-memory storage | In-memory storage exposed to SQLite3 |
+| Use case | CRUD and single-table queries | Joins and more general SQL |
+
+See [Chapter 7.6](mORMot2-SAD-Chapter-07.md#76-in-memory-storage) for details of the native in-memory SQL dialect.
 
 ---
 

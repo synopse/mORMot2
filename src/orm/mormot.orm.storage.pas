@@ -709,10 +709,18 @@ type
   // - must be registered individualy in a TRestOrmServer to access data from a
   // common client, by using the TRestOrmServer.OrmMapInMemory method:
   // it allows an unique access for both SQLite3 and Static databases
-  // - handle basic REST commands, no full SQL interpreter is implemented: only
-  // valid SQL command is "SELECT Field1,Field2 FROM Table WHERE ID=120;", i.e
-  // a one Table SELECT with one optional "WHERE fieldname operator value"
-  // statement, with = < <= <> != >= > operators, and IS / IS NULL / ID IN (...)
+  // - handle REST CRUD and single-table SELECT projections, optionally with
+  // WHERE field/value comparisons (= < <= <> != >= >) joined by AND/OR
+  // (AND has precedence), IS NULL/IS NOT NULL on non-ID fields (IsValueVoid),
+  // ORDER BY ID [ASC|DESC], and LIMIT/OFFSET on matching rows
+  // - a standalone ID IN (...) condition is supported without ORDER BY
+  // - COUNT(*) supports unfiltered or comparison-filtered queries (including
+  // compound conditions); MAX() supports integer fields and ID in unfiltered,
+  // non-empty tables (the maximum ID is cached)
+  // - ID and unique equality conditions can use hash indexes, and ranges can
+  // use binary search on sorted IDs; OR expressions use a single traversal
+  // - no full SQL interpreter: no joins, GROUP BY, nested Boolean expressions,
+  // NOT clauses, LIKE or other general SQL functions
   // - if used within a TOrmVirtualTableJson, you'll be able to handle any kind of
   // SQL statement (even joined SELECT or such) with this memory-stored database
   // via the SQLite3 virtual tables engine
@@ -720,10 +728,9 @@ type
   // default, if BinaryFile parameter is left to false; a proprietary compressed
   // binary format can be used instead) if a file name is supplied at creating
   // the TRestStorageInMemory instance
-  // - our TRestStorageInMemory database engine is very optimized and is a lot
-  // faster than SQLite3 for such queries - but its values remain in RAM,
-  // therefore it is not meant to deal with more than 100,000 rows or if ACID
-  // commit on disk is required
+  // - our TRestStorageInMemory database engine is optimized for such queries,
+  // but all records and indexes remain in RAM; available memory and workload
+  // determine the practical size, and there is no ACID commit on disk
   // - another benefit is that you can access the TOrm array directly in memory
   // so you can apply very fast search or process on Value[] in native code
   TRestStorageInMemory = class(TRestStorageTOrm)
@@ -771,7 +778,8 @@ type
       Stmt: TSelectStatement): PtrInt;
   public
     /// TRestOrmServer.Uri use it for Static.EngineList to by-pass virtual table
-    // - overridden method to handle basic queries as handled by EngineList()
+    // - recognizes a conservative subset of EngineList() queries for direct
+    // virtual table access; other queries are handled by SQLite3
     function AdaptSqlForEngineList(var SQL: RawUtf8): boolean; override;
     /// overridden methods for direct in-memory database engine thread-safe process
     function EngineRetrieve(TableModelIndex: integer; ID: TID): RawUtf8; override;
@@ -2626,7 +2634,7 @@ end;
 
 function TRestStorageInMemory.EngineExecute(const aSql: RawUtf8): boolean;
 begin
-  result := false; // there is no SQL engine with this class
+  result := false; // no arbitrary SQL execution: SELECT via EngineList()
 end;
 
 procedure TRestStorageInMemory.GetJsonValuesEvent(aDest: pointer;
@@ -3735,8 +3743,8 @@ end;
 
 function TRestStorageInMemory.EngineList(TableModelIndex: integer;
   const SQL: RawUtf8; ForceAjax: boolean; ReturnedRowCount: PPtrInt): RawUtf8;
-// - GetJsonValues/FindWhere(Equal) will handle basic REST commands (not all SQL)
-// - note: sufficient for OneFieldValue() and MultiFieldValue() to work
+// - handles single-table SELECT via GetJsonValues/FindWhere(Equal/Complex)
+// - COUNT(*) and unfiltered MAX() have dedicated paths; see class documentation
 var
   MS: TRawByteStringStream;
   ResCount: PtrInt;

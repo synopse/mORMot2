@@ -33,7 +33,7 @@ The core database of the framework uses SQLite3 - a free, secure, zero-configura
 | Storage Backend | Unit(s) | Use Case |
 |----------------|---------|----------|
 | Internal SQLite3 | `mormot.orm.sqlite3` | Default, embedded, full SQL |
-| In-Memory `TObjectList` | `mormot.orm.storage` | Fastest, no ACID, limited SQL |
+| In-Memory `TRestStorageInMemory` | `mormot.orm.storage` | Fast native single-table queries, no disk ACID |
 | External RDBMS | `mormot.orm.sql` + `mormot.db.sql.*` | Enterprise databases |
 | MongoDB | `mormot.orm.mongodb` | NoSQL document store |
 
@@ -60,7 +60,7 @@ SQLite3's Virtual Table mechanism allows mORMot to:
 
 - Mix internal SQLite3 tables with external databases in the same query
 - JOIN across different database engines
-- Use `TObjectList` storage with SQL queries
+- Use `TRestStorageInMemory` storage in SQL queries
 - Present MongoDB collections as SQL tables
 
 ```pascal
@@ -325,7 +325,7 @@ end;
 
 ### 7.6.1. TRestStorageInMemory
 
-Ultra-fast storage using `TObjectList`:
+Native in-memory storage using a hashed array of `TOrm` instances:
 
 ```pascal
 uses
@@ -351,10 +351,32 @@ end;
 |---------|-----------|---------|
 | Speed | Fastest | Fast |
 | ACID | No | Yes |
-| SQL Joins | Limited | Full |
-| Max Size | RAM | Disk |
+| Single-table SELECT | Comparisons, AND/OR, ID ordering, pagination | Full SQL |
+| SQL Joins | Via SQLite3 virtual tables only | Full |
+| Max Size | RAM (records and indexes) | Disk or RAM |
 | Persistence | Optional (JSON/Binary) | Yes |
-| Unique Index | O(1) hash | B-Tree |
+| ID / Unique Index | O(1) hash lookup | B-Tree |
+
+**Native SELECT support** (without SQLite3):
+
+- Select all or individual fields from one table, with optional WHERE.
+- Compare field values using `=`, `<>` / `!=`, `<`, `<=`, `>`, `>=`. Combine conditions with `AND` and `OR` (AND has precedence). Use positive ID literals in compound conditions.
+- `IS NULL` and `IS NOT NULL` on non-ID fields use the ORM's `IsValueVoid()` convention (e.g. zero or empty values), not SQL NULL semantics.
+- A standalone `ID IN (...)` filter without ORDER BY uses the ID hash index and follows the supplied ID list.
+- `ORDER BY ID ASC` or `DESC`, positive `LIMIT` and non-negative `OFFSET` apply to matching rows. Without ORDER BY, ordinary scans follow storage order.
+- `COUNT(*)` supports unfiltered queries, single comparisons and compound AND/OR conditions; `MAX(ID)` and `MAX(integer field)` support unfiltered, non-empty tables. Aggregates accept no OFFSET and at most LIMIT 1.
+
+For example, the following query is evaluated directly by the memory engine:
+
+```sql
+SELECT ID, X FROM Tracked
+WHERE ID >= 10 AND X > 0 OR ID = 2
+ORDER BY ID DESC LIMIT 5 OFFSET 1
+```
+
+ID and unique equality predicates in AND-only queries can restrict the search to one candidate using hash indexes. Sorted ID ranges use binary search; OR conditions traverse the records once with short-circuit evaluation, without returning a record twice.
+
+The native engine is not a general SQL interpreter: JOIN, GROUP BY, non-ID ORDER BY, nested Boolean expressions, NOT clauses, LIKE and other general SQL functions are not supported. Use the SQLite3 virtual table mode (see below) when broader SQL support is required.
 
 ### 7.6.3. Persistence Options
 
@@ -394,7 +416,7 @@ end;
 
 ### 7.6.4. Virtual Table Mode
 
-Register in-memory as virtual table for SQL access:
+Register in-memory storage as a SQLite3 virtual table for joins or more general SQL access:
 
 ```pascal
 // For SQL joins, register as virtual table BEFORE server creation

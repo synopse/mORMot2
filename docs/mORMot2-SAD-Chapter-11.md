@@ -116,8 +116,10 @@ end;
 
 **Use cases:**
 - Testing without database setup
-- Simple CRUD + authentication
-- Services with minimal ORM needs
+- CRUD, authentication and services with in-memory ORM storage
+- Native single-table SELECT queries with AND/OR filters, ID ordering and pagination
+
+See [Chapter 7.6](mORMot2-SAD-Chapter-07.md#76-in-memory-storage) for the supported query dialect. Use SQLite3 when joins or more general SQL processing are needed.
 
 ### 11.2.4. TRestServerRemoteDB (Proxy)
 

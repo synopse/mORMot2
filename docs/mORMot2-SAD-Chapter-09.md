@@ -13,7 +13,7 @@ mORMot provides native access to NoSQL databases, with MongoDB as the primary su
 | Engine | Unit | Description |
 |--------|------|-------------|
 | MongoDB | `mormot.db.nosql.mongodb` | Full ODM support |
-| In-Memory | `mormot.orm.storage` | `TObjectList` with JSON/binary persistence |
+| In-Memory | `mormot.orm.storage` | Native single-table queries over hashed `TOrm` arrays, with JSON/binary persistence |
 
 ### 9.1.2. MongoDB Advantages
 

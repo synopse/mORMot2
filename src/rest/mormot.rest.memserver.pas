@@ -159,12 +159,10 @@ type
   // - this server will use TRestStorageInMemory instances to handle
   // the data in memory, and optionally persist the data on disk as JSON or
   // binary files
-  // - so it will not handle all SQL requests, just basic CRUD commands and
-  // most simple SELECT with a single where clause, on a single table
-  // - at least, it will compile as a TRestServer without complaining for
-  // pure abstract methods; it can be used to host some services if database
-  // and ORM needs are basic (e.g. if only authentication and CRUD are needed),
-  // without the need to link the SQLite3 engine
+  // - supports CRUD and single-table SELECT with AND/OR filters, ID ordering,
+  // LIMIT/OFFSET, COUNT(*) and unfiltered integer MAX() (see TRestStorageInMemory)
+  // - use it for ORM and services, including authentication, without linking
+  // SQLite3; use TRestServerDB for joins or more general SQL processing
   TRestServerFullMemory = class(TRestServer)
   protected
     function GetBinaryFile: boolean;
@@ -211,9 +209,8 @@ type
 // (could be either JSON or compressed Binary format on disk)
 // - you can define a particular external engine by using a custom class -
 // by default, it will create a TRestStorageInMemory instance
-// - this data handles basic REST commands, since no complete SQL interpreter
-// can be implemented by TRestStorage; to provide full SQL process,
-// you should better use a Virtual Table class, inheriting e.g. from
+// - supports CRUD and single-table SELECT as documented in TRestStorageInMemory;
+// for joins and more general SQL processing use a Virtual Table class, e.g.
 // TOrmVirtualTableAutoID associated with TOrmVirtualTableJson/Binary
 // via a Model.VirtualTableRegister() call before TRestServer.Create
 // - you can use this method to change the filename of an existing storage

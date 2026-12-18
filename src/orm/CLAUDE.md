@@ -207,7 +207,9 @@ type
 | **TRestOrmServerDB** (SQLite3) | Embedded, single-server | Fast, ACID, SQL joins, FTS | No horizontal scaling |
 | **TRestStorageExternal** | Enterprise SQL DB | Scalable, existing infra | Connection overhead |
 | **TRestStorageMongoDB** | Document store, sharding | Flexible schema, horizontal scaling | No SQL joins |
-| **TRestStorageInMemory** | Caching, temp data | Fastest, JSON/binary persistence | RAM-limited, no ACID |
+| **TRestStorageInMemory** | In-memory ORM, caching, tests | Native AND/OR filters, ID ordering, hash indexes, JSON/binary persistence | RAM-limited, no disk ACID, no native joins |
+
+See [the native in-memory SQL dialect](../../docs/mORMot2-SAD-Chapter-07.md#76-in-memory-storage) for supported queries and remaining limitations.
 
 ## Unit Dependencies
 

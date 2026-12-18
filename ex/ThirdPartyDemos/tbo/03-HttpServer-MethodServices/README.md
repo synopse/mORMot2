@@ -60,7 +60,7 @@ https://www.domain.de/Shop/ArticleBuy?ArticleID=123&AccessToken=xyz
 
 These descendants of the `TRestServer` class are currently available in mORMot:
 
-- `TRestServerFullMemory` - The ideal gateway to the outside world. This lightweight class implements a fast in-memory engine with basic CRUD functions for the ORM. It is entirely sufficient to handle authentication and host services in a standalone manner. Functionality that is not available is also not a target for attack.
+- `TRestServerFullMemory` - The ideal gateway to the outside world. This lightweight class implements a fast in-memory ORM engine with CRUD and native single-table SELECT queries, including AND/OR filters, ID ordering and pagination. It is entirely sufficient to handle authentication and host services in a standalone manner. Functionality that is not available is also not a target for attack.
 - `TRestServerDB` - This class is the most important of its kind and hosts a SQLite engine as the central database layer. Your possibilities were already shown in the first article of the series.
 
 ### 2) Connection protocol 

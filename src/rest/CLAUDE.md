@@ -123,8 +123,8 @@ Key classes:
 
 Use cases:
 - Testing without SQLite3 dependency
-- Simple CRUD + authentication scenarios
-- Services with minimal ORM needs
+- CRUD, authentication and services with in-memory ORM storage
+- [Native single-table SELECT](../../docs/mORMot2-SAD-Chapter-07.md#76-in-memory-storage) with AND/OR filters, ID ordering and pagination
 - JSON or binary persistence to disk
 
 ### mormot.rest.sqlite3.pas (16KB)

@@ -73,7 +73,7 @@ Server-Side Object-Relational-Mapping (ORM) Process
 Server-Side Storage Process using JSON or Binary Persistence
 - Virtual Table ORM Support
 - `TRestStorage` Abstract Class for ORM/REST Storage
-- `TRestStorageInMemory` as Stand-Alone JSON/Binary Storage
+- `TRestStorageInMemory` Stand-Alone JSON/Binary Storage
 - `TOrmVirtualTableJSON`/`TOrmVirtualTableBinary` Virtual Tables
 - `TRestStorageRemote` for CRUD Redirection
 - `TRestStorageShard` as Abstract Sharded Storage Engine

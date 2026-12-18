@@ -133,8 +133,7 @@ type
   /// this test case will test most functions, classes and types defined and
   // and implemented in the mormot.db.raw.sqlite3 unit, i.e. the SQLite3 engine
   // with a memory-based approach
-  // - this class will also test the TRestStorage class, and its
-  // 100% Delphi simple database engine
+  // - this class will also test TRestStorage and its native in-memory SQL engine
   TTestSqliteMemory = class(TTestSQLite3Engine)
   protected
     function CreateShardDB(maxshard: Integer): TRestServer;
@@ -155,7 +154,7 @@ type
     procedure BatchUpdate;
     /// rejected INSERTs with automatic and explicitly assigned IDs
     procedure InsertFailure;
-    /// persist partial updates and deletions of the last in-memory records
+    /// persist partial updates and deletions, and validate native in-memory SQL
     procedure StorageTrackChanges;
     /// detect failed and partially applied tracking batches
     procedure StorageTrackChangesFailure;
@@ -1800,7 +1799,12 @@ begin
               check(Client.Orm.Retrieve(aStatic.ID[i], V), 'test statement+bind speed');
               check(V.SameRecord(aStatic.Items[i]), 'static retrieve');
             end;
-            // test our 'REST-minimal' SELECT statement SQL engine
+            // test our native in-memory SELECT statement engine
+            // compound text comparison, collation, projection and no duplicates
+            CheckEqual(aStatic.EngineList(0,
+              'select ID,LastName from People where LastName="morse" or LastName="MORSE" limit 2'),
+              aStatic.EngineList(0,
+              'select ID,LastName from People where LastName="Morse" limit 2'));
             Direct('/root/People?select=%2A&where=id%3D012', $96F68454);
             Direct('/root/People?select=%2A&where=id%3D:(012):', $96F68454);
             Direct('/root/People?select=%2A&where=LastName%3D%22M%C3%B4net%22', $BBDCF3A6);
@@ -3124,7 +3128,8 @@ var
   ids: TIDDynArray;
   values: TSqlVarDynArray;
 
-  procedure CheckQuery(const SQL: RawUtf8; const expected: array of integer);
+  procedure CheckQuery(const SQL: RawUtf8; const expected: array of integer;
+    Expand: boolean = true);
   var
     t: TOrmTableJson;
     json: RawUtf8;
@@ -3132,10 +3137,15 @@ var
     j: integer;
   begin
     rows := -1;
-    json := storage.EngineList(ndx, SQL, true, @rows);
+    if Expand then
+      json := storage.EngineList(ndx, SQL, true, @rows)
+    else
+      json := mem.Orm.ExecuteJson([storage.StoredClass], SQL, false, @rows);
     if not Check(json <> '') then
       exit;
-    CheckEqual(rows, length(expected));
+    CheckEqual(rows, length(expected), SQL);
+    if not Expand then
+      CheckEqual(ord(json[1]), ord('{'), SQL);
     t := TOrmTableJson.Create('', json);
     try
       if CheckEqual(t.RowCount, length(expected)) then
@@ -3161,6 +3171,8 @@ begin
       r := TOrmTracked.Create;
       try
         Check(storage.TrackChangesAndFlush, 'initially empty');
+        CheckQuery('select ID from Tracked where ID=1 or X=2 order by ID', []);
+        CheckQuery('select count(*) from Tracked where ID=1 or X=2', [0]);
         CheckEqual(storage.EngineAdd(ndx, '{"ID":42,"X":1,"Y":10}'), 42);
         Check(storage.TrackChangesAndFlush);
         CheckEqual(db.Orm.TableRowCount(TOrmTracked), 1);
@@ -3222,6 +3234,8 @@ begin
         CheckQuery('select ID from Tracked where ID>1 and ID<=3', [2, 3]);
         CheckQuery('select ID from Tracked where ID<3 and ID>=1 order by ID desc', [2, 1]);
         CheckQuery('select ID from Tracked where ID>=3 and ID<3', []);
+        CheckQuery('select ID from Tracked where ID>1 and ID<3', [2]);
+        CheckQuery('select ID from Tracked where ID>=2 and ID<=2', [2]);
         CheckQuery('select ID from Tracked where ID>9223372036854775807 and ID<=3', []);
         CheckQuery('select count(*) from Tracked where ID>1 and ID<=3', [2]);
         CheckQuery('select ID from Tracked where X>=2 and X<3', [2]);
@@ -3237,9 +3251,23 @@ begin
         CheckQuery('select ID from Tracked where ID=1 or ID>=1 and ID<=2', [1, 2]);
         CheckQuery('select count(*) from Tracked where X>=2 or Y>=20', [2]);
         CheckQuery('select ID from Tracked where ID=99 or X=99', []);
+        CheckQuery('select count(*) from Tracked where ID=99 or X=99', [0]);
+        CheckQuery('select ID from Tracked where ID<2 and X=99 or ID=2 and Y=20 or ID=3',
+          [2, 3]);
+        CheckQuery('select ID from Tracked where ID!=2 or X=2', [1, 2, 3]);
+        CheckQuery('select X from Tracked where ID=3 or ID=1 order by ID desc', [3, 1]);
+        // also exercise compact JSON through the public ORM API
+        mem.NoAjaxJson := true;
+        CheckQuery('select Y from Tracked where ID=1 or X=3 order by ID desc', [30, 10], false);
+        CheckQuery('select ID from Tracked where ID=1 or ID=3 limit 1 offset 2', [], false);
+        mem.NoAjaxJson := false;
         CheckQuery('select ID from Tracked where ID<=2 or Y=30 order by ID desc limit 1 offset 1',
           [2]);
         Check(storage.EngineList(ndx, 'select ID from Tracked order by X') = '');
+        Check(storage.EngineList(ndx, 'select ID from Tracked order by ID,X') = '');
+        Check(storage.EngineList(ndx, 'select ID from Tracked where (ID=1 or ID=2) and X=1') = '');
+        Check(storage.EngineList(ndx, 'select ID from Tracked where ID=1 and not X=1') = '');
+        Check(storage.EngineList(ndx, 'select ID from Tracked where ID in (1,2) and X=1') = '');
         // sorted ID ranges, with existing and missing IDs and LIMIT/OFFSET
         CheckEqual(storage.SearchIndex('ID', '2', true, opGreaterThan), 2);
         CheckEqual(storage.SearchIndex('ID', '2', true, opGreaterThanOrEqualTo), 1);
@@ -3329,6 +3357,13 @@ begin
       CheckQuery('select ID from TrackedUnique where Code=2 and Code=3', []);
       CheckQuery('select ID from TrackedUnique where Code=99 or ID=1', [1]);
       CheckQuery('select ID from TrackedUnique where Code=2 or Y is null', [2, 3]);
+      CheckQuery('select count(*) from TrackedUnique where Code=2 or Y is null', [2]);
+      CheckQuery('select count(*) from TrackedUnique where Code=2 and Y is null', [1]);
+      CheckQuery('select count(*) from TrackedUnique where Code=99 and X>=0', [0]);
+      CheckQuery('select ID from TrackedUnique where Code=2 and X>=20 offset 1', []);
+      CheckQuery('select ID from TrackedUnique where Code=2 and X>=20 order by ID desc', [2]);
+      CheckQuery('select ID from TrackedUnique where Code<>2 and Y is null', [3]);
+      CheckQuery('select ID from TrackedUnique where Y is not null or Code=2', [1, 2]);
       CheckQuery('select ID from TrackedUnique where X>=0 and Y is null order by ID desc',
         [3, 2]);
       SetLength(values, 3);
@@ -3368,6 +3403,14 @@ begin
         CheckQuery('select count(*) from TrackedUnique where ID>1 and X>=0', [2]);
         CheckQuery('select ID from TrackedUnique where Code=2 or ID=3', [3, 2]);
         CheckQuery('select ID from TrackedUnique where Code=2 or ID=3 order by ID', [2, 3]);
+        CheckQuery('select ID from TrackedUnique where Code=2 or ID=3 order by ID desc limit 1 offset 1',
+          [2]);
+        CheckQuery('select ID from TrackedUnique where ID>1 and ID<=3 order by ID desc offset 1',
+          [2]);
+        CheckQuery('select ID from TrackedUnique where ID>=2 and ID<=2', [2]);
+        CheckQuery('select ID from TrackedUnique where ID in (2,99,3)', [2, 3]);
+        CheckQuery('select max(ID) from TrackedUnique', [3]);
+        CheckQuery('select max(X) from TrackedUnique', [10]);
         SetLength(ids, 3);
         ids[0] := 1;
         ids[1] := 2;
