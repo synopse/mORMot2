@@ -288,6 +288,18 @@ type
     procedure InMemoryVirtual;
   end;
 
+  // Standalone native ORM versus SQLite3 on read-mostly workloads.
+  TTestReadMostlyEngine = class(TSynTestCase)
+  protected
+    procedure RunWorkload(Count: integer; Native, Binary, Wal: boolean);
+    procedure RunSizes(Native, Binary, Wal: boolean);
+  published
+    procedure NativeJson;
+    procedure NativeBinary;
+    procedure SqliteMemory;
+    procedure SqliteWal;
+  end;
+
   TTestDatabaseExternalAbstract = class(TTestDatabaseAbstract)
   protected
     Props: TSQLDBConnectionProperties;
@@ -773,6 +785,223 @@ begin
 end;
 
 
+{ TTestReadMostlyEngine }
+
+procedure TTestReadMostlyEngine.RunWorkload(Count: integer;
+  Native, Binary, Wal: boolean);
+const
+  QUERIES = 200;
+  UPDATES = 20;
+var
+  Server: TRestServer;
+  Model: TOrmModel;
+  V: TOrmSample;
+  Timer: TPrecisionTimer;
+  fn: TFileName;
+  i, k, q, n, expected: integer;
+  where: RawUtf8;
+
+  function OpenServer: TRestServer;
+  begin
+    Model := TOrmModel.Create([TOrmSample]);
+    try
+      if Native then
+        result := TRestServerFullMemory.Create(Model, fn, Binary)
+      else
+        result := TRestServerDB.Create(Model, fn);
+      Model.Owner := result;
+    except
+      Model.Free;
+      raise;
+    end;
+    if Wal then
+    begin
+      TRestServerDB(result).DB.LockingMode := lmNormal;
+      TRestServerDB(result).DB.WALMode := true;
+      TRestServerDB(result).DB.Synchronous := smNormal;
+    end;
+  end;
+
+  procedure FlushSnapshot;
+  begin
+    (Server.OrmInstance as TRestOrmServerFullMemory).UpdateToFile;
+  end;
+
+  procedure Report(const Name: RawUtf8; Operations: integer);
+  begin
+    NotifyTestSpeed('% (% rows)', [Name, Count], Operations, 0, @Timer);
+  end;
+
+begin
+  EnsureDirectoryExists(Executable.ProgramFilePath + 'db', nil, {noexpand=}true);
+  if Native or Wal then
+  begin
+    fn := FormatString('%db%readmostly-%.%.db', [Executable.ProgramFilePath,
+      PathDelim, Owner.CurrentMethodInfo^.MethodName, Count]);
+    DeleteFile(fn);
+    DeleteFile(fn + '.tmp');
+    DeleteFile(fn + '-wal');
+    DeleteFile(fn + '-shm');
+  end
+  else
+    fn := SQLITE_MEMORY_DATABASE_NAME;
+  V := TOrmSample.Create;
+  Server := nil;
+  try
+    Server := OpenServer;
+    Server.Server.CreateMissingTables;
+    // Same deterministic dataset for every engine; setup is not timed.
+    for i := 1 to Count do
+    begin
+      V.FirstName := Int32ToUtf8(i);
+      V.LastName := V.FirstName;
+      V.Amount := i;
+      CheckEqual(Server.Orm.Add(V, true), i);
+    end;
+    if Native then
+    begin
+      Timer.Start;
+      FlushSnapshot;
+      Report('initial snapshot', 1);
+    end;
+    Server.Server.Cache.Flush;
+    if not Native then
+      TRestServerDB(Server).DB.CacheFlush;
+    Timer.Start;
+    for i := 1 to Count do
+    begin
+      Check(Server.Orm.Retrieve(i, V));
+      CheckEqual(V.IDValue, i);
+    end;
+    Report('retrieve ID', Count);
+    for q := 0 to 3 do
+    begin
+      Timer.Start;
+      for i := 0 to QUERIES - 1 do
+      begin
+        k := 1 + (i * 37) mod (Count - 20);
+        case q of
+          0: begin
+               where := FormatUtf8('ID=% and Amount=%', [k, k]);
+               expected := 1;
+             end;
+          1: begin
+               where := FormatUtf8('Amount>=% and Amount<%', [k, k + 5]);
+               expected := 5;
+             end;
+          2: begin
+               where := FormatUtf8('Amount=% or Amount=% and ID=%',
+                 [k, k + 1, k + 1]);
+               expected := 2;
+             end;
+        else
+          begin
+            where := FormatUtf8('ID>=% and ID<% order by ID desc limit 5 offset 2',
+              [k, k + 10]);
+            expected := 5;
+          end;
+        end;
+        Check(V.FillPrepare(Server.Orm, where));
+        n := 0;
+        while V.FillOne do
+        begin
+          if q = 3 then
+            CheckEqual(V.IDValue, k + 7 - n);
+          inc(n);
+        end;
+        CheckEqual(n, expected);
+        V.FillClose;
+      end;
+      case q of
+        0: Report('indexed AND', QUERIES);
+        1: Report('scan AND', QUERIES);
+        2: Report('scan OR', QUERIES);
+        3: Report('ID pagination', QUERIES);
+      end;
+    end;
+    {$ifdef UNIK}
+    Timer.Start;
+    for i := 1 to QUERIES do
+    begin
+      Check(V.FillPrepare(Server.Orm, 'LastName=? and Amount=?', [],
+        [Int32ToUtf8(i), i]));
+      Check(V.FillOne);
+      CheckEqual(V.IDValue, i);
+      Check(not V.FillOne);
+      V.FillClose;
+    end;
+    Report('unique AND', QUERIES);
+    {$endif UNIK}
+    // One small burst of changes; snapshots are timed separately from updates.
+    Timer.Start;
+    for i := 1 to UPDATES do
+    begin
+      Check(Server.Orm.Retrieve(i, V));
+      V.Amount := -i;
+      Check(Server.Orm.Update(V));
+    end;
+    Report('retrieve and update', UPDATES);
+    if Native then
+    begin
+      Timer.Start;
+      FlushSnapshot;
+      Report('modified snapshot', 1);
+      Timer.Start;
+      for i := 1 to QUERIES do
+        FlushSnapshot;
+      Report('unchanged flush', QUERIES);
+    end;
+    if Native or Wal then
+    begin
+      FreeAndNil(Server);
+      Timer.Start;
+      Server := OpenServer;
+      Report('reopen', 1);
+      Check(Server.Orm.Retrieve(UPDATES, V));
+      Check(V.Amount = -UPDATES);
+      Check(Server.Orm.Retrieve(Count, V));
+      Check(V.Amount = Count);
+    end;
+  finally
+    Server.Free;
+    V.Free;
+    if Native or Wal then
+    begin
+      DeleteFile(fn);
+      DeleteFile(fn + '.tmp');
+      DeleteFile(fn + '-wal');
+      DeleteFile(fn + '-shm');
+    end;
+  end;
+end;
+
+procedure TTestReadMostlyEngine.RunSizes(Native, Binary, Wal: boolean);
+begin
+  RunWorkload(1000, Native, Binary, Wal);
+  RunWorkload(10000, Native, Binary, Wal);
+end;
+
+procedure TTestReadMostlyEngine.NativeJson;
+begin
+  RunSizes(true, false, false);
+end;
+
+procedure TTestReadMostlyEngine.NativeBinary;
+begin
+  RunSizes(true, true, false);
+end;
+
+procedure TTestReadMostlyEngine.SqliteMemory;
+begin
+  RunSizes(false, false, false);
+end;
+
+procedure TTestReadMostlyEngine.SqliteWal;
+begin
+  RunSizes(false, false, true);
+end;
+
+
 { TTestDatabaseExternalAbstract }
 
 function TTestDatabaseExternalAbstract.ModelCreate: TOrmModel;
@@ -1229,6 +1458,7 @@ begin
   //exit;
   AddCase(TTestDirectSqliteEngine);
   AddCase(TTestInMemoryEngine);
+  AddCase(TTestReadMostlyEngine);
 end;
 
 procedure TTestDatabaseBenchmark.ExternalDatabaseAccess;
