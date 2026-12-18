@@ -3074,12 +3074,13 @@ var
   b: PFieldBits;
   off, i, firstAdd, afterAdd: PtrInt;
   status: integer;
-  ok: boolean;
+  ok, canenter: boolean;
   results: TIDDynArray;
   log: ISynLog;
-  p, pEnd: POrm; // this is the fastest pattern to iterate over the list
+  p, pEnd, pFirst: POrm; // this is the fastest pattern to iterate over the list
 begin
   result := true; // success (may be no write at all)
+  canenter := LogClass.HasLevel([sllEnter]);
   batch := nil;
   try
     // fill the batch instance with pending tracked changes
@@ -3101,17 +3102,27 @@ begin
       if fTrackChangesDeletedCount > 10000 then
         fTrackChangesDeleted := nil;  // release memory only if > 16KB
       fTrackChangesDeletedCount := 0; // flush
-      // first loop is for all Add() - to generate multi-insert if possible
       p := pointer(fValue);
       pEnd := p;
       inc(pEnd, fCount); // also safe when fValue is nil or full
+      // skip the clean prefix - no Add/Update loop if all records are clean
+      while p <> pEnd do
+      begin
+        b := pointer(PAnsiChar(p^) + off);
+        if not IsZero(b^) then
+          break;
+        inc(p);
+      end;
+      pFirst := p;
+      // first loop is for all Add() - to generate multi-insert if possible
       while p <> pEnd do
       begin
         b := pointer(PAnsiChar(p^) + off);
         if IsAllFields(b^) then
         begin
-          if log = nil then // only start logging if something is to be written
-            logclass.EnterLocal(log, self, 'TrackChangesAndFlush Add');
+          if canenter and
+             (log = nil) then // only start logging if something is to be written
+            LogClass.EnterLocal(log, self, 'TrackChangesAndFlush Add');
           if batch.Add(p^, {senddata=}true, {forceid=}true, ALL_FIELDS, true) < 0 then
             result := false;
           FillZero(b^); // flush
@@ -3119,14 +3130,16 @@ begin
         inc(p);
       end;
       // next loop is for all Update() - not worth regrouping by fieldbits
-      p := pointer(fValue);
+      if pFirst <> pEnd then
+        p := pointer(fValue); // Add() may have triggered changes before pFirst
       while p <> pEnd do
       begin
         b := pointer(PAnsiChar(p^) + off);
         if not IsZero(b^) then
         begin
-          if log = nil then
-            logclass.EnterLocal(log, self, 'TrackChangesAndFlush Update');
+          if canenter and
+             (log = nil) then
+            LogClass.EnterLocal(log, self, 'TrackChangesAndFlush Update');
           if batch.Update(p^, b^, {DoNotAutoComputeFields=}true) < 0 then
             result := false;
           FillZero(b^); // flush
@@ -3137,7 +3150,7 @@ begin
       StorageUnLock;
     end;
     if not result then
-      logclass.Add.Log(sllError,
+      LogClass.Add.Log(sllError,
         'TrackChangesAndFlush: rejected operation(s) during batch preparation', self);
     // send the pending data as batch in the background thread
     if batch.Count > 0 then
@@ -3146,7 +3159,7 @@ begin
       if (status <> HTTP_SUCCESS) or
          (length(results) <> batch.Count) then
       begin
-        logclass.Add.Log(sllError,
+        LogClass.Add.Log(sllError,
           'TrackChangesAndFlush: BatchSend status=% results=% expected=%',
           [status, length(results), batch.Count], self);
         result := false;
@@ -3166,7 +3179,7 @@ begin
             ok := results[i] = HTTP_SUCCESS;
           if not ok then
           begin
-            logclass.Add.Log(sllError,
+            LogClass.Add.Log(sllError,
               'TrackChangesAndFlush: BatchSend results[%]=% (delete=% add=% update=%)',
               [i, results[i], batch.DeleteCount, batch.AddCount, batch.UpdateCount], self);
             result := false;

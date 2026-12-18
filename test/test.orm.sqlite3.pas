@@ -3172,12 +3172,23 @@ begin
         end;
         Check(storage.TrackChangesAndFlush);
         CheckEqual(db.Orm.TableRowCount(TOrmTracked), 3);
+        Check(storage.TrackChangesAndFlush, 'idle non-empty storage');
+        Check(storage.EngineUpdate(ndx, 3, '{"Y":31}'));
+        Check(storage.TrackChangesAndFlush, 'update after clean records');
         for i := 1 to 3 do
         begin
           Check(db.Orm.Retrieve(i, r));
           CheckEqual(r.X, i);
-          CheckEqual(r.Y, i * 10);
+          if i = 3 then
+            CheckEqual(r.Y, 31)
+          else
+            CheckEqual(r.Y, i * 10);
           Check(storage.EngineDelete(ndx, i));
+          if i = 1 then
+          begin
+            Check(storage.TrackChangesAndFlush, 'delete with clean records');
+            CheckEqual(db.Orm.TableRowCount(TOrmTracked), 2);
+          end;
         end;
         CheckEqual(storage.Count, 0);
         Check(storage.TrackChangesAndFlush, 'delete all rows');
