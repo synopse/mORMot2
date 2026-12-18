@@ -2519,6 +2519,9 @@ begin
   {$endif CPUX86}
 end;
 
+const
+  TRACK_DELETED_SCAN_MAX = 64; // trigger eventual O(log(n)) algo
+
 function TRestStorageInMemory.DeleteOne(aIndex: integer): boolean;
 var
   f: PtrInt;
@@ -2549,7 +2552,8 @@ begin
       else
         fMaxID := FindMaxID(pointer(fValue), fCount);
     if (fTrackChangesFieldBitsOffset <> 0) and
-       not Int64ScanExists(pointer(fTrackChangesDeleted), fTrackChangesDeletedCount, id) then
+       ((fTrackChangesDeletedCount >= TRACK_DELETED_SCAN_MAX) or
+        not Int64ScanExists(pointer(fTrackChangesDeleted), fTrackChangesDeletedCount, id)) then
       AddInt64(fTrackChangesDeleted, fTrackChangesDeletedCount, id);
       // note: any previous Add/Update are deleted with rec since TrackChanges
       // is part of it - no need to manually clean them
@@ -3101,9 +3105,13 @@ begin
       batch := TRestBatch.Create(fTrackChangesPersistence, fStoredClass);
       fTrackChangesAndFlushRunning := true; // protected by StorageLock
       // delete any previous value before any Add/Update
+      if fTrackChangesDeletedCount > TRACK_DELETED_SCAN_MAX then
+        QuickSortInt64(pointer(fTrackChangesDeleted), 0, fTrackChangesDeletedCount - 1);
       for i := 0 to fTrackChangesDeletedCount - 1 do
-        if batch.Delete(fTrackChangesDeleted[i]) < 0 then
-          result := false;
+        if (i = 0) or
+           (fTrackChangesDeleted[i] <> fTrackChangesDeleted[i - 1]) then
+          if batch.Delete(fTrackChangesDeleted[i]) < 0 then
+            result := false;
       if fTrackChangesDeletedCount > 10000 then
         fTrackChangesDeleted := nil;  // release memory only if > 16KB
       fTrackChangesDeletedCount := 0; // flush
