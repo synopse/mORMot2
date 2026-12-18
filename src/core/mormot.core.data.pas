@@ -9341,8 +9341,8 @@ begin
     {$endif DYNARRAYHASH_16BIT}
       fHashTableStore[ndx] := n;
   end;
-  // adjust all stored indexes (using SSE2/AVX2 on x86_64)
-  if fDynArray^.GetCount > 1 then // Count not yet decremented
+  // adjust all stored indexes (using SSE2/AVX2 on x86_64) except at the tail
+  if aArrayIndex < fDynArray^.GetCount - 1 then // Count not yet decremented
     {$ifdef DYNARRAYHASH_16BIT}
     if hash16bit in fState then
       DynArrayHashTableAdjust16(pointer(fHashTableStore), aArrayIndex, fHashTableSize)

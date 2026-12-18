@@ -1690,6 +1690,11 @@ begin
   AmountDA.ForceReHash;
   for i := 1 to length(AmountCollection) do
     Check(AmountDA.FindHashed(i) = i - 1);
+  i := 100;
+  Check(AmountDA.FindHashedAndDelete(i) = 99);
+  Check(AmountDA.FindHashed(i) < 0);
+  i := 99;
+  Check(AmountDA.FindHashed(i) = 98);
   // default Init() will hash and compare the WHOLE binary content, i.e. 8 bytes
   AmountIDA1.Init(TypeInfo(TAmountIDynArray), AmountICollection);
   Check(AmountIDA1.Info.Parser = ptDynArray);
@@ -1832,6 +1837,13 @@ begin
       CheckSame(Cities[j].Longitude, i * 6.13);
     end;
   end;
+  // delete the last item without shifting any remaining hash indexes
+  N := IntToString(CITIES_MAX);
+  j := ACities.Count - 1;
+  Check(ACities.FindHashedAndDelete(N) = j);
+  Check(ACities.FindHashed(N) < 0);
+  N := IntToString(CITIES_MAX - 1);
+  Check(ACities.FindHashed(N) = j - 1);
 end;
 
 type
