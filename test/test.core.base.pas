@@ -1155,6 +1155,7 @@ const
       for k := 0 to 1 do
       begin
         DeleteFile(fn);
+        fn := TemporaryFileName(WorkDir, 'test-settings', 'ini');
         if k = 1 then
           Check(FileFromString('', fn));
         a.SettingsOptions := [];

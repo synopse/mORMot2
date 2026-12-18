@@ -1432,10 +1432,11 @@ begin
   CheckEqual(StringFromFile(source), bytes);
   // The native reader collapses empty input and read failure to an empty
   // result; the file API reports jeRead instead of replacing output with it.
-  source := FileName('empty.txt');
   o := JopOptions(jfText, jfText);
   for i := 0 to 3 do
   begin
+    source := FileName(ExtractFileName(
+      TemporaryFileName(fFolder, 'empty', 'txt')));
     case i of
       0: bytes := '';
       1: bytes := TestJopBytes('efbbbf');
@@ -1609,6 +1610,10 @@ var
 
   procedure Compare(const A, B: RawUtf8; Expected: boolean);
   begin
+    left := FileName(ExtractFileName(
+      TemporaryFileName(fFolder, 'compare-left', 'jsonc')));
+    right := FileName(ExtractFileName(
+      TemporaryFileName(fFolder, 'compare-right', 'json')));
     Check(FileFromString(A, left));
     Check(FileFromString(B, right));
     equal := not Expected;
@@ -1621,8 +1626,6 @@ var
   end;
 
 begin
-  left := FileName('compare-left.jsonc');
-  right := FileName('compare-right.json');
   Compare('{a:1,b:"two"}', '{ "a" : 1, "b" : "two" } // end'#10, true);
   Compare('{"a":1,"b":2}', '{"b":2,"a":1}', false);
   Compare('{"a":1}', '{"a":2}', false);
@@ -1634,6 +1637,8 @@ begin
   equal := true;
   Check(JopCompareFiles(fFolder + 'missing.json', right, equal) = jeNoSource);
   CheckNot(equal);
+  left := FileName(ExtractFileName(
+    TemporaryFileName(fFolder, 'compare-empty', 'jsonc')));
   Check(FileFromString('', left));
   equal := true;
   Check(JopCompareFiles(left, right, equal) = jeRead);

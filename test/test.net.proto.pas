@@ -118,7 +118,7 @@ type
     // for HttpProxyServer
     proxysmall, proxybig, proxyfresh: RawByteString;
     proxyfreshmod: RawUtf8;
-    proxyget, proxyhead, proxyevent, proxyseq: integer;
+    proxyget, proxyhead, proxyevent: integer;
     // for HttpFastCgi
     fcgibig: RawByteString;
     fcgirequests: integer;
@@ -18809,13 +18809,13 @@ var
   end;
 
   procedure NewProxyFile(const Content: RawUtf8; var Name: TFileName;
-    const Ext: TFileName = '.json');
+    const Ext: TFileName = 'json');
   begin
     if Name <> '' then
       DeleteFile(Name);
     // on Windows 11, accessing the same file in a loop fails sometimes with
     // ERROR_SHARING_VIOLATION - ensure transient genuine file for each test
-    Name := MakeString([TempDir, 'proxy-', InterlockedIncrement(proxyseq), Ext]);
+    Name := TemporaryFileName(TempDir, 'proxy', Ext);
     Check(FileFromString(Content, Name), Name);
   end;
 
@@ -18906,7 +18906,7 @@ var
     begin
       Join([prefix, Extra, '}'], content);
       result := '';
-      NewProxyFile(content, result, '');
+      NewProxyFile(content, result, 'tmp');
       CheckEqual(StringFromFile(result), content, Extra);
     end;
 
@@ -19165,7 +19165,7 @@ var
           'X-Policy-Copy: $http_user_agent'#10'}'#10 +
           'response-headers: {'#10'+Set-Cookie: ["a=1", "b=2"]'#10 +
           '?X-Policy-Default: yes'#10'Server: null'#10'}'#10 +
-          '}'#10']', name, '.hjson');
+          '}'#10']', name, 'hjson');
         CheckEqual(parsed.AddFromFile(name), 1, 'HJson route with comments');
         if Check(length(parsed.Url) = 4) then
         begin
@@ -19181,7 +19181,7 @@ var
         for j := 0 to high(BAD_POLICY) do
         begin
           NewProxyFile('{"path":"/invalid","source":"' + ORIGIN +
-            '","reverse-proxy":true,"request-headers":' + BAD_POLICY[j] + '}', name, '.hjson');
+            '","reverse-proxy":true,"request-headers":' + BAD_POLICY[j] + '}', name, 'hjson');
           bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
           TSynLog.Family.ExceptionIgnoreCurrentThread := true;
           try
@@ -19199,7 +19199,7 @@ var
         end;
         NewProxyFile('{"path":"/invalid","source":"' + ORIGIN +
           '","reverse-proxy":true,"response-headers":' +
-          '{"X-Ssl-Authenticated":"$ssl_client_verify"}}', name, '.hjson');
+          '{"X-Ssl-Authenticated":"$ssl_client_verify"}}', name, 'hjson');
         bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
         TSynLog.Family.ExceptionIgnoreCurrentThread := true;
         try
@@ -19217,7 +19217,7 @@ var
         NewProxyFile('['#10'{'#10'path: "/rollback"'#10 +
           'source: "' + ORIGIN + '"'#10'}'#10'{'#10 +
           'path: "/invalid"'#10'source: "' + ORIGIN + '"'#10 +
-          'options: ["no-folder-index"]'#10'}'#10']', name, '.hjson');
+          'options: ["no-folder-index"]'#10'}'#10']', name, 'hjson');
         bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
         TSynLog.Family.ExceptionIgnoreCurrentThread := true;
         try
@@ -19233,7 +19233,7 @@ var
         end;
         CheckEqual(length(parsed.Url), 4, 'HJson route rollback');
         // A failed normalization must not load a valid-looking partial prefix.
-        NewProxyFile('{path: /invalid'#10'source: ' + ORIGIN + #10'}]', name, '.hjson');
+        NewProxyFile('{path: /invalid'#10'source: ' + ORIGIN + #10'}]', name, 'hjson');
         bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
         TSynLog.Family.ExceptionIgnoreCurrentThread := true;
         try
@@ -19251,7 +19251,7 @@ var
       if KebabCase then
       begin
         NewProxyFile('{path: /redirect'#10'host: EXAMPLE.test'#10 +
-          'redirect: "https://fixed.example$request_uri"'#10'return-status: 308'#10'}', name, '.hjson');
+          'redirect: "https://fixed.example$request_uri"'#10'return-status: 308'#10'}', name, 'hjson');
         CheckEqual(parsed.AddFromFile(name), 1, 'source-less HJson redirect');
         route := parsed.Url[high(parsed.Url)];
         CheckEqual(route.Host, 'EXAMPLE.test');
@@ -19266,7 +19266,7 @@ var
             3: json := '{"path":"/invalid","redirect":"/a","source":"http://localhost"}';
             4: json := '{"path":"/invalid","redirect":"/a","response-headers":{"Location":"/b"}}';
           end;
-          NewProxyFile(json, name, '.hjson');
+          NewProxyFile(json, name, 'hjson');
           bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
           TSynLog.Family.ExceptionIgnoreCurrentThread := true;
           try

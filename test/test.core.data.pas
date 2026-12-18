@@ -11724,7 +11724,7 @@ const
     end;
 
   begin
-    fn := WorkDir + 'test-settings-load.' + Ext;
+    fn := TemporaryFileName(WorkDir, 'test-settings-load', Ext);
     a := TSettingsFileTest.Create;
     try
       a.Port := 80;
@@ -15403,7 +15403,7 @@ var
       i := NameToIndex('REP1\twO.exe');
       Check(i = 4, 'unzip8');
       Check(UnZip(i) = Data, 'unzip6');
-      tmpFN := WorkDir + 'mormot2zipformat.tmp';
+      tmpFN := TemporaryFileName(WorkDir, 'mormot2zipformat');
       Check(UnZip('REP1\one.exe', tmpFN, true), 'unzipa');
       //Check(StringFromFile(tmpFN) = Data, 'unzipb');
       Check(SameFileContent(DataFile, tmpFN), 'unzipb');
@@ -15614,7 +15614,6 @@ var
     end;
 
   begin
-    fn := WorkDir + 'datadescriptor-consistency.zip';
     for mode := 0 to 11 do
     begin
       hassig := mode and 1 <> 0;
@@ -15750,6 +15749,8 @@ var
         p := W(p, 0, 2);
         archiveSize := p - PAnsiChar(@tmp);
         Verify(TZipRead.Create(@tmp, archiveSize), bad = 0, false);
+        fn := TemporaryFileName(WorkDir,
+          'datadescriptor-consistency', 'zip');
         Check(FileFromBuffer(@tmp, archiveSize, fn));
         try
           Verify(TZipRead.Create(fn, 0, 0, archiveSize - cdoffs),
@@ -15824,11 +15825,10 @@ begin
   for zip64 := false to true do
   begin
     mem := 1 shl 20 * m; // test with and without TZipRead.fSource
-    FN := WorkDir + 'write';
     if zip64 then
-      FN := FN + '64.zip'
+      FN := TemporaryFileName(WorkDir, 'write64', 'zip')
     else
-      FN := FN + '.zip';
+      FN := TemporaryFileName(WorkDir, 'write', 'zip');
     Prepare(TZipWrite.Create(FN));
     test(TZipRead.Create(FN, 0, 0, mem), 4);
     S := TRawByteStringStream.Create;
@@ -15879,11 +15879,10 @@ begin
     end;
     test(TZipRead.Create(FN2, 0, 0, mem), 5);
     DeleteFile(FN2);
-    FN2 := WorkDir + 'json';
     if zip64 then
-      FN2 := FN2 + '64.zip'
+      FN2 := TemporaryFileName(WorkDir, 'json64', 'zip')
     else
-      FN2 := FN2 + '.zip';
+      FN2 := TemporaryFileName(WorkDir, 'json', 'zip');
     json := nil;
     deleted := nil;
     with TZipWrite.Create(FN2) do
@@ -16200,7 +16199,10 @@ var
     finally
       S.Free;
     end;
-    FileFromString(zip, zipfn);
+    if zipfn <> '' then
+      DeleteFile(zipfn);
+    zipfn := TemporaryFileName(WorkDir, 'zipcrypt', 'zip');
+    Check(FileFromString(zip, zipfn));
     CheckRead(TZipRead.Create(pointer(zip), length(zip)), enc);
     if enc = zeAes256Gcm then
     begin
@@ -16267,6 +16269,8 @@ var
     if enc = zeAes256Gcm then
     begin
       // Exercise CryptAuthenticate() against a file-backed invalid GCM tag.
+      DeleteFile(zipfn);
+      zipfn := TemporaryFileName(WorkDir, 'zipcrypt', 'zip');
       Check(FileFromString(zip, zipfn), 'AE-3 corrupted file');
       z := TZipRead.Create(zipfn, 0, 0, 1024);
       try
@@ -16298,7 +16302,7 @@ var
     expected: integer;
     crc: cardinal;
   begin
-    fn := WorkDir + 'zip-ae-test-input.bin';
+    fn := TemporaryFileName(WorkDir, 'zip-ae-test-input', 'bin');
     s := TRawByteStringStream.Create;
     try
       w := TZipWrite.Create(s);
@@ -16662,7 +16666,7 @@ var
     finally
       source.Free;
     end;
-    filename := WorkDir + 'ae3-compact.zip';
+    filename := TemporaryFileName(WorkDir, 'ae3-compact', 'zip');
     Check(FileFromString(input, filename), 'AES compact fixture');
     try
       writer := TZipWrite.CreateFromIgnore(filename, ['discard.txt']);
@@ -16710,7 +16714,6 @@ var
   end;
 
 begin
-  zipfn := MakeString([WorkDir, 'zipcrypt', PtrInt(Sender), '.zip']);
   TSynLog.Family.ExceptionIgnoreCurrentThread := true;
   try
     case PtrInt(Sender) of // naive-but-efficient-parallelizing-of-the-poor (TM)
@@ -16807,7 +16810,7 @@ begin
   finally
     TSynLog.Family.ExceptionIgnoreCurrentThread := false;
   end;
-  if FileExists(zipfn) then
+  if (zipfn <> '') and FileExists(zipfn) then
     Check(DeleteFile(zipfn));
 end;
 
