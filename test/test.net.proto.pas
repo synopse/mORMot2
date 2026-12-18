@@ -118,7 +118,7 @@ type
     // for HttpProxyServer
     proxysmall, proxybig, proxyfresh: RawByteString;
     proxyfreshmod: RawUtf8;
-    proxyget, proxyhead, proxyevent: integer;
+    proxyget, proxyhead, proxyevent, proxyseq: integer;
     // for HttpFastCgi
     fcgibig: RawByteString;
     fcgirequests: integer;
@@ -18808,22 +18808,30 @@ var
     end;
   end;
 
+  procedure NewProxyFile(const Content: RawUtf8; var Name: TFileName;
+    const Ext: TFileName = '.json');
+  begin
+    if Name <> '' then
+      DeleteFile(Name);
+    // on Windows 11, accessing the same file in a loop fails sometimes with
+    // ERROR_SHARING_VIOLATION - ensure transient genuine file for each test
+    Name := MakeString([TempDir, 'proxy-', InterlockedIncrement(proxyseq), Ext]);
+    Check(FileFromString(Content, Name), Name);
+  end;
+
   procedure CheckRouteNormalization;
-  const
-    MASK = 'proxy-normalize.json';
   var
     parsed: TTestProxySettings;
     legacy: TTestProxyUrlSettings;
     name: TFileName;
     bak: boolean;
   begin
-    name := TempDir + MASK;
     parsed := TTestProxySettings.Create;
     try
-      Check(FileFromString('{Path: "/normalized", Source: "' + ORIGIN +
-        '", TestAlias: 42, CustomJson: {nested: {value: 7}}}', name));
+      NewProxyFile('{Path: "/normalized", Source: "' + ORIGIN +
+        '", TestAlias: 42, CustomJson: {nested: {value: 7}}}', name);
       CheckEqual(parsed.AddFromFile(name), 1);
-      CheckEqual(parsed.AddFromFiles(TempDir, MASK), 1);
+      CheckEqual(parsed.AddFromFiles(TempDir, ExtractFileName(name)), 1);
       CheckEqual(parsed.Normalized, 2, 'one normalization per route');
       if Check(length(parsed.Url) = 2) then
       begin
@@ -18841,13 +18849,14 @@ var
         end;
       end;
       parsed.MalformedNormalization := true;
-      CheckEqual(parsed.AddFromFiles(TempDir, MASK), 0, 'invalid normalized suffix');
+      CheckEqual(parsed.AddFromFiles(TempDir, ExtractFileName(name)), 0,
+        'invalid normalized suffix');
       CheckEqual(length(parsed.Url), 2, 'no partial route');
       parsed.MalformedNormalization := false;
       // Directory loading must still accept pathless routes and unknown fields.
-      Check(FileFromString('{"Source":"' + ORIGIN +
-        '","TestAlias":43,"UnknownProperty":true}', name));
-      CheckEqual(parsed.AddFromFiles(TempDir, MASK), 1);
+      NewProxyFile('{"Source":"' + ORIGIN +
+        '","TestAlias":43,"UnknownProperty":true}', name);
+      CheckEqual(parsed.AddFromFiles(TempDir, ExtractFileName(name)), 1);
       if Check(length(parsed.Url) = 3) then
       begin
         CheckEqual(parsed.Url[2].Path, '');
@@ -18865,13 +18874,13 @@ var
         end;
         // Opt-in preprocessing must also work in the directory loader.
         parsed.EnableConfigPreprocessing(nil);
-        Check(FileFromString('$$'#10'v=44'#10'$$'#10'{Source:"' + ORIGIN +
-          '",TestAlias:$(v)}', name));
-        CheckEqual(parsed.AddFromFiles(TempDir, MASK), 1);
+        NewProxyFile('$$'#10'v=44'#10'$$'#10'{Source:"' + ORIGIN +
+          '",TestAlias:$(v)}', name);
+        CheckEqual(parsed.AddFromFiles(TempDir, ExtractFileName(name)), 1);
         if Check(length(parsed.Url) = 4) then
           CheckEqual(TTestProxyUrlSettings(parsed.Url[3]).CustomValue, 44);
-        Check(FileFromString('{Source:$(missing)}', name));
-        CheckEqual(parsed.AddFromFiles(TempDir, MASK), 0);
+        NewProxyFile('{Source:$(missing)}', name);
+        CheckEqual(parsed.AddFromFiles(TempDir, ExtractFileName(name)), 0);
         CheckEqual(length(parsed.Url), 4, 'keep previously loaded routes');
       finally
         TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
@@ -18888,7 +18897,6 @@ var
   var
     parsed: TTestProxySettings;
     route: THttpProxyUrlSettings;
-    nameindex: integer;
     proxy, cert, cache, rew, prefix, arrayvalue, custom, customflag, raw: RawUtf8;
     bak: boolean;
 
@@ -18896,11 +18904,9 @@ var
     var
       content: RawUtf8;
     begin
-      // on Windows 11, accessing the same file in a loop fails sometimes with
-      // ERROR_SHARING_VIOLATION - ensure transient genuine file for each test
-      result := MakeString([TempDir, 'proxy-', InterlockedIncrement(nameindex)]);
       Join([prefix, Extra, '}'], content);
-      Check(FileFromString(content, result), result);
+      result := '';
+      NewProxyFile(content, result, '');
       CheckEqual(StringFromFile(result), content, Extra);
     end;
 
@@ -18940,7 +18946,6 @@ var
     end;
 
   begin
-    nameindex := 0;
     parsed := TTestProxySettings.Create;
     bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
     try
@@ -19044,7 +19049,6 @@ var
     j: integer;
     bak: boolean;
   begin
-    name := TempDir + 'proxy-routes.json';
     parsed := nil;
     try
       // Opt in for this test only: the native proxy must not change shared RTTI.
@@ -19058,7 +19062,7 @@ var
           'native method RTTI');
       end;
       parsed := TTestProxySettings.Create;
-      Check(FileFromString('{"path":"/single","source":"' + ORIGIN + '"}', name));
+      NewProxyFile('{"path":"/single","source":"' + ORIGIN + '"}', name);
       CheckEqual(parsed.AddFromFile(name), 1, 'single route object');
       route := parsed.Url[0];
       if KebabCase then
@@ -19077,7 +19081,7 @@ var
           '"Methods":["urmGet","urmPost"],"Options":["hpoNoFolderHtmlIndex","hpoPublishSha256"],' +
           '"MemCache":{"MaxSizeKB":64,"TimeoutSec":30}},' +
           '{"Path":"/other","Source":"' + ORIGIN + '"}]';
-      Check(FileFromString(json, name));
+      NewProxyFile(json, name);
       CheckEqual(parsed.AddFromFile(name), 2, 'route array');
       if Check(length(parsed.Url) = 3) then
       begin
@@ -19102,8 +19106,8 @@ var
           CheckEqual(TTestProxyUrlSettings(parsed.Url[1]).CustomValue, 42,
             'route subclass loaded through factory');
       end;
-      Check(FileFromString('[{"path":"/rollback","source":"' + ORIGIN +
-        '"},{"path":"/invalid","unknown-setting":1}]', name));
+      NewProxyFile('[{"path":"/rollback","source":"' + ORIGIN +
+        '"},{"path":"/invalid","unknown-setting":1}]', name);
       bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
       TSynLog.Family.ExceptionIgnoreCurrentThread := true;
       try
@@ -19119,8 +19123,8 @@ var
       end;
       CheckEqual(length(parsed.Url), 3, 'rollback only routes from failed file');
       Check(parsed.Url[0] = route, 'keep previously loaded route');
-      Check(FileFromString('{"path":"/invalid","source":"' + ORIGIN +
-        '","methods":["gett"]}', name));
+      NewProxyFile('{"path":"/invalid","source":"' + ORIGIN +
+        '","methods":["gett"]}', name);
       bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
       TSynLog.Family.ExceptionIgnoreCurrentThread := true;
       try
@@ -19134,8 +19138,8 @@ var
       finally
         TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
       end;
-      Check(FileFromString('{"path":"/invalid","source":"' + ORIGIN +
-        '","options":["no-folder-index"]}', name));
+      NewProxyFile('{"path":"/invalid","source":"' + ORIGIN +
+        '","options":["no-folder-index"]}', name);
       bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
       TSynLog.Family.ExceptionIgnoreCurrentThread := true;
       try
@@ -19152,9 +19156,7 @@ var
       CheckEqual(length(parsed.Url), 3, 'bad sets never create routes');
       if KebabCase then
       begin
-        DeleteFile(name);
-        name := TempDir + 'proxy-routes.hjson';
-        Check(FileFromString('# human-edited route file'#10'['#10'{'#10 +
+        NewProxyFile('# human-edited route file'#10'['#10'{'#10 +
           'path: /hjson/*'#10'source: ' + ORIGIN + #10 +
           'reverse-proxy: true'#10'rewrite-host: true'#10 +
           'methods: [get, post]'#10 +
@@ -19163,7 +19165,7 @@ var
           'X-Policy-Copy: $http_user_agent'#10'}'#10 +
           'response-headers: {'#10'+Set-Cookie: ["a=1", "b=2"]'#10 +
           '?X-Policy-Default: yes'#10'Server: null'#10'}'#10 +
-          '}'#10']', name));
+          '}'#10']', name, '.hjson');
         CheckEqual(parsed.AddFromFile(name), 1, 'HJson route with comments');
         if Check(length(parsed.Url) = 4) then
         begin
@@ -19178,8 +19180,8 @@ var
         end;
         for j := 0 to high(BAD_POLICY) do
         begin
-          Check(FileFromString('{"path":"/invalid","source":"' + ORIGIN +
-            '","reverse-proxy":true,"request-headers":' + BAD_POLICY[j] + '}', name));
+          NewProxyFile('{"path":"/invalid","source":"' + ORIGIN +
+            '","reverse-proxy":true,"request-headers":' + BAD_POLICY[j] + '}', name, '.hjson');
           bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
           TSynLog.Family.ExceptionIgnoreCurrentThread := true;
           try
@@ -19195,9 +19197,9 @@ var
           end;
           CheckEqual(length(parsed.Url), 4, 'invalid header policy leaves routes unchanged');
         end;
-        Check(FileFromString('{"path":"/invalid","source":"' + ORIGIN +
+        NewProxyFile('{"path":"/invalid","source":"' + ORIGIN +
           '","reverse-proxy":true,"response-headers":' +
-          '{"X-Ssl-Authenticated":"$ssl_client_verify"}}', name));
+          '{"X-Ssl-Authenticated":"$ssl_client_verify"}}', name, '.hjson');
         bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
         TSynLog.Family.ExceptionIgnoreCurrentThread := true;
         try
@@ -19212,10 +19214,10 @@ var
           TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
         end;
         CheckEqual(length(parsed.Url), 4, 'invalid TLS response policy rolled back');
-        Check(FileFromString('['#10'{'#10'path: "/rollback"'#10 +
+        NewProxyFile('['#10'{'#10'path: "/rollback"'#10 +
           'source: "' + ORIGIN + '"'#10'}'#10'{'#10 +
           'path: "/invalid"'#10'source: "' + ORIGIN + '"'#10 +
-          'options: ["no-folder-index"]'#10'}'#10']', name));
+          'options: ["no-folder-index"]'#10'}'#10']', name, '.hjson');
         bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
         TSynLog.Family.ExceptionIgnoreCurrentThread := true;
         try
@@ -19231,7 +19233,7 @@ var
         end;
         CheckEqual(length(parsed.Url), 4, 'HJson route rollback');
         // A failed normalization must not load a valid-looking partial prefix.
-        Check(FileFromString('{path: /invalid'#10'source: ' + ORIGIN + #10'}]', name));
+        NewProxyFile('{path: /invalid'#10'source: ' + ORIGIN + #10'}]', name, '.hjson');
         bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
         TSynLog.Family.ExceptionIgnoreCurrentThread := true;
         try
@@ -19248,8 +19250,8 @@ var
       end;
       if KebabCase then
       begin
-        Check(FileFromString('{path: /redirect'#10'host: EXAMPLE.test'#10 +
-          'redirect: "https://fixed.example$request_uri"'#10'return-status: 308'#10'}', name));
+        NewProxyFile('{path: /redirect'#10'host: EXAMPLE.test'#10 +
+          'redirect: "https://fixed.example$request_uri"'#10'return-status: 308'#10'}', name, '.hjson');
         CheckEqual(parsed.AddFromFile(name), 1, 'source-less HJson redirect');
         route := parsed.Url[high(parsed.Url)];
         CheckEqual(route.Host, 'EXAMPLE.test');
@@ -19264,7 +19266,7 @@ var
             3: json := '{"path":"/invalid","redirect":"/a","source":"http://localhost"}';
             4: json := '{"path":"/invalid","redirect":"/a","response-headers":{"Location":"/b"}}';
           end;
-          Check(FileFromString(json, name));
+          NewProxyFile(json, name, '.hjson');
           bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
           TSynLog.Family.ExceptionIgnoreCurrentThread := true;
           try
