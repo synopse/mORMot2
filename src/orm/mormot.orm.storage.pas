@@ -759,6 +759,8 @@ type
     procedure ComputeStateAfterLoad(loadstart: Int64; binary: boolean);
     procedure SetBinaryFile(aBinary: boolean);
     procedure GetJsonValuesEvent(aDest: pointer; aRec: TOrm; aIndex: integer);
+    function IDToIndexSorted(ID: TID; Strict: boolean): PtrInt;
+    procedure SearchFieldIDEvent(aDest: pointer; aRec: TOrm; aIndex: integer);
     /// used to create the JSON content from a SELECT parsed command
     // - WhereField index follows FindWhereEqual / TSelectStatement.WhereField
     // - returns the number of data row added (excluding field names)
@@ -852,8 +854,6 @@ type
     // - use internally fast O(1) hashed search algorithm
     // - warning: this method should be protected via StorageLock/StorageUnlock
     function IDToIndex(ID: TID): PtrInt;
-    /// retrieve the index in Items[] of a >= or > ID - using O(1) or O(log(n))
-    function IDToIndexSorted(ID: TID; Strict: boolean): PtrInt;
     /// retrieve all IDs stored at once
     // - will make a thread-safe copy, for unlocked use
     procedure GetAllIDs(out ID: TIDDynArray);
@@ -1943,8 +1943,7 @@ begin
     FormatUtf8('%=?', [FieldName, FieldValue]), TInt64DynArray(ResultID));
 end;
 
-function TRestStorage.GetFieldIndex(
-  const FieldName: RawUtf8; out Index: integer): boolean;
+function TRestStorage.GetFieldIndex(const FieldName: RawUtf8; out Index: integer): boolean;
 begin
   result := true;
   if IsRowID(pointer(FieldName)) then
@@ -2712,7 +2711,7 @@ function TRestStorageInMemory.FindWhereEqual(
   const WhereFieldName, WhereValue: RawUtf8; const OnFind: TOnFindWhereEqual;
   Dest: pointer; FoundLimit, FoundOffset: integer; CaseInsensitive: boolean): PtrInt;
 var
-  ndx: integer;
+  ndx: integer; // not PtrInt
 begin
   if (self = nil) or
      (not Assigned(OnFind)) or
@@ -2915,7 +2914,8 @@ begin
   result := 0;
   if (self = nil) or
      (not Assigned(OnFind)) or
-     (fCount = 0) then
+     (fCount = 0) or
+     (FoundOffset > fCount) then
     exit;
   case WhereOp of
     opEqualTo:
@@ -3005,7 +3005,7 @@ function TRestStorageInMemory.FindWhere(
   const OnFind: TOnFindWhereEqual; Dest: pointer;
   FoundLimit, FoundOffset: integer; CaseInsensitive: boolean): PtrInt;
 var
-  ndx: integer;
+  ndx: integer; // not PtrInt
 begin
   if GetFieldIndex(WhereFieldName, ndx) then
     result := FindWhere(ndx, WhereValue, WhereOp, OnFind, Dest,
@@ -4057,7 +4057,7 @@ var
   P: TOrmPropInfo;
   WhereValueString, SetValueString, SetValueJson: RawUtf8;
   i: PtrInt;
-  ndx: integer;
+  ndx: integer; // not PtrInt
   SetValueWasString: boolean;
   match: TSynList;
   rec: TOrm;
@@ -4487,11 +4487,25 @@ begin
   end;
 end;
 
+type
+  PSearchFieldIDs = ^TSearchFieldIDs;
+  TSearchFieldIDs = record
+    IDs: TInt64DynArray;
+    Count: integer;
+  end;
+
+procedure TRestStorageInMemory.SearchFieldIDEvent(aDest: pointer;
+  aRec: TOrm; aIndex: integer);
+begin
+  with PSearchFieldIDs(aDest)^ do
+    AddInt64(IDs, Count, aRec.IDValue);
+end;
+
 function TRestStorageInMemory.SearchField(const FieldName, FieldValue: RawUtf8;
   out ResultID: TIDDynArray): boolean;
 var
-  n, WhereField, i: integer;
-  match: TSynList;
+  WhereField: integer;
+  match: TSearchFieldIDs;
 begin
   result := false;
   if (self = nil) or
@@ -4506,23 +4520,18 @@ begin
       exit;
     inc(WhereField); // FindWhereEqual() expects index = RTTI+1
   end;
-  match := TSynList.Create;
+  match.Count := 0;
+  StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'SearchField' {$endif});
   try
-    StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'SearchField' {$endif});
-    try
-      n := FindWhereEqual(WhereField, FieldValue, DoAddToListEvent, match, 0, 0);
-      if n = 0 then
-        exit;
-      SetLength(ResultID, n);
-      for i := 0 to n - 1 do
-        ResultID[i] := TOrm(match.List[i]).IDValue;
-      result := true;
-    finally
-      StorageUnLock;
-    end;
+    FindWhereEqual(WhereField, FieldValue, SearchFieldIDEvent, @match, 0, 0);
   finally
-    match.Free;
+    StorageUnLock;
   end;
+  if match.Count = 0 then
+    exit;
+  DynArrayFakeLength(match.IDs, match.Count);
+  ResultID := TIDDynArray(match.IDs);
+  result := true;
 end;
 
 function TRestStorageInMemory.SearchEvent(const FieldName, FieldValue: RawUtf8;
@@ -4530,7 +4539,7 @@ function TRestStorageInMemory.SearchEvent(const FieldName, FieldValue: RawUtf8;
   FoundLimit, FoundOffset: PtrInt; CaseInsensitive: boolean;
   Op: TSelectStatementOperator): integer;
 var
-  ndx: integer;
+  ndx: integer; // not PtrInt
 begin
   if GetFieldIndex(FieldName, ndx) then
     result := SearchEvent(ndx, FieldValue, OnFind, Dest,

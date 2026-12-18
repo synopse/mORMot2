@@ -3187,6 +3187,11 @@ begin
         CheckEqual(found, 2);
         CheckEqual(storage.SearchEvent(0, '1', storage.DoNothingEvent, nil,
           1, 2, true, opGreaterThan), 0);
+        CheckEqual(storage.SearchEvent(0, '1', storage.DoNothingEvent, nil,
+          1, maxInt, true, opGreaterThan), 0);
+        Check(storage.SearchField('ID', '2', ids));
+        if CheckEqual(length(ids), 1) then
+          CheckEqual(ids[0], 2);
         // a rejected bulk delete must not change the maximum ID
         SetLength(ids, 2);
         ids[0] := 3;
@@ -3307,6 +3312,7 @@ var
   storage: TRestStorageInMemory;
   r: TOrmTracked;
   ndx: integer;
+  ids: TIDDynArray;
 begin
   db := TRestServerDB.CreateWithOwnModel([TOrmTracked],
     SQLITE_MEMORY_DATABASE_NAME);
@@ -3323,6 +3329,13 @@ begin
       try
         CheckEqual(storage.EngineAdd(ndx, '{"ID":41,"X":1,"Y":10}'), 41);
         CheckEqual(storage.EngineAdd(ndx, '{"ID":42,"X":2,"Y":10}'), 42);
+        Check(storage.SearchField('Y', '10', ids));
+        if CheckEqual(length(ids), 2) then
+        begin
+          CheckEqual(ids[0], 41);
+          CheckEqual(ids[1], 42);
+        end;
+        Check(not storage.SearchField('Y', '-1', ids));
         Check(storage.TrackChangesAndFlush);
         CheckEqual(db.Orm.TableRowCount(TOrmTracked), 2);
         // HTTP_SUCCESS for the BATCH does not imply a successful UPDATE
