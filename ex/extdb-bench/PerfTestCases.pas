@@ -142,6 +142,9 @@ type
     fReadAllDirectRate: integer;
     fReadAllDirectTime: RawUtf8;
     fReadAllVirtualTime: RawUtf8;
+    fDeleteOneRate: integer;
+    fDeleteBatchRate: integer;
+    fDeleteWhereRate: integer;
     {$ifdef UNIK}
     fReadOneByNameRate: integer;
     fReadOneByNameTime: RawUtf8;
@@ -187,6 +190,12 @@ type
       read fReadAllDirectTime;
     property ReadAllDirectRate: integer
       read fReadAllDirectRate;
+    property DeleteOneRate: integer
+      read fDeleteOneRate;
+    property DeleteBatchRate: integer
+      read fDeleteBatchRate;
+    property DeleteWhereRate: integer
+      read fDeleteWhereRate;
     property ClientCloseTime: RawUtf8
       read fClientCloseTime;
   end;
@@ -390,6 +399,14 @@ const
   VOIDINDEX = 150; // to identify potential issues with "" values
   READ_MOSTLY_SIZES: array[0..1] of integer = (1000, 10000);
 
+type
+  TDeleteMode = (dmOne, dmBatch, dmWhere);
+
+const
+  DELETE_COUNT = 100;
+  DELETE_NAMES: array[TDeleteMode] of RawUtf8 = (
+    'delete by ID', 'batch delete', 'delete WHERE');
+
 {$ifdef USEFIREBIRDEMB}
 
 { TTestFirebird }
@@ -445,6 +462,59 @@ end;
 {$endif USEFIREBIRDEMB}
 
 
+procedure BenchmarkDelete(Test: TSynTestCase; const Orm: IRestOrm;
+  const IDs: TIDDynArray; RowCount: integer; Mode: TDeleteMode;
+  var Timer: TPrecisionTimer);
+var
+  first, last, i: integer;
+  batch: TRestBatch;
+  results: TIDDynArray;
+  remaining: TInt64DynArray;
+begin
+  // Delete adjacent blocks from right to left around the middle: each mode
+  // starts with the same number of rows after its block in a sorted storage.
+  first := RowCount div 2 + (1 - ord(Mode)) * DELETE_COUNT;
+  last := first + DELETE_COUNT - 1;
+  Timer.Start;
+  case Mode of
+    dmOne:
+      for i := first to last do
+        Test.Check(Orm.Delete(TOrmSample, IDs[i]), 'delete ID');
+    dmBatch:
+      begin
+        batch := TRestBatch.Create(Orm, TOrmSample, DELETE_COUNT);
+        try
+          for i := first to last do
+            Test.Check(batch.Delete(IDs[i]) >= 0);
+          Test.Check(Orm.BatchSend(batch, results) = HTTP_SUCCESS);
+        finally
+          batch.Free;
+        end;
+      end;
+    dmWhere:
+      Test.Check(Orm.Delete(TOrmSample, 'RowID>=? and RowID<=?',
+        [IDs[first], IDs[last]]), 'delete WHERE');
+  end;
+  Timer.Pause;
+  // Validate the batch responses and the stored data outside the timing.
+  if Mode = dmBatch then
+  begin
+    Test.CheckEqual(length(results), DELETE_COUNT);
+    for i := 0 to high(results) do
+      Test.CheckEqual(results[i], HTTP_SUCCESS);
+  end;
+  Test.CheckEqual(Orm.TableRowCount(TOrmSample),
+    RowCount - (ord(Mode) + 1) * DELETE_COUNT);
+  Orm.OneFieldValues(TOrmSample, 'RowID',
+    FormatUtf8('RowID>=% and RowID<=%', [IDs[first], IDs[last]]), remaining);
+  Test.CheckEqual(length(remaining), 0, 'deleted range');
+  Test.Check(not Orm.MemberExists(TOrmSample, IDs[first]));
+  Test.Check(not Orm.MemberExists(TOrmSample, IDs[last]));
+  Test.Check(Orm.MemberExists(TOrmSample, IDs[first - 1]));
+  Test.Check(Orm.MemberExists(TOrmSample, IDs[RowCount - 1]));
+end;
+
+
 { TTestDatabaseAbstract }
 
 procedure TTestDatabaseAbstract.Setup;
@@ -490,6 +560,7 @@ const
     ' batch trans');
 var
   trans, batch, UseDirect: boolean;
+  mode: TDeleteMode;
   time: RawUtf8;
   rate: QWord;
   i: PtrInt;
@@ -597,6 +668,21 @@ begin
       NotifyTestSpeed('read virtual', Stat.NumberOfElements, 0, @RunTimer);
       Stat.fReadAllVirtualTime := RunTimer.LastTime;
       Stat.fReadAllVirtualRate := RunTimer.PerSec(Stat.NumberOfElements);
+    end;
+  end;
+  // Reuse the last populated table, after all read measurements.
+  log := nil;
+  log := TSynLog.Enter('% Delete', [Owner.CurrentMethodInfo^.IdentTestName], self);
+  Value.FillClose;
+  for mode := low(TDeleteMode) to high(TDeleteMode) do
+  begin
+    BenchmarkDelete(self, Orm, Res, Stat.NumberOfElements, mode, RunTimer);
+    NotifyTestSpeed('%', [DELETE_NAMES[mode]], DELETE_COUNT, 0, @RunTimer);
+    rate := RunTimer.PerSec(DELETE_COUNT);
+    case mode of
+      dmOne:   Stat.fDeleteOneRate := rate;
+      dmBatch: Stat.fDeleteBatchRate := rate;
+      dmWhere: Stat.fDeleteWhereRate := rate;
     end;
   end;
 end;
@@ -808,6 +894,8 @@ var
   Timer: TPrecisionTimer;
   fn: TFileName;
   i, k, q, n, expected: integer;
+  mode: TDeleteMode;
+  ids: TIDDynArray;
   where: RawUtf8;
 
   function OpenServer: TRestServer;
@@ -995,6 +1083,15 @@ begin
       Check(V.Amount = -UPDATES);
       Check(Server.Orm.Retrieve(Count, V));
       Check(V.Amount = Count);
+    end;
+    // Delete only after the read, update and persistence measurements.
+    SetLength(ids, Count);
+    for i := 0 to Count - 1 do
+      ids[i] := i + 1;
+    for mode := low(TDeleteMode) to high(TDeleteMode) do
+    begin
+      BenchmarkDelete(self, Server.Orm, ids, Count, mode, Timer);
+      Report(DELETE_NAMES[mode], DELETE_COUNT);
     end;
   finally
     Server.Free;
@@ -1509,7 +1606,7 @@ begin
     Html.AddShort('<h1>mORMot database benchmark</h1><p>');
     AddHtmlEscapeUtf8(Html, Intro);
     Html.AddShort('</p><nav><a href="#insert">Insertion</a>' +
-      '<a href="#read">Read speed</a>');
+      '<a href="#read">Read speed</a><a href="#delete">Deletion</a>');
     if length(ReadMostly) <> 0 then
       Html.AddShort('<a href="#readmostly">Read-mostly</a>');
     Html.AddShort('</nav><section id="insert"><h2>Insertion speed</h2>');
@@ -1531,6 +1628,16 @@ begin
       'Rows/second (higher is better). Each column has its own linear scale.',
       ['By one', {$ifdef UNIK} 'By name', {$endif} 'All Virtual', 'All Direct'],
       false, true);
+    Data := nil;
+    Html.AddShort('</section><section id="delete"><h2>Deletion speed</h2>');
+    for i := 0 to Stats.Count - 1 do
+      with TStat(Stats.List[i]) do
+        AddRate(Engine, [DeleteOneRate, DeleteBatchRate, DeleteWhereRate]);
+    ReportTable('Deletion speed (rows/second)',
+      FormatUtf8('Rows/second (higher is better). Each mode deletes % rows. ' +
+        'Batch uses one automatic transaction; WHERE uses one range. ' +
+        'Native snapshot writing is not included.', [DELETE_COUNT]),
+      DELETE_NAMES, false, true);
     Html.AddShort('</section>');
     if length(ReadMostly) <> 0 then
     begin
@@ -1547,6 +1654,10 @@ begin
       ReadMostlyTable('Updates',
         'Retrieve + update operations/second (higher is better), with mean latency.',
         ['retrieve and update']);
+      ReadMostlyTable('Deletion speed',
+        FormatUtf8('Rows/second (higher is better), with mean time per deleted row. ' +
+          '% rows per mode; native snapshot writing is not included.', [DELETE_COUNT]),
+        DELETE_NAMES);
       ReadMostlyTable('Snapshots and reopening',
         'Mean latency per operation (lower is better). ' +
         'Reopening SQLite does not imply loading all rows into memory. ' +
