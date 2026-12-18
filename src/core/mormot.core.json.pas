@@ -6006,6 +6006,25 @@ begin
 end;
 {$endif DELPHI_ARM32_UNALIGNED}
 
+procedure _JS_OnePropDirect(var c: TJsonSaveContext; p: PRttiCustomProp;
+  Data: PAnsiChar);
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  // direct value write (record field or plain class property)
+  c.Info := p^.Value;
+  c.Prop := p;
+  inc(Data, p^.OffsetGet);
+  if c.Info.JsonSave <> nil then
+    {$ifdef DELPHI_ARM32_UNALIGNED}
+    if IsUnalignedValue(Data, c.Info) then
+      _JS_Unaligned(Data, c)
+    else
+    {$endif DELPHI_ARM32_UNALIGNED}
+      TRttiJsonSave(c.Info.JsonSave)(Data, c)
+  else
+    c.W.AddNull;
+end;
+
 procedure _JS_OneProp(var c: TJsonSaveContext; p: PRttiCustomProp; Data: PAnsiChar);
   {$ifdef HASINLINE} inline; {$endif}
 begin
@@ -6013,20 +6032,7 @@ begin
      (rcfSpi in p^.Value.Flags) then
     c.W.AddShorter('"***"')
   else if p^.OffsetGet >= 0 then // avoid GPF
-  begin
-    // direct value write (record field or plain class property)
-    c.Info := p^.Value;
-    c.Prop := p;
-    if c.Info.JsonSave <> nil then
-      {$ifdef DELPHI_ARM32_UNALIGNED}
-      if IsUnalignedValue(Data + p^.OffsetGet, c.Info) then
-        _JS_Unaligned(Data + p^.OffsetGet, c)
-      else
-      {$endif DELPHI_ARM32_UNALIGNED}
-        TRttiJsonSave(c.Info.JsonSave)(Data + p^.OffsetGet, c)
-    else
-      c.W.AddNull;
-  end
+    _JS_OnePropDirect(c, p, Data)
   else
     // need to call a getter method
     p^.AddValueJson(c.W, Data, c.Options);
@@ -6041,9 +6047,14 @@ var
   item: TRttiCustom;
   p: PRttiCustomProp;
   f: integer;
+  direct: boolean;
 begin
   // {"fieldCount":2,"rowCount":20,"values":["f1","f2","1v1",1v2,"2v1",2v2...]}
   item := c.Info;
+  direct := (rcfHasOffsetGetProperties in item.Flags) and
+            not (rcfHookWriteProperty in item.Flags) and
+            (item.Props.CountNonVoid = item.Props.Count) and
+            not (woHideSensitivePersonalInformation in c.Options);
   c.W.BlockBegin('{', c.Options);
   c.W.AddShort('"fieldCount":');
   c.W.AddU(item.Props.CountNonVoid);
@@ -6059,17 +6070,25 @@ begin
         v := Data;
       p := pointer(item.Props.List);
       f := item.Props.Count;
-      repeat
-        if p^.Name <> '' then
-        begin
-          if not (rcfHookWriteProperty in item.Flags) or
-             not TORHook(v).RttiWritePropertyValue(c.W, p, c.Options) then
-            _JS_OneProp(c, p, v);
-          c.W.AddComma;  // no c.W.BlockAfterItem() if non-expanded
-        end;
-        inc(p);
-        dec(f);
-      until f = 0;
+      if direct then
+        repeat
+          _JS_OnePropDirect(c, p, v);
+          c.W.AddComma;
+          inc(p);
+          dec(f);
+        until f = 0
+      else
+        repeat
+          if p^.Name <> '' then
+          begin
+            if not (rcfHookWriteProperty in item.Flags) or
+               not TORHook(v).RttiWritePropertyValue(c.W, p, c.Options) then
+              _JS_OneProp(c, p, v);
+            c.W.AddComma; // no c.W.BlockAfterItem() if non-expanded
+          end;
+          inc(p);
+          dec(f);
+        until f = 0;
       inc(Data, item.Cache.Size);
       dec(n);
     until n = 0;

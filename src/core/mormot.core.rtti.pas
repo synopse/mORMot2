@@ -2555,6 +2555,8 @@ type
       const Prefix, Suffix: RawUtf8);
     /// check if Data is nil or all List[] properties are void
     function IsVoid(Data: PAnsiChar): boolean;
+    /// faster IsVoid() if rcfHasOffsetGetProperties is defined
+    function IsVoidDirect(Data: PAnsiChar): boolean;
     /// finalize and fill with zero all properties of this class instance
     // - it will individually fill the properties, not the whole memory
     // as TRttiCustom.FinalizeAndClear would on a record
@@ -6043,7 +6045,10 @@ begin
   if (rc.ValueRtlClass <> vcNone) and
      (rc.ValueIterateCount(@Value) > 0) then
     exit; // e.g. TObjectList.Count or TCollection.Count > 0 = not void
-  result := rc.Props.IsVoid(pointer(Value)); // check object properties
+  if rcfHasOffsetGetProperties in rc.Flags then
+    result := rc.Props.IsVoidDirect(pointer(Value))
+  else
+    result := rc.Props.IsVoid(pointer(Value));
 end;
 
 function IsRecordDefaultOrVoid(Value: pointer; Info: PRttiInfo): boolean;
@@ -6051,7 +6056,13 @@ var
   rc: TRttiCustom;
 begin
   rc := Rtti.RegisterType(Info);
-  result := (rc <> nil) and rc.Props.IsVoid(Value); // check record fields
+  if rc <> nil then
+    if rcfHasOffsetGetProperties in rc.Flags then
+      result := rc.Props.IsVoidDirect(Value)
+    else
+      result := rc.Props.IsVoid(Value)
+  else
+    result := false;
 end;
 
 function SetValueFromExecutableCommandLine(var Value; ValueInfo: PRttiInfo;
@@ -8918,6 +8929,24 @@ begin
     exit;
   for i := 1 to Count do
     if p^.ValueIsVoid(Data) then
+      inc(p)
+    else
+      exit;
+  result := true;
+end;
+
+function TRttiCustomProps.IsVoidDirect(Data: PAnsiChar): boolean;
+var
+  p: PRttiCustomProp;
+  i: integer;
+begin
+  p := pointer(List);
+  result := (p = nil) or
+            (Data = nil);
+  if result then
+    exit;
+  for i := 1 to Count do
+    if p^.Value.ValueIsVoid(Data + p^.OffsetGet) then
       inc(p)
     else
       exit;

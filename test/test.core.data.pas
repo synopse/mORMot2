@@ -2439,6 +2439,13 @@ const
   SIMPLEENUM2TXT: array[TSimpleEnum] of RawUtf8 = (
     'un', 'd\eux');
 
+type
+  TDirectJsonRecord = packed record
+    I: integer;
+    S: SpiUtf8;
+  end;
+  TDirectJsonRecords = array of TDirectJsonRecord;
+
 procedure TTestCoreProcess.EncodeDecodeJSON;
 var
   J, J2, K, U, U2, y: RawUtf8;
@@ -2469,6 +2476,73 @@ var
   DA: TDynArray;
   F: TFV;
   TLNow: TTimeLog;
+
+  procedure TestDirectProperties;
+  var
+    rec: TDirectJsonRecords;
+    rc: TRttiCustom;
+    obj: TMustacheObjectArray;
+    getters: TMustacheObjectGetterArray;
+    json: RawUtf8;
+    i: integer;
+  begin
+    Rtti.RegisterFromText(TypeInfo(TDirectJsonRecord), 'I integer S SpiUtf8');
+    rc := Rtti.RegisterFromText(TypeInfo(TDirectJsonRecords), 'I integer S SpiUtf8');
+    Check(rcfHasOffsetGetProperties in rc.Flags);
+    SetLength(rec, 2);
+    Check(IsRecordDefaultOrVoid(@rec[0], TypeInfo(TDirectJsonRecord)));
+    rec[0].I := 1;
+    rec[0].S := 'alpha';
+    rec[1].I := 2;
+    rec[1].S := 'beta';
+    Check(not IsRecordDefaultOrVoid(@rec[0], TypeInfo(TDirectJsonRecord)));
+    SaveJson(rec, TypeInfo(TDirectJsonRecords), [twoNonExpandedArrays], json);
+    CheckEqual(json,
+      '{"fieldCount":2,"rowCount":2,"values":["I","S",1,"alpha",2,"beta"]}');
+    // SPI masking must still use the generic path
+    SaveJson(rec, TypeInfo(TDirectJsonRecords), [twoNonExpandedArrays], json,
+      [woHideSensitivePersonalInformation]);
+    CheckEqual(json,
+      '{"fieldCount":2,"rowCount":2,"values":["I","S",1,"***",2,"***"]}');
+    // hidden property names also require the generic path
+    rc.Props.NameChange('S', '');
+    try
+      SaveJson(rec, TypeInfo(TDirectJsonRecords), [twoNonExpandedArrays], json);
+      CheckEqual(json, '{"fieldCount":1,"rowCount":2,"values":["I",1,2]}');
+    finally
+      rc.Props.NameChanges([], []);
+    end;
+    Rtti.RegisterObjArray(TypeInfo(TMustacheObjectArray), TMustacheObject);
+    SetLength(obj, 2);
+    try
+      for i := 0 to high(obj) do
+        obj[i] := TMustacheObject.Create;
+      Check(IsObjectDefaultOrVoid(obj[0]));
+      obj[0].Name := 'one';
+      obj[1].Name := 'two';
+      Check(not IsObjectDefaultOrVoid(obj[0]));
+      SaveJson(obj, TypeInfo(TMustacheObjectArray), [twoNonExpandedArrays], json);
+      CheckEqual(json, '{"fieldCount":1,"rowCount":2,"values":["Name","one","two"]}');
+    finally
+      ObjArrayClear(obj);
+    end;
+    Rtti.RegisterObjArray(TypeInfo(TMustacheObjectGetterArray), TMustacheObjectGetter);
+    SetLength(getters, 2);
+    try
+      for i := 0 to high(getters) do
+        getters[i] := TMustacheObjectGetter.Create;
+      Check(IsObjectDefaultOrVoid(getters[0]));
+      getters[0].Name := 'one';
+      getters[1].Name := 'two';
+      Check(not IsObjectDefaultOrVoid(getters[0]));
+      SaveJson(getters, TypeInfo(TMustacheObjectGetterArray), [twoNonExpandedArrays],
+        json);
+      CheckEqual(json, '{"fieldCount":2,"rowCount":2,"values":' +
+        '["Name","Computed","one","one","two","two"]}');
+    finally
+      ObjArrayClear(getters);
+    end;
+  end;
 
   procedure JsonConstants;
   var
@@ -3759,6 +3833,7 @@ var
 
 begin
   JsonConstants;
+  TestDirectProperties;
   TestSimpleEnum;
   TestJopProcess;
   TestJsonArrayAsCsv('', '');
