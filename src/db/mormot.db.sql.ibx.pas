@@ -942,7 +942,8 @@ var
   curr: currency; // safer with an explicit variable
 begin
   CheckColAndRowset(Col);
-  if fColumnsMeta[Col].Scale = -4 then
+  if (fColumnsMeta[Col].SqlType = SQL_INT64) and
+     (fColumnsMeta[Col].Scale = -4) then
   begin
     fResults.GetData(Col, nul, len, data);
     PInt64(@curr)^ := PInt64(data)^;

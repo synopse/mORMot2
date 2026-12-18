@@ -1593,8 +1593,23 @@ var
   end;
 
   {$ifdef USEIBX}
+  procedure CheckIbxCurrency(db: TSqlDBConnectionProperties);
+  begin
+    with db.Execute('select cast(0.125 as numeric(4,4)) as a,' +
+      'cast(-100.0625 as decimal(9,4)) as b,' +
+      'cast(2.125 as decimal(18,4)) as c,' +
+      'cast(1.25 as decimal(9,2)) as d from rdb$database', []) do
+      if Check(Step) then
+      begin
+        Check(ColumnCurrency(0) = 0.125, 'NUMERIC(4,4)');
+        Check(ColumnCurrency(1) = -100.0625, 'DECIMAL(9,4)');
+        Check(ColumnCurrency(2) = 2.125, 'DECIMAL(18,4)');
+        Check(ColumnCurrency(3) = 1.25, 'DECIMAL(9,2)');
+      end;
+  end;
+
   // Requires FBIntf and the embedded Firebird engine.
-  procedure CheckIbxRollback;
+  procedure CheckIbx;
   var
     db: TSqlDBIbxConnectionProperties;
     c: TSqlDBIbxConnection;
@@ -1661,6 +1676,7 @@ var
       finally
         c.RollbackOnDisconnect := true;
       end;
+      CheckIbxCurrency(db);
     finally
       db.Free;
       DeleteFile(fn);
@@ -1727,7 +1743,7 @@ begin
     DeleteFile('sharedtx.db3');
   end;
   {$ifdef USEIBX}
-  CheckIbxRollback;
+  CheckIbx;
   {$endif USEIBX}
 end;
 
