@@ -2710,8 +2710,7 @@ var
     begin
       // omit first FoundOffset rows
       dec(FoundOffset);
-      if FoundOffset >= 0 then
-        exit;
+      exit;
     end;
     if Assigned(OnFind) then
       OnFind(Dest, fValue[i], i);
@@ -3107,12 +3106,10 @@ begin
       inc(pEnd, fCount); // also safe when fValue is nil or full
       // skip the clean prefix - no Add/Update loop if all records are clean
       while p <> pEnd do
-      begin
-        b := pointer(PAnsiChar(p^) + off);
-        if not IsZero(b^) then
+        if IsZero(PFieldBits(PAnsiChar(p^) + off)^) then
+          inc(p)
+        else
           break;
-        inc(p);
-      end;
       pFirst := p;
       // first loop is for all Add() - to generate multi-insert if possible
       while p <> pEnd do
@@ -3130,8 +3127,7 @@ begin
         inc(p);
       end;
       // next loop is for all Update() - not worth regrouping by fieldbits
-      if pFirst <> pEnd then
-        p := pointer(fValue); // Add() may have triggered changes before pFirst
+      p := pFirst;
       while p <> pEnd do
       begin
         b := pointer(PAnsiChar(p^) + off);
@@ -3208,10 +3204,9 @@ var
   ndx, KnownRowsCount, j: PtrInt;
   id: Int64;
   wr: TOrmWriter;
-  IsNull: boolean;
+  IsNull, withID: boolean;
   Prop: TOrmPropInfo;
   bits: TFieldBits;
-  withID: boolean;
   tmp: PTextWriterStackBuffer;
 label
   err;
@@ -3591,7 +3586,7 @@ end;
 
 procedure TRestStorageInMemory.SaveToJson(Stream: TStream; Expand: boolean);
 var
-  i: PtrInt;
+  i, j: PtrInt;
   W: TOrmWriter;
   ndx: TIntegerDynArray;
 begin
@@ -3611,9 +3606,10 @@ begin
         if Expand then
           W.AddCR; // for better readability
         if ndx = nil then
-          fValue[i].GetJsonValues(W)
+          j := i
         else
-          fValue[ndx[i]].GetJsonValues(W);
+          j := ndx[i];
+        fValue[j].GetJsonValues(W);
         W.AddComma;
       end;
       W.EndJsonObject(fCount, fCount);
@@ -4058,6 +4054,8 @@ begin
           TOrm(match.List[i]).IDValue, oeUpdate) then
         // one record update fails -> abort all
         exit;
+    FillZero(upd);
+    FieldBitSet(upd, P.PropertyIndex);
     // update field value
     for i := 0 to match.Count - 1 do
     begin
@@ -4071,11 +4069,7 @@ begin
           rec.IDValue, SetValueJson, nil, nil);
       end;
       if fTrackChangesFieldBitsOffset <> 0 then
-      begin
-        FillZero(upd);
-        FieldBitSet(upd, P.PropertyIndex);
         InternalTrackChangeUpdated(rec, upd);
-      end;
     end;
     fModified := true;
     result := true;
@@ -4248,7 +4242,7 @@ begin
   if (Value <> nil) and
      (Value.IDValue > 0) and
      (POrmClass(Value)^ = fStoredClass) then
-    with Value.Orm do
+    with fStoredClassRecordProps do
       if BlobFields <> nil then
       begin
         StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'RetrieveBlobFields' {$endif});
@@ -4307,7 +4301,7 @@ begin
   if (Value <> nil) and
      (Value.IDValue > 0) and
      (POrmClass(Value)^ = fStoredClass) then
-    with Value.Orm do
+    with fStoredClassRecordProps do
     if BlobFields <> nil then
     begin
       StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'UpdateBlobFields' {$endif});
@@ -4351,10 +4345,12 @@ end;
 function TRestStorageInMemory.MemberExists(Table: TOrmClass;
   ID: TID): boolean;
 begin
-  StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'UpdateFile' {$endif});
+  result := false;
+  if Table <> fStoredClass then
+    exit;
+  StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'MemberExists' {$endif});
   try
-    result := (Table = fStoredClass) and
-              (IDToIndex(ID) >= 0);
+    result := IDToIndex(ID) >= 0;
   finally
     StorageUnLock;
   end;

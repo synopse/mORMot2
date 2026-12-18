@@ -11481,7 +11481,8 @@ begin
     exit; // invalid parameters, or not opened BATCH sequence
   props := Value.Orm;
   // ensure ForceID is properly set
-  if SendData and
+  if not ForceID and
+     SendData and
      ((fModel = nil) or
       (fModel.Props[POrmClass(Value)^].Kind in INSERT_WITH_ID)) then
     ForceID := true; // same format as TRestClient.Add
