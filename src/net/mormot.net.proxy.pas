@@ -1205,6 +1205,9 @@ type
     fOptions: THttpProxyServerOptions;
     fThreadCount: integer;
     fReadBatchKB, fStreamBufferKB: integer;
+    fBan40xSeconds, fBan40xMaxPerSecond: cardinal;
+    fBlackListUriReloadMin: integer;
+    fBlackListUri: RawUtf8;
     fServerName: RawUtf8;
     fLog: THttpLoggerSettings;
     fFaviconFile: TFileName;
@@ -1253,6 +1256,19 @@ type
     // - does not alter TCP peer ACLs, TLS identity or original Host routing
     property TrustedProxies: TRawUtf8DynArray
       read fTrustedProxies write fTrustedProxies;
+    /// temporary IPv4 ban duration with psoBan40xIP (rounded to a power of two)
+    property Ban40xSeconds: cardinal
+      read fBan40xSeconds write fBan40xSeconds default 4;
+    /// maximum IPv4 bans remembered per second (0 disables temporary bans)
+    property Ban40xMaxPerSecond: cardinal
+      read fBan40xMaxPerSecond write fBan40xMaxPerSecond default 1024;
+    /// optional HTTP(S) URI of a text IPv4/CIDR blacklist
+    // - independent of psoBan40xIP
+    property BlackListUri: RawUtf8
+      read fBlackListUri write fBlackListUri;
+    /// blacklist refresh interval in minutes (0 loads only once)
+    property BlackListUriReloadMin: integer
+      read fBlackListUriReloadMin write fBlackListUriReloadMin default 1440;
   end;
 
   /// hold one or several remote content source(s) process for THttpProxyServer
@@ -5321,6 +5337,9 @@ begin
   inherited Create;
   fThreadCount := SystemInfo.dwNumberOfProcessors + 1;
   fPort := '8098';
+  fBan40xSeconds := 4;
+  fBan40xMaxPerSecond := 1024;
+  fBlackListUriReloadMin := 1440;
 end;
 
 procedure THttpProxyServerMainSettings.ResolveBufferSizes(UseTls: boolean;
@@ -6608,6 +6627,16 @@ begin
     fStreamBufferBytes);
   // launch the HTTP(S) server and tune its shared frontend/upstream socket pool
   SetServer(hso); // virtual method to initialize and set fServer instance
+  if psoBan40xIP in fSettings.Server.Options then
+  begin
+    fServer.Banned.Seconds := fSettings.Server.Ban40xSeconds;
+    fServer.Banned.Max := fSettings.Server.Ban40xMaxPerSecond;
+  end;
+  if fSettings.Server.BlackListUri <> '' then
+  begin
+    fServer.BlaclListUriReloadMin := fSettings.Server.BlackListUriReloadMin;
+    fServer.BlackListUri := fSettings.Server.BlackListUri;
+  end;
   fServer.Async.Sockets.ReadMaxBytes := readbytes;
   fServer.Async.Sockets.WriteMaxBytes := fStreamBufferBytes;
   if fTrustedNetworks <> nil then
