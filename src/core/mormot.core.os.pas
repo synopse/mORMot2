@@ -3637,7 +3637,7 @@ function AppendToFile(const Content: RawUtf8; const FileName: TFileName;
 // - return by default GetSystemPath(spTemp) + 'exename_xxxxxxxx.tmp'
 // - return the first non-existing file name: caller would ensure it is writable
 function TemporaryFileName(FolderName: TFileName = '';
-  ExeName: RawUtf8 = ''): TFileName;
+  ExeName: RawUtf8 = ''; const Ext: TFileName = 'tmp'): TFileName;
 
 /// extract a path from a file name like ExtractFilePath function
 // - but cross-platform, i.e. detect both '\' and '/' on all platforms
@@ -8700,7 +8700,8 @@ end;
 var
   _TmpCounter: integer; // global thread-safe counter for this process
 
-function TemporaryFileName(FolderName: TFileName; ExeName: RawUtf8): TFileName;
+function TemporaryFileName(FolderName: TFileName; ExeName: RawUtf8;
+  const Ext: TFileName): TFileName;
 var
   retry: integer;
 begin
@@ -8715,8 +8716,8 @@ begin
   for retry := 1 to 10 do // no endless loop
   begin
     // thread-safe unique file name generation
-    result := Format('%s%s_%x.tmp',
-      [FolderName, ExeName, InterlockedIncrement(_TmpCounter)]);
+    result := Format('%s%s_%x.%s',
+      [FolderName, ExeName, InterlockedIncrement(_TmpCounter), Ext]);
     if not FileExists(result) then
       exit;
   end;
