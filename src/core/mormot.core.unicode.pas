@@ -4165,8 +4165,8 @@ begin
             (ord(Source^) >= 128);
   end;
   if SourceChars > 0 then
-    // rely on the Operating System for all remaining ASCII characters
-    inc(Dest, Unicode_AnsiToWide(Source, Dest, SourceChars, SourceChars + 8, fCodePage));
+    // keep the trailing zero outside the OS conversion capacity (#961)
+    inc(Dest, Unicode_AnsiToWide(Source, Dest, SourceChars, SourceChars, fCodePage));
   if not NoTrailingZero then
     Dest^ := #0;
   result := Dest;
@@ -4409,10 +4409,10 @@ begin
         until (SourceChars = 0) or
               (ord(Source^) >= 128);
     end;
-    // rely on the Operating System for all remaining ASCII characters
+    // rely on the Operating System for all remaining characters
     if SourceChars <> 0 then
       inc(Dest,
-        Unicode_WideToAnsi(Source, Dest, SourceChars, SourceChars * 3 + 4, fCodePage));
+        Unicode_WideToAnsi(Source, Dest, SourceChars, SourceChars * 3, fCodePage));
   end;
   result := Dest;
 end;

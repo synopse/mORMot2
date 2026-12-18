@@ -904,7 +904,9 @@ begin
       exit(AnsiToWideRTL(CodePage, A, W, LA, LW));
   end;
   if result < 0 then
-    result := 0;
+    result := 0
+  else if result > LW then
+    result := LW; // cap to the required length on ICU overflow
 end;
 
 function Unicode_WideToAnsi(W: PWideChar; A: PAnsiChar;
@@ -948,12 +950,15 @@ begin
   end
   else
     result := WideToAnsiRTL(CodePage, W, A, LW, LA); // don't try ICU at all
+  if result > LA then
+    result := LA; // cap to the required length on ICU overflow
   if result <= 0 then
     result := 0
   else
     case CodePage of
       CP_HZ: // HZ-GB2312
-        if PWord(A)^ = ord('~') + ord('}') shl 8 then // to match Windows API
+        if (result >= 2) and
+           (PWord(A)^ = ord('~') + ord('}') shl 8) then // to match Windows API
         begin
           dec(result, 2); // trim RFC 1842 escape from HZ mode to ASCII mode
           MoveFast(A[2], A[0], result);

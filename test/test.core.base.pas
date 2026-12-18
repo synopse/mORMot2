@@ -8879,7 +8879,7 @@ begin
   CheckEqual(IdemPCharArrayBy2(pointer(res), 'ONTWTH'), 0);
   CheckEqual(IdemPCharArrayBy2(pointer(res), 'TWONTW'), 1);
   CheckEqual(IdemPCharArrayBy2(pointer(res), 'TWTHON'), 2);
-  CheckEqual(IdemPCharSep('one','one|two|three'), -1);
+  CheckEqual(IdemPCharSep('one','one|two|three|'), -1);
   CheckEqual(IdemPCharSep('one','ONE|TWO|THREE|'), 0);
   CheckEqual(IdemPCharSep('one','ZERO|ONE|TWO|THREE|'), 1);
   CheckEqual(IdemPCharSep('One','ONE|'), 0);

@@ -4005,12 +4005,12 @@ begin // caller ensured P <> nil
        not (Chunked and
          ((hh = hhContentLength) or
           ((hh = hhUnknown) and
-           (IdemPCharSep(P, 'CONTENT-LENGTH:|CONNECTION:') >= 0)))) and
+           (IdemPCharSep(P, 'CONTENT-LENGTH:|CONNECTION:|') >= 0)))) and
        not (Chunked and
          not (hroProxyContent in Options) and
          ((hh = hhAcceptRangeBytes) or
           ((hh = hhUnknown) and
-           (IdemPCharSep(P, 'CONTENT-RANGE:|ACCEPT-RANGES:') >= 0)))) then
+           (IdemPCharSep(P, 'CONTENT-RANGE:|ACCEPT-RANGES:|') >= 0)))) then
     begin
       Head.Append(P, len);
       Head.AppendCRLF; // normalize CR/LF endings

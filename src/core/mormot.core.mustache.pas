@@ -1176,7 +1176,7 @@ begin
     if (item = nil) or
        not (rcfHasOffsetGetProperties in item.Flags) or
        (item.Props.CountNonVoid = 0) then
-      exit; // respect overridden ValueByPath/ValueIterate
+      exit;
     first := @Template.fTags[TagStart];
     t := first;
     for i := 0 to count - 1 do  // resolve direct fields once, before any writing
