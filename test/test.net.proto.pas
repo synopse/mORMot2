@@ -21722,7 +21722,7 @@ begin
       for pos := 0 to high(chain) do
         if chain[pos]^.ToBinary = Intermediate.Save(cccCertOnly, '', ccfBinary) then
           found := true;
-      Test.Check(found, 'PEM intermediate missing from TLS peer chain');
+      Test.Check(found, 'intermediate missing from TLS peer chain');
     end;
     if stfHugeContent in Flags then
       request := Make([
@@ -21861,6 +21861,7 @@ var
   raw: PCCERT_CONTEXT;
   connected: boolean;
   log: ISynLog;
+  chain: Pstack_st_X509;
 begin
   TSynLog.EnterLocal(log, 'Execute %', [Port], self);
   cafile := '';
@@ -21869,9 +21870,29 @@ begin
   InitNetTlsContext(tls);
   if not (stfOpenSslServer in Flags) and not (stfPemServer in Flags) then
   begin
-    tls.CertificateBin := Server.Save(
-      cccCertWithPrivateKey, '3des=mtls-test', ccfBinary);
     tls.PrivatePassword := 'mtls-test';
+    if Intermediate = nil then
+      tls.CertificateBin := Server.Save(
+        cccCertWithPrivateKey, '3des=mtls-test', ccfBinary)
+    else
+    begin
+      // include the issuer in the PFX, preserving the legacy Windows format
+      chain := NewOpenSslStack;
+      if chain = nil then
+        raise ESynException.Create('unable to allocate PFX certificate stack');
+      try
+        if chain^.Add(Intermediate.Handle) <> 1 then
+          raise ESynException.Create('unable to add PFX intermediate');
+        tls.CertificateBin := PX509(Server.Handle)^.ToPkcs12(
+          PEVP_PKEY(Server.PrivateKeyHandle), tls.PrivatePassword, chain,
+          NID_pbe_WithSHA1And3_Key_TripleDES_CBC,
+          NID_pbe_WithSHA1And3_Key_TripleDES_CBC, 0, 1, EVP_sha1);
+        if tls.CertificateBin = '' then
+          raise ESynException.Create('unable to build PFX certificate chain');
+      finally
+        chain^.Free; // certificates are owned by the ICryptCert instances
+      end;
+    end;
   end
   else
   begin
@@ -22123,6 +22144,26 @@ begin
       Check(chained13 <> nil, 'chained13');
       RunCase('19025', sttFile, chained13, ca, valid,
         [stfExpected, stfPemServer, stfRequireTls13], intermediate13);
+    end;
+    // issue #964: PFX import uses its own memory store too (fresh issuers)
+    intermediate := algo.Generate([cuCA, cuKeyCertSign],
+      'mORMot PFX TLS 1.2 intermediate', ca);
+    Check(intermediate <> nil, 'PFX intermediate');
+    chained := algo.Generate([cuTlsServer], 'localhost', intermediate);
+    Check(chained <> nil, 'PFX server');
+    RunCase('19026', sttFile, chained, ca, valid,
+      [stfExpected, stfDisableTls13], intermediate);
+    if SChannelEnableTls13 and
+       (wsTls13 in WindowsSpecs) and
+       (OpenSslVersion >= $10101000) then
+    begin
+      intermediate13 := algo.Generate([cuCA, cuKeyCertSign],
+        'mORMot PFX TLS 1.3 intermediate', ca);
+      Check(intermediate13 <> nil, 'PFX intermediate13');
+      chained13 := algo.Generate([cuTlsServer], 'localhost', intermediate13);
+      Check(chained13 <> nil, 'PFX server13');
+      RunCase('19027', sttFile, chained13, ca, valid,
+        [stfExpected, stfRequireTls13], intermediate13);
     end;
     // validate many TLS records (huge POST) over TLS 1.2
     RunCase('19003', sttFile, server, ca, valid,

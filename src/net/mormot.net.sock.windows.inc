@@ -2593,6 +2593,7 @@ type
     fChainEngine: HCERTCHAINENGINE;
     fCred: TCredHandle;
     fCredAcquired: boolean;
+    fPfxImported: boolean;
     fClientCACount: integer;
     fParameters: TSChannelCred;
     procedure CheckRes(const api: ShortString; res: integer;
@@ -2790,6 +2791,7 @@ begin
     err := WinCertStoreImportPfx(pfx, password, fStore, flags);
     FillZero(RawByteString(password)); // wipe UTF-8
     CheckRes('AfterBind: PFXImportCertStore', err, Context);
+    fPfxImported := true;
   end;
   // find first certificate in store with private key
   flags := 0;
@@ -3141,8 +3143,9 @@ begin
   if clientauth then
     LoadClientTrust(Context);
   flags := SCH_CRED_CACHE_ONLY_URL_RETRIEVAL_ON_CREATE; // no blocking OS calls
-  if fPemIdentity <> nil then
-    // issue #964: send the private store's chain with either credential API
+  if (fPemIdentity <> nil) or
+     fPfxImported then
+    // issue #964: send the PEM/PFX memory store chain with either credential API
     flags := flags or SCH_CRED_MEMORY_STORE_CERT;
   if Context.VirtualHostCredential then
     flags := flags or SCH_CRED_DISABLE_RECONNECTS; // no stale host credentials
