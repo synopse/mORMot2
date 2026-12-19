@@ -51,7 +51,14 @@ uses
   mormot.net.server,
   mormot.net.async;
 
+const
+  WORLD_COUNT = 10000;
+
 type
+  // one bit per ID or raw update value, indexed from 1 to WORLD_COUNT
+  TWorldSet = array[0..WORLD_COUNT shr 5] of cardinal;
+  PWorldSet = ^TWorldSet;
+
   // data structures
   TMessageRec = packed record
     message: PUtf8Char;
@@ -104,7 +111,8 @@ type
     procedure OnAsyncFortunes(Statement: TSqlDBPostgresAsyncStatement; Context: PtrInt);
     {$endif USE_SQLITE3}
     // pipelined reading as used by /rawqueries and /rawupdates
-    function GetRawRandomWorlds(cnt: PtrInt; out res: TWorlds): boolean;
+    function GetRawRandomWorlds(cnt: PtrInt; out res: TWorlds;
+      ids: PWorldSet = nil): boolean;
     function ComputeRawFortunes(stmt: TSqlDBStatement): RawUtf8;
   public
     constructor Create(threadCount: integer; flags: THttpServerOptions;
@@ -138,7 +146,6 @@ const
   HELLO_WORLD: RawUtf8 = 'Hello, World!';
   TEXT_CONTENT_TYPE_NO_ENCODING: RawUtf8 = 'text/plain';
 
-  WORLD_COUNT       = 10000;
   WORLD_READ_SQL    = 'select id,randomNumber from World where id=?';
   WORLD_UPDATE_SQLN = 'update World as t set randomNumber = v.r from ' +
     '(SELECT unnest(?::integer[]), unnest(?::integer[]) order by 1) as v(id, r)' +
@@ -163,9 +170,26 @@ const
 threadvar
   CurrentThreadGenerator: TLecuyer;
 
-function ComputeRandomWorld(gen: PLecuyer): integer; inline;
+function ComputeRandomWorld(gen: PLecuyer; used: PWorldSet = nil;
+  previous: integer = 0): integer; inline;
 begin
-  result := gen^.Next(WORLD_COUNT) + 1;
+  // Reads are independent. An UPDATE must not target the same row twice.
+  repeat
+    result := gen^.Next(WORLD_COUNT) + 1;
+  until (result <> previous) and
+        ((used = nil) or TrySetBitPtr(used, result));
+end;
+
+procedure ChangeWorldNumbers(var rows: TWorlds);
+var
+  used: TWorldSet;
+  gen: PLecuyer;
+  i: PtrInt;
+begin
+  FillCharFast(used, SizeOf(used), 0);
+  gen := @CurrentThreadGenerator;
+  for i := 0 to high(rows) do
+    rows[i].randomNumber := ComputeRandomWorld(gen, @used, rows[i].randomNumber);
 end;
 
 function GetQueriesParamValue(ctxt: THttpServerRequest;
@@ -315,7 +339,7 @@ end;
 // query DB world table for /rawqueries and /rawupdates endpoints
 
 function TRawAsyncServer.GetRawRandomWorlds(cnt: PtrInt;
-  out res: TWorlds): boolean;
+  out res: TWorlds; ids: PWorldSet): boolean;
 var
   conn: TSqlDBConnection;
   stmt: ISqlDBStatement;
@@ -334,7 +358,7 @@ begin
   for i := 0 to cnt - 1 do
   begin
     stmt := conn.NewStatementPrepared(WORLD_READ_SQL, true, true);
-    stmt.Bind(1, ComputeRandomWorld(gen));
+    stmt.Bind(1, ComputeRandomWorld(gen, ids));
     stmt.ExecutePrepared;
     if not stmt.Step then
       exit;
@@ -348,7 +372,7 @@ begin
   pStmt := TSqlDBPostgresStatement(stmt.Instance);
   for i := 0 to cnt - 1 do
   begin
-    pStmt.Bind(1, ComputeRandomWorld(gen));
+    pStmt.Bind(1, ComputeRandomWorld(gen, ids));
     pStmt.SendPipelinePrepared;
     pConn.PipelineSync; // mandatory in TFB requirements (but not realistic)
   end;
@@ -492,10 +516,12 @@ var
   res: TOrmWorlds;
   w: TOrmWorld;
   b: TRestBatch;
+  ids: TWorldSet;
   gen: PLecuyer;
 begin
   result := HTTP_SERVERERROR;
   SetLength(res, GetQueriesParamValue(ctxt));
+  FillCharFast(ids, SizeOf(ids), 0);
   b := TRestBatch.Create(fStore.ORM, TOrmWorld, {transrows=}0,
     [boExtendedJson, boNoModelEncoding, boPutNoCacheFlush]);
   try
@@ -504,9 +530,9 @@ begin
     begin
       w := TOrmWorld.Create;
       res[i] := w;
-      if not fStore.Orm.Retrieve(ComputeRandomWorld(gen), w) then
+      if not fStore.Orm.Retrieve(ComputeRandomWorld(gen, @ids), w) then
         exit;
-      w.RandomNumber := ComputeRandomWorld(gen);
+      w.RandomNumber := ComputeRandomWorld(gen, nil, w.RandomNumber);
       b.Update(w);
     end;
     result := b.Send;
@@ -610,19 +636,17 @@ var
   cnt, i: PtrInt;
   res: TWorlds;
   params: TInt64DynArray;
-  gen: PLecuyer;
+  ids: TWorldSet;
   conn: TSqlDBConnection;
   stmt: ISqlDBStatement;
 begin
   result := HTTP_SERVERERROR;
   conn := fDbPool.ThreadSafeConnection;
   cnt := getQueriesParamValue(ctxt);
-  if not getRawRandomWorlds(cnt, res) then
+  FillCharFast(ids, SizeOf(ids), 0);
+  if not GetRawRandomWorlds(cnt, res, @ids) then
     exit;
-  // generate new randoms
-  gen := @CurrentThreadGenerator;
-  for i := 0 to cnt - 1 do
-    res[i].randomNumber := ComputeRandomWorld(gen);
+  ChangeWorldNumbers(res);
   if cnt > 20 then
   begin
     // fill parameters arrays for update with nested select (PostgreSQL only)
@@ -701,7 +725,8 @@ type
     count, current: integer;
     update: TSqlDBPostgresAsyncStatement; // prepared before any callback
     async: TSqlDBPostgresAsync;
-    function Queries(server: TRawAsyncServer; ctxt: THttpServerRequest): cardinal;
+    function Queries(server: TRawAsyncServer; ctxt: THttpServerRequest;
+      ids: PWorldSet = nil): cardinal;
     function Updates(server: TRawAsyncServer; ctxt: THttpServerRequest): cardinal;
     procedure DoUpdates;
     procedure OnQueries(Statement: TSqlDBPostgresAsyncStatement; Context: PtrInt);
@@ -721,7 +746,8 @@ end;
 
 { TAsyncWorld }
 
-function TAsyncWorld.Queries(server: TRawAsyncServer; ctxt: THttpServerRequest): cardinal;
+function TAsyncWorld.Queries(server: TRawAsyncServer; ctxt: THttpServerRequest;
+  ids: PWorldSet): cardinal;
 var
   n: integer;
   opt: TSqlDBPostgresAsyncStatementOptions; // forced options for modified libpq
@@ -740,7 +766,7 @@ begin
   n := count;
   gen := @CurrentThreadGenerator;
   repeat
-    select.Bind(1, ComputeRandomWorld(gen));
+    select.Bind(1, ComputeRandomWorld(gen, ids));
     dec(n);
     if n = 0 then // last item should include asoForceConnectionFlush (if set)
       opt := ASYNC_OPT;
@@ -751,11 +777,15 @@ begin
 end;
 
 function TAsyncWorld.Updates(server: TRawAsyncServer; ctxt: THttpServerRequest): cardinal;
+var
+  ids: TWorldSet;
 begin
+  FillCharFast(ids, SizeOf(ids), 0);
   async := server.fDbPool.Async;
   count := getQueriesParamValue(ctxt);
   update := async.Prepare(WORLD_UPDATE_SQLN, false, ASYNC_OPT); // to trigger DoUpdates
-  result := Queries(server, ctxt); // will set http and connection fields
+  // Only used to bind the SELECTs before Queries returns.
+  result := Queries(server, ctxt, @ids);
 end;
 
 procedure TAsyncWorld.OnQueries(Statement: TSqlDBPostgresAsyncStatement;
@@ -780,11 +810,8 @@ procedure TAsyncWorld.DoUpdates;
 var
   i: PtrInt;
   params: TIntegerDynArray;
-  gen: PLecuyer;
 begin
-  gen := @CurrentThreadGenerator;
-  for i := 0 to count - 1 do
-    res[i].randomNumber := ComputeRandomWorld(gen);
+  ChangeWorldNumbers(res);
   SetLength(params, count);
   for i := 0 to count - 1 do
     params[i] := res[i].id;
