@@ -1552,7 +1552,9 @@ type
     function LoadFromTextInternal(const Text: RawUtf8; locked: boolean): boolean;
     function LoadFromFileInternal(const FileName: TFileName; locked: boolean): boolean;
     procedure SetMetricsFolder(const folder: TFileName);
-    function OnBackgroundExecute(const ctx: TOnDhcpBackgroundExecute): boolean;
+    // run a DDNS command in the background - may be overridden e.g. for testing
+    function OnBackgroundExecute(
+      const ctx: TOnDhcpBackgroundExecute): boolean; virtual;
     function OnBackgroundScript(Sender: TSynBackgroundQueue; Event: pointer): boolean;
     // ComputeResponse() virtual sub-methods for proper logic customization
     procedure DoLog(Level: TSynLogLevel; const Context: ShortString;
@@ -4367,7 +4369,8 @@ function TDhcpScope.ExecuteDnsScript(ip4: TNetIP4; m: PNetMac;
   host: PShortString): boolean;
 var
   ctx: TOnDhcpBackgroundExecute;
-  ip, mac: TShort16;
+  ip: TShort16;
+  mac: TShort23;
 begin
   result := false;
   if (DnsScript = '') or
@@ -4377,14 +4380,13 @@ begin
     exit;
   // prepare the command to be executed
   IP4Short(@ip4, ip);
-  mac[0] := #17;
-  ToHumanHexP(@mac, @m, 6);
+  mac := MacToShort(m);
   if host <> nil then
     // from TDhcpState.AddOption81 -> add A/PTR
     ctx.cmd := MakeString([DnsScript, ' IPV4 add ', ip, ' ', mac, ' ', host^])
   else
     // from TDhcpProcess.DoError(dsmLeaseReleased) or DoOutdated -> delete
-    ctx.cmd := MakeString([DnsScript, ' IPV4 delete', ip, ' ', mac]);
+    ctx.cmd := MakeString([DnsScript, ' IPV4 delete ', ip, ' ', mac]);
   // trigger the execution in a background thread
   ctx.ip4 := ip4;
   ctx.expiredtix32 := GetUptimeSec + DnsScriptSecs;
@@ -5189,6 +5191,7 @@ begin
   fOfferHoldingSecs := 5;          // allow 5 secs between OFFER and REQUEST
   fMaxDeclinePerSecond := 5;       // detect malicious/aggressive clients
   fGraceFactor := 2;               // keep in memory expired leases twice TTL
+  fDynDnsTrustSecs := 300;         // option 81 S=1 within 5 min of a DDNS success
 end;
 
 function TDhcpScopeSettings.AddPool(one: TDhcpPoolSettings): TDhcpPoolSettings;

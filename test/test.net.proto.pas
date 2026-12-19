@@ -327,6 +327,7 @@ type
     procedure DoDHCPStaticRemoval;
     procedure DoDHCPSharedLeaseLifecycle;
     procedure DoDHCPPersistentHolds;
+    procedure DoDHCPDnsScript;
   published
     {$ifdef USEWININET}
     {$ifdef USEHTTPSYS}
@@ -5712,6 +5713,68 @@ begin
   end;
 end;
 
+type
+  // store the DDNS commands, instead of running the script in the background
+  TDhcpProcessHook = class(TDhcpProcess)
+  protected
+    function OnBackgroundExecute(
+      const ctx: TOnDhcpBackgroundExecute): boolean; override;
+  public
+    Commands: RawUtf8;
+  end;
+
+function TDhcpProcessHook.OnBackgroundExecute(
+  const ctx: TOnDhcpBackgroundExecute): boolean;
+begin
+  Append(Commands, StringToUtf8(ctx.cmd), #10);
+  result := true;
+end;
+
+procedure TNetworkProtocols.DoDHCPDnsScript;
+const
+  IP = '192.168.1.10';
+  MAC: TNetMac = ($02, $11, $22, $33, $44, $55);
+var
+  server: TDhcpProcessHook;
+  settings: TDhcpServerSettings;
+  scope: TDhcpScopeSettings;
+  d: TDhcpState;
+  f: PAnsiChar;
+  script: RawUtf8;
+begin
+  server := TDhcpProcessHook.Create;
+  settings := TDhcpServerSettings.Create;
+  try
+    scope := settings.AddScope(TDhcpScopeSettings.Create);
+    scope.DynDnsScript := Executable.ProgramFileName; // any existing file
+    script := StringToUtf8(scope.DynDnsScript);
+    scope.Main.Min := IP;
+    scope.Main.Max := '192.168.1.11';
+    server.Setup(settings);
+    FillCharFast(d, SizeOf(d), 0);
+    d.BootTix32 := GetUptimeSec;
+    // validate the exact command lines, with the default DynDnsTrustSecs
+    f := d.ClientNew(dmtRequest, MAC);
+    DhcpAddOption32(f, doRequestedAddress, ToIP4(IP));
+    DhcpAddOptionShort(f, doHostName, 'host');
+    DhcpAddOptionU(f, doFqdn, UnescapeHex('\00\00\00host.test'));
+    d.ClientFlush(f);
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtAck);
+    CheckEqual(server.Commands,
+      script + ' IPV4 add 192.168.1.10 02:11:22:33:44:55 host.test'#10, 'add');
+    server.Commands := '';
+    d.ClientFlush(d.ClientNew(dmtRelease, MAC));
+    d.Recv.ciaddr := ToIP4(IP);
+    CheckEqual(server.ComputeResponse(d), 0);
+    CheckEqual(server.Commands,
+      script + ' IPV4 delete 192.168.1.10 02:11:22:33:44:55'#10, 'delete');
+  finally
+    server.Free;
+    settings.Free;
+  end;
+end;
+
 procedure TNetworkProtocols.DoDHCPPersistentHolds;
 const
   IP1 = '192.168.1.10';
@@ -5987,6 +6050,7 @@ begin
   DoDHCPStaticRemoval;
   DoDHCPSharedLeaseLifecycle;
   DoDHCPPersistentHolds;
+  DoDHCPDnsScript;
   Run(DoDhcpServerShutdown, self, 'DHCPShutdown', true, false);
   rnd := ThreadRandom; // use the TLecuyer of this thread
   // validate some DHCP protocol definitions
