@@ -72,6 +72,7 @@ type
     procedure SetBinaryFile(aBinaryFile: boolean);
   public
     function GetStorage(aTable: TOrmClass): TRestStorageInMemory;
+    function CanBulkBatchDelete(TableModelIndex: integer): boolean; override;
     /// overridden methods which will call fStaticData[TableModelIndex] directly
     // without the TRestOrmServer overhead
     function EngineAdd(TableModelIndex: integer; const SentData: RawUtf8): TID; override;
@@ -567,6 +568,11 @@ function TRestOrmServerFullMemory.EngineUpdate(TableModelIndex: integer; ID: TID
   const SentData: RawUtf8): boolean;
 begin
   result := fStaticData[TableModelIndex].EngineUpdate(TableModelIndex, ID, SentData);
+end;
+
+function TRestOrmServerFullMemory.CanBulkBatchDelete(TableModelIndex: integer): boolean;
+begin
+  result := true;
 end;
 
 function TRestOrmServerFullMemory.EngineDelete(TableModelIndex: integer;

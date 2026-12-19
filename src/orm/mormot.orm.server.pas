@@ -125,6 +125,13 @@ type
       const FieldName: RawUtf8; Increment: Int64): boolean; override;
     function EngineBatchSend(Table: TOrmClass; var Data: RawUtf8;
        var Results: TIDDynArray; ExpectedResultsCount: integer): integer; override;
+    /// allow grouped DELETE e.g. on a direct TRestStorageInMemory table
+    // - default is false; standard native and SQLite3 servers return true
+    // - override to return false if custom validation, EngineDelete(),
+    // InternalUpdateEvent(), AfterDeleteForceCoherency() or record destruction
+    // requires per-row execution or observes intermediate table states
+    // - the batch dispatcher checks the usual ORM constraints separately
+    function CanBulkBatchDelete(TableModelIndex: integer): boolean; virtual;
   public
     /// virtual abstract methods which will perform CRUD operations on the main DB
     function MainEngineAdd(TableModelIndex: integer;
@@ -516,6 +523,7 @@ type
     fCounts: array[TRestBatchEncoding] of cardinal;
     fTimer: TPrecisionTimer;
     fErrorMessage: RawUtf8;
+    fDeleteRunSkipUntil: PUtf8Char; // failed lookahead: avoid rescanning the run
     procedure AutomaticTransactionBegin;
     procedure AutomaticCommit;
     procedure ExecuteValueCheckIfRestChange;
@@ -525,6 +533,7 @@ type
     procedure ParseCommand;
     procedure ParseValue;
     function ExecuteValue: boolean;
+    function TryExecuteDeleteRun: boolean;
     procedure ParseEnding;
     procedure OnError(E: Exception);
     procedure DoLog;
@@ -1232,6 +1241,11 @@ begin
   else
     result := rest.EngineUpdateFieldIncrement(TableModelIndex,
       ID, FieldName, Increment);
+end;
+
+function TRestOrmServer.CanBulkBatchDelete(TableModelIndex: integer): boolean;
+begin
+  result := false; // engines must explicitly support grouped deletion
 end;
 
 function TRestOrmServer.EngineBatchSend(Table: TOrmClass;
@@ -2248,6 +2262,112 @@ begin
       '%.EngineBatchSend(%): Missing }', [self, fTable]);
 end;
 
+function TRestOrmServerBatchSend.TryExecuteDeleteRun: boolean;
+const
+  MAX_DELETE_RUN = 4096; // bound temporary memory and storage lock duration
+var
+  ids: TIDDynArray;
+  firstID, id: TID;
+  p, q, after: PUtf8Char;
+  n, digits, limit, i: PtrInt;
+begin
+  result := false;
+  if (fParse.EndOfObject <> ',') or
+     (fParse.Json = nil) or
+     (PtrUInt(fParse.Json) <= PtrUInt(fDeleteRunSkipUntil)) or
+     (fRunningBatchRest <> nil) or
+     (fRunStatic = nil) or
+     (fRunStatic.ClassType <> TRestStorageInMemory) or
+     (TRestStorageInMemory(fRunStatic).Owner <> fOrm) or
+     (TRestStorageInMemory(fRunStatic).StoredClass <> fRunTable) or
+     not fOrm.CanBulkBatchDelete(fRunTableIndex) or
+     (fOrm.Model.RecordReferences <> nil) or
+     fOrm.InternalUpdateEventNeeded(oeDelete, fRunTableIndex) or
+     ((fOrm.fCache <> nil) and fOrm.fCache.IsCached(fRunTable)) then
+    exit;
+  // ExecuteValue already started the transaction and accounted for this row.
+  limit := MAX_DELETE_RUN;
+  if (fRowCountPerTrans <> 0) and
+     (fRowCountPerTrans - fRowCountPerCurrTrans < cardinal(limit - 1)) then
+    limit := fRowCountPerTrans - fRowCountPerCurrTrans + 1;
+  if limit < 16 then
+    exit;
+  p := fParse.Json;
+  // only optimize the compact "DELETE",id1,id2,... representation
+  q := p;
+  while q^ in [#1..' '] do
+    inc(q);
+  if not (q^ in ['1'..'9']) then
+    exit;
+  SetLength(ids, 16);
+  firstID := fValueID;
+  ids[0] := firstID;
+  n := 1;
+  after := p;
+  try
+    while n < limit do
+    begin
+      q := p;
+      while q^ in [#1..' '] do
+        inc(q);
+      if not (q^ in ['1'..'9']) then
+        break;
+      id := 0;
+      digits := 0;
+      repeat
+        inc(digits);
+        if digits > 18 then
+          break; // uncommon large IDs use the normal parser, no overflow
+        id := id * 10 + ord(q^) - ord('0');
+        inc(q);
+      until not (q^ in ['0'..'9']);
+      if digits > 18 then
+        break;
+      while q^ in [#1..' '] do
+        inc(q);
+      if not (q^ in [',', ']']) then
+        break; // never consume a malformed or non-canonical token
+      fValueID := id;
+      if IsNotAllowed or
+         not fOrm.RecordCanBeUpdated(fRunTable, id, oeDelete, @fErrorMessage) then
+        break; // let the normal parser report the error in sequence
+      if n = length(ids) then
+        SetLength(ids, NextGrow(n));
+      ids[n] := id;
+      inc(n);
+      p := q + 1;
+      after := p;
+      if q^ = ']' then
+        break;
+    end;
+  finally
+    fValueID := firstID;
+  end;
+  if n < 16 then
+  begin
+    fDeleteRunSkipUntil := after;
+    exit;
+  end;
+  if length(fResults) < fCount + n then
+    SetLength(fResults, NextGrow(fCount + n - 1));
+  if not TRestStorageInMemory(fRunStatic).TryBatchDelete(pointer(ids), n) then
+  begin
+    fDeleteRunSkipUntil := after; // missing/duplicate ID: replay unchanged
+    exit;
+  end;
+  // now consume the already validated numeric tokens with the regular parser
+  // (which modifies fData in-place); the outer loop accounts for the last row
+  for i := 1 to n - 1 do
+    fValueID := fParse.GetJsonInt64;
+  for i := 0 to n - 1 do
+    fResults[fCount + i] := HTTP_SUCCESS;
+  inc(fCount, n - 1);
+  inc(fCounts[encDelete], n - 1);
+  if fRowCountPerTrans <> 0 then
+    inc(fRowCountPerCurrTrans, n - 1);
+  result := true;
+end;
+
 function TRestOrmServerBatchSend.ExecuteValue: boolean;
 begin
   if (fNeedAcquireExecutionWrite in fFlags) and
@@ -2340,7 +2460,9 @@ begin
             fOrm.fCache.NotifyJson(fRunTable, fRunTableIndex, fValueID, fValue);
       end;
     encDelete:
-      if fOrm.EngineDelete(fRunTableIndex, fValueID) then
+      if TryExecuteDeleteRun then
+        result := true
+      else if fOrm.EngineDelete(fRunTableIndex, fValueID) then
       begin
         if fOrm.fCache <> nil then
           fOrm.fCache.NotifyDeletion(fRunTableIndex, fValueID);

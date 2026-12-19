@@ -795,6 +795,11 @@ type
       BlobField: PRttiProp; const BlobData: RawBlob): boolean; override;
     function EngineDeleteWhere(TableModelIndex: integer; const SqlWhere: RawUtf8;
       const IDs: TIDDynArray): boolean; override;
+    /// try to delete a run of distinct, authorized batch IDs in one pass
+    // - caller must ensure no server-level per-row side effects are required
+    // - records are finalized in physical array order, not request order
+    // - false means no mutation: caller should execute the original sequence
+    function TryBatchDelete(IDs: PInt64Array; DeleteCount: PtrInt): boolean;
     function EngineExecute(const aSql: RawUtf8): boolean; override;
   public
     /// initialize the table storage data, reading it from a file if necessary
@@ -2685,6 +2690,45 @@ begin
         DeleteOne(ndx[i])
     else
       DeleteSeveral(pointer(ndx), n);
+    result := true;
+  finally
+    StorageUnLock;
+  end;
+end;
+
+function TRestStorageInMemory.TryBatchDelete(IDs: PInt64Array;
+  DeleteCount: PtrInt): boolean;
+var
+  ndx: TIntegerDynArray;
+  i: PtrInt;
+begin
+  result := false;
+  if (DeleteCount < 16) or
+     (ClassType <> TRestStorageInMemory) or
+     (fOwner = nil) then
+    exit;
+  StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TryBatchDelete' {$endif});
+  try
+    if (DeleteCount > fCount) or
+       (fTrackChangesFieldBitsOffset <> 0) or
+       (fStoredClassRecordProps.RecordVersionField <> nil) or
+       fOwner.InternalUpdateEventNeeded(oeDelete, fStoredClassProps.TableIndex) then
+      exit;
+    SetLength(ndx, DeleteCount);
+    for i := 0 to DeleteCount - 1 do
+    begin
+      ndx[i] := IDToIndex(IDs[i]);
+      if ndx[i] < 0 then
+        exit;
+    end;
+    QuickSortInteger(pointer(ndx), 0, DeleteCount - 1);
+    // a duplicate DELETE must fail individually, unlike DELETE WHERE
+    if DeduplicateIntegerSorted(pointer(ndx), DeleteCount - 1) <> DeleteCount - 1 then
+      exit;
+    // preserve the same change-generation increment as individual EngineDelete
+    if fStorageLockShouldIncreaseOwnerInternalState then
+      inc(fOwner.InternalState, DeleteCount);
+    DeleteSeveral(pointer(ndx), DeleteCount);
     result := true;
   finally
     StorageUnLock;

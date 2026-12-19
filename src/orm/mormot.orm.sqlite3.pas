@@ -300,6 +300,7 @@ type
     function MainEngineUpdate(TableModelIndex: integer; ID: TID;
       const SentData: RawUtf8): boolean; override;
     function MainEngineDelete(TableModelIndex: integer; ID: TID): boolean; override;
+    function CanBulkBatchDelete(TableModelIndex: integer): boolean; override;
     function MainEngineDeleteWhere(TableModelIndex: integer;
       const SqlWhere: RawUtf8; const IDs: TIDDynArray): boolean; override;
     function MainEngineRetrieveBlob(TableModelIndex: integer; aID: TID;
@@ -1602,6 +1603,11 @@ begin
       raise;      // caller must handle exception
     end;
   end;
+end;
+
+function TRestOrmServerDB.CanBulkBatchDelete(TableModelIndex: integer): boolean;
+begin
+  result := true;
 end;
 
 function TRestOrmServerDB.MainEngineDelete(TableModelIndex: integer;
