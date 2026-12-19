@@ -354,7 +354,7 @@ begin
   end;
   for i := 0 to cnt - 1 do
   begin
-    pStmt.GetPipelineResult;
+    pStmt.GetPipelineResult({ProbeLocal=}i <> 0);
     if not stmt.Step then
       exit;
     res[i].id := pStmt.ColumnInt(0);

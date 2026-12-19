@@ -97,6 +97,7 @@ type
     fPrepared: TRawUtf8List;
     fPGConn: pointer; // the associated low-level provider connection
     fAsync: TSqlDBPostgresAsync;
+    fPipelineLoopback: boolean;
     // return statement index in fPrepared cache array
     function PrepareCached(const aSql: RawUtf8; aParamCount: integer;
       out aName: RawUtf8): integer;
@@ -207,7 +208,10 @@ type
     // then GetPipelineResult is able to read results in order they were sent
     procedure SendPipelinePrepared;
     /// retrieve next result for pipelined statement
-    procedure GetPipelineResult;
+    procedure GetPipelineResult; overload;
+    /// optionally poll for a subsequent result in a burst on a TCP loopback
+    // - retries are bounded and fall back to the regular blocking read
+    procedure GetPipelineResult(ProbeLocal: boolean); overload;
     /// bind an array of 64-bit integer values to a parameter
     // - the leftmost SQL parameter has an index of 1
     // - overriden for direct assignment to the PostgreSQL client as fake JSON
@@ -604,12 +608,18 @@ begin
 end;
 
 procedure TSqlDBPostgresConnection.EnterPipelineMode;
+var
+  peer: TNetAddr;
 begin
   if not Assigned(PQ.enterPipelineMode) then
     ESqlDBPostgres.RaiseUtf8('%.EnterPipelineMonde: pipelining unsupported in % v%',
       [self, PQ.LibraryPath, PQ.LibVersion]);
   if PQ.enterPipelineMode(fPGConn) <> PGRES_COMMAND_OK then
     PQ.RaiseError(fPGConn, 'EnterPipelineMonde');
+  fPipelineLoopback := Assigned(PQ.isBusy) and
+                       Assigned(PQ.consumeInput) and
+                       (Socket.GetPeer(peer) = nrOK) and
+                       peer.IsLoopback;
 end;
 
 procedure TSqlDBPostgresConnection.ExitPipelineMode;
@@ -1085,6 +1095,22 @@ begin
     PQ.RaiseError(c.fPGConn, 'SendPipelinePrepared');
   if fSqlLogLog <> nil then
     SqlLogEnd(' c=%', [fPreparedStmtName]);
+end;
+
+procedure TSqlDBPostgresStatement.GetPipelineResult(ProbeLocal: boolean);
+var
+  c: TSqlDBPostgresConnection;
+  i: integer;
+begin
+  c := TSqlDBPostgresConnection(fConnection);
+  if ProbeLocal and
+     c.fPipelineLoopback then
+    // on loopback, the next result may arrive before a sleeping thread wakes
+    for i := 1 to 16 do
+      if (PQ.isBusy(c.fPGConn) = 0) or
+         (PQ.consumeInput(c.fPGConn) = 0) then
+        break;
+  GetPipelineResult; // also handles any libpq error
 end;
 
 procedure TSqlDBPostgresStatement.GetPipelineResult;
