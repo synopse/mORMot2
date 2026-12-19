@@ -255,6 +255,39 @@ begin
           Check(not Server.Orm.MemberExists(TOrmBatchDelete, i));
         Check(Server.Orm.MemberExists(TOrmBatchDelete, 97));
         CheckEqual(Server.Orm.TableRowCount(TOrmBatchDelete), 53);
+        // sparse, scattered deletions must use the shared index map
+        for i := 130 to 1130 do
+        begin
+          Rec.Name := Int32ToUtf8(i);
+          CheckEqual(Server.Orm.Add(Rec, true), i);
+        end;
+        Batch := TRestBatch.Create(Server.Orm, TOrmBatchDelete, 100);
+        try
+          for i := 0 to 31 do
+            Check(Batch.Delete(130 + i * 3) >= 0);
+          CheckEqual(Server.Orm.BatchSend(Batch, IDs), HTTP_SUCCESS);
+          CheckEqual(length(IDs), 32);
+          for i := 0 to 31 do
+            CheckEqual(IDs[i], HTTP_SUCCESS);
+        finally
+          Batch.Free;
+        end;
+        CheckEqual(Server.Orm.TableRowCount(TOrmBatchDelete), 1022);
+        for i := 130 to 1130 do
+          if (i <= 223) and
+             ((i - 130) mod 3 = 0) then
+            Check(not Server.Orm.MemberExists(TOrmBatchDelete, i))
+          else
+          begin
+            Check(Server.Orm.Retrieve(i, Rec));
+            CheckEqual(Rec.Name, Int32ToUtf8(i));
+          end;
+        // check every deleted UNIQUE key can be reused
+        for i := 0 to 31 do
+        begin
+          Rec.Name := Int32ToUtf8(130 + i * 3);
+          CheckEqual(Server.Orm.Add(Rec, true), 1131 + i);
+        end;
       finally
         Rec.Free;
       end;

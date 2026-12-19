@@ -215,6 +215,7 @@ type
     procedure TDynArrayHashedSlow(Context: TObject);
     /// test the TSynDictionary class
     procedure TSynDictionarySlow(Context: TObject);
+    function BulkCanDelete(const aKey, aValue; aIndex: integer): boolean;
     /// test UTF-8 and Win-Ansi conversion (from or to, through RawUnicode)
     procedure Utf8Slow(Context: TObject);
     /// test the TSynTimeZone class and its cross-platform local time process
@@ -238,6 +239,10 @@ type
     procedure _TSynList;
     /// test the TDynArray object and methods - also launch background *Slow()
     procedure _TDynArray;
+    /// exercise stable bulk compaction and both hash maintenance algorithms
+    procedure _TDynArrayDeleteSeveral;
+    /// exercise dictionary expiration and callback fallback
+    procedure _TSynDictionaryDeleteDeprecated;
     /// test TSynNameValue class
     procedure _TSynNameValue;
     /// test TRawUtf8Interning process
@@ -2177,6 +2182,276 @@ begin
   // string/PChar comparison of first "Detailed" field
   result := SysUtils.StrComp(
     PChar(pointer(TFV(A).Detailed)), PChar(pointer(TFV(B).Detailed)));
+end;
+
+type
+  TBulkDeleteObject = class
+    ID: integer;
+    Destroyed: PInteger;
+    destructor Destroy; override;
+  end;
+  TBulkDeleteObjArray = array of TBulkDeleteObject;
+
+destructor TBulkDeleteObject.Destroy;
+begin
+  inc(Destroyed^);
+  inherited Destroy;
+end;
+
+function BulkCollisionHash(const Item; Hasher: THasher): cardinal;
+begin
+  result := $ffffffff; // last bucket for PO2/Lemire, same bucket on all targets
+end;
+
+procedure TTestCoreBase._TDynArrayDeleteSeveral;
+var
+  a, shared: TRawUtf8DynArray;
+  records: TAmountDynArray;
+  objects: TBulkDeleteObjArray;
+  d: TDynArray;
+  ndx: TIntegerDynArray;
+  i, destroyed, count: integer;
+  o: TBulkDeleteObject;
+
+  procedure TestHashed(n, shape: integer; rehash: boolean);
+  var
+    values, indexes: TIntegerDynArray;
+    h: TDynArrayHashed;
+    count, i, j, k: integer;
+  begin
+    if n = 32 then
+      h.Init(TypeInfo(TIntegerDynArray), values, BulkCollisionHash,
+        nil, nil, @count)
+    else
+      h.InitSpecific(TypeInfo(TIntegerDynArray), values, ptInteger, @count);
+    h.Capacity := n;
+    h.Count := n;
+    for i := 0 to n - 1 do
+      values[i] := i;
+    h.ForceReHash;
+    SetLength(indexes, 4);
+    case shape of
+      0: // scattered
+        begin
+          indexes[0] := 0;
+          indexes[1] := 3;
+          indexes[2] := n div 2;
+          indexes[3] := n - 1;
+        end;
+      1: // contiguous middle
+        for i := 0 to 3 do
+          indexes[i] := n div 2 + i;
+      2: // contiguous tail
+        for i := 0 to 3 do
+          indexes[i] := n - 4 + i;
+    end;
+    h.DynArray^.Sorted := true;
+    CheckEqual(h.DeleteSeveral(nil, 0, rehash), 0);
+    CheckEqual(h.DeleteSeveral(pointer(indexes), 4, rehash), 4);
+    CheckEqual(count, n - 4);
+    Check(h.DynArray^.Sorted);
+    j := 0;
+    k := 0;
+    for i := 0 to n - 1 do
+      if (k < 4) and
+         (i = indexes[k]) then
+      begin
+        CheckEqual(h.FindHashed(i), -1);
+        inc(k);
+      end
+      else
+      begin
+        CheckEqual(values[j], i);
+        CheckEqual(h.FindHashed(i), j);
+        inc(j);
+      end;
+    // clear via the bulk API, then verify the hash is usable again
+    SetLength(indexes, count);
+    for i := 0 to count - 1 do
+      indexes[i] := i;
+    CheckEqual(h.DeleteSeveral(pointer(indexes), length(indexes), rehash),
+      n - 4);
+    CheckEqual(count, 0);
+    i := n + 1;
+    CheckEqual(h.FindHashed(i), -1);
+    CheckEqual(h.FindHashedAndUpdate(i, true), 0);
+    CheckEqual(h.FindHashed(i), 0);
+  end;
+
+begin
+  // exercise both 16-bit (where available) and 32-bit hash tables
+  for i := 0 to 2 do
+  begin
+    TestHashed(10000, i, false);
+    TestHashed(10000, i, true);
+    TestHashed(100000, i, false);
+    TestHashed(100000, i, true);
+  end;
+  TestHashed(32, 0, false); // deliberate collisions, including wraparound
+  SetLength(ndx, 3);
+  ndx[0] := 0;
+  ndx[1] := 2;
+  ndx[2] := 5;
+  SetLength(a, 6);
+  for i := 0 to 5 do
+    a[i] := Int32ToUtf8(i);
+  shared := a;
+  d.Init(TypeInfo(TRawUtf8DynArray), a);
+  CheckEqual(d.DeleteSeveral(pointer(ndx), 3), 3);
+  CheckEqual(length(a), 3);
+  CheckEqual(a[0], '1');
+  CheckEqual(a[1], '3');
+  CheckEqual(a[2], '4');
+  CheckEqual(length(shared), 6);
+  for i := 0 to 5 do
+    CheckEqual(shared[i], Int32ToUtf8(i));
+  // managed record fields and an external count/capacity
+  d.Init(TypeInfo(TAmountDynArray), records, @count);
+  d.Capacity := 12;
+  d.Count := 6;
+  for i := 0 to 5 do
+  begin
+    records[i].firmID := i;
+    records[i].amount := Int32ToUtf8(i);
+  end;
+  CheckEqual(d.DeleteSeveral(pointer(ndx), 3), 3);
+  CheckEqual(count, 3);
+  for i := 0 to count - 1 do
+    CheckEqual(records[i].amount, Int32ToUtf8(records[i].firmID));
+  CheckEqual(records[0].firmID, 1);
+  CheckEqual(records[1].firmID, 3);
+  CheckEqual(records[2].firmID, 4);
+  // owned objects are destroyed exactly once
+  {$ifndef HASDYNARRAYTYPE}
+  Rtti.RegisterObjArray(TypeInfo(TBulkDeleteObjArray), TBulkDeleteObject);
+  {$endif HASDYNARRAYTYPE}
+  destroyed := 0;
+  d.Init(TypeInfo(TBulkDeleteObjArray), objects);
+  try
+    d.Count := 6;
+    for i := 0 to 5 do
+    begin
+      o := TBulkDeleteObject.Create;
+      o.ID := i;
+      o.Destroyed := @destroyed;
+      objects[i] := o;
+    end;
+    CheckEqual(d.DeleteSeveral(pointer(ndx), 3), 3);
+    CheckEqual(destroyed, 3);
+    CheckEqual(objects[0].ID, 1);
+    CheckEqual(objects[1].ID, 3);
+    CheckEqual(objects[2].ID, 4);
+    // NoFinalize permits explicitly transferring ownership
+    o := objects[0];
+    d.NoFinalize := true;
+    try
+      CheckEqual(d.DeleteSeveral(pointer(ndx), 1), 1);
+      CheckEqual(destroyed, 3);
+      o.Free;
+    finally
+      d.NoFinalize := false;
+    end;
+  finally
+    d.Clear;
+  end;
+  CheckEqual(destroyed, 6);
+end;
+
+function TTestCoreBase.BulkCanDelete(const aKey, aValue;
+  aIndex: integer): boolean;
+var
+  key: integer;
+begin
+  key := PInteger(@aKey)^;
+  CheckEqual(key, aIndex); // descending callback order leaves these indexes intact
+  CheckEqual(PRawUtf8(@aValue)^, Int32ToUtf8(key));
+  result := key and 1 = 0;
+end;
+
+procedure TTestCoreBase._TSynDictionaryDeleteDeprecated;
+const
+  N = 1000;
+  TIX = 100;
+var
+  dict: TSynDictionary;
+  timeouts: TCardinalDynArray;
+  i, j, expected: integer;
+  value: RawUtf8;
+  callback: boolean;
+begin
+  for callback := false to true do
+  begin
+    dict := TSynDictionary.Create(TypeInfo(TIntegerDynArray),
+      TypeInfo(TRawUtf8DynArray), false, 60);
+    try
+      dict.Capacity := N + 100;
+      for i := 0 to N - 1 do
+      begin
+        value := Int32ToUtf8(i);
+        CheckEqual(dict.Add(i, value), i);
+      end;
+      // deterministic timestamps; no Sleep(), no wall-clock dependency
+      timeouts := dict.TimeOut;
+      for i := 0 to N - 1 do
+        timeouts[i] := TIX + 1;
+      timeouts := nil;
+      CheckEqual(dict.DeleteDeprecated(Int64(TIX - 1) * 1000), 0);
+      timeouts := dict.TimeOut;
+      expected := 0;
+      for i := 0 to N - 1 do
+        if i mod 3 = 0 then
+        begin
+          timeouts[i] := TIX - 1;
+          if not callback or
+             (i and 1 = 0) then
+            inc(expected);
+        end
+        else if i mod 3 = 1 then
+          timeouts[i] := TIX // equal is not expired
+        else
+          timeouts[i] := 0; // zero is never expired
+      timeouts := nil;
+      if callback then
+        dict.OnCanDeleteDeprecated := BulkCanDelete;
+      CheckEqual(dict.DeleteDeprecated(Int64(TIX) * 1000), expected);
+      CheckEqual(dict.Count, N - expected);
+      j := 0;
+      for i := 0 to N - 1 do
+        if (i mod 3 = 0) and
+           (not callback or
+            (i and 1 = 0)) then
+          CheckEqual(dict.Find(i), -1)
+        else
+        begin
+          CheckEqual(dict.Find(i), j);
+          Check(dict.FindAndCopy(i, value, false));
+          CheckEqual(value, Int32ToUtf8(i));
+          case i mod 3 of
+            0: CheckEqual(dict.TimeOut[j], TIX - 1);
+            1: CheckEqual(dict.TimeOut[j], TIX);
+            2: CheckEqual(dict.TimeOut[j], 0);
+          end;
+          inc(j);
+        end;
+      // same tick is throttled, even if an entry has meanwhile expired
+      timeouts := dict.TimeOut;
+      for i := 0 to j - 1 do
+        timeouts[i] := TIX - 1;
+      timeouts := nil;
+      dict.OnCanDeleteDeprecated := nil;
+      CheckEqual(dict.DeleteDeprecated(Int64(TIX) * 1000), 0);
+      CheckEqual(dict.DeleteDeprecated(Int64(TIX + 1) * 1000), j);
+      CheckEqual(dict.Count, 0);
+      Check(length(dict.TimeOut) = 0);
+      i := N;
+      value := 'after';
+      CheckEqual(dict.Add(i, value), 0);
+      Check(dict.FindAndCopy(i, value, false));
+      CheckEqual(value, 'after');
+    finally
+      dict.Free;
+    end;
+  end;
 end;
 
 procedure TTestCoreBase._TDynArray;

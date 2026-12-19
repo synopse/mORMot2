@@ -2625,12 +2625,12 @@ begin
         break;
       end;
   // heuristic: rebuild for dense deletions (> 10% of rows)
-  rehash := DeleteCount > fCount div 10;
+  rehash := Int64(DeleteCount) * 10 > fCount;
   if not rehash then
   begin
     // share one mapping for all hashers (nil for a contiguous range)
     fValues.DynArray^.BuildDeleteMap(Indexes, DeleteCount, map);
-    for f := 0 to high(fUnique) do
+    for f := 0 to length(fUnique) - 1 do
       fUnique[f].Hasher.HashDeleteSeveral(Indexes, DeleteCount, pointer(map));
     fValues.Hasher.HashDeleteSeveral(Indexes, DeleteCount, pointer(map));
   end;
@@ -2639,7 +2639,7 @@ begin
   if rehash then
   begin
     fValues.ForceReHash;
-    for f := 0 to high(fUnique) do
+    for f := 0 to length(fUnique) - 1 do
       fUnique[f].Hasher.ForceReHash;
   end;
   if fCount = 0 then

@@ -9561,7 +9561,11 @@ end;
 function TSynDictionary.DeleteDeprecated(tix64: Int64): integer;
 var
   i, tomove: PtrInt;
+  n, timeoutcount: integer;
   tix32, c32, timeout32: cardinal;
+  ndx: TIntegerDynArray;
+  timeouts: TDynArray;
+  writelocked: boolean;
 begin
   result := 0;
   if (self = nil) or
@@ -9576,34 +9580,76 @@ begin
   if (c32 = tix32) or
      not LockedExc32(fSafe.Padding[DIC_TIMETIX].VCardinal, tix32, c32) then
     exit; // no need to search more often than every second
+  writelocked := false;
   fSafe.ReadWriteLock; // would upgrade to cWrite only if needed
   try
-    for i := fSafe.Padding[DIC_KEYCOUNT].VInteger - 1 downto 0 do
+    n := fSafe.Padding[DIC_KEYCOUNT].VInteger;
+    if Assigned(fOnCanDelete) then
     begin
-      timeout32 := fTimeOut[i];
-      if (tix32 > timeout32) and
-         (timeout32 <> 0) and
-         (not Assigned(fOnCanDelete) or
-          fOnCanDelete(fKeys.ItemPtr(i)^, fValues.ItemPtr(i)^, i)) then
+      // preserve callback order and the intermediate dictionary state
+      for i := n - 1 downto 0 do
       begin
-        if result = 0 then
+        timeout32 := fTimeOut[i];
+        if (tix32 > timeout32) and
+           (timeout32 <> 0) and
+           (not Assigned(fOnCanDelete) or
+            fOnCanDelete(fKeys.ItemPtr(i)^, fValues.ItemPtr(i)^, i)) then
+        begin
+          if not writelocked then
+          begin
+            fSafe.Lock; // = cWrite
+            writelocked := true;
+          end;
+          fKeys.Delete(i);
+          fValues.Delete(i);
+          tomove := fSafe.Padding[DIC_KEYCOUNT].VInteger - i;
+          if tomove <> 0 then
+            MoveFast(fTimeOut[i + 1], fTimeOut[i], tomove * 4);
+          inc(result);
+        end;
+      end;
+    end
+    else
+    begin
+      // gather increasing original indexes, without allocation if none expire
+      for i := 0 to n - 1 do
+      begin
+        timeout32 := fTimeOut[i];
+        if (tix32 <= timeout32) or
+           (timeout32 = 0) then
+          continue;
+        if not writelocked then
+        begin
           fSafe.Lock; // = cWrite
-        fKeys.Delete(i);
-        fValues.Delete(i);
-        tomove := fSafe.Padding[DIC_KEYCOUNT].VInteger - i;
-        if tomove <> 0 then
-          MoveFast(fTimeOut[i + 1], fTimeOut[i], tomove * 4);
-        inc(result);
+          writelocked := true;
+          // a reader may have refreshed this timeout before the upgrade
+          timeout32 := fTimeOut[i];
+          if (tix32 <= timeout32) or
+             (timeout32 = 0) then
+            continue;
+        end;
+        AddInteger(ndx, result, i);
+      end;
+      if result <> 0 then
+      begin
+        // all three arrays share original indexes, but have independent counts
+        // fTimeOut length is a capacity, not the logical dictionary count
+        timeouts.Init(TypeInfo(TCardinalDynArray), fTimeOut, @timeoutcount);
+        timeoutcount := n; // restore it after TDynArray.Init()
+        fKeys.DynArray^.DeleteSeveral(pointer(ndx), result);
+        fValues.DeleteSeveral(pointer(ndx), result);
+        timeouts.DeleteSeveral(pointer(ndx), result);
       end;
     end;
     if result <> 0 then
     begin
       if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
-        fTimeout := nil;
-      fKeys.ForceReHash; // mandatory after direct fKeys.Delete(i)
+        fTimeOut := nil;
+      // keep the existing rehash semantics (loaded keys may not be unique)
+      fKeys.ForceReHash;
     end;
   finally
-    if result > 0 then
+    if writelocked then
       fSafe.UnLock; // = cWrite
     fSafe.ReadWriteUnLock;
   end;

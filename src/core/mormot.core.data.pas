@@ -2008,6 +2008,7 @@ type
     /// delete several items from this hashed dynamic array at once
     // - indexes should be valid, sorted in ascending order, with no duplicates
     // - much faster than repeated Delete() calls for large arrays
+    // - aRehash=false requires a fully indexed array with unique keys
     function DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt;
       aRehash: boolean = true): PtrInt;
     /// search for an element value inside the dynamic array without hashing
