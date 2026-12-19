@@ -325,6 +325,7 @@ type
     procedure DoDHCPStaticLeaseConsistency;
     procedure DoDHCPLeaseImport;
     procedure DoDHCPStaticRemoval;
+    procedure DoDHCPRemoveLease;
     procedure DoDHCPSharedLeaseLifecycle;
     procedure DoDHCPPersistentHolds;
   published
@@ -5512,6 +5513,128 @@ begin
   end;
 end;
 
+procedure TNetworkProtocols.DoDHCPRemoveLease;
+const
+  IP1 = '192.168.1.10';
+  IP2 = '192.168.1.11';
+  IP3 = '192.168.1.12';
+  IP4 = '192.168.1.13';
+  MAC2: TNetMac = ($02, 0, 0, 0, 0, 2);
+  MAC3: TNetMac = ($02, 0, 0, 0, 0, 3);
+var
+  server: TDhcpProcess;
+  settings: TDhcpServerSettings;
+  scope: TDhcpScopeSettings;
+  pool: PDhcpPool;
+  p: PDhcpLease;
+  d: TDhcpState;
+  f: PAnsiChar;
+  sequence: cardinal;
+  txt1, txt2: RawUtf8;
+
+  procedure Request(const mac: TNetMac; const ip: RawUtf8);
+  begin
+    f := d.ClientNew(dmtRequest, mac);
+    DhcpAddOption32(f, doRequestedAddress, ToIP4(ip));
+    d.ClientFlush(f);
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtAck, 'ACK');
+    CheckEqual(IP4ToText(@d.Send.yiaddr), ip);
+  end;
+
+begin
+  server := TDhcpProcess.Create;
+  settings := TDhcpServerSettings.Create;
+  try
+    scope := settings.AddScope(TDhcpScopeSettings.Create);
+    scope.Main.Min := IP1;
+    scope.Main.Max := IP4;
+    scope.LeaseTimeSeconds := 120;
+    scope.DeclineTimeSeconds := 300;
+    txt1 := MacToText(@DHCP_SETUP_MAC);
+    txt2 := MacToText(@MAC2);
+    scope.Main.Static := CsvToRawUtf8DynArray(txt1 + '=' + IP1 + ',' + txt2 + '=' + IP2);
+    server.Setup(settings);
+    pool := @server.Scope[0].Main;
+    FillCharFast(d, SizeOf(d), 0);
+    d.BootTix32 := GetUptimeSec;
+    // nothing to remove: no persistence notification
+    sequence := server.ModifSequence;
+    Check(not server.RemoveLease(IP1), 'no lease');
+    Check(not server.RemoveLease('192.168.2.10'), 'other subnet');
+    Check(not server.RemoveLease('not an ip'), 'invalid ip');
+    CheckEqual(server.ModifSequence, sequence, 'not dirty');
+    // swap the reserved addresses of two clients with active leases
+    Request(DHCP_SETUP_MAC, IP1);
+    Request(MAC2, IP2);
+    Check(server.RemoveStatic(IP1));
+    Check(server.RemoveStatic(IP2));
+    Check(not server.AddStatic(txt2 + '=' + IP1), 'hold blocks the swap');
+    Check(PosEx('# hold ', server.SaveToText) <> 0, 'hold persisted');
+    sequence := server.ModifSequence;
+    Check(server.RemoveLease(IP1), 'remove hold 1');
+    Check(server.ModifSequence <> sequence, 'dirty');
+    sequence := server.ModifSequence;
+    Check(server.Scope[0].RemoveLease(ToIP4(IP2)), 'remove hold 2');
+    Check(server.ModifSequence <> sequence, 'scope level dirty');
+    Check(pool^.FindIp4(ToIP4(IP1)) = nil);
+    Check(pool^.FindIp4(ToIP4(IP2)) = nil);
+    CheckEqual(PosEx('# hold ', server.SaveToText), 0, 'hold not persisted');
+    Check(server.AddStatic(txt2 + '=' + IP1), 'swap 1');
+    Check(server.AddStatic(txt1 + '=' + IP2), 'swap 2');
+    Request(DHCP_SETUP_MAC, IP2);
+    Request(MAC2, IP1);
+    // the reservation is kept, but its MAC binding is no longer held
+    Check(server.RemoveLease(IP2), 'active static lease');
+    Check(pool^.IsStaticIP(ToIP4(IP2)), 'reservation kept');
+    Check(not server.RemoveLease(IP2), 'static lease already removed');
+    Check(server.RemoveStatic(IP2));
+    Check(pool^.FindIp4(ToIP4(IP2)) = nil, 'no hold after RemoveLease');
+    // pending OFFER of a dynamic address
+    d.ClientFlush(d.ClientNew(dmtDiscover, MAC3));
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtOffer);
+    p := pool^.FindIp4(d.Send.yiaddr);
+    if CheckFailed(p <> nil, 'OFFER') then
+      exit;
+    Check(p^.State = lsReserved);
+    Check(server.RemoveLease(IP4ToText(@d.Send.yiaddr)), 'remove OFFER');
+    Check(pool^.FindIp4(d.Send.yiaddr) = nil);
+    // acknowledged dynamic lease, also with DDNS registration
+    Request(MAC3, IP3);
+    p := pool^.FindIp4(ToIP4(IP3));
+    if CheckFailed(p <> nil, 'dynamic ACK') then
+      exit;
+    Check(p^.State = lsAck);
+    Check(server.RemoveLease(IP3), 'remove ACK');
+    Check(pool^.FindIp4(ToIP4(IP3)) = nil);
+    Request(MAC3, IP3);
+    p := pool^.FindIp4(ToIP4(IP3));
+    if CheckFailed(p <> nil, 'dynamic ACK 2') then
+      exit;
+    p^.State := lsAckDdns; // DnsScript = '' so no actual script is run
+    Check(server.RemoveLease(IP3), 'remove DDNS ACK');
+    Check(pool^.FindIp4(ToIP4(IP3)) = nil);
+    // DECLINE quarantine
+    Request(MAC3, IP4);
+    f := d.ClientNew(dmtDecline, MAC3);
+    DhcpAddOption32(f, doRequestedAddress, ToIP4(IP4));
+    DhcpAddOption32(f, doServerIdentifier, ToIP4('192.168.1.1'));
+    d.ClientFlush(f);
+    CheckEqual(server.ComputeResponse(d), 0);
+    p := pool^.FindIp4(ToIP4(IP4));
+    if CheckFailed(p <> nil, 'DECLINE hold') then
+      exit;
+    Check(p^.State = lsUnavailable);
+    Check(server.RemoveLease(IP4), 'remove DECLINE hold');
+    Check(pool^.FindIp4(ToIP4(IP4)) = nil);
+    Request(MAC3, IP4);
+  finally
+    server.Free;
+    settings.Free;
+  end;
+end;
+
 procedure DhcpAbortResponse(Sender: TDhcpProcess; var State: TDhcpState);
 begin
   State.SendEnd := nil;
@@ -5974,6 +6097,7 @@ begin
   DoDHCPStaticLeaseConsistency;
   DoDHCPLeaseImport;
   DoDHCPStaticRemoval;
+  DoDHCPRemoveLease;
   DoDHCPSharedLeaseLifecycle;
   DoDHCPPersistentHolds;
   Run(DoDhcpServerShutdown, self, 'DHCPShutdown', true, false);
