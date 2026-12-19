@@ -1157,6 +1157,16 @@ begin
   html := mustache.RenderJson('{tval:5}', nil, TSynMustache.HelpersGetStandardList);
   CheckEqual(html, '1+3=5 - is it 4?');
   mustache := TSynMustache.Parse(
+    '{{get customer,"name","Guest"}}/{{get customer,"address.city","?"}}/' +
+    '{{get customer,"rebate",5}}');
+  html := mustache.RenderJson(
+    '{customer:{name:"Ravi",address:{city:"Pune"},rebate:0}}',
+    nil, TSynMustache.HelpersGetStandardList);
+  CheckEqual(html, 'Ravi/Pune/0');
+  html := mustache.RenderJson('{customer:{id:27}}',
+    nil, TSynMustache.HelpersGetStandardList);
+  CheckEqual(html, 'Guest/?/5');
+  mustache := TSynMustache.Parse(
     '{{newguid}}');
   html := mustache.RenderJson('{}', nil, TSynMustache.HelpersGetStandardList);
   check((html <> '') and
