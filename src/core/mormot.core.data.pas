@@ -1125,6 +1125,17 @@ type
     // - the deleted element is finalized if necessary
     // - this method will recognize T*ObjArray types and free all instances
     function Delete(aIndex: PtrInt): boolean;
+    /// stable deletion of strictly increasing original zero-based indexes
+    // - caller ensures 0 <= DeleteCount <= Count and strictly increasing
+    // in-range Indexes (non-nil if DeleteCount > 0) not aliasing the array
+    // - no index validation is performed; zero DeleteCount is a no-op
+    function DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt): PtrInt;
+    /// prepare an encoded old-to-new mapping for several independent hashers
+    // - same unchecked Indexes/DeleteCount contract as DeleteSeveral()
+    // - Map[0]=0; Map[old index+1]=new index+1 or 0 if deleted
+    // - for a contiguous range Map=nil: no allocation or mapping is needed
+    procedure BuildDeleteMap(Indexes: PIntegerArray; DeleteCount: PtrInt;
+      var Map: TIntegerDynArray);
     /// move one item from one position to another in the dynamic array
     function Move(OldIndex, NewIndex: PtrInt): boolean;
     /// search for an element inside the dynamic array using RTTI
@@ -1706,7 +1717,8 @@ type
       {$ifdef HASINLINE}inline;{$endif}
     procedure RaiseNoHasher;
     procedure HashAdd(aHashCode: cardinal; var result: PtrInt);
-    procedure HashDelete(aArrayIndex, aHashTableIndex: PtrInt; aHashCode: cardinal);
+    procedure HashDelete(aArrayIndex, aHashTableIndex: PtrInt; aHashCode: cardinal;
+      aAdjust: boolean = true);
     function RaiseFatalCollision(const caller: ShortString; aHashCode: cardinal): PtrInt;
     procedure HashTableInit(aHasher: THasher);
     function FindAfterGrow(const aHashCode: cardinal): PtrInt;
@@ -1755,6 +1767,15 @@ type
     // actually move the data in the associated TDynArray and adjust hash indexes
     // - caller should eventuall call TDynArray.Delete() with the returned result
     function FindBeforeDelete(Item: pointer): PtrInt;
+    /// remove several original indexes and adjust surviving hash slots once
+    // - requires a fully indexed array with unique keys (like ORM ID/UNIQUE)
+    // - same unchecked Indexes/DeleteCount contract as TDynArray.DeleteSeveral
+    // - call for each hasher BEFORE the matching TDynArray.DeleteSeveral
+    // - Map as prepared by TDynArray.BuildDeleteMap, shared across hashers;
+    // nil only for a contiguous range (including tail)
+    // - no intervening lookup/mutation; callbacks/destructors must not raise
+    procedure HashDeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt;
+      Map: PIntegerArray);
     /// full computation of the internal hash table
     // - to be called after items have been manually updated - e.g. after Clear
     // - by default, will re-hash the values without comparing them - but you
@@ -1984,6 +2005,11 @@ type
     // - it won't call slow ForceReHash but refresh the hash table as needed
     function FindHashedAndDelete(const Item; FillDeleted: pointer = nil;
       noDeleteEntry: boolean = false): PtrInt;
+    /// delete several items from this hashed dynamic array at once
+    // - indexes should be valid, sorted in ascending order, with no duplicates
+    // - much faster than repeated Delete() calls for large arrays
+    function DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt;
+      aRehash: boolean = true): PtrInt;
     /// search for an element value inside the dynamic array without hashing
     // - is preferred to Find(), since EventCompare would be used if defined
     // - Item should be of the type expected by Compare/EventCompare (no need
@@ -6785,6 +6811,78 @@ begin
   result := true;
 end;
 
+procedure TDynArray.BuildDeleteMap(Indexes: PIntegerArray; DeleteCount: PtrInt;
+  var Map: TIntegerDynArray);
+var
+  n, i, j, old, target, stop: PtrInt;
+begin
+  Map := nil;
+  if (DeleteCount = 0) or
+     (Indexes[DeleteCount - 1] - Indexes[0] + 1 = DeleteCount) then
+    exit;
+  n := GetCount;
+  SetLength(Map, n + 1);
+  old := 1;
+  target := 1;
+  for j := 0 to DeleteCount - 1 do
+  begin
+    stop := Indexes[j] + 1;
+    for i := old to stop - 1 do
+    begin
+      Map[i] := target;
+      inc(target);
+    end;
+    Map[stop] := 0;
+    old := stop + 1;
+  end;
+  for i := old to n do
+  begin
+    Map[i] := target;
+    inc(target);
+  end;
+end;
+
+function TDynArray.DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt): PtrInt;
+var
+  i: PtrInt;
+  n, src, dst, run, siz: PtrUInt;
+  P: PAnsiChar;
+  wassorted: boolean;
+begin
+  result := DeleteCount;
+  if result = 0 then
+    exit;
+  n := GetCount;
+  if PDACnt(PAnsiChar(fValue^) - _DACNT)^ > 1 then
+    InternalSetLength(n, n); // same copy-on-write rules as Delete()
+  siz := fInfo.Cache.ItemSize;
+  P := fValue^;
+  if (fInfo.ArrayRtti <> nil) and // finalize first deleted items
+     not fNoFinalize then
+    for i := 0 to result - 1 do
+      fInfo.ArrayRtti.ValueFinalizeAndClear(P + PtrUInt(Indexes[i]) * siz);
+  dst := Indexes[0];
+  src := dst + 1;
+  for i := 1 to result - 1 do // one-pass data deletion
+  begin
+    run := Indexes[i] - src;
+    if run <> 0 then
+    begin
+      MoveFast(P[src * siz], P[dst * siz], run * siz);
+      inc(dst, run);
+    end;
+    src := Indexes[i] + 1;
+  end;
+  run := n - src;
+  if run <> 0 then
+    MoveFast(P[src * siz], P[dst * siz], run * siz);
+  dec(n, result);
+  FillCharFast(P[n * siz], result * siz, 0);
+  wassorted := fSorted;
+  SetCount(n);
+  fSorted := wassorted;
+end;
+
 function TDynArray.Move(OldIndex, NewIndex: PtrInt): boolean;
 var
   siz: PtrUInt;
@@ -9290,7 +9388,7 @@ begin
 end; // on output: result holds the position in fValue[]
 
 procedure TDynArrayHasher.HashDelete(aArrayIndex, aHashTableIndex: PtrInt;
-  aHashCode: cardinal);
+  aHashCode: cardinal; aAdjust: boolean);
 var
   first, next, last, n, s, ndx, i: PtrInt;
   P: PAnsiChar;
@@ -9342,13 +9440,103 @@ begin
       fHashTableStore[ndx] := n;
   end;
   // adjust all stored indexes (using SSE2/AVX2 on x86_64) except at the tail
-  if aArrayIndex < fDynArray^.GetCount - 1 then // Count not yet decremented
+  if aAdjust and
+     (aArrayIndex < fDynArray^.GetCount - 1) then // Count not yet decremented
     {$ifdef DYNARRAYHASH_16BIT}
     if hash16bit in fState then
       DynArrayHashTableAdjust16(pointer(fHashTableStore), aArrayIndex, fHashTableSize)
     else
     {$endif DYNARRAYHASH_16BIT}
       DynArrayHashTableAdjust(pointer(fHashTableStore), aArrayIndex, fHashTableSize);
+end;
+
+procedure HashMapSeveral16(P: PWord; Count: PtrInt; Map: PIntegerArray);
+begin
+  repeat
+    P^ := Map[PtrInt(P^)];
+    inc(P);
+    dec(Count);
+  until Count = 0;
+end;
+
+procedure HashMapSeveral32(P: PInteger; Count: PtrInt; Map: PIntegerArray);
+begin
+  repeat
+    P^ := Map[PtrInt(P^)];
+    inc(P);
+    dec(Count);
+  until Count = 0;
+end;
+
+procedure HashAdjustSeveral16(P: PWord; Count, Stop, DeleteCount: PtrInt);
+begin
+  repeat
+    dec(P^, DeleteCount and (PtrInt(ord(P^ <= Stop)) - 1));
+    inc(P);
+    dec(Count);
+  until Count = 0;
+end;
+
+procedure HashAdjustSeveral32(P: PInteger; Count, Stop, DeleteCount: PtrInt);
+begin
+  repeat
+    dec(P^, DeleteCount and (PtrInt(ord(P^ <= Stop)) - 1));
+    inc(P);
+    dec(Count);
+  until Count = 0;
+end;
+
+procedure TDynArrayHasher.HashDeleteSeveral(Indexes: PIntegerArray;
+  DeleteCount: PtrInt; Map: PIntegerArray);
+var
+  n, i, idx, slot, first, encoded, stop: PtrInt;
+  hc: cardinal;
+begin
+  if (DeleteCount = 0) or
+     not (hasHasher in fState) then
+    exit;
+  n := fDynArray^.Count;
+  if DeleteCount = n then
+  begin
+    FillCharFast(fHashTableStore[0], length(fHashTableStore) * SizeOf(integer), 0);
+    exit;
+  end;
+  stop := Indexes[DeleteCount - 1] + 1; // encoded last deleted index
+  // reuse ordinary collision repair, without its per-row global adjustment
+  for i := 0 to DeleteCount - 1 do
+  begin
+    idx := Indexes[i];
+    hc := HashOne(fDynArray^.ItemPtr(idx));
+    slot := HashTableIndex(hc);
+    first := slot;
+    repeat
+      encoded := HashTableIndexToIndex(slot);
+      if encoded = idx + 1 then
+        break;
+      if encoded = 0 then
+        RaiseFatalCollision('DeleteSeveral missing index', hc);
+      inc(slot);
+      if slot = fHashTableSize then
+        slot := 0;
+      if slot = first then
+        RaiseFatalCollision('DeleteSeveral', hc);
+    until false;
+    HashDelete(idx, slot, hc, {adjust=}false); // fHashTableStore[] adjusted below
+  end;
+  if Map <> nil then // Map[0]=0 so no branch on void slots
+    {$ifdef DYNARRAYHASH_16BIT}
+    if hash16bit in fState then
+      HashMapSeveral16(pointer(fHashTableStore), fHashTableSize, Map)
+    else
+    {$endif DYNARRAYHASH_16BIT}
+      HashMapSeveral32(pointer(fHashTableStore), fHashTableSize, Map)
+  else if stop <> n then // branchless subtract: comparison -> 0 or -1 mask
+    {$ifdef DYNARRAYHASH_16BIT}
+    if hash16bit in fState then
+      HashAdjustSeveral16(pointer(fHashTableStore), fHashTableSize, stop, DeleteCount)
+    else
+    {$endif DYNARRAYHASH_16BIT}
+      HashAdjustSeveral32(pointer(fHashTableStore), fHashTableSize, stop, DeleteCount);
 end;
 
 function TDynArrayHasher.FindBeforeAdd(Item: pointer; out wasAdded: boolean;
@@ -9888,6 +10076,24 @@ end;
 function TDynArrayHashed.GetHashFromIndex(aIndex: PtrInt): cardinal;
 begin
   result := fHash.GetHashFromIndex(aIndex);
+end;
+
+function TDynArrayHashed.DeleteSeveral(Indexes: PIntegerArray;
+  DeleteCount: PtrInt; aRehash: boolean): PtrInt;
+var
+  Map: TIntegerDynArray;
+begin
+  result := 0;
+  if DeleteCount = 0 then
+    exit;
+  if not aRehash then
+  begin
+    GetDynArray^.BuildDeleteMap(Indexes, DeleteCount, Map);
+    fHash.HashDeleteSeveral(Indexes, DeleteCount, pointer(Map));
+  end;
+  result := GetDynArray^.DeleteSeveral(Indexes, DeleteCount);
+  if aRehash then
+    fHash.ForceReHash;
 end;
 
 procedure TDynArrayHashed.ForceReHash;
