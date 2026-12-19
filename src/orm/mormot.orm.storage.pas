@@ -766,6 +766,8 @@ type
     procedure ComputeStateAfterLoad(loadstart: Int64; binary: boolean);
     procedure SetBinaryFile(aBinary: boolean);
     procedure GetJsonValuesEvent(aDest: pointer; aRec: TOrm; aIndex: integer);
+    // locked, sorted unique indexes, no per-row notifications
+    procedure DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt);
     function IDToIndexSorted(ID: TID; Strict: boolean): PtrInt;
     function FindWhereComplex(Stmt: TSelectStatement;
       const OnFind: TOnFindWhereEqual; Dest: pointer; out Found: PtrInt): boolean;
@@ -2602,6 +2604,51 @@ begin
   end;
 end;
 
+procedure TRestStorageInMemory.DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt);
+var
+  map: TIntegerDynArray;
+  i, f: PtrInt;
+  rehash, maxDeleted: boolean;
+begin
+  // fast mapped-oriented bulk deletion
+  maxDeleted := false;
+  if fUnSortedID then
+    for i := 0 to DeleteCount - 1 do
+      if fValue[Indexes[i]].IDValue = fMaxID then
+      begin
+        maxDeleted := true;
+        break;
+      end;
+  // heuristic: rebuild for dense deletions (> 10% of rows)
+  rehash := DeleteCount > fCount div 10;
+  if not rehash then
+  begin
+    // share one mapping for all hashers (nil for a contiguous range)
+    fValues.DynArray^.BuildDeleteMap(Indexes, DeleteCount, map);
+    for f := 0 to high(fUnique) do
+      fUnique[f].Hasher.HashDeleteSeveral(Indexes, DeleteCount, pointer(map));
+    fValues.Hasher.HashDeleteSeveral(Indexes, DeleteCount, pointer(map));
+  end;
+  // all hashers have finished accessing the original items
+  fValues.DynArray^.DeleteSeveral(Indexes, DeleteCount);
+  if rehash then
+  begin
+    fValues.ForceReHash;
+    for f := 0 to high(fUnique) do
+      fUnique[f].Hasher.ForceReHash;
+  end;
+  if fCount = 0 then
+  begin
+    fMaxID := 0;
+    fUnSortedID := false;
+  end
+  else if not fUnSortedID then
+    fMaxID := fValue[fCount - 1].IDValue
+  else if maxDeleted then
+    fMaxID := FindMaxID(pointer(fValue), fCount);
+  fModified := true;
+end;
+
 function TRestStorageInMemory.EngineDeleteWhere(TableModelIndex: integer;
   const SqlWhere: RawUtf8; const IDs: TIDDynArray): boolean;
 var
@@ -2609,23 +2656,35 @@ var
   n, i: PtrInt;
 begin
   // RecordCanBeUpdated() has already been called
-  result := false;
   n := length(IDs);
+  result := n = 0;
+  if result then
+    exit;
   SetLength(ndx, n);
-  dec(n);
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'EngineDeleteWhere' {$endif});
   try
-    for i := 0 to n do
+    for i := 0 to n - 1 do
     begin
       ndx[i] := IDToIndex(IDs[i]);
       if ndx[i] < 0 then
         exit;
     end;
-    QuickSortInteger(pointer(ndx), 0, n); // slightly faster in reverse order
-    for i := n downto 0 do
-      if (i = n) or
-         (ndx[i] <> ndx[i + 1]) then // ignore duplicate IDs
-        DeleteOne(ndx[i]);
+    // sort and ignore duplicate IDs in-place
+    if n > 1 then
+    begin
+      dec(n);
+      QuickSortInteger(pointer(ndx), 0, n);
+      n := DeduplicateIntegerSorted(pointer(ndx), n) + 1;
+    end;
+    // keep the per-row path for small deletes, notifications and change tracking
+    if (n < 16) or
+       (fTrackChangesFieldBitsOffset <> 0) or
+       ((fOwner <> nil) and
+        fOwner.InternalUpdateEventNeeded(oeDelete, fStoredClassProps.TableIndex)) then
+      for i := n - 1 downto 0 do
+        DeleteOne(ndx[i])
+    else
+      DeleteSeveral(pointer(ndx), n);
     result := true;
   finally
     StorageUnLock;
