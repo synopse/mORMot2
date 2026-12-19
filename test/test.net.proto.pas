@@ -327,6 +327,7 @@ type
     procedure DoDHCPStaticRemoval;
     procedure DoDHCPSharedLeaseLifecycle;
     procedure DoDHCPPersistentHolds;
+    procedure DoDHCPDnsScript;
   published
     {$ifdef USEWININET}
     {$ifdef USEHTTPSYS}
@@ -5701,6 +5702,68 @@ begin
   end;
 end;
 
+procedure TNetworkProtocols.DoDHCPDnsScript;
+{$ifdef OSPOSIX}
+const
+  IP = '192.168.1.10';
+  MAC: TNetMac = ($02, $11, $22, $33, $44, $55);
+var
+  server: TDhcpProcess;
+  settings: TDhcpServerSettings;
+  scope: TDhcpScopeSettings;
+  d: TDhcpState;
+  f: PAnsiChar;
+  script, log: TFileName;
+  expected, txt: RawUtf8;
+  i: integer;
+begin
+  // the DDNS script receives the expected command line arguments
+  script := TemporaryFileName + '.sh';
+  log := TemporaryFileName;
+  FileFromString('#!/bin/sh'#10'echo "$@" >> ' + StringToUtf8(log) + #10, script);
+  CheckEqual(RunCommand('/bin/chmod 755 ' + StringToUtf8(script)), 0, 'chmod');
+  server := TDhcpProcess.Create;
+  settings := TDhcpServerSettings.Create;
+  try
+    scope := settings.AddScope(TDhcpScopeSettings.Create);
+    scope.DynDnsScript := script;
+    scope.Main.Min := IP;
+    scope.Main.Max := '192.168.1.11';
+    server.Setup(settings);
+    FillCharFast(d, SizeOf(d), 0);
+    d.BootTix32 := GetUptimeSec;
+    f := d.ClientNew(dmtRequest, MAC);
+    DhcpAddOption32(f, doRequestedAddress, ToIP4(IP));
+    DhcpAddOptionShort(f, doHostName, 'host');
+    DhcpAddOptionU(f, doFqdn, UnescapeHex('\00\00\00host.test'));
+    d.ClientFlush(f);
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtAck);
+    d.ClientFlush(d.ClientNew(dmtRelease, MAC));
+    d.Recv.ciaddr := ToIP4(IP);
+    CheckEqual(server.ComputeResponse(d), 0);
+    expected := 'IPV4 add ' + IP + ' 02:11:22:33:44:55 host.test'#10 +
+                'IPV4 delete ' + IP + ' 02:11:22:33:44:55'#10;
+    for i := 1 to 500 do // the script is run in a background thread
+    begin
+      txt := StringFromFile(log);
+      if length(txt) >= length(expected) then
+        break;
+      SleepHiRes(10);
+    end;
+    CheckEqual(txt, expected, 'ddns script command');
+  finally
+    server.Free;
+    settings.Free;
+    DeleteFile(script);
+    DeleteFile(log);
+  end;
+end;
+{$else}
+begin // the test script is a POSIX shell script
+end;
+{$endif OSPOSIX}
+
 procedure TNetworkProtocols.DoDHCPPersistentHolds;
 const
   IP1 = '192.168.1.10';
@@ -5976,6 +6039,7 @@ begin
   DoDHCPStaticRemoval;
   DoDHCPSharedLeaseLifecycle;
   DoDHCPPersistentHolds;
+  DoDHCPDnsScript;
   Run(DoDhcpServerShutdown, self, 'DHCPShutdown', true, false);
   rnd := ThreadRandom; // use the TLecuyer of this thread
   // validate some DHCP protocol definitions
