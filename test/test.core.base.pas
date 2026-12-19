@@ -243,6 +243,8 @@ type
     procedure _TDynArrayDeleteSeveral;
     /// exercise dictionary expiration and callback fallback
     procedure _TSynDictionaryDeleteDeprecated;
+    /// keep duplicate keys loaded from JSON or binary, even after expiration
+    procedure _TSynDictionaryLoadDuplicates;
     /// test TSynNameValue class
     procedure _TSynNameValue;
     /// test TRawUtf8Interning process
@@ -2375,12 +2377,17 @@ const
 var
   dict: TSynDictionary;
   timeouts: TCardinalDynArray;
-  i, j, expected: integer;
+  i, j, expected, mode, step: integer;
   value: RawUtf8;
   callback: boolean;
 begin
-  for callback := false to true do
+  for mode := 0 to 2 do
   begin
+    callback := mode = 2;
+    if mode = 1 then
+      step := 20 // sparse scattered expiration: use index mapping
+    else
+      step := 3; // dense expiration: rehash, or callback fallback
     dict := TSynDictionary.Create(TypeInfo(TIntegerDynArray),
       TypeInfo(TRawUtf8DynArray), false, 60);
     try
@@ -2390,6 +2397,8 @@ begin
         value := Int32ToUtf8(i);
         CheckEqual(dict.Add(i, value), i);
       end;
+      if mode = 1 then // a successful unique load must allow mapping too
+        Check(dict.LoadFromBinary(dict.SaveToBinary));
       // deterministic timestamps; no Sleep(), no wall-clock dependency
       timeouts := dict.TimeOut;
       for i := 0 to N - 1 do
@@ -2399,14 +2408,14 @@ begin
       timeouts := dict.TimeOut;
       expected := 0;
       for i := 0 to N - 1 do
-        if i mod 3 = 0 then
+        if i mod step = 0 then
         begin
           timeouts[i] := TIX - 1;
           if not callback or
              (i and 1 = 0) then
             inc(expected);
         end
-        else if i mod 3 = 1 then
+        else if i mod step = 1 then
           timeouts[i] := TIX // equal is not expired
         else
           timeouts[i] := 0; // zero is never expired
@@ -2417,7 +2426,7 @@ begin
       CheckEqual(dict.Count, N - expected);
       j := 0;
       for i := 0 to N - 1 do
-        if (i mod 3 = 0) and
+        if (i mod step = 0) and
            (not callback or
             (i and 1 = 0)) then
           CheckEqual(dict.Find(i), -1)
@@ -2426,10 +2435,11 @@ begin
           CheckEqual(dict.Find(i), j);
           Check(dict.FindAndCopy(i, value, false));
           CheckEqual(value, Int32ToUtf8(i));
-          case i mod 3 of
+          case i mod step of
             0: CheckEqual(dict.TimeOut[j], TIX - 1);
             1: CheckEqual(dict.TimeOut[j], TIX);
-            2: CheckEqual(dict.TimeOut[j], 0);
+          else
+            CheckEqual(dict.TimeOut[j], 0);
           end;
           inc(j);
         end;
@@ -2450,6 +2460,104 @@ begin
       CheckEqual(value, 'after');
     finally
       dict.Free;
+    end;
+  end;
+end;
+
+procedure TTestCoreBase._TSynDictionaryLoadDuplicates;
+const
+  N = 40;
+  TIX = 100;
+var
+  dict: TSynDictionary;
+  keys, values, copied: TRawUtf8DynArray;
+  timeouts: TCardinalDynArray;
+  json, key, value: RawUtf8;
+  binary: RawByteString;
+  ci, frombinary: boolean;
+  i, j: integer;
+begin
+  SetLength(keys, N);
+  SetLength(values, N);
+  for ci := false to true do
+  begin
+    // three equal keys, including case-insensitive equivalence
+    keys[0] := 'a';
+    keys[1] := 'a';
+    if ci then
+      keys[1] := 'A';
+    keys[2] := 'a';
+    for i := 3 to N - 1 do
+      keys[i] := Int32ToUtf8(i);
+    json := '{';
+    for i := 0 to N - 1 do
+    begin
+      values[i] := Int32ToUtf8(i);
+      if i <> 0 then
+        json := json + ',';
+      json := json + '"' + keys[i] + '":"' + values[i] + '"';
+    end;
+    json := json + '}';
+    // same serialization as TSynDictionary.SaveToBinary, but allow duplicates
+    binary := AlgoSynLZ.Compress(
+      DynArraySave(keys, TypeInfo(TRawUtf8DynArray)) +
+      DynArraySave(values, TypeInfo(TRawUtf8DynArray)));
+    for frombinary := false to true do
+    begin
+      dict := TSynDictionary.Create(TypeInfo(TRawUtf8DynArray),
+        TypeInfo(TRawUtf8DynArray), ci);
+      try
+        if frombinary then
+          Check(dict.LoadFromBinary(binary))
+        else
+          Check(dict.LoadFromJson(json));
+        CheckEqual(dict.Count, N);
+        CheckEqual(dict.SaveToJson, json);
+        Check(length(dict.TimeOut) = 0);
+        dict.TimeOutSeconds := 60; // clears the dictionary before enabling timeout
+        CheckEqual(dict.Count, 0);
+        if frombinary then
+          Check(dict.LoadFromBinary(binary))
+        else
+          Check(dict.LoadFromJson(json));
+        CheckEqual(dict.Count, N);
+        CheckEqual(dict.SaveToJson, json); // retain every loaded entry and its order
+        key := 'a';
+        Check(dict.FindAndCopy(key, value, false));
+        CheckEqual(value, '0');
+        // expire the first two duplicate keys (5% density): a mapped deletion
+        // would lose the third duplicate during collision chain repair
+        timeouts := dict.TimeOut;
+        for i := 0 to N - 1 do
+          timeouts[i] := TIX + 1;
+        timeouts[0] := TIX - 1;
+        timeouts[1] := TIX - 1;
+        timeouts := nil;
+        CheckEqual(dict.DeleteDeprecated(Int64(TIX) * 1000), 2);
+        CheckEqual(dict.Count, N - 2);
+        dict.CopyValues(copied);
+        CheckEqual(length(copied), N - 2);
+        for i := 2 to N - 1 do
+        begin
+          j := i - 2;
+          CheckEqual(copied[j], values[i]);
+          CheckEqual(dict.Find(keys[i]), j);
+          Check(dict.FindAndCopy(keys[i], value, false));
+          CheckEqual(value, values[i]);
+          CheckEqual(dict.TimeOut[j], TIX + 1);
+        end;
+        // the next expiration can empty the dictionary, and insertion works
+        CheckEqual(dict.DeleteDeprecated(Int64(TIX + 2) * 1000), N - 2);
+        CheckEqual(dict.Count, 0);
+        Check(length(dict.TimeOut) = 0);
+        key := 'a';
+        value := 'reused';
+        CheckEqual(dict.Add(key, value), 0);
+        Check(dict.FindAndCopy(key, value, false));
+        CheckEqual(value, 'reused');
+      finally
+        dict.Free;
+      end;
     end;
   end;
 end;

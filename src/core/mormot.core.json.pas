@@ -1151,6 +1151,7 @@ type
   protected
     fKeys: TDynArrayHashed;
     fValues: TDynArray;
+    fKeysMayHaveDuplicates: boolean; // conservatively disable mapped deletion
     fTimeOut: TCardinalDynArray;
     fSafe: TSynLocker; // Padding[] are used to store counts and tix
     fOnCanDelete: TOnSynDictionaryCanDelete;
@@ -9547,11 +9548,20 @@ procedure TSynDictionary.AdjustAfterLoad;
 var
   i: PtrInt;
   timeout: cardinal;
+  duplicates: integer;
 begin
-  fKeys.ForceRehash; // warning: duplicated keys won't be identified
   fTimeOut := nil;
   if fSafe.Padding[DIC_TIMESEC].VInteger = 0 then
+  begin
+    fKeys.ForceReHash; // no expiration: keep the original loading performance
+    fKeysMayHaveDuplicates := false; // changing TimeOutSeconds clears the store
     exit;
+  end;
+  // keep all loaded keys (even duplicates) for backward compatibility
+  fKeys.Hasher.ForceReHash(@duplicates);
+  fKeysMayHaveDuplicates := duplicates <> 0;
+  if fKeysMayHaveDuplicates then
+    fKeys.ForceReHash; // restore all hash entries as in the original loader
   SetLength(fTimeOut, fKeys.Capacity);
   timeout := ComputeNextTimeOut;
   for i := 0 to fSafe.Padding[DIC_KEYCOUNT].VInteger - 1 do
@@ -9608,6 +9618,8 @@ begin
           inc(result);
         end;
       end;
+      if result <> 0 then
+        fKeys.ForceReHash; // mandatory after direct fKeys.Delete(i)
     end
     else
     begin
@@ -9636,17 +9648,17 @@ begin
         // fTimeOut length is a capacity, not the logical dictionary count
         timeouts.Init(TypeInfo(TCardinalDynArray), fTimeOut, @timeoutcount);
         timeoutcount := n; // restore it after TDynArray.Init()
-        fKeys.DynArray^.DeleteSeveral(pointer(ndx), result);
+        fKeys.DeleteSeveral(pointer(ndx), result,
+          {aRehash=}fKeysMayHaveDuplicates or (Int64(result) * 10 > n));
         fValues.DeleteSeveral(pointer(ndx), result);
         timeouts.DeleteSeveral(pointer(ndx), result);
       end;
     end;
-    if result <> 0 then
+    if (result <> 0) and
+       (fSafe.Padding[DIC_KEYCOUNT].VInteger = 0) then
     begin
-      if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
-        fTimeOut := nil;
-      // keep the existing rehash semantics (loaded keys may not be unique)
-      fKeys.ForceReHash;
+      fTimeOut := nil;
+      fKeysMayHaveDuplicates := false;
     end;
   finally
     if writelocked then
@@ -9666,6 +9678,7 @@ begin
     fKeys.Hasher.ForceReHash(nil); // mandatory to avoid GPF
     fValues.Clear;
     fTimeOut := nil;
+    fKeysMayHaveDuplicates := false;
   finally
     fSafe.UnLock;
   end;
@@ -9744,7 +9757,10 @@ begin
       fValues.Delete(result);
       if fSafe.Padding[DIC_TIMESEC].VInteger > 0 then
         if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
-          fTimeout := nil
+        begin
+          fTimeOut := nil;
+          fKeysMayHaveDuplicates := false;
+        end
         else
           MoveFast(fTimeOut[result + 1], fTimeOut[result],
             (fSafe.Padding[DIC_KEYCOUNT].VInteger - result) * 4);
@@ -10026,7 +10042,10 @@ begin
     fValues.Delete(ndx);
     if fSafe.Padding[DIC_TIMESEC].VInteger > 0 then
       if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
-        fTimeout := nil
+      begin
+        fTimeOut := nil;
+        fKeysMayHaveDuplicates := false;
+      end
       else
         MoveFast(fTimeOut[ndx + 1], fTimeOut[ndx],
           (fSafe.Padding[DIC_KEYCOUNT].VInteger - ndx) * 4);
@@ -10248,6 +10267,7 @@ begin
     CustomVariantOptions := @JSON_[mFast]; // may contain TDocVariant values
   fSafe.Lock;
   try
+    fKeysMayHaveDuplicates := true; // until AdjustAfterLoad succeeds
     if (fKeys.LoadFromJson(pointer(k), nil, CustomVariantOptions) <> nil) and
        (fKeys.Count = n) and
        (fValues.LoadFromJson(pointer(v), nil, CustomVariantOptions) <> nil) and
@@ -10274,6 +10294,7 @@ begin
   rdr.Init(plain);
   fSafe.Lock;
   try
+    fKeysMayHaveDuplicates := true; // until AdjustAfterLoad succeeds
     try
       RTTI_BINARYLOAD[rkDynArray](fKeys.Value,   rdr, fKeys.Info.Info);
       RTTI_BINARYLOAD[rkDynArray](fValues.Value, rdr, fValues.Info.Info);

@@ -6866,7 +6866,7 @@ begin
   src := dst + 1;
   for i := 1 to result - 1 do // one-pass data deletion
   begin
-    run := Indexes[i] - src;
+    run := PtrUInt(Indexes[i]) - src;
     if run <> 0 then
     begin
       MoveFast(P[src * siz], P[dst * siz], run * siz);
@@ -6878,7 +6878,7 @@ begin
   if run <> 0 then
     MoveFast(P[src * siz], P[dst * siz], run * siz);
   dec(n, result);
-  FillCharFast(P[n * siz], result * siz, 0);
+  FillCharFast(P[n * siz], PtrUInt(result) * siz, 0);
   wassorted := fSorted;
   SetCount(n);
   fSorted := wassorted;
