@@ -6671,10 +6671,20 @@ function GetRttiInterface(aTypeInfo: PRttiInfo;
   out aDefinition: TRttiInterface): integer;
 var
   getter: TGetRttiInterface;
+  m: PRttiMethod;
+  n: integer;
 begin
   getter := TGetRttiInterface.Create;
   try
     getter.AddMethodsFromTypeInfo(pointer(aTypeInfo));
+    // Level was incremented from the farthest ancestor: make it 0 for the
+    // methods of aTypeInfo itself, as documented for TRttiMethod
+    m := pointer(getter.Definition.Methods);
+    for n := 1 to getter.MethodCount do
+    begin
+      m^.HierarchyLevel := getter.Level - m^.HierarchyLevel;
+      inc(m);
+    end;
     aDefinition := getter.Definition;
   finally
     getter.Free;

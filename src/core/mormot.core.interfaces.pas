@@ -577,7 +577,6 @@ type
     fDocVariantOptions: TDocVariantOptions;     // (16-bit)
     fJsonParserOptions: TJsonParserOptions;     // (16-bit)
     fMethodsCount: byte;                        // (8-bit)
-    fAddMethodsLevel: byte;                     // (8-bit)
     fMethodIndexCallbackReleased: ShortInt;     // (8-bit)
     fMethodIndexCurrentFrameCallback: ShortInt; // (8-bit)
     fArgUsed: TInterfaceFactoryPerArgumentDynArray;
@@ -4160,7 +4159,7 @@ begin
   begin
     // setup method information
     Join([fInterfaceUri, '.', m^.URI], m^.InterfaceDotMethodName);
-    if m^.HierarchyLevel <> fAddMethodsLevel then
+    if m^.HierarchyLevel <> 0 then
       include(m^.Flags, imfIsInherited);
     m^.ExecutionMethodIndex := nm + RESERVED_VTABLE_SLOTS;
     // first pass to recognize the parameters layout
