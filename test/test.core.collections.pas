@@ -42,6 +42,7 @@ type
     procedure _IList;
     procedure _IListBulkDelete;
     procedure _IKeyValue;
+    procedure _IKeyValueBulkDelete;
     procedure Benchmark;
   end;
 
@@ -755,6 +756,52 @@ begin
         CheckEqual(a[i], i + 100);
     a := nil;
   end;
+end;
+
+procedure TTestCoreCollections._IKeyValueBulkDelete;
+var
+  di: IKeyValue<integer, Int64>;
+  du: IKeyValue<RawUtf8, RawUtf8>;
+  i, j: integer;
+  v: RawUtf8;
+begin
+  di := Collections.NewKeyValue<integer, Int64>([kvoThreadSafe]);
+  for i := 0 to 99 do
+    di.Add(i, Int64(i) * 100);
+  CheckEqual(di.RemoveSeveral([]), 0);
+  CheckEqual(di.RemoveSeveral([99, 2, 0, 2, -1]), 3);
+  CheckEqual(di.Count, 97);
+  CheckEqual(di.RemoveSeveral([0, 2, 99]), 0);
+  di.ReadLock;
+  try
+    j := 0;
+    for i := 0 to 99 do
+      if (i <> 0) and (i <> 2) and (i <> 99) then
+      begin
+        CheckEqual(di.Key[j], i);
+        CheckEqual(di.Value[j], Int64(i) * 100);
+        inc(j);
+      end;
+  finally
+    di.ReadUnLock;
+  end;
+  Check(di.TryAdd(2, 123));
+  CheckEqual(di[2], 123);
+  CheckEqual(di.RemoveSeveral([2]), 1);
+  Check(not di.ContainsKey(2));
+
+  du := Collections.NewKeyValue<RawUtf8, RawUtf8>([kvoKeyCaseInsensitive]);
+  du.Add('Alpha', 'one');
+  du.Add('Beta', 'two');
+  du.Add('Gamma', 'three');
+  CheckEqual(du.RemoveSeveral(['BETA', 'alpha', 'beta', 'missing']), 2);
+  CheckEqual(du.Count, 1);
+  Check(du.TryGetValue('GAMMA', v));
+  CheckEqual(v, 'three');
+  CheckEqual(du.RemoveSeveral(['gamma']), 1);
+  CheckEqual(du.Count, 0);
+  Check(du.TryAdd('beta', 'again'));
+  CheckEqual(du['BETA'], 'again');
 end;
 
 procedure TTestCoreCollections._IKeyValue;

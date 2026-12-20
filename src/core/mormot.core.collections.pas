@@ -598,6 +598,10 @@ type
     // to reduce the executable code size
     // - you can use e.g. Data.Keys/Data.Values or other advanced methods
     function Data: TSynDictionary;
+    /// remove several key/value pairs under a single write lock
+    // - returns the number deleted; missing/repeated keys ignored
+    // - for legacy loaded duplicate keys, removes one entry per matching key
+    function RemoveSeveral(const Keys: array of TKey): PtrInt;
   end;
 
   /// how TIKeyValue<TKey, TValue>.Create() will handle its storage
@@ -719,6 +723,8 @@ type
       const defaultValue: TValue): TValue;
     /// IKeyValue<> method to remove a key/value pair
     function Remove(const key: TKey): boolean;
+    /// IKeyValue<> method to remove several key/value pairs
+    function RemoveSeveral(const Keys: array of TKey): PtrInt;
     /// IKeyValue<> method to search a key/value, then delete the pair
     function Extract(const key: TKey; var value: TValue): boolean;
     /// IKeyValue<> method to search for a key/value pair from a key
@@ -1711,8 +1717,12 @@ begin
   result := fData.Delete(key) >= 0;
 end;
 
-function TIKeyValue<TKey, TValue>.Extract(const key: TKey;
-  var value: TValue): boolean;
+function TIKeyValue<TKey, TValue>.RemoveSeveral(const Keys: array of TKey): PtrInt;
+begin
+  result := fData.DeleteSeveral(pointer(@Keys[0]), length(Keys));
+end;
+
+function TIKeyValue<TKey, TValue>.Extract(const key: TKey; var value: TValue): boolean;
 begin
   result := fData.FindAndExtract(key, value);
 end;
