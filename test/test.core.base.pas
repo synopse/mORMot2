@@ -243,6 +243,8 @@ type
     procedure _TDynArrayDeleteSeveral;
     /// exercise dictionary expiration and callback fallback
     procedure _TSynDictionaryDeleteDeprecated;
+    /// exercise dictionary bulk removal with and without timeouts
+    procedure _TSynDictionaryDeleteSeveral;
     /// keep duplicate keys loaded from JSON or binary, even after expiration
     procedure _TSynDictionaryLoadDuplicates;
     /// test TSynNameValue class
@@ -2464,13 +2466,99 @@ begin
   end;
 end;
 
+procedure TTestCoreBase._TSynDictionaryDeleteSeveral;
+const
+  N = 1000;
+  TIX = 100;
+var
+  dict: TSynDictionary;
+  requested: TIntegerDynArray;
+  timeouts: TCardinalDynArray;
+  timed: boolean;
+  i, j: integer;
+  value: RawUtf8;
+begin
+  for timed := false to true do
+  begin
+    dict := TSynDictionary.Create(TypeInfo(TIntegerDynArray),
+      TypeInfo(TRawUtf8DynArray), false, 60 * ord(timed));
+    try
+      dict.Capacity := N + 100;
+      for i := 0 to N - 1 do
+      begin
+        value := Int32ToUtf8(i);
+        CheckEqual(dict.Add(i, value), i);
+      end;
+      if timed then
+      begin
+        timeouts := dict.TimeOut;
+        for i := 0 to N - 1 do
+          timeouts[i] := TIX + i;
+        timeouts := nil;
+      end;
+      CheckEqual(dict.DeleteSeveral(nil, 0), 0);
+      CheckEqual(dict.DeleteSeveral(nil, 1), 0);
+      SetLength(requested, 5);
+      requested[0] := N - 1;
+      requested[1] := 0;
+      requested[2] := N - 1; // repeated key
+      requested[3] := 7; // odd key; explicit deletion ignores callback
+      requested[4] := -1; // missing key
+      dict.OnCanDeleteDeprecated := BulkCanDelete;
+      CheckEqual(dict.DeleteSeveral(pointer(requested), length(requested)), 3);
+      dict.OnCanDeleteDeprecated := nil;
+      CheckEqual(dict.Count, N - 3);
+      CheckEqual(dict.DeleteSeveral(pointer(requested), length(requested)), 0);
+      // dense contiguous deletion triggers one full rehash
+      SetLength(requested, 490);
+      for i := 0 to high(requested) do
+        requested[i] := 10 + i;
+      CheckEqual(dict.DeleteSeveral(pointer(requested), length(requested)), 490);
+      CheckEqual(dict.Count, N - 493);
+      j := 0;
+      for i := 0 to N - 1 do
+        if (i = 0) or (i = 7) or (i = N - 1) or
+           ((i >= 10) and (i < 500)) then
+          CheckEqual(dict.Find(i), -1)
+        else
+        begin
+          CheckEqual(dict.Find(i), j);
+          Check(dict.FindAndCopy(i, value, false));
+          CheckEqual(value, Int32ToUtf8(i));
+          if timed then
+            CheckEqual(dict.TimeOut[j], TIX + i);
+          inc(j);
+        end;
+      CheckEqual(j, dict.Count);
+      if not timed then
+        CheckEqual(length(dict.TimeOut), 0);
+      // all requests include both retained and already deleted keys
+      SetLength(requested, N);
+      for i := 0 to N - 1 do
+        requested[i] := i;
+      CheckEqual(dict.DeleteSeveral(pointer(requested), N), N - 493);
+      CheckEqual(dict.Count, 0);
+      CheckEqual(length(dict.TimeOut), 0);
+      i := N;
+      value := 'after';
+      CheckEqual(dict.Add(i, value), 0);
+      Check(dict.FindAndCopy(i, value, false));
+      CheckEqual(value, 'after');
+      CheckEqual(dict.DeleteSeveral(@i, 1), 1);
+      CheckEqual(dict.Count, 0);
+    finally
+      dict.Free;
+    end;
+  end;
+end;
+
 procedure TTestCoreBase._TSynDictionaryLoadDuplicates;
 const
   N = 40;
   TIX = 100;
 var
   dict: TSynDictionary;
-  keys, values, copied: TRawUtf8DynArray;
+  keys, values, copied, requested: TRawUtf8DynArray;
   timeouts: TCardinalDynArray;
   json, key, value: RawUtf8;
   binary: RawByteString;
@@ -2514,6 +2602,22 @@ begin
         CheckEqual(dict.Count, N);
         CheckEqual(dict.SaveToJson, json);
         Check(length(dict.TimeOut) = 0);
+        // non-expiring loads may contain duplicate keys too. The sparse
+        // removal must rehash, preserving the other equivalent entries.
+        SetLength(requested, 3);
+        requested[0] := 'a';
+        requested[1] := '10';
+        if ci then
+          requested[2] := 'A'
+        else
+          requested[2] := 'a';
+        CheckEqual(dict.DeleteSeveral(pointer(requested), 3), 2);
+        CheckEqual(dict.Count, N - 2);
+        key := 'a';
+        Check(dict.FindAndCopy(key, value, false));
+        CheckEqual(value, '1');
+        key := '10';
+        CheckEqual(dict.Find(key), -1);
         dict.TimeOutSeconds := 60; // clears the dictionary before enabling timeout
         CheckEqual(dict.Count, 0);
         if frombinary then

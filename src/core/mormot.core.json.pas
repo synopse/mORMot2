@@ -1159,6 +1159,7 @@ type
     function InArray(const aKey, aArrayValue; aAction: TSynDictionaryInArray;
       aCompare: TDynArraySortCompare): boolean;
     procedure AdjustAfterLoad;
+    procedure DeleteIndexes(Indexes: PIntegerArray; DeleteCount: PtrInt);
     function ComputeNextTimeOut: cardinal;
       {$ifdef HASINLINE} inline; {$endif}
     function GetCapacity: integer;
@@ -1226,6 +1227,13 @@ type
     // - returns the index of the deleted item, -1 if aKey was not found
     // - this method is thread-safe, since it will lock the instance
     function Delete(const aKey): PtrInt;
+    /// delete several key/value associations from an array of keys
+    // - Keys points to KeyCount consecutive items of the exact key type
+    // - returns the number of deleted entries; missing and repeated keys ignored
+    // - if loaded data contains duplicate keys, only the entry found at the
+    // start of this operation is deleted for each matching key
+    // - thread-safe: one write lock; does not call OnCanDeleteDeprecated
+    function DeleteSeveral(Keys: pointer; KeyCount: PtrInt): PtrInt;
     /// delete a key/value association from its internal index
     // - this method is not thread-safe: you should use fSafe.Lock/Unlock
     // e.g. then Find/FindValue to retrieve the index value
@@ -9554,7 +9562,7 @@ begin
   if fSafe.Padding[DIC_TIMESEC].VInteger = 0 then
   begin
     fKeys.ForceReHash; // no expiration: keep the original loading performance
-    fKeysMayHaveDuplicates := false; // changing TimeOutSeconds clears the store
+    fKeysMayHaveDuplicates := fKeys.Count > 1; // bulk deletion must be conservative
     exit;
   end;
   // keep all loaded keys (even duplicates) for backward compatibility
@@ -9568,13 +9576,37 @@ begin
     fTimeOut[i] := timeout;
 end;
 
+procedure TSynDictionary.DeleteIndexes(Indexes: PIntegerArray; DeleteCount: PtrInt);
+var
+  n, timeoutcount: integer;
+  timeouts: TDynArray;
+begin
+  n := fSafe.Padding[DIC_KEYCOUNT].VInteger;
+  fKeys.DeleteSeveral(Indexes, DeleteCount,
+    {aRehash=}(DeleteCount < n) and
+      (fKeysMayHaveDuplicates or
+       ((DeleteCount > 1) and (Int64(DeleteCount) * 10 > n))));
+  fValues.DeleteSeveral(Indexes, DeleteCount);
+  if DeleteCount = n then
+  begin
+    fTimeOut := nil;
+    fKeysMayHaveDuplicates := false;
+  end
+  else if fSafe.Padding[DIC_TIMESEC].VInteger <> 0 then
+  begin
+    // length(fTimeOut) is a capacity, not the original logical count
+    timeouts.Init(TypeInfo(TCardinalDynArray), fTimeOut, @timeoutcount);
+    timeoutcount := n; // Init resets the external count
+    timeouts.DeleteSeveral(Indexes, DeleteCount);
+  end;
+end;
+
 function TSynDictionary.DeleteDeprecated(tix64: Int64): integer;
 var
   i, tomove: PtrInt;
-  n, timeoutcount: integer;
+  n: integer;
   tix32, c32, timeout32: cardinal;
   ndx: TIntegerDynArray;
-  timeouts: TDynArray;
   writelocked: boolean;
 begin
   result := 0;
@@ -9619,7 +9651,14 @@ begin
         end;
       end;
       if result <> 0 then
+      begin
         fKeys.ForceReHash; // mandatory after direct fKeys.Delete(i)
+        if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
+        begin
+          fTimeOut := nil;
+          fKeysMayHaveDuplicates := false;
+        end;
+      end;
     end
     else
     begin
@@ -9643,22 +9682,7 @@ begin
         AddInteger(ndx, result, i);
       end;
       if result <> 0 then
-      begin
-        // all three arrays share original indexes, but have independent counts
-        // fTimeOut length is a capacity, not the logical dictionary count
-        timeouts.Init(TypeInfo(TCardinalDynArray), fTimeOut, @timeoutcount);
-        timeoutcount := n; // restore it after TDynArray.Init()
-        fKeys.DeleteSeveral(pointer(ndx), result,
-          {aRehash=}fKeysMayHaveDuplicates or (Int64(result) * 10 > n));
-        fValues.DeleteSeveral(pointer(ndx), result);
-        timeouts.DeleteSeveral(pointer(ndx), result);
-      end;
-    end;
-    if (result <> 0) and
-       (fSafe.Padding[DIC_KEYCOUNT].VInteger = 0) then
-    begin
-      fTimeOut := nil;
-      fKeysMayHaveDuplicates := false;
+        DeleteIndexes(pointer(ndx), result);
     end;
   finally
     if writelocked then
@@ -9755,16 +9779,56 @@ begin
     if result >= 0 then
     begin
       fValues.Delete(result);
-      if fSafe.Padding[DIC_TIMESEC].VInteger > 0 then
-        if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
-        begin
-          fTimeOut := nil;
-          fKeysMayHaveDuplicates := false;
-        end
-        else
-          MoveFast(fTimeOut[result + 1], fTimeOut[result],
-            (fSafe.Padding[DIC_KEYCOUNT].VInteger - result) * 4);
+      if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
+      begin
+        fTimeOut := nil;
+        fKeysMayHaveDuplicates := false;
+      end
+      else if fSafe.Padding[DIC_TIMESEC].VInteger > 0 then
+        MoveFast(fTimeOut[result + 1], fTimeOut[result],
+          (fSafe.Padding[DIC_KEYCOUNT].VInteger - result) * 4);
     end;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
+function TSynDictionary.DeleteSeveral(Keys: pointer; KeyCount: PtrInt): PtrInt;
+var
+  P: PAnsiChar;
+  siz, i, found: PtrInt;
+  ndx: TIntegerDynArray;
+  n: integer;
+begin
+  result := 0;
+  if (self = nil) or
+     (Keys = nil) or
+     (KeyCount <= 0) then
+    exit;
+  fSafe.Lock;
+  try
+    if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
+      exit;
+    P := Keys;
+    siz := fKeys.Info.Cache.ItemSize;
+    n := 0;
+    for i := 1 to KeyCount do
+    begin
+      // resolve all keys against the original hash table, without updating TTL
+      found := fKeys.FindHashed(P^);
+      if found >= 0 then
+        AddInteger(ndx, n, found);
+      inc(P, siz);
+    end;
+    if n = 0 then
+      exit;
+    if n > 1 then
+    begin
+      QuickSortInteger(pointer(ndx), 0, n - 1);
+      n := DeduplicateIntegerSorted(pointer(ndx), n - 1) + 1;
+    end;
+    DeleteIndexes(pointer(ndx), n);
+    result := n;
   finally
     fSafe.UnLock;
   end;
@@ -10040,15 +10104,14 @@ begin
     fSafe.Lock;
     fValues.ItemMoveTo(ndx, @aValue); // faster than ItemCopy()
     fValues.Delete(ndx);
-    if fSafe.Padding[DIC_TIMESEC].VInteger > 0 then
-      if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
-      begin
-        fTimeOut := nil;
-        fKeysMayHaveDuplicates := false;
-      end
-      else
-        MoveFast(fTimeOut[ndx + 1], fTimeOut[ndx],
-          (fSafe.Padding[DIC_KEYCOUNT].VInteger - ndx) * 4);
+    if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
+    begin
+      fTimeOut := nil;
+      fKeysMayHaveDuplicates := false;
+    end
+    else if fSafe.Padding[DIC_TIMESEC].VInteger > 0 then
+      MoveFast(fTimeOut[ndx + 1], fTimeOut[ndx],
+        (fSafe.Padding[DIC_KEYCOUNT].VInteger - ndx) * 4);
     fSafe.UnLock;
     result := true;
   finally
