@@ -142,18 +142,18 @@ type
     // - always append the new item at the end, unless loCreateUniqueIndex was
     // defined and then any duplicate is ignored and existing index is returned
     // - you may pre-allocate the array with a previous set of Capacity property
-    // - a faster alternative is to set the Count then assign values with Items[]
+    // - for non-indexed lists, a faster alternative is to set Count then Items[]
     function Add(const value: T; wasadded: PBoolean = nil): PtrInt;
     /// insert a new value to the collection
     // - raise EIList if loCreateUniqueIndex is set: use Remove() then Add()
     procedure Insert(ndx: PtrInt; const value: T);
     /// delete one item inside the collection from its index
     // - the deleted item is finalized unless loNoFinalize was defined
-    // - raise EIList if loCreateUniqueIndex is defined: use Remove()
+    // - also works with loCreateUniqueIndex
     function Delete(ndx: PtrInt): boolean;
     /// delete one item inside the collection from its value
     // - the deleted item is finalized unless loNoFinalize was defined
-    // - is the proper way of deleting an item if loCreateUniqueIndex is defined
+    // - also works with loCreateUniqueIndex
     function Remove(const value: T): boolean;
     /// get and remove the last item stored in the collection
     // - set popPeek in opt if you don't want to remove the item, just copy its value
@@ -279,8 +279,8 @@ type
     property Items[ndx: PtrInt]: T
       read GetItem write SetItem; default;
     /// returns the number of items actually stored
-    // - you can also set the Count value then fill it with Items[] or even
-    // Data.First with pointers for best performance
+    // - for non-indexed lists you can set Count then fill it with Items[] or
+    // Data.First; indexed lists can only shrink Count (use Capacity then Add)
     property Count: PtrInt
       read GetCount write SetCount;
     /// returns the internal array capacity
@@ -295,6 +295,15 @@ type
     function Safe: PRWLock;
     /// low-level access to the internal TDynArray wrapper
     function Data: PDynArray;
+    /// stable deletion of a contiguous range, also with loCreateUniqueIndex
+    // - returns DeleteCount, or 0 for an empty or invalid range
+    function DeleteRange(Index, DeleteCount: PtrInt): PtrInt;
+    /// stable deletion of strictly increasing original zero-based indexes
+    // - returns DeleteCount, or 0 for an empty or invalid set (no mutation)
+    // - Indexes must not alias the list storage; also works with unique indexes
+    function DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt): PtrInt; overload;
+    /// stable deletion of strictly increasing original zero-based indexes as open array
+    function DeleteSeveral(const Indexes: array of integer): PtrInt; overload;
   end;
 
   /// abstract parent of TIList<T> to reduce code size
@@ -314,6 +323,7 @@ type
     procedure DoAddFrom(Another: PDynArray; Offset, Limit: PtrInt);
     procedure DoInsert(ndx: PtrInt; const value);
     function DoFind(const value; customcompare: TDynArraySortCompare): PtrInt;
+    function DeleteNeedRehash(DeleteCount: PtrInt): boolean; inline;
     procedure RaiseGetItem(ndx: PtrInt);
     procedure RaiseSetItem(ndx: PtrInt);
     procedure NewEnumerator(var state: TIListEnumeratorState); overload;
@@ -351,6 +361,12 @@ type
     destructor Destroy; override;
     /// IList<> method to delete one item inside the collection from its index
     function Delete(ndx: PtrInt): boolean;
+    /// IList<> method to delete a contiguous range
+    function DeleteRange(Index, DeleteCount: PtrInt): PtrInt;
+    /// IList<> methods to delete several original indexes
+    function DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt): PtrInt; overload;
+    /// IList<> methods to delete several original indexes as open array
+    function DeleteSeveral(const Indexes: array of integer): PtrInt; overload;
     /// IList<> method to delete all stored items
     procedure Clear;
     /// IList<> method to reverse all collection items, in place
@@ -954,10 +970,55 @@ end;
 
 function TIListParent.Delete(ndx: PtrInt): boolean;
 begin
-  if fHasher <> nil then
-    EIList.RaiseUtf8('%.Delete(%) is not allowed  with ' +
-      'loCreateUniqueIndex: use Remove()', [self, ndx]);
-  result := fDynArray.Delete(ndx);
+  if fHasher = nil then
+    result := fDynArray.Delete(ndx)
+  else
+    result := DeleteRange(ndx, 1) <> 0;
+end;
+
+function TIListParent.DeleteNeedRehash(DeleteCount: PtrInt): boolean;
+begin
+  result := (fHasher <> nil) and
+            (DeleteCount > 1) and
+            (DeleteCount < fCount) and
+            (Int64(DeleteCount) * 10 > fCount); // rehash if more than 10%
+end;
+
+function TIListParent.DeleteRange(Index, DeleteCount: PtrInt): PtrInt;
+begin
+  result := DynArrayDeleteRange(@fDynArray, Index, DeleteCount, fHasher,
+              DeleteNeedRehash(DeleteCount));
+end;
+
+function TIListParent.DeleteSeveral(Indexes: PIntegerArray;
+  DeleteCount: PtrInt): PtrInt;
+var
+  i, previous, ndx: PtrInt;
+begin
+  result := 0;
+  if (Indexes = nil) or
+     (DeleteCount <= 0) or
+     (DeleteCount > fCount) then
+    exit;
+  previous := -1;
+  for i := 0 to DeleteCount - 1 do
+  begin
+    ndx := Indexes[i];
+    if (ndx <= previous) or
+       (ndx >= fCount) then
+      exit;
+    previous := ndx;
+  end;
+  result := DynArrayDeleteSeveral(@fDynArray, Indexes, DeleteCount, fHasher,
+    DeleteNeedRehash(DeleteCount));
+end;
+
+function TIListParent.DeleteSeveral(const Indexes: array of integer): PtrInt;
+begin
+  if high(Indexes) < 0 then
+    result := 0
+  else
+    result := DeleteSeveral(pointer(@Indexes[0]), length(Indexes));
 end;
 
 function TIListParent.DoPop(var dest; opt: TListPop): boolean;
@@ -1095,6 +1156,10 @@ procedure TIListParent.SetCount(value: PtrInt);
 var
   forcehash: boolean;
 begin
+  if (fHasher <> nil) and
+     (value > fCount) then
+    EIList.RaiseUtf8('%.Count increase is not allowed with loCreateUniqueIndex: ' +
+      'use Capacity and Add()', [self]);
   forcehash := (fHasher <> nil) and
                (value < fCount);
   fDynArray.Count := value; // will resize the dynamic array

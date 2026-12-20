@@ -40,6 +40,7 @@ type
     procedure RunBenchmark(Sender: TObject);
   published
     procedure _IList;
+    procedure _IListBulkDelete;
     procedure _IKeyValue;
     procedure Benchmark;
   end;
@@ -486,6 +487,274 @@ begin
                  Collections.NewPlainList<TGuid>
                  {$endif SPECIALIZE_HASH});
   {$endif TESTHASH128}
+end;
+
+var
+  BulkDeleteDestroyed: integer;
+
+type
+  TBulkDeleteObject = class(TObject)
+  public
+    destructor Destroy; override;
+  end;
+
+destructor TBulkDeleteObject.Destroy;
+begin
+  inc(BulkDeleteDestroyed);
+  inherited Destroy;
+end;
+
+procedure TTestCoreCollections._IListBulkDelete;
+var
+  indexed, weak, raised: boolean;
+  pass, n, i, j, expected: integer;
+  li: IList<integer>;
+  lu: IList<RawUtf8>;
+  lo: IList<TBulkDeleteObject>;
+  refs: array[0..39] of TBulkDeleteObject;
+  snapshot: TArray<RawUtf8>;
+  objects: TArray<TBulkDeleteObject>;
+  lr: IList<TSynTestFailed>;
+  r: TSynTestFailed;
+  a: TIntegerDynArray;
+  da: TDynArray;
+  dh: TDynArrayHashed;
+  timer: TPrecisionTimer;
+  indexes: array[0..99] of integer;
+  method: integer;
+begin
+  // exercise both hash widths (where supported), and plain lists
+  for indexed := false to true do
+    for pass := 0 to ord(indexed) do
+    begin
+      if pass = 0 then
+        n := 128
+      else
+        n := 70000;
+      if indexed then
+        li := Collections.NewList<integer>([loCreateUniqueIndex])
+      else
+        li := Collections.NewList<integer>;
+      li.Capacity := n;
+      for i := 0 to n - 1 do
+        li.Add(i);
+      li.Sort;
+      Check(li.Sorted);
+      CheckEqual(li.DeleteRange(-1, 1), 0);
+      CheckEqual(li.DeleteRange(0, -1), 0);
+      CheckEqual(li.DeleteRange(n - 1, 2), 0);
+      CheckEqual(li.DeleteRange(n, 0), 0);
+      CheckEqual(li.DeleteSeveral(nil, 1), 0);
+      CheckEqual(li.DeleteSeveral([]), 0);
+      CheckEqual(li.DeleteSeveral([0, 0]), 0);
+      CheckEqual(li.DeleteSeveral([2, 1]), 0);
+      CheckEqual(li.DeleteSeveral([-1, 2]), 0);
+      CheckEqual(li.DeleteSeveral([0, n]), 0);
+      CheckEqual(li.Count, n);
+      for i := 0 to n - 1 do
+        CheckEqual(li[i], i);
+      if indexed then
+      begin
+        raised := false;
+        try
+          li.Count := n + 1;
+        except
+          on EIList do
+            raised := true;
+        end;
+        Check(raised, 'indexed Count cannot grow');
+        CheckEqual(li.Count, n);
+      end;
+
+      // sparse scattered deletion (mapping), then head/middle/tail ranges
+      indexes[0] := 1;
+      indexes[1] := n - 2;
+      CheckEqual(li.DeleteSeveral(pointer(@indexes), 2), 2);
+      CheckEqual(li.IndexOf(1), -1);
+      CheckEqual(li.IndexOf(n - 2), -1);
+      CheckEqual(li.DeleteRange(0, 2), 2); // 0, 2
+      CheckEqual(li.DeleteRange(1, 2), 2); // 4, 5
+      CheckEqual(li.DeleteRange(li.Count - 1, 1), 1); // n-1
+      Check(li.Delete(0)); // 3, also indexed single deletion
+      Check(not li.Delete(-1));
+      CheckEqual(li.Count, n - 8);
+      Check(li.Sorted);
+      for i := 0 to li.Count - 1 do
+      begin
+        CheckEqual(li[i], i + 6);
+        if indexed or (n < 1000) then
+          CheckEqual(li.IndexOf(i + 6), i);
+      end;
+      // dense contiguous deletion (rehash), then dense scattered
+      CheckEqual(li.DeleteRange(2, li.Count - 5), n - 13);
+      CheckEqual(li.Count, 5);
+      CheckEqual(li[0], 6);
+      CheckEqual(li[1], 7);
+      CheckEqual(li[2], n - 5);
+      CheckEqual(li[4], n - 3);
+      CheckEqual(li.DeleteSeveral([1, 3]), 2);
+      CheckEqual(li.Count, 3);
+      CheckEqual(li[0], 6);
+      CheckEqual(li[1], n - 5);
+      CheckEqual(li[2], n - 3);
+      for i := 0 to li.Count - 1 do
+        CheckEqual(li.IndexOf(li[i]), i);
+      CheckEqual(li.IndexOf(7), -1);
+      CheckEqual(li.Add(7), 3);
+      if indexed then
+        CheckEqual(li.Add(7), 3);
+      CheckEqual(li.DeleteSeveral([0, 1, 2, 3]), 4);
+      CheckEqual(li.Count, 0);
+      CheckEqual(li.IndexOf(7), -1);
+      CheckEqual(li.Add(7), 0);
+      CheckEqual(li.DeleteRange(0, 1), 1);
+      CheckEqual(li.Count, 0);
+    end;
+
+  // shared managed array: both compaction paths preserve its snapshot
+  lu := Collections.NewList<RawUtf8>([loCreateUniqueIndex, loCaseInsensitive]);
+  for i := 0 to 99 do
+    lu.Add('key' + UInt32ToUtf8(i));
+  snapshot := lu.AsArray;
+  CheckEqual(lu.DeleteSeveral([1, 3]), 2);
+  CheckEqual(lu.DeleteRange(1, 2), 2); // keys 2 and 4
+  CheckEqual(lu.IndexOf('KEY2'), -1);
+  CheckEqual(lu.IndexOf('KEY5'), 1);
+  CheckEqual(lu.Add('KEY5'), 1);
+  CheckEqual(lu.Count, 96);
+  for i := 0 to high(snapshot) do
+    CheckEqual(snapshot[i], 'key' + UInt32ToUtf8(i));
+  CheckEqual(snapshot[99], 'key99');
+  snapshot := lu.AsArray; // share the new array for a range deletion
+  CheckEqual(lu.DeleteRange(0, 2), 2);
+  CheckEqual(lu.IndexOf('KEY6'), 0);
+  CheckEqual(snapshot[0], 'key0');
+  CheckEqual(snapshot[1], 'key5');
+  lu.Clear;
+  CheckEqual(snapshot[95], 'key99');
+  snapshot := nil;
+
+  // managed record finalization
+  lr := Collections.NewPlainList<TSynTestFailed>;
+  for i := 0 to 4 do
+  begin
+    r.TestName := 'item';
+    r.Error := IntToStr(i);
+    lr.Add(r);
+  end;
+  CheckEqual(lr.DeleteRange(1, 2), 2);
+  CheckEqual(lr[1].Error, '3');
+  CheckEqual(lr.DeleteSeveral([0, 2]), 2);
+  CheckEqual(lr[0].Error, '3');
+  lr := nil;
+
+  // owned objects and weak references, including rejection of shared
+  // owned arrays BEFORE modifying the hash table
+  for weak := false to true do
+  begin
+    BulkDeleteDestroyed := 0;
+    if weak then
+      lo := Collections.NewList<TBulkDeleteObject>([loCreateUniqueIndex, loNoFinalize])
+    else
+      lo := Collections.NewList<TBulkDeleteObject>([loCreateUniqueIndex]);
+    for i := 0 to high(refs) do
+    begin
+      refs[i] := TBulkDeleteObject.Create;
+      lo.Add(refs[i]);
+    end;
+    if not weak then
+    begin
+      objects := lo.AsArray;
+      raised := false;
+      try
+        lo.DeleteRange(1, 1);
+      except
+        on EDynArray do
+          raised := true;
+      end;
+      Check(raised, 'shared owned array');
+      CheckEqual(lo.Count, length(refs));
+      CheckEqual(lo.IndexOf(refs[1]), 1);
+      raised := false;
+      try
+        lo.DeleteSeveral([1, 3]); // sparse mapped path must also fail safely
+      except
+        on EDynArray do
+          raised := true;
+      end;
+      Check(raised, 'shared owned array, scattered deletion');
+      CheckEqual(lo.Count, length(refs));
+      CheckEqual(lo.IndexOf(refs[1]), 1);
+      CheckEqual(lo.IndexOf(refs[3]), 3);
+      objects := nil;
+    end;
+    CheckEqual(lo.DeleteRange(1, 2), 2);
+    CheckEqual(lo.Count, length(refs) - 2);
+    Check(lo[1] = refs[3]);
+    CheckEqual(lo.DeleteSeveral([0, 2]), 2);
+    Check(lo[0] = refs[3]);
+    CheckEqual(lo.IndexOf(refs[3]), 0);
+    CheckEqual(BulkDeleteDestroyed, 4 * ord(not weak));
+    lo := nil;
+    if weak then
+      for i := 0 to high(refs) do
+        refs[i].Free;
+    CheckEqual(BulkDeleteDestroyed, length(refs));
+  end;
+
+  // direct core APIs, without an external count
+  SetLength(a, 40);
+  for i := 0 to high(a) do
+    a[i] := i;
+  dh.Init(TypeInfo(TIntegerDynArray), a);
+  dh.ForceReHash;
+  CheckEqual(dh.DeleteRange(2, 3, false), 3);
+  CheckEqual(dh.DeleteRange(37, 1, false), 0);
+  for i := 0 to 39 do
+  begin
+    expected := i;
+    if (i >= 2) and (i <= 4) then
+      expected := -1
+    else if i > 4 then
+      dec(expected, 3);
+    CheckEqual(dh.FindHashed(i), expected);
+  end;
+  CheckEqual(dh.DeleteRange(0, 30), 30); // explicit full rehash path
+  CheckEqual(length(a), 7);
+  for i := 33 to 39 do
+    CheckEqual(dh.FindHashed(i), i - 33);
+  a := nil;
+
+  // small measured comparison: physical deletion only; allocation/setup
+  // excluded, same contiguous range and post-deletion checks for each method
+  for i := 0 to high(indexes) do
+    indexes[i] := 5000 + i;
+  for method := 0 to 2 do
+  begin
+    SetLength(a, 10000);
+    for i := 0 to high(a) do
+      a[i] := i;
+    da.Init(TypeInfo(TIntegerDynArray), a);
+    timer.Start;
+    case method of
+      0:
+        for j := high(indexes) downto 0 do
+          da.Delete(indexes[j]);
+      1:
+        da.DeleteSeveral(pointer(@indexes), length(indexes));
+      2:
+        da.DeleteRange(indexes[0], length(indexes));
+    end;
+    NotifyTestSpeed('bulk delete method %', [method], length(indexes), 0,
+      @timer, {onlylog=}true);
+    CheckEqual(length(a), 9900);
+    for i := 0 to high(a) do
+      if i < 5000 then
+        CheckEqual(a[i], i)
+      else
+        CheckEqual(a[i], i + 100);
+    a := nil;
+  end;
 end;
 
 procedure TTestCoreCollections._IKeyValue;

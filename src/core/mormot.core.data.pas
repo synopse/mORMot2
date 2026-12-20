@@ -6866,7 +6866,7 @@ begin
   P := DA^.fValue^;
   if (DA^.fInfo.ArrayRtti <> nil) and
      not DA^.fNoFinalize then
-    FastFinalizeArray(P + PtrUInt(Index) * siz,
+    FastFinalizeArray(pointer(P + PtrUInt(Index) * siz),
       DA^.fInfo.ArrayRtti.Info, DeleteCount);
   src := PtrUInt(Index) + PtrUInt(DeleteCount);
   tomove := n - src;
