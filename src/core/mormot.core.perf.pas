@@ -2446,13 +2446,13 @@ end;
 function TPrecisionTimer.ByCount(Count: QWord): TShort15;
 begin
   if Count = 0 then // avoid div per 0 exception
-    PCardinal(@result)^ := 1 + ord('0')
+    PCardinal(@result)^ := 1 + ord('0') shl 8
   else
   begin
     if fStart <> 0 then
       Pause;
     if Int64(fTime) <= 0 then
-      PCardinal(@result)^ := 1 + ord('0')
+      PCardinal(@result)^ := 1 + ord('0') shl 8
     else
       NanoSecToString((fTime * 1000) div Count, result);
   end;
