@@ -2661,6 +2661,96 @@ type
   end;
 
 
+// check the actual key, not the digest or the issuer's signature algorithm
+function EvpKeyIsKem(key: PEVP_PKEY): boolean;
+var
+  cka: TCryptKeyAlgo;
+begin
+  result := true;
+  for cka := ckaMlKem512 to ckaMlKem1024 do
+    if EvpKeyIsA(key, cka) then
+      exit;
+  result := false;
+end;
+
+// oldest OpenSSL may parse the certificate but not decode its subject key
+function X509KemSubject(x: PX509; out spkiDer: RawByteString): TCryptKeyAlgo;
+var
+  der, name: RawByteString;
+  inp, cert, tbs, spki, alg, val: TAsnBuffer;
+  vt, i: integer;
+  start: pointer;
+  len: PtrInt;
+begin
+  result := ckaNone;
+  FastAssignNew(spkiDer);
+  der := x.ToBinary;
+  inp.Data := pointer(der);
+  inp.Len := length(der);
+  if (AsnNextDer(inp, cert) <> ASN1_SEQ) or
+     (AsnNextDer(cert, tbs) <> ASN1_SEQ) then
+    exit;
+  vt := AsnNextDer(tbs, val);
+  if vt = ASN1_CTC0 then
+    vt := AsnNextDer(tbs, val); // optional version
+  if vt <> ASN1_INT then // serial number
+    exit;
+  for i := 1 to 4 do // signature, issuer, validity, subject
+    if AsnNextDer(tbs, val) <> ASN1_SEQ then
+      exit;
+  start := tbs.Data;
+  len := tbs.Len;
+  if (AsnNextDer(tbs, spki) <> ASN1_SEQ) or
+     (AsnNextDer(spki, alg) <> ASN1_SEQ) or
+     (AsnNextDer(alg, val) <> ASN1_OBJID) then
+    exit;
+  AsnDecOidBuffer(val.Data, val.Len, RawUtf8(name));
+  result := OidToCka(name, '');
+  if result in CKA_MLKEM then
+    FastSetRawByteString(spkiDer, start, len - tbs.Len)
+  else
+    result := ckaNone;
+end;
+
+function X509HasKemOid(x: PX509): boolean;
+var
+  spki: RawByteString;
+begin
+  result := X509KemSubject(x, spki) in CKA_MLKEM;
+end;
+
+function X509KemValid(x: PX509; expected: TCryptKeyAlgo): boolean;
+var
+  loc: integer;
+  raw, spki: RawByteString;
+begin
+  result := false;
+  if (x = nil) or
+     not (expected in CKA_MLKEM) or
+     (X509KemSubject(x, spki) <> expected) or
+     (length(SeqToEccPubKey(expected, spki)) <> MLKEM_PUBSIZE[expected]) then
+    exit; // exact SPKI, including absent parameters and byte-aligned key
+  // RFC 9935: keyUsage may be absent, otherwise exactly keyEncipherment:
+  // check DER directly to distinguish missing, invalid and empty extensions
+  loc := X509_get_ext_by_NID(x, NID_key_usage, -1);
+  if loc >= 0 then
+  begin
+    if X509_get_ext_by_NID(x, NID_key_usage, loc) >= 0 then
+      exit;
+    raw := X509_EXTENSION_get_data(X509_get_ext(x, loc)).ToBinary;
+    if (raw <> OID_KU_KEYENCIPHERMENT) and
+       (raw <> OID_KU_KEYENCIPHERMENT_OLD) then
+      exit; // legacy mORMot zero unused-bits encoding
+  end;
+  loc := X509_get_ext_by_NID(x, NID_basic_constraints, -1);
+  if (loc >= 0) and
+     ((X509_get_ext_by_NID(x, NID_basic_constraints, loc) >= 0) or
+      (X509_EXTENSION_get_data(X509_get_ext(x, loc)).ToBinary <> OID_SEQUENCE_EMPTY)) then
+    exit; // cA=FALSE, with no pathLenConstraint
+  result := true;
+end;
+
+
 { TCryptCertAlgoOpenSsl }
 
 constructor TCryptCertAlgoOpenSsl.Create(caa: TCryptAsymAlgo);
@@ -2704,6 +2794,13 @@ var
 begin
   if Handle = nil then
     instance := nil
+  else if (IsKem or
+           EvpKeyIsKem(PX509(Handle).GetPublicKey) or
+           ((PX509(Handle).GetPublicKey = nil) and
+            X509HasKemOid(Handle))) and
+          (not EvpKeyIsA(PX509(Handle).GetPublicKey, fKeyAlgo) or
+           not X509KemValid(Handle, fKeyAlgo)) then
+    instance := nil // leave ownership with caller on failure
   else
   begin
     instance := TCryptCertOpenSsl.Create(self);
@@ -2768,8 +2865,8 @@ begin
       key := LoadPrivateKey(PrivateKeyPem, PrivateKeyPassword)
     else
       key := NewPrivateKey; // ephemeral key for self-signature
-    if key = nil then
-      RaiseError('PrivateKeyPem');
+    if not EvpKeyIsA(key, fKeyAlgo) then
+      RaiseError('PrivateKeyPem algorithm');
     // setup the CSR fields
     CsvToRawUtf8DynArray(pointer(Subjects), dns, ',', {trim=}true);
     altnames := SetupNameAndAltNames(
@@ -2914,10 +3011,17 @@ begin
         // certificate signed by a provided CA
         fX509 := x; // as expected by next line
         Sign(Authority);
+        fX509 := nil; // x remains owned by this method until validated
       except
         fX509 := nil; // on error, rollback (and call x.Free)
         raise; // never return a certificate whose CA signing failed
       end;
+    if IsKem and
+       not X509KemValid(x, CertAlgo.KeyAlgo) then
+    begin
+      fX509 := nil; // x is still owned by this method
+      RaiseErrorGenerate('invalid KEM certificate');
+    end;
     // the certificate was generated so can be stored within this instance
     fX509 := x;
     fPrivKey := key;
@@ -2945,7 +3049,9 @@ begin
     req := LoadCertificateRequest(der);
     if req <> nil then
     try
-      if req.VerifySelf then
+      // VerifySelf verifies the request's own key, not the selected factory
+      if EvpKeyIsA(req.GetPublicKey, CertAlgo.KeyAlgo) and
+         req.VerifySelf then
       begin
         fGenerateCsr := req;
         result := Generate([], '', Authority, ExpireDays, ValidDays, nil);
@@ -3044,7 +3150,8 @@ end;
 
 function TCryptCertOpenSsl.IsSelfSigned: boolean;
 begin
-  result := fX509.IsSelfSigned;
+  result := (not IsKem) and
+            fX509.IsSelfSigned;
 end;
 
 function TCryptCertOpenSsl.IsAuthorizedBy(const Authority: ICryptCert): boolean;
@@ -3146,7 +3253,6 @@ function TCryptCertOpenSsl.Load(const Saved: RawByteString;
 var
   cert, priv: RawByteString;
   pkcs12: PPKCS12;
-  usages: TCryptCertUsages;
 begin
   result := false;
   if Content = cccPrivateKeyOnly then
@@ -3212,14 +3318,9 @@ begin
      not PubKeyIsA then
     Clear; // e.g. a ML-DSA certificate loaded from the EdDSA factory
   if (fX509 <> nil) and
-     IsKem then
-  begin
-    usages := GetUsage(nil);
-    if (cuCA in usages) or
-       ((usages * CU_KEY_USAGE <> []) and
-        (usages * CU_KEY_USAGE <> [cuKeyEncipherment])) then
-      Clear; // RFC 9935: only keyEncipherment if keyUsage is present
-  end;
+     IsKem and
+     not X509KemValid(fX509, CertAlgo.KeyAlgo) then
+    Clear;
   result := fX509 <> nil;
 end;
 
@@ -3286,6 +3387,8 @@ begin
     EnsureCanWrite('Sign');
     auth := Authority.Instance as TCryptCertOpenSsl;
     a := auth.fX509;
+    if auth.NoAsymAlgo then
+      RaiseError('Sign: Authority has no signature algorithm');
     if (a <> fX509) and
        not a.HasUsage(kuKeyCertSign) then
       RaiseError('Sign: no kuKeyCertSign');
@@ -3349,7 +3452,7 @@ begin
   result := cvBadParameter;
   if fX509 = nil then
     exit;
-  if fX509.IsSelfSigned then
+  if IsSelfSigned then
     auth := fX509
   else if Assigned(Authority) then
     if Authority.Instance.InheritsFrom(TCryptCertOpenSsl) then
@@ -3561,11 +3664,16 @@ begin
     // KEM subject keys do not have a TCryptAsymAlgo: bypass X509Algo().
     algo := nil;
     key := x.GetPublicKey;
+    if (key = nil) and
+       X509HasKemOid(x) then
+      exit; // do not infer a signing algorithm from an unsupported KEM subject
     for cka := ckaMlKem512 to ckaMlKem1024 do
       if (key <> nil) and
          EvpKeyIsA(key, cka) then
       begin
         algo := CryptCertOpenSslKem[cka];
+        if algo = nil then
+          exit; // a KEM key must never be dispatched to an issuer factory
         break;
       end;
     if algo = nil then
@@ -3983,6 +4091,8 @@ begin
   key := x.GetPublicKey; // nil if this OpenSSL version does not know this key
   if key = nil then
   begin
+    if X509HasKemOid(x) then
+      raise EOpenSslCert.Create('ML-KEM subject key has no signature algorithm');
     if result = caaES256K then
       raise EOpenSslCert.Create('Unexpected X509Algo()');
     exit;
