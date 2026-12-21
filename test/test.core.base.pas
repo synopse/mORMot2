@@ -4295,6 +4295,10 @@ var
   {$endif FPC}
   i: PtrInt;
   l: TSynList;
+  ol: TSynObjectListLocked;
+  snapshot: TPointerDynArray;
+  refs: array[0..4] of TBulkDeleteObject;
+  destroyed: integer;
 begin
   l := TSynList.Create;
   try
@@ -4318,9 +4322,71 @@ begin
      inc(i);
    end;
    {$endif HASITERATORS}
+   l.Clear;
+   for i := 0 to 5 do
+     l.Add(pointer(i));
+   snapshot := l.List;
+   CheckEqual(l.DeleteRange(-1, 1), 0);
+   CheckEqual(l.DeleteRange(4, 3), 0);
+   CheckEqual(l.DeleteSeveral([1, 1]), 0);
+   CheckEqual(l.DeleteSeveral([3, 1]), 0);
+   CheckEqual(l.DeleteSeveral([0, 6]), 0);
+   CheckEqual(l.DeleteSeveral([]), 0);
+   CheckEqual(l.Count, 6);
+   CheckEqual(l.DeleteSeveral([1, 4]), 2);
+   CheckEqual(l.Count, 4);
+   Check(l[0] = nil);
+   Check(l[1] = pointer(2));
+   Check(l[2] = pointer(3));
+   Check(l[3] = pointer(5));
+   for i := 0 to 5 do
+     Check(snapshot[i] = pointer(i));
+   snapshot := nil;
+   CheckEqual(l.DeleteRange(1, 2), 2);
+   Check(l[1] = pointer(5));
+   CheckEqual(l.DeleteSeveral([0, 1]), 2);
+   CheckEqual(l.Count, 0);
+   CheckEqual(l.Add(pointer(7)), 0);
   finally
     l.Free;
   end;
+  // positional methods also work on object lists, under the caller's lock
+  destroyed := 0;
+  ol := TSynObjectListLocked.Create(true);
+  try
+    for i := 0 to high(refs) do
+    begin
+      refs[i] := TBulkDeleteObject.Create;
+      refs[i].Destroyed := @destroyed;
+      ol.Add(refs[i]);
+    end;
+    ol.Safe.WriteLock;
+    try
+      CheckEqual(ol.DeleteSeveral([1, 5]), 0);
+      CheckEqual(destroyed, 0);
+      snapshot := ol.List;
+      CheckEqual(ol.DeleteSeveral([0, 2]), 2);
+      CheckEqual(destroyed, 2);
+      Check(ol[0] = pointer(refs[1]));
+      Check(ol[1] = pointer(refs[3]));
+      Check(snapshot[0] = pointer(refs[0])); // addresses only: objects were freed
+      Check(snapshot[2] = pointer(refs[2]));
+      snapshot := nil;
+      CheckEqual(ol.DeleteRange(1, 2, {dontfree=}true), 2);
+      CheckEqual(destroyed, 2);
+      refs[3].Free;
+      refs[4].Free;
+      CheckEqual(ol.Count, 1);
+      CheckEqual(ol.DeleteRange(0, 1), 1);
+      CheckEqual(ol.Count, 0);
+      CheckEqual(destroyed, 5);
+    finally
+      ol.Safe.WriteUnLock;
+    end;
+  finally
+    ol.Free;
+  end;
+  CheckEqual(destroyed, 5);
 end;
 
 procedure TTestCoreBase._GUID;

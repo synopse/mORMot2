@@ -148,6 +148,21 @@ type
     procedure Clear; virtual;
     /// delete one item from the list
     procedure Delete(index: integer; dontfree: boolean = false); virtual;
+    /// stable deletion of a contiguous range of items
+    // - returns the number deleted, or 0 if the range is invalid
+    // - as with Delete(), caller should lock for locked list classes
+    // - owned objects are freed unless dontfree is true; destructors must not
+    // modify this list during bulk deletion
+    function DeleteRange(Index, DeleteCount: PtrInt;
+      dontfree: boolean = false): PtrInt;
+    /// stable deletion of strictly increasing original zero-based indexes
+    // - returns 0 for invalid or duplicate indexes, without changing the list
+    // - Indexes must not alias list storage; same rules as DeleteRange()
+    function DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt;
+      dontfree: boolean = false): PtrInt; overload;
+    /// open array wrapper around DeleteSeveral()
+    function DeleteSeveral(const Indexes: array of integer;
+      dontfree: boolean = false): PtrInt; overload;
     /// fast retrieve one item in the list
     function IndexOf(item: pointer): PtrInt; virtual;
     /// fast check if one item exists in the list
@@ -3086,6 +3101,77 @@ begin
   if (fCount > 64) and
      (length(fList) > fCount * 2) then
     SetLength(fList, fCount); // reduce capacity when half list is void
+end;
+
+procedure SynListDeleteInit(List: TSynList; var DA: TDynArray;
+  FreeObjects: boolean);
+begin
+  DA.Init(TypeInfo(TPointerDynArray), List.fList);
+  DA.fCountP := @List.fCount; // Init() would reset the external count
+  if FreeObjects and
+     (PDACnt(PAnsiChar(pointer(List.fList)) - _DACNT)^ > 1) then
+    DA.InternalSetLength(List.fCount, List.fCount); // COW before clearing slots
+end;
+
+function TSynList.DeleteRange(Index, DeleteCount: PtrInt;
+  dontfree: boolean): PtrInt;
+var
+  da: TDynArray;
+  freeobjects: boolean;
+begin
+  result := 0;
+  if (DeleteCount <= 0) or
+     (PtrUInt(Index) >= PtrUInt(fCount)) or
+     (DeleteCount > fCount - Index) then
+    exit;
+  freeobjects := fOwnObjects and not dontfree;
+  SynListDeleteInit(self, da, freeobjects);
+  if freeobjects then
+    RawObjectsClear(pointer(@fList[Index]), DeleteCount);
+  result := da.DeleteRange(Index, DeleteCount);
+end;
+
+function TSynList.DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt;
+  dontfree: boolean): PtrInt;
+var
+  da: TDynArray;
+  i, previous, ndx: PtrInt;
+  freeobjects: boolean;
+begin
+  result := 0;
+  if (Indexes = nil) or
+     (DeleteCount <= 0) or
+     (DeleteCount > fCount) then
+    exit;
+  previous := -1;
+  for i := 0 to DeleteCount - 1 do
+  begin
+    ndx := Indexes[i];
+    if (ndx <= previous) or
+       (ndx >= fCount) then
+      exit;
+    previous := ndx;
+  end;
+  if previous - Indexes[0] + 1 = DeleteCount then
+  begin
+    result := DeleteRange(Indexes[0], DeleteCount, dontfree);
+    exit;
+  end;
+  freeobjects := fOwnObjects and not dontfree;
+  SynListDeleteInit(self, da, freeobjects);
+  if freeobjects then
+    for i := 0 to DeleteCount - 1 do
+      RawObjectsClear(pointer(@fList[Indexes[i]]), 1);
+  result := da.DeleteSeveral(Indexes, DeleteCount);
+end;
+
+function TSynList.DeleteSeveral(const Indexes: array of integer;
+  dontfree: boolean): PtrInt;
+begin
+  if high(Indexes) < 0 then
+    result := 0
+  else
+    result := DeleteSeveral(pointer(@Indexes[0]), length(Indexes), dontfree);
 end;
 
 function TSynList.Exists(item: pointer): boolean;
