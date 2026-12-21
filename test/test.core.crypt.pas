@@ -50,6 +50,7 @@ type
       out HA0: THash512Rec): TAuthServerResult;
     procedure CatalogRunAsym(Context: TObject);
     procedure CatalogKem(cka: TCryptKeyAlgo);
+    procedure CatalogKemCsr(cka: TCryptKeyAlgo; SignAlgo: TCryptCertAlgo);
     procedure CatalogPqcDer;
     procedure CatalogCross(cka: TCryptKeyAlgo;
       priv1: TCryptPrivateKeyClass; pub1: TCryptPublicKeyClass;
@@ -5489,6 +5490,150 @@ begin
   CheckEqualHex(s2, _mlkem512k);
 end;
 
+procedure TTestCoreCrypto.CatalogKemCsr(cka: TCryptKeyAlgo;
+  SignAlgo: TCryptCertAlgo);
+var
+  key: ICryptPrivateKey;
+  ca, signer, other, issued, publicca, publicsigner: ICryptCert;
+  trust, empty: ICryptStore;
+  x: TX509;
+  pub, csr, der, nfo, bad, name, spki, attrs, att, locator, cert: RawByteString;
+  caa: TCryptAsymAlgo;
+  pos, i: integer;
+  embedded: boolean;
+
+  function Resign(const info: RawByteString): RawByteString;
+  begin
+    result := Asn(ASN1_SEQ, [info, XsaToSeq(CAA_TO_XSA[caa]),
+      AsnBitStr(signer.Sign(info))]);
+  end;
+
+begin
+  if (SignAlgo = nil) or
+     (CryptPrivateKey[cka] = nil) then
+    exit;
+  caa := SignAlgo.AsymAlgo;
+  ca := SignAlgo.Generate([cuCA, cuKeyCertSign], 'kem-csr-ca', nil, 730);
+  if CheckFailed(ca <> nil, 'RFC 9883 CA') then
+    exit;
+  signer := SignAlgo.Generate([cuDigitalSignature],
+              'kem-csr.example,alt.kem-csr.example', ca);
+  if CheckFailed(signer <> nil, 'RFC 9883 signer') then
+    exit;
+  other := SignAlgo.Generate([cuDigitalSignature],
+             'kem-csr.example,alt.kem-csr.example', ca);
+  if CheckFailed(other <> nil, 'RFC 9883 different signer') then
+    exit;
+  publicca := X509Load(ca.Save);
+  publicsigner := X509Load(signer.Save);
+  trust := CryptStoreX509.New;
+  empty := CryptStoreX509.New;
+  if CheckFailed((publicca <> nil) and (publicsigner <> nil) and
+      trust.Add(publicca), 'RFC 9883 trust anchor') then
+    exit;
+  key := CryptPrivateKey[cka].Create;
+  pub := key.Generate(cka);
+  if CheckFailed(pub <> '', 'RFC 9883 key') then
+    exit;
+  x := TX509.Create;
+  try
+    for embedded := false to true do
+    begin
+      csr := X509CreateKemCsr(key, signer, embedded);
+      if CheckFailed(csr <> '', 'RFC 9883 create') then
+        exit;
+      Check(X509KemCsrSigner(csr, locator, cert), 'untrusted signer locator');
+      Check(locator <> '');
+      Check((cert <> '') = embedded);
+      if embedded then
+        Check(cert = signer.Save);
+      Check(not x.LoadFromCsr(csr), 'not traditional PoP');
+      Check(not x.LoadFromKemCsr(csr, publicsigner, nil), 'no trust');
+      Check(not x.LoadFromKemCsr(csr, publicsigner, empty), 'untrusted signer');
+      Check(not x.LoadFromKemCsr(csr, other, trust), 'wrong signer');
+      Check(x.LoadFromKemCsr(csr, nil, trust) = embedded, 'optional cert');
+      if CheckFailed(x.LoadFromKemCsr(csr, publicsigner, trust), 'RFC 9883 verify') then
+        exit;
+      Check(x.Signed.SubjectPublicKey = pub, 'requested key');
+      Check(x.Signed.SubjectPublicKeyAlgorithm = CKA_TO_XKA[cka]);
+      Check(x.Signed.CertUsages = [cuKeyEncipherment]);
+      issued := X509IssueKemCsr(csr, publicsigner, ca, trust, 30);
+      if not CheckFailed(issued <> nil, 'RFC 9883 issuance') then
+      begin
+        Check(not issued.HasPrivateSecret);
+        Check(issued.GetUsage = [cuKeyEncipherment]);
+        Check(issued.GetPublicKey = pub, 'issued key');
+        Check(issued.GetSubject('DER') = signer.GetSubject('DER'));
+        Check(issued.Verify(publicca) = cvValidSigned);
+        Check(trust.IsValid(issued) = cvValidSigned);
+        bad := key.ToDer;
+        try
+          Check(issued.SetPrivateKey(bad), 'load original KEM private key');
+        finally
+          FillZero(bad);
+        end;
+      end;
+      Check(X509IssueKemCsr(csr, publicsigner, ca, empty) = nil);
+      Check(X509IssueKemCsr(csr, publicsigner, other, trust) = nil);
+      Check(CryptCertX509Kem[cka].GenerateFromCsr(csr, ca) = nil);
+      der := PemToDer(csr);
+      bad := der;
+      bad[length(bad)] := AnsiChar(ord(bad[length(bad)]) xor 1);
+      Check(not x.LoadFromKemCsr(bad, publicsigner, trust), 'tampered signature');
+      Check(not x.LoadFromKemCsr(der + #0, publicsigner, trust), 'trailing DER');
+      pos := 1;
+      if CheckFailed((AsnNext(pos, der) = ASN1_SEQ) and
+         (AsnNextRaw(pos, der, nfo, true) = ASN1_SEQ), 'CSR info') then
+        exit;
+      // re-sign a different subject to test identity policy, not signature
+      bad := nfo;
+      i := PosEx('kem-csr.example', bad);
+      if not CheckFailed(i > 0) then
+      begin
+        bad[i] := 'x';
+        Check(not x.LoadFromKemCsr(Resign(bad), publicsigner, trust), 'wrong DN');
+      end;
+      // build requests with duplicate attributes and malformed unknown values
+      pos := 1;
+      if CheckFailed((AsnNext(pos, nfo) = ASN1_SEQ) and
+         (AsnNext(pos, nfo) = ASN1_INT) and
+         (AsnNextRaw(pos, nfo, name, true) = ASN1_SEQ) and
+         (AsnNextRaw(pos, nfo, spki, true) = ASN1_SEQ) and
+         (AsnNextRaw(pos, nfo, attrs) = ASN1_CTC0), 'CSR attributes') then
+        exit;
+      bad := attrs;
+      i := PosEx('alt.kem-csr.example', bad);
+      if not embedded and
+         not CheckFailed(i > 0, 'requested SAN') then
+      begin
+        bad[i] := 'x';
+        bad := Asn(ASN1_SEQ, [Asn(0), name, spki, AsnTyped(bad, ASN1_CTC0)]);
+        Check(not x.LoadFromKemCsr(Resign(bad), publicsigner, trust), 'wrong SAN');
+      end;
+      bad := Asn(ASN1_SEQ, [Asn(0), name, spki,
+        AsnTyped(attrs + attrs, ASN1_CTC0)]);
+      Check(not x.LoadFromKemCsr(Resign(bad), publicsigner, trust), 'duplicate attrs');
+      att := Asn(ASN1_SEQ, [AsnOid('1.2.3.4'), AsnTyped(#$05, ASN1_SETOF)]);
+      bad := Asn(ASN1_SEQ, [Asn(0), name, spki,
+        AsnTyped(att + attrs, ASN1_CTC0)]);
+      Check(not x.LoadFromKemCsr(Resign(bad), publicsigner, trust), 'invalid attr');
+      bad := Asn(ASN1_SEQ, [Asn(0), name, spki, AsnTyped('', ASN1_CTC0)]);
+      Check(not x.LoadFromKemCsr(Resign(bad), publicsigner, trust), 'missing statement');
+      // a well-formed unknown attribute does not hide the known attributes
+      att := Asn(ASN1_SEQ, [AsnOid('1.2.3.4'), Asn(ASN1_SETOF, [ASN1_NULL_VALUE])]);
+      bad := Asn(ASN1_SEQ, [Asn(0), name, spki,
+        AsnTyped(att + attrs, ASN1_CTC0)]);
+      Check(x.LoadFromKemCsr(Resign(bad), publicsigner, trust), 'unknown attr');
+      Check(not x.LoadFromKemCsr(der + #0, publicsigner, trust));
+      Check(x.Signed.SubjectPublicKey = '', 'clear on failure');
+    end;
+    Check(trust.Revoke(publicsigner, crrCompromised), 'revoke signer');
+    Check(not x.LoadFromKemCsr(csr, publicsigner, trust), 'revoked signer');
+  finally
+    x.Free;
+  end;
+end;
+
 procedure TTestCoreCrypto.CatalogPqcDer;
 var
   cka: TCryptKeyAlgo;
@@ -6682,6 +6827,18 @@ begin
   {$ifdef OSWINDOWS}
   CatalogCngMl; // Windows 11 CNG also has ML-DSA and ML-KEM
   {$endif OSWINDOWS}
+  // RFC 9883: test all KEM parameters and classical/PQ signing providers
+  CatalogKemCsr(ckaMlKem512, CryptCertX509[caaRS256]);
+  for cka := ckaMlKem512 to ckaMlKem1024 do
+  begin
+    CatalogKemCsr(cka, CryptCertX509[caaES256]);
+    CatalogKemCsr(cka, CryptCertX509[caaMlDsa44]);
+    {$ifdef USE_OPENSSL}
+    CatalogKemCsr(cka, CryptCertOpenSsl[caaMlDsa44]);
+    if cka = ckaMlKem512 then
+      CatalogKemCsr(cka, CryptCertOpenSsl[caaES256]);
+    {$endif USE_OPENSSL}
+  end;
   // validate Cert() High-Level Algorithms Factory
   alg := TCryptCertAlgo.Instances;
   for a := 0 to high(alg) do

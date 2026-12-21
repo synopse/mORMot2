@@ -2006,6 +2006,11 @@ var
   // ! CryptCertX509[caaRS256].New
   CryptCertX509: array[TCryptAsymAlgo] of TCryptCertAlgo;
 
+  /// X.509 certificate factories for ML-KEM key encapsulation algorithms
+  // - support CA-issued certificates, but not self-signing or digital signatures
+  // - use X509CreateKemCsr for RFC 9883 certificate enrollment
+  CryptCertX509Kem: array[ckaMlKem512 .. ckaMlKem1024] of TCryptCertAlgo;
+
   /// direct access to the mormot.crypt.openssl.pas ICryptCert factories
   // - may be nil if this unit was not included or if OpenSSL is not available
   // - to return a ICryptCert instance using OpenSSL RSA 2048 key, use e.g.
