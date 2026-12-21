@@ -5433,7 +5433,13 @@ begin
     priv := '';
     csr := crt.CreateSelfSignedCsr('csr.test', '', priv, [cuDigitalSignature]);
     Check(csr <> '', 'mixed csr');
-    Check(Issuer.CertAlgo.GenerateFromCsr(csr, Issuer) = nil, 'mixed wrong csr');
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+    try
+      Check(Issuer.GenerateFromCsr(csr, Issuer) = nil, 'mixed wrong csr');
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+    end;
     loaded := crt.GenerateFromCsr(csr, Issuer);
     if not CheckFailed(loaded <> nil, 'mixed signed csr') then
       Check(loaded.Verify(Issuer) = cvValidSigned, 'mixed csr chain');
@@ -5701,7 +5707,7 @@ var
   pub, csr, der, nfo, bad, name, spki, attrs, att, locator, cert: RawByteString;
   caa: TCryptAsymAlgo;
   pos, i: integer;
-  embedded: boolean;
+  bak, embedded: boolean;
 
   function Resign(const info: RawByteString): RawByteString;
   begin
@@ -5776,7 +5782,13 @@ begin
       end;
       Check(X509IssueKemCsr(csr, publicsigner, ca, empty) = nil);
       Check(X509IssueKemCsr(csr, publicsigner, other, trust) = nil);
-      Check(CryptCertX509Kem[cka].GenerateFromCsr(csr, ca) = nil);
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        Check(CryptCertX509Kem[cka].GenerateFromCsr(csr, ca) = nil);
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+      end;
       der := PemToDer(csr);
       bad := der;
       bad[length(bad)] := AnsiChar(ord(bad[length(bad)]) xor 1);
@@ -6216,6 +6228,7 @@ var
   nfo: TX509Parsed;
   kem: TX509;
   i: PtrInt;
+  bak: boolean;
 begin
   timer.Start;
   if crt.IsKem then
@@ -6287,7 +6300,13 @@ begin
         csr := Asn(ASN1_SEQ, [s, XsaToSeq(xsaSha256Ecc256),
           AsnBitStr(c1.Sign(s, cuKeyCertSign))]);
         Check(not kem.LoadFromCsr(csr), 'KEM ordinary CSR');
-        Check(c1.CertAlgo.GenerateFromCsr(csr, c1) = nil, 'KEM wrong CSR');
+        bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+        TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+        try
+          Check(c1.CertAlgo.GenerateFromCsr(csr, c1) = nil, 'KEM wrong CSR');
+        finally
+          TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+        end;
         // A reusable native parser must not retain the last verified CSR key.
         priv := '';
         csr := c1.CertAlgo.CreateSelfSignedCsr('csr1', '', priv);

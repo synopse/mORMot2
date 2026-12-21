@@ -3950,7 +3950,7 @@ begin
       begin
         b.H := p^;
         aes.Encrypt(b.b);
-        b.L := b.L xor bswap64(QWord(n) * j + i);
+        b.L := b.L xor bswap64(QWord(n) * QWord(j) + QWord(i));
         p^ := b.H;
         inc(p);
       end;
@@ -3997,7 +3997,7 @@ begin
       begin
         dec(p);
         b.H := p^;
-        b.L := b.L xor bswap64(QWord(n) * j + i);
+        b.L := b.L xor bswap64(QWord(n) * QWord(j) + QWord(i));
         aes.Decrypt(b.b);
         p^ := b.H;
       end;
