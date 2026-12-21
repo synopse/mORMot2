@@ -5227,7 +5227,17 @@ begin
   {$ifdef USE_OPENSSL}
   else
   begin
-    // OpenSSL accepts any handle, but won't use it with another algorithm
+    // A valid request made with the wrong subject key must not be issued.
+    priv := '';
+    csr := crt.CreateSelfSignedCsr('csr.test', '', priv, [cuDigitalSignature]);
+    Check(csr <> '', 'mixed csr');
+    Check(Issuer.CertAlgo.GenerateFromCsr(csr, Issuer) = nil, 'mixed wrong csr');
+    loaded := crt.GenerateFromCsr(csr, Issuer);
+    if not CheckFailed(loaded <> nil, 'mixed signed csr') then
+      Check(loaded.Verify(Issuer) = cvValidSigned, 'mixed csr chain');
+    FillZero(priv);
+    // OpenSSL accepts legacy non-KEM handles, but won't use them with a
+    // different pure signature algorithm.
     wrong := Issuer.CertAlgo.FromHandle(LoadCertificate(der));
     Check(wrong.SetPrivateKey(c.GetPrivateKey), 'mixed wrong setpriv');
     Check(wrong.Verify(sig, data) = cvInvalidSignature, 'mixed wrong verify');
@@ -5858,6 +5868,7 @@ var
   cpe: TCryptCertPerUsage;
   eccpub: TEccPublicKey;
   nfo: TX509Parsed;
+  kem: TX509;
   i: PtrInt;
 begin
   timer.Start;
@@ -5885,6 +5896,65 @@ begin
     Check(c2.CertAlgo = crt);
     Check(c2.HasPrivateSecret);
     Check(c2.Verify(c1) = cvValidSigned, 'issuer signature');
+    // A KEM certificate can be self-issued, but never self-signed.
+    c3 := crt.Generate([cuKeyEncipherment], 'kem-ca', c1);
+    if not CheckFailed(c3 <> nil, 'same DN') then
+    begin
+      Check(not c3.IsSelfSigned);
+      Check(c3.Verify(c1) = cvValidSigned, 'same DN issuer signature');
+      Check(c3.Verify(nil) = cvUnknownAuthority);
+    end;
+    s := c2.Save;
+    Check(c1.CertAlgo.Load(s) = nil, 'wrong signing factory');
+    // Corrupt just the keyUsage extension, leaving its DER structure intact.
+    r := RawByteString(#$06#$03#$55#$1d#$0f#$01#$01#$ff#$04#$04#$03#$02#$05#$20);
+    i := PosEx(r, s);
+    if not CheckFailed(i > 0, 'canonical KEM usage') then
+    begin
+      s[i + length(r) - 1] := #$a0; // digitalSignature + keyEncipherment
+      Check(crt.Load(s) = nil, 'invalid KEM usage');
+      Check(X509Load(s) = nil, 'invalid KEM usage native');
+      {$ifdef USE_OPENSSL}
+      if PosEx('-int', crt.AlgoName) = 0 then
+        Check(OpenSslLoad(s) = nil, 'invalid KEM usage OpenSSL handle');
+      {$endif USE_OPENSSL}
+    end;
+    kem := TX509.Create;
+    try
+      if not CheckFailed(kem.LoadFromDer(c2.Save), 'KEM DER') then
+      begin
+        r := X509PubKeyToDer(cka, kem.Signed.SubjectPublicKey);
+        s := c2.Save;
+        i := PosEx(r, s);
+        if not CheckFailed(i > 0, 'KEM SPKI') then
+        begin
+          // first BIT STRING octet precedes the raw encapsulation key
+          s[i + length(r) - length(kem.Signed.SubjectPublicKey) - 1] := #1;
+          Check(X509Load(s) = nil, 'unaligned KEM key');
+          Check(crt.Load(s) = nil, 'unaligned KEM key factory');
+        end;
+        // A CSR signed by a separate key is not traditional PKCS#10 PoP.
+        // RFC 9883 enrollment requires explicit processing of its attribute.
+        s := Asn(ASN1_SEQ, [Asn(0), c2.GetSubject('DER'),
+          X509PubKeyToDer(cka, kem.Signed.SubjectPublicKey),
+          AsnTyped('', ASN1_CTC0)]);
+        csr := Asn(ASN1_SEQ, [s, XsaToSeq(xsaSha256Ecc256),
+          AsnBitStr(c1.Sign(s, cuKeyCertSign))]);
+        Check(not kem.LoadFromCsr(csr), 'KEM ordinary CSR');
+        Check(c1.CertAlgo.GenerateFromCsr(csr, c1) = nil, 'KEM wrong CSR');
+        // A reusable native parser must not retain the last verified CSR key.
+        priv := '';
+        csr := c1.CertAlgo.CreateSelfSignedCsr('csr1', '', priv);
+        Check(kem.LoadFromCsr(csr), 'first ordinary CSR');
+        FillZero(priv);
+        priv := '';
+        csr := c1.CertAlgo.CreateSelfSignedCsr('csr2', '', priv);
+        Check(kem.LoadFromCsr(csr), 'second ordinary CSR with another key');
+        FillZero(priv);
+      end;
+    finally
+      kem.Free;
+    end;
     CheckEqual(c2.Sign('data'), '');
     Check(c2.Verify('signature', 'data') = cvNotSupported);
     CheckEqual(c2.JwkCompute, '');
