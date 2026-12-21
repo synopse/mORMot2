@@ -2238,6 +2238,9 @@ const
   ASN1_OID_AIA_OCSP    = '1.3.6.1.5.5.7.48.1';
   ASN1_OID_AIA_ISSUERS = '1.3.6.1.5.5.7.48.2';
 
+  OID_SEQUENCE_EMPTY         = #$30#$00;
+  OID_KU_KEYENCIPHERMENT     = #$03#$02#$05#$20;
+  OID_KU_KEYENCIPHERMENT_OLD = #$03#$02#$00#$20;
 
 /// convert a binary DER content into a single-instance PEM text
 function DerToPem(der: pointer; len: PtrInt; kind: TPemKind): TCertPem; overload;

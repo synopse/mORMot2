@@ -1079,6 +1079,8 @@ begin
     end;
     if xka = xkaNone then
       RaiseError('Create: no matching object');
+    if XKA_TO_CKA[xka] in CKA_MLKEM then
+      RaiseError('Create: KEM certificates not supported by this provider');
     if pub >= 0 then
     begin
       // retrieve the raw public-key binary from all potential attributes
