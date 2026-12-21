@@ -1216,6 +1216,8 @@ type
     /// search for all element matching value and delete them
     // - this method will use the Compare property function for the search,
     // deleting all entries where aCompare(Value[], Item) = 0, up to Limit
+    // - matches are selected from last to first, before any deletion
+    // - the comparison function should not modify the array
     // - returns the number of deleted entries (always <= Limit)
     function FindAndDeleteAll(const Item; aCompare: TDynArraySortCompare;
       Limit: integer = 1): integer;
@@ -2028,6 +2030,12 @@ type
     // - aRehash=false requires a fully indexed array with unique keys
     function DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt;
       aRehash: boolean = true): PtrInt;
+    /// search for matching items from last to first, then delete them at once
+    // - aCompare should not modify the array and is evaluated before deletion
+    // - aUniqueKeys=true allows incremental hashing for sparse deletions, and
+    // requires a fully indexed array with unique keys
+    function FindAndDeleteAll(const Item; aCompare: TDynArraySortCompare;
+      Limit: integer = 1; aUniqueKeys: boolean = false): integer;
     /// search for an element value inside the dynamic array without hashing
     // - is preferred to Find(), since EventCompare would be used if defined
     // - Item should be of the type expected by Compare/EventCompare (no need
@@ -7552,39 +7560,75 @@ begin
     Delete(result);
 end;
 
-function TDynArray.FindAndDeleteAll(const Item; aCompare: TDynArraySortCompare;
-  Limit: integer): integer;
+function DynArrayFindAndDeleteAll(DA: PDynArray; const Item;
+  aCompare: TDynArraySortCompare; Limit: integer; Hasher: PDynArrayHasher;
+  aUniqueKeys: boolean): integer;
 var
-  ndx, siz: PtrUInt;
+  n, ndx, siz, i, j: PtrInt;
+  tmp: integer;
   P: PAnsiChar;
+  indexes: TIntegerDynArray;
+  rehash: boolean;
 begin
   result := 0;
-  ndx := GetCount;
-  if (ndx = 0) or
+  n := DA^.GetCount;
+  if (n = 0) or
      (Limit < 1) then
     exit;
   if not Assigned(aCompare) then
-    if Assigned(fCompare) then
-      aCompare := fCompare
+    if Assigned(DA^.fCompare) then
+      aCompare := DA^.fCompare
     else
       exit;
-  P := fValue^;
-  siz := fInfo.Cache.ItemSize;
-  dec(ndx);
-  inc(P, ndx * siz); // search downwards for Delete(ndx)
+  P := DA^.fValue^;
+  siz := DA^.fInfo.Cache.ItemSize;
+  ndx := n - 1;
+  inc(P, ndx * siz);
   repeat
     if aCompare(P^, Item) = 0 then
     begin
-      Delete(ndx);
-      inc(result);
-      if result >= Limit then
+      if Limit = 1 then // common case: no temporary index array
+      begin
+        if Hasher = nil then
+          result := ord(DA^.Delete(ndx))
+        else
+          result := DynArrayDeleteRange(DA, ndx, 1, Hasher,
+            not aUniqueKeys and (n > 1));
         exit;
+      end;
+      AddInteger(indexes, result, ndx);
+      if result = Limit then
+        break;
     end;
     if ndx = 0 then
       break;
     dec(P, siz);
     dec(ndx);
   until false;
+  if result = 0 then
+    exit;
+  // the descending scan preserves Limit semantics; compaction needs ascending
+  i := 0;
+  j := result - 1;
+  while i < j do
+  begin
+    tmp := indexes[i];
+    indexes[i] := indexes[j];
+    indexes[j] := tmp;
+    inc(i);
+    dec(j);
+  end;
+  rehash := (Hasher <> nil) and
+            (result < n) and
+            (not aUniqueKeys or
+             ((result > 1) and (Int64(result) * 10 > n)));
+  result := DynArrayDeleteSeveral(DA, pointer(indexes), result, Hasher, rehash);
+end;
+
+function TDynArray.FindAndDeleteAll(const Item; aCompare: TDynArraySortCompare;
+  Limit: integer): integer;
+begin
+  result := DynArrayFindAndDeleteAll(@self, Item, aCompare, Limit, nil, false);
 end;
 
 function TDynArray.FindAndUpdate(const Item; aIndex: PIntegerDynArray;
@@ -10219,6 +10263,13 @@ function TDynArrayHashed.DeleteSeveral(Indexes: PIntegerArray;
   DeleteCount: PtrInt; aRehash: boolean): PtrInt;
 begin
   result := DynArrayDeleteSeveral(GetDynArray, Indexes, DeleteCount, @fHash, aRehash);
+end;
+
+function TDynArrayHashed.FindAndDeleteAll(const Item;
+  aCompare: TDynArraySortCompare; Limit: integer; aUniqueKeys: boolean): integer;
+begin
+  result := DynArrayFindAndDeleteAll(GetDynArray, Item, aCompare, Limit,
+    @fHash, aUniqueKeys);
 end;
 
 procedure TDynArrayHashed.ForceReHash;
