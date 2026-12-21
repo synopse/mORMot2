@@ -10118,12 +10118,11 @@ begin
      (fSafe.Padding[DIC_KEYCOUNT].VInteger = 0) then // no entry
     exit;
   if fSafe.RWUse <> uNoLock then
-    fSafe.ReadWriteLock;
+    fSafe.Lock;
   try
     ndx := fKeys.FindHashedAndDelete(aKey);
     if ndx < 0 then
       exit;
-    fSafe.Lock;
     fValues.ItemMoveTo(ndx, @aValue); // faster than ItemCopy()
     fValues.Delete(ndx);
     if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
@@ -10134,11 +10133,10 @@ begin
     else if fSafe.Padding[DIC_TIMESEC].VInteger > 0 then
       MoveFast(fTimeOut[ndx + 1], fTimeOut[ndx],
         (fSafe.Padding[DIC_KEYCOUNT].VInteger - ndx) * 4);
-    fSafe.UnLock;
     result := true;
   finally
     if fSafe.RWUse <> uNoLock then
-      fSafe.ReadWriteUnLock;
+      fSafe.UnLock;
   end;
 end;
 
