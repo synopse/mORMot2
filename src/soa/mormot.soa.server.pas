@@ -787,7 +787,8 @@ function TServiceFactoryServer.DoInstanceGC(Tix10: cardinal; Final: boolean): Pt
 var
   obj: TInterfacedObject;
   pending: TPointerDynArray;
-  pendingcount: integer; // PtrArrayAdd() expects integer, not PtrInt
+  ndx: TIntegerDynArray;
+  n: integer; // not PtrInt
   i: PtrInt;
 begin
   result := 0;
@@ -800,25 +801,26 @@ begin
        (fInstanceGCDeprecatedTix10 = Tix10) then
       exit;
     fInstanceGCDeprecatedTix10 := Tix10;
-    pendingcount := 0;
-    for i := fInstanceGC.Count - 1 downto 0 do // downto for proper Delete(i)
+    n := 0;
+    for i := 0 to fInstanceGC.Count - 1 do
     begin
       obj := fInstanceGC.List[i];
       if Final or
          (obj.RefCount = 1) then
-      begin
-        PtrArrayAdd(pending, obj, pendingcount); // free outside GC lock
-        fInstanceGC.Delete(i); // remove from list
-      end;
+        AddInteger(ndx, n, i);
     end;
+    if n = 0 then
+      exit;
+    SetLength(pending, n);
+    for i := 0 to n - 1 do
+      pending[i] := fInstanceGC.List[ndx[i]];
+    fInstanceGC.DeleteSeveral(pointer(ndx), n);
   finally
     fInstanceGC.Safe.WriteUnLock;
   end;
-  if pendingcount = 0 then
-    exit;
-  // the instances are actually released outside of fInstanceGC.Safe lock
-  result := pendingcount;
-  for i := 0 to result - 1 do
+  // release from last to first and outside fInstanceGC.Safe lock
+  result := n;
+  for i := n - 1 downto 0 do
     InstanceFree(pending[i]); // may run in a background thread - intercept except
   fRestServer.InternalLog('%.DoInstanceGC=% for I% %',
     [ClassType, result, InterfaceUri, ToText(fInstanceCreation)^]);
@@ -895,24 +897,39 @@ end;
 function TServiceFactoryServer.DoInstanceGCSession(aSessionID: cardinal): integer;
 var
   i: PtrInt;
-  p: PServiceFactoryServerInstance;
+  n: integer; // not PtrInt
+  ndx: TIntegerDynArray;
 begin
   result := 0;
   fInstances.Safe.WriteLock;
   try
-    for i := fInstances.Count - 1 downto 0 do // downto for proper Delete(i)
-    begin
-      p := @fInstance[i];
-      if p^.Session <> aSessionID then
-        continue;
-      fInstanceGC.Add(p^.Instance); // delayed release
-      fInstances.DynArray.Delete(i);
-      inc(result);
+    n := 0;
+    for i := 0 to fInstances.Count - 1 do
+      if fInstance[i].Session = aSessionID then
+        AddInteger(ndx, n, i);
+    if n = 0 then
+      exit;
+    // keep the existing lock order and prevent release before compaction
+    fInstanceGC.Safe.WriteLock;
+    try
+      try
+        for i := n - 1 downto 0 do // preserve the previous queue order
+        begin
+          fInstanceGC.Add(fInstance[ndx[i]].Instance);
+          inc(result);
+        end;
+      finally
+        // if Add() raised, remove only the successfully queued suffix
+        if result <> 0 then
+          fInstances.DynArray.DeleteSeveral(@ndx[n - result], result);
+      end;
+    finally
+      fInstanceGC.Safe.WriteUnLock;
     end;
   finally
     fInstances.Safe.WriteUnLock;
   end;
-  // eventually released on next fInstanceGCDeprecatedTix32 round
+  // eventually released on next fInstanceGCDeprecatedTix10 round
 end;
 
 function TServiceFactoryServer.Get(out Obj): boolean;

@@ -368,6 +368,7 @@ type
     procedure StackParamsJson(Ctxt: TOnInterfaceStubExecuteParamsJson);
     procedure StackParamsCheck(const I: IStackParams; const Context: RawUtf8);
     procedure FactoryGet(const Params: array of const);
+    procedure InstanceGarbageCollection;
   public
     { all threaded callbacks for validating all client side modes }
     /// test the client-side in RESTful mode with values transmitted as Json objects
@@ -1955,11 +1956,84 @@ begin
   {$endif OSDARWINARM}
 end;
 
+type
+  TServiceFactoryServerAccess = class(TServiceFactoryServer);
+
+  TTestGcInstance = class(TInterfacedObject)
+    ID: integer;
+    Released: PIntegerDynArray;
+    destructor Destroy; override;
+  end;
+
+destructor TTestGcInstance.Destroy;
+begin
+  AddInteger(Released^, ID);
+  inherited Destroy;
+end;
+
+procedure TTestServiceOrientedArchitecture.InstanceGarbageCollection;
+var
+  f: TServiceFactoryServerAccess;
+  inst: TServiceFactoryServerInstance;
+  obj: TTestGcInstance;
+  hold: IInterface;
+  released: TIntegerDynArray;
+  i: integer;
+begin
+  f := TServiceFactoryServerAccess.Create(fMain.Server, TypeInfo(IComplexNumber),
+    sicClientDriven, TServiceComplexNumber, '', 60, nil);
+  try
+    FillCharFast(inst, SizeOf(inst), 0);
+    for i := 0 to 5 do
+    begin
+      obj := TTestGcInstance.Create;
+      obj.ID := i;
+      obj.Released := @released;
+      IInterface(obj)._AddRef; // one reference owned by the factory
+      if i = 2 then
+        hold := obj; // cannot be released by normal GC yet
+      inst.Instance := obj;
+      inst.InstanceID := i + 1;
+      inst.Session := 1 + (i and 1);
+      f.fInstances.DynArray.Add(inst);
+    end;
+    f.fInstances.DynArray.Sorted := true;
+    CheckEqual(f.DoInstanceGCSession(3), 0);
+    CheckEqual(f.DoInstanceGCSession(1), 3);
+    CheckEqual(f.InstanceCount, 3);
+    Check(f.fInstances.DynArray.Sorted);
+    for i := 0 to 2 do
+      CheckEqual(f.fInstance[i].InstanceID, (i + 1) * 2);
+    CheckEqual(f.InstanceGCCount, 3);
+    CheckEqual(length(released), 0); // merely queued, not released
+    CheckEqual(f.DoInstanceGC(1), 2);
+    CheckEqual(f.InstanceGCCount, 1);
+    CheckEqual(IntegerDynArrayToCsv(released), '0,4'); // original release order
+    hold := nil; // now RefCount=1, but same tick is throttled
+    CheckEqual(f.DoInstanceGC(1), 0);
+    CheckEqual(f.DoInstanceGC(2), 1);
+    CheckEqual(IntegerDynArrayToCsv(released), '0,4,2');
+    hold := f.fInstance[0].Instance; // Final releases even with RefCount > 1
+    CheckEqual(f.DoInstanceGCSession(2), 3);
+    CheckEqual(f.InstanceCount, 0);
+    CheckEqual(f.DoInstanceGC(0, true), 3);
+    CheckEqual(f.InstanceGCCount, 0);
+    CheckEqual(IntegerDynArrayToCsv(released), '0,4,2,3,5');
+    hold := nil;
+    CheckEqual(IntegerDynArrayToCsv(released), '0,4,2,3,5,1');
+  finally
+    hold := nil;
+    f.Free;
+  end;
+end;
+
 procedure TTestServiceOrientedArchitecture.ServerSide;
 var
   Inst: TTestServiceInstances;
 begin
   fMain := NewClient(csServer);
+  if fMain <> nil then
+    InstanceGarbageCollection;
   FillCharFast(Inst, SizeOf(Inst), 0); // all Expected..ID=0
   Inst.ClientSide := csServer;
   if CheckFailed(fMain <> nil) or
