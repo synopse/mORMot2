@@ -9279,6 +9279,7 @@ begin // called on Delphi 7/2007 on weak types or from custom text definitions
         if fCache.ValueClass = nil then // should have been set by caller
           ERttiException.RaiseUtf8('%.NoRttiSetAndRegister(ptClass)?', [self]);
         fCache.Size := SizeOf(pointer);
+        fFinalize := @_ObjClear; // only needed for TObject
       end;
   else
     ERttiException.RaiseUtf8('Unexpected %.CreateWithoutRtti(%)',

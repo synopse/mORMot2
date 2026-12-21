@@ -1801,7 +1801,7 @@ begin
   // add CITIES_MAX items
   for i := 1 to 2000 do
   begin
-    City.Name := IntToString(i);
+    City.Name := mormot.core.text.IntToString(i);
     City.Latitude := i * 3.14;
     City.Longitude := i * 6.13;
     CheckEqual(ACities.FindHashedAndUpdate(City, true), i + 2, 'multiple ReHash');
@@ -1810,7 +1810,7 @@ begin
   ACities.Capacity := CITIES_MAX + 30; // will trigger HASH_PO2
   for i := 2001 to CITIES_MAX do
   begin
-    City.Name := IntToString(i);
+    City.Name := mormot.core.text.IntToString(i);
     City.Latitude := i * 3.14;
     City.Longitude := i * 6.13;
     if i = 8703 then
@@ -1820,12 +1820,12 @@ begin
   end;
   for i := 1 to CITIES_MAX do
   begin
-    N := IntToString(i);
+    N := mormot.core.text.IntToString(i);
     Check(ACities.FindHashed(N) = i + 2);
   end;
   for i := 1 to CITIES_MAX do
   begin
-    N := IntToString(i);
+    N := mormot.core.text.IntToString(i);
     j := ACities.FindHashed(N);
     Check(j >= 0);
     if i and 127 = 0 then
@@ -1837,7 +1837,7 @@ begin
   end;
   for i := 1 to CITIES_MAX do
   begin
-    N := IntToString(i);
+    N := mormot.core.text.IntToString(i);
     j := ACities.FindHashed(N);
     if i and 127 = 0 then
       Check(j < 0, 'deteled')
@@ -1849,11 +1849,11 @@ begin
     end;
   end;
   // delete the last item without shifting any remaining hash indexes
-  N := IntToString(CITIES_MAX);
+  N := mormot.core.text.IntToString(integer(CITIES_MAX));
   j := ACities.Count - 1;
   Check(ACities.FindHashedAndDelete(N) = j);
   Check(ACities.FindHashed(N) < 0);
-  N := IntToString(CITIES_MAX - 1);
+  N := mormot.core.text.IntToString(integer(CITIES_MAX - 1));
   Check(ACities.FindHashed(N) = j - 1);
 end;
 
@@ -2789,8 +2789,8 @@ const
     F.Minor := i + 1;
     F.Release := i + 2;
     F.Build := i + 3;
-    F.Main := IntToString(i + 1000);
-    F.Detailed := IntToString(2000 - i);
+    F.Main := mormot.core.text.IntToString(i + 1000);
+    F.Detailed := mormot.core.text.IntToString(2000 - i);
     F.BuildDateTime := BUILDDATETIME;
     F.BuildYear := i + 2011;
   end;
@@ -2803,7 +2803,7 @@ const
     for i := 0 to AFP.Count - 1 do
     begin
       Check(AF2[i].value = i);
-      Check(AF2[i].Text = IntToString(i));
+      Check(AF2[i].Text = mormot.core.text.IntToString(i));
       Fill(F1, i * 2);
       Fill(F2, i * 2 + 1);
       Check(RecordEquals(F1, AF2[i].V1, TypeInfo(TFV)));
@@ -3321,8 +3321,8 @@ begin
       Check(Minor = i + 1);
       Check(Release = i + 2);
       Check(Build = i + 3);
-      Check(Main = IntToString(i + 1000));
-      Check(Detailed = IntToString(2000 - i));
+      Check(Main = mormot.core.text.IntToString(i + 1000));
+      Check(Detailed = mormot.core.text.IntToString(2000 - i));
       CheckSame(BuildDateTime, BUILDDATETIME);
       Check(BuildYear = i + 2011);
     end;
@@ -3457,7 +3457,7 @@ begin
     Fill(F2.V1, i * 2);
     F2.Value := i;
     Fill(F2.V2, i * 2 + 1);
-    F2.Text := IntToString(i);
+    F2.Text := mormot.core.text.IntToString(i);
     Check(AFP.Add(F2) = i);
   end;
   Check(AFP.Count = 1001);
@@ -3580,7 +3580,7 @@ begin
   ACities.Clear;
   for i := 0 to 10000 do
   begin
-    City.Name := IntToString(i);
+    City.Name := mormot.core.text.IntToString(i);
     City.Latitude := i * 3.14;
     City.Longitude := i * 6.13;
     Check(ACities.Add(City) = i);
@@ -3593,7 +3593,7 @@ begin
   CheckEqual(count, 0);
   for i := 0 to 100000 do
   begin
-    City.Name := IntToString(i);
+    City.Name := mormot.core.text.IntToString(i);
     City.Latitude := i * 3.14;
     City.Longitude := i * 6.13;
     Check(ACities.Add(City) = i);
@@ -8803,7 +8803,7 @@ begin
     Check(SysUtils.IntToStr(k) = u);
     Check(IsAnsiCompatible(s));
     Check(Int64ToUtf8(k) = s);
-    Check(IntToString(k) = u);
+    Check(mormot.core.text.IntToString(k) = u);
     Check(format('%d', [k]) = u);
     Check(FormatUtf8('%', [k]) = s);
     Check(FormatSql('?', [], [k]) = ':(' + s + '):');
