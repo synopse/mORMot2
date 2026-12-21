@@ -640,7 +640,6 @@ type
   protected
     fData: TSynDictionary;
     fOptions: TKeyValueOptions;
-    fHasTimeout, fHasLock: boolean; // internal flags
     function GetKeyTypeInfo: PRttiInfo;
     function GetValueTypeInfo: PRttiInfo;
     procedure AddOne(key, value: pointer);
@@ -1478,7 +1477,6 @@ begin
      EIKeyValue.RaiseUtf8('%.Create: % should be an array of TValue',
        [self, aContext.ValueArrayTypeInfo^.Name^]);
   // initialize the associated dictionary
-  fHasTimeout := aContext.Timeout <> 0;
   fData := TSynDictionary.Create(
     aContext.KeyArrayTypeInfo, aContext.ValueArrayTypeInfo,
     kvoKeyCaseInsensitive in fOptions, aContext.Timeout, aContext.Compress,
@@ -1487,7 +1485,6 @@ begin
     fData.ThreadUse := uNoLock // not thread-safe by default
   else if not (kvoThreadCriticalSection in fOptions) then
     fData.ThreadUse := uRWLock;
-  fHasLock := fData.ThreadUse <> uNoLock;
   if kvoKeyNoFinalize in fOptions then
     fData.Keys.NoFinalize := true; // force weak references
   if kvoValueNoFinalize in fOptions then
@@ -1544,7 +1541,7 @@ begin
     fData.Values.ItemClear(value)
   else
   begin
-    if fHasLock then
+    if fData.HasLock then
       fData.Safe.ReadUnLock; // as expected by TIKeyValue<TKey, TValue>.GetItem
     EIKeyValue.RaiseUtf8('%.GetItem: key not found', [self]);
   end;
@@ -1568,7 +1565,6 @@ end;
 procedure TIKeyValueParent.SetTimeOutSeconds(value: cardinal);
 begin
   fData.TimeOutSeconds := value;
-  fHasTimeout := value <> 0;
 end;
 
 function TIKeyValueParent.DeleteDeprecated: integer;
@@ -1613,13 +1609,13 @@ end;
 
 procedure TIKeyValueParent.ReadLock;
 begin
-  if fHasLock then
+  if fData.HasLock then
     fData.Safe.ReadLock;
 end;
 
 procedure TIKeyValueParent.ReadUnLock;
 begin
-  if fHasLock then
+  if fData.HasLock then
     fData.Safe.ReadUnLock;
 end;
 
@@ -1629,21 +1625,21 @@ end;
 function TIKeyValue<TKey, TValue>.GetItem(const key: TKey): TValue;
 {$ifdef SMALLGENERICS}
 begin
-  if not fData.FindAndCopy(key, result, fHasTimeout) then
+  if not fData.FindAndCopy(key, result, {updatetimeout=}true) then
     GetDefaultOrRaise(@result)
 end;
 {$else}
 var
   ndx: PtrInt; // slightly more verbose but faster than plain FindAndCopy
 begin
-  if fHasLock then
+  if fData.HasLock then
     fData.Safe.ReadLock;
-  ndx := fData.Find(key, fHasTimeout);
+  ndx := fData.Find(key, {updatetimeout=}true);
   if ndx < 0 then
     GetDefaultOrUnlockAndRaise(@result) // may ReadUnLock and raise EIKeyValue
   else
     result := TArray<TValue>(fData.Values.Value^)[ndx]; // more efficient
-  if fHasLock then
+  if fData.HasLock then
     fData.Safe.ReadUnLock;
 end;
 {$endif SMALLGENERICS}
@@ -1680,15 +1676,15 @@ function TIKeyValue<TKey, TValue>.TryGetValue(const key: TKey;
   var value: TValue): boolean;
 {$ifdef SMALLGENERICS}
 begin
-  result := fData.FindAndCopy(key, value, fHasTimeout);
+  result := fData.FindAndCopy(key, value, {updatetimeout=}true);
 end;
 {$else}
 var
   ndx: PtrInt;
 begin
-  if fHasLock then
+  if fData.HasLock then
     fData.Safe.ReadLock;
-  ndx := fData.Find(key, fHasTimeout);
+  ndx := fData.Find(key, {updatetimeout=}true);
   if ndx >= 0 then
   begin
     value := TArray<TValue>(fData.Values.Value^)[ndx];
@@ -1696,7 +1692,7 @@ begin
   end
   else
     result := false;
-  if fHasLock then
+  if fData.HasLock then
     fData.Safe.ReadUnLock;
 end;
 {$endif SMALLGENERICS}
@@ -1705,7 +1701,7 @@ function TIKeyValue<TKey, TValue>.GetValueOrDefault(const key: TKey;
   const defaultValue: TValue): TValue;
 begin
   {$ifdef SMALLGENERICS}
-  if not fData.FindAndCopy(key, result, fHasTimeout) then
+  if not fData.FindAndCopy(key, result, {updatetimeout=}true) then
   {$else}
   if not TryGetValue(key, result{%H-}) then
   {$endif SMALLGENERICS}
@@ -1748,7 +1744,7 @@ end;
 
 function TIKeyValue<TKey, TValue>.FindKeyIndex(const key: TKey): PtrInt;
 begin
-  result := fData.Find(key, fHasTimeout);
+  result := fData.Find(key, {updatetimeout=}true);
 end;
 
 
