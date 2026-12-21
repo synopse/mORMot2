@@ -832,11 +832,11 @@ const
     1E160, 1E192, 1E224, 1E256, 1E288, 1E320, 1E-0,{45} 1E-32, 1E-64,
     1E-96, 1E-128, 1E-160, 1E-192, 1E-224, 1E-256, 1E-288, 1E-320);
 
-// SSSE3 digit reduction, adapted from MoonBot's JS4 scanner.
-// Read 16 bytes only when P..P+16 stay within one 4 KiB page. Digit masks
+// SSSE3 digit reduction, adapted from MoonBot's JS4 scanner:
+// - Read 16 bytes only when P..P+16 stay within one 4 KiB page. Digit masks
 // locate the dot/terminator; PSHUFB and PMADDUBSW/PMADDWD combine exact
 // integer groups. Small positional tables contain byte controls, not powers.
-// The scalar ASM path handles other CPUs and uncommon grammar. Long inputs
+// - The scalar ASM path handles other CPUs and uncommon grammar. Long inputs
 // continue from the end of this window, retaining the parsed integer prefix.
 // REP BSF is TZCNT when available; its nonzero operand also works with BSF.
 function GetExtendedSsse3(P: PUtf8Char; out err: integer): TSynExtended;

@@ -3661,7 +3661,7 @@ begin
   if x = nil then
     exit;
   try
-    // KEM subject keys do not have a TCryptAsymAlgo: bypass X509Algo().
+    // KEM subject keys do not have a TCryptAsymAlgo: bypass X509Algo()
     algo := nil;
     key := x.GetPublicKey;
     if (key = nil) and

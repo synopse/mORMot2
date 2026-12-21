@@ -5845,11 +5845,10 @@ begin
   HttpAuthRegistry[n].SettingsClass := self;
 end;
 
-// Also accept compact wire algorithm spelling, e.g. SHA256.
 function HttpAuthPropertyKey(const Name: RawUtf8): RawUtf8;
 var
   i, n: PtrInt;
-begin
+begin // also accept compact wire algorithm spelling, e.g. SHA256
   SetLength(result, length(Name));
   n := 0;
   for i := 1 to length(Name) do

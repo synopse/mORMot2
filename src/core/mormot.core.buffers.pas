@@ -10670,8 +10670,8 @@ begin
     exit;
   if aStream.InheritsFrom(TCustomMemoryStream) then
   begin
-    FastSetStringCP(result, PAnsiChar(TCustomMemoryStream(aStream).
-      Memory) + current, aSize, aCodePage);
+    FastSetStringCP(result,
+      PAnsiChar(TCustomMemoryStream(aStream).Memory) + current, aSize, aCodePage);
     exit;
   end;
   pointer(result) := FastNewString(aSize, aCodePage);

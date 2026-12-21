@@ -1536,8 +1536,8 @@ begin
     result := false;
 end;
 
-function TIKeyValueEnumerator<TKey, TValue>.
-  GetEnumerator: TIKeyValueEnumerator<TKey, TValue>;
+function TIKeyValueEnumerator<TKey, TValue>.GetEnumerator:
+           TIKeyValueEnumerator<TKey, TValue>;
 begin
   result := self;
 end;

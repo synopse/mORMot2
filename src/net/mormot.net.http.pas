@@ -6320,8 +6320,8 @@ begin
           wr.AddQ(Context.Connection); // Connection ID (or Serial)
         hlvConnection_Flags:
           PRttiInfo(TypeInfo(THttpServerRequestFlag))^.
-            EnumBaseType^.GetSetNameJsonArray(
-              wr, byte(Context.Flags), ',', #0, {fullasstar=}false, {trim=}true);
+            EnumBaseType^.GetSetNameJsonArray(wr, byte(Context.Flags), ',',
+              {quote=}#0, {fullasstar=}false, {trim=}true);
         hlvConnection_Upgrade:
           if hsrConnectionUpgrade in Context.Flags then
             wr.AddShorter('upgrade');

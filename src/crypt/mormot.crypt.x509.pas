@@ -400,7 +400,7 @@ const
   /// internal lookup table from X.509 Public Key Algorithm to our key algorithm
   // - this unit does not support all key types yet
   // - default to 256-bit hash for RSA and RSA-PSS
-  // KEM keys have no TCryptAsymAlgo: intentionally exclude them from this table.
+  // - KEM keys have no TCryptAsymAlgo: intentionally exclude them from this table
   XKA_TO_CAA: array[xkaNone .. xkaMlDsa87] of TCryptAsymAlgo = (
     caaES256,  // xkaNone
     caaRS256,  // xkaRsa
