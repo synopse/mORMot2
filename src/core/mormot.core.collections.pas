@@ -1100,11 +1100,7 @@ begin
   end;
   if n = 0 then
     exit;
-  if n > 1 then
-  begin
-    QuickSortInteger(pointer(indexes), 0, n - 1);
-    n := DeduplicateIntegerSorted(pointer(indexes), n - 1) + 1;
-  end;
+  n := DeduplicateInteger(pointer(indexes), n);
   result := DeleteSeveral(pointer(indexes), n);
 end;
 

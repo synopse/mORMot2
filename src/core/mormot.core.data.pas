@@ -2192,6 +2192,11 @@ procedure DeduplicateInteger(var Values: TIntegerDynArray); overload;
 // - returns the new Values[] length
 function DeduplicateInteger(var Values: TIntegerDynArray; Count: PtrInt): PtrInt; overload;
 
+/// sort and deduplicate Count 32-bit integers in-place (no resize)
+// - returns the number of unique values, without resizing the storage
+// - Count is the number of input values (not the last index)
+function DeduplicateInteger(Values: PIntegerArray; Count: PtrInt): PtrInt; overload;
+
 /// low-level function called by DeduplicateInteger()
 function DeduplicateIntegerSorted(val: PIntegerArray; last: PtrInt): PtrInt;
 
@@ -10782,17 +10787,24 @@ begin
   end;
 end;
 
-function DeduplicateInteger(var Values: TIntegerDynArray; Count: PtrInt): PtrInt;
+function DeduplicateInteger(Values: PIntegerArray; Count: PtrInt): PtrInt;
 begin
   result := Count;
   dec(Count);
-  if Count > 0 then
-  begin
-    QuickSortInteger(pointer(Values), 0, Count);
-    result := DeduplicateIntegerSorted(pointer(Values), Count) + 1;
-  end;
+  if Count <= 0 then
+    exit;
+  QuickSortInteger(Values, 0, Count);
+  result := DeduplicateIntegerSorted(Values, Count) + 1;
+end;
+
+function DeduplicateInteger(var Values: TIntegerDynArray; Count: PtrInt): PtrInt;
+begin
+  result := DeduplicateInteger(pointer(Values), Count);
   if result <> Length(Values) then
-    SetLength(Values, result);
+    if result = 0 then
+      Finalize(Values)
+    else
+      DynArrayFakeLength(Values, result); // no re-allocation needed
 end;
 
 procedure DeduplicateInt64(var Values: TInt64DynArray);

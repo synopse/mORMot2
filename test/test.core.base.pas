@@ -7286,6 +7286,23 @@ begin
   i32 := nil;
   DeduplicateInteger(i32);
   CheckEqual(i32, nil);
+  CheckEqual(DeduplicateInteger(PIntegerArray(nil), 0), 0);
+  SetLength(i32, 6);
+  i32[0] := 3;
+  i32[1] := -1;
+  i32[2] := 3;
+  i32[3] := 2;
+  i32[4] := -1;
+  i32[5] := 123; // beyond the logical count
+  CheckEqual(DeduplicateInteger(PIntegerArray(pointer(i32)), 1), 1);
+  CheckEqual(i32[0], 3);
+  CheckEqual(DeduplicateInteger(PIntegerArray(pointer(i32)), 5), 3);
+  CheckEqual(length(i32), 6);
+  CheckEqual(i32[0], -1);
+  CheckEqual(i32[1], 2);
+  CheckEqual(i32[2], 3);
+  CheckEqual(i32[5], 123);
+  i32 := nil;
   SetLength(i32, 2);
   i32[0] := 1;
   QuickSortInteger(i32);

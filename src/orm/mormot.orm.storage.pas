@@ -2675,12 +2675,7 @@ begin
         exit;
     end;
     // sort and ignore duplicate IDs in-place
-    if n > 1 then
-    begin
-      dec(n);
-      QuickSortInteger(pointer(ndx), 0, n);
-      n := DeduplicateIntegerSorted(pointer(ndx), n) + 1;
-    end;
+    n := DeduplicateInteger(pointer(ndx), n);
     // keep the per-row path for small deletes, notifications and change tracking
     if (n < 16) or
        (fTrackChangesFieldBitsOffset <> 0) or
@@ -2721,9 +2716,8 @@ begin
       if ndx[i] < 0 then
         exit;
     end;
-    QuickSortInteger(pointer(ndx), 0, DeleteCount - 1);
     // a duplicate DELETE must fail individually, unlike DELETE WHERE
-    if DeduplicateIntegerSorted(pointer(ndx), DeleteCount - 1) <> DeleteCount - 1 then
+    if DeduplicateInteger(pointer(ndx), DeleteCount) <> DeleteCount then
       exit;
     // preserve the same change-generation increment as individual EngineDelete
     if fStorageLockShouldIncreaseOwnerInternalState then
