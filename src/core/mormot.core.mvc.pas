@@ -1909,10 +1909,9 @@ begin // called at most once per second
       if (c^.RootValue <> '') and
          (tix32 >= c^.RootValueExpirationTime) then
         c^.RootValue := '';
-      if (c^.ParamsValue.Count <> 0) and
-         (PDynArray(@c^.ParamsValue.DynArray)^.FindAndDeleteAll(
-            tix32, CompByTag, MaxInt) > 0) then
-        c^.ParamsValue.DynArray.ForceReHash; // after direct DynArray.Delete()
+      if c^.ParamsValue.Count <> 0 then
+        c^.ParamsValue.DynArray.FindAndDeleteAll(
+          tix32, CompByTag, MaxInt, {aUniqueKeys=}true);
     finally
       c^.Safe.UnLock;
     end;
