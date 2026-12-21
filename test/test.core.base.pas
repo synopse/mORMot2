@@ -213,6 +213,14 @@ type
     /// test the TDynArrayHashed object and methods (dictionary features)
     // - this test will create an array of 200,000 items to test speed
     procedure TDynArrayHashedSlow(Context: TObject);
+    /// exercise stable bulk compaction and both hash maintenance algorithms
+    procedure DoTDynArrayDeleteSeveral;
+    /// exercise dictionary bulk removal with and without timeouts
+    procedure DoTSynDictionaryDeleteSeveral;
+    /// exercise dictionary expiration and callback fallback
+    procedure DoTSynDictionaryDeleteDeprecated;
+    /// keep duplicate keys loaded from JSON or binary, even after expiration
+    procedure DoTSynDictionaryLoadDuplicates;
     /// test the TSynDictionary class
     procedure TSynDictionarySlow(Context: TObject);
     function BulkCanDelete(const aKey, aValue; aIndex: integer): boolean;
@@ -239,14 +247,6 @@ type
     procedure _TSynList;
     /// test the TDynArray object and methods - also launch background *Slow()
     procedure _TDynArray;
-    /// exercise stable bulk compaction and both hash maintenance algorithms
-    procedure _TDynArrayDeleteSeveral;
-    /// exercise dictionary expiration and callback fallback
-    procedure _TSynDictionaryDeleteDeprecated;
-    /// exercise dictionary bulk removal with and without timeouts
-    procedure _TSynDictionaryDeleteSeveral;
-    /// keep duplicate keys loaded from JSON or binary, even after expiration
-    procedure _TSynDictionaryLoadDuplicates;
     /// test TSynNameValue class
     procedure _TSynNameValue;
     /// test TRawUtf8Interning process
@@ -1686,6 +1686,7 @@ var
 const
   CITIES_MAX = 200000;
 begin
+  DoTDynArrayDeleteSeveral;
   // default Init() will hash and compare binary content before string, i.e. firmID
   AmountDA.Init(TypeInfo(TAmountDynArray), AmountCollection);
   Check(AmountDA.Info.Parser = ptDynArray);
@@ -2207,9 +2208,19 @@ begin
   result := $ffffffff; // last bucket for PO2/Lemire, same bucket on all targets
 end;
 
-procedure TTestCoreBase._TDynArrayDeleteSeveral;
+function BulkDeleteTwo(const Item, Target): integer;
+begin
+  result := ord((integer(Item) <> integer(Target)) and
+                (integer(Item) <> integer(Target) + 2));
+end;
+
+procedure TTestCoreBase.DoTDynArrayDeleteSeveral;
 var
   a, shared: TRawUtf8DynArray;
+  integers: TIntegerDynArray;
+  h: TDynArrayHashed;
+  target: integer;
+  match: RawUtf8;
   records: TAmountDynArray;
   objects: TBulkDeleteObjArray;
   d: TDynArray;
@@ -2292,6 +2303,45 @@ begin
     TestHashed(100000, i, true);
   end;
   TestHashed(32, 0, false); // deliberate collisions, including wraparound
+  // select the LAST matching items, with no mutation during the scan
+  SetLength(a, 5);
+  a[0] := 'x';
+  a[1] := 'a';
+  a[2] := 'x';
+  a[3] := 'b';
+  a[4] := 'x';
+  shared := a;
+  d.Init(TypeInfo(TRawUtf8DynArray), a);
+  d.Compare := SortDynArrayAnsiString;
+  match := 'x';
+  CheckEqual(d.FindAndDeleteAll(match, nil, 0), 0);
+  CheckEqual(d.FindAndDeleteAll(match, nil, -1), 0);
+  CheckEqual(d.FindAndDeleteAll(match, nil, 2), 2);
+  CheckEqual(length(a), 3);
+  CheckEqual(a[0], 'x');
+  CheckEqual(a[1], 'a');
+  CheckEqual(a[2], 'b');
+  CheckEqual(length(shared), 5);
+  CheckEqual(shared[2], 'x');
+  CheckEqual(shared[4], 'x');
+  CheckEqual(d.FindAndDeleteAll(match, nil), 1);
+  CheckEqual(d.FindAndDeleteAll(match, nil, MaxInt), 0);
+  CheckEqual(a[0], 'a');
+  CheckEqual(a[1], 'b');
+  // known unique keys, sparse scattered deletion without a full rehash
+  h.InitSpecific(TypeInfo(TIntegerDynArray), integers, ptInteger);
+  h.Count := 40;
+  for i := 0 to 39 do
+    integers[i] := i;
+  h.ForceReHash;
+  target := 5;
+  CheckEqual(h.FindAndDeleteAll(target, BulkDeleteTwo, MaxInt, true), 2);
+  CheckEqual(h.Count, 38);
+  CheckEqual(h.FindHashed(target), -1);
+  target := 7;
+  CheckEqual(h.FindHashed(target), -1);
+  target := 8;
+  CheckEqual(h.FindHashed(target), 6);
   SetLength(ndx, 3);
   ndx[0] := 0;
   ndx[1] := 2;
@@ -2372,7 +2422,7 @@ begin
   result := key and 1 = 0;
 end;
 
-procedure TTestCoreBase._TSynDictionaryDeleteDeprecated;
+procedure TTestCoreBase.DoTSynDictionaryDeleteDeprecated;
 const
   N = 1000;
   TIX = 100;
@@ -2466,7 +2516,7 @@ begin
   end;
 end;
 
-procedure TTestCoreBase._TSynDictionaryDeleteSeveral;
+procedure TTestCoreBase.DoTSynDictionaryDeleteSeveral;
 const
   N = 1000;
   TIX = 100;
@@ -2483,6 +2533,10 @@ begin
     dict := TSynDictionary.Create(TypeInfo(TIntegerDynArray),
       TypeInfo(TRawUtf8DynArray), false, 60 * ord(timed));
     try
+      if timed then
+        dict.ThreadUse := uRWLock
+      else
+        dict.ThreadUse := uNoLock;
       dict.Capacity := N + 100;
       for i := 0 to N - 1 do
       begin
@@ -2546,13 +2600,38 @@ begin
       CheckEqual(value, 'after');
       CheckEqual(dict.DeleteSeveral(@i, 1), 1);
       CheckEqual(dict.Count, 0);
+      // extraction must hold the exclusive lock through both array deletions
+      i := 1;
+      value := 'first';
+      CheckEqual(dict.Add(i, value), 0);
+      i := 2;
+      value := 'second';
+      CheckEqual(dict.Add(i, value), 1);
+      if timed then
+      begin
+        timeouts := dict.TimeOut;
+        timeouts[1] := TIX;
+        timeouts := nil;
+      end;
+      i := 1;
+      Check(dict.FindAndExtract(i, value));
+      CheckEqual(value, 'first');
+      Check(not dict.FindAndExtract(i, value));
+      i := 2;
+      CheckEqual(dict.Find(i, false), 0);
+      if timed then
+        CheckEqual(dict.TimeOut[0], TIX);
+      Check(dict.FindAndExtract(i, value));
+      CheckEqual(value, 'second');
+      CheckEqual(dict.Count, 0);
+      Check(length(dict.TimeOut) = 0);
     finally
       dict.Free;
     end;
   end;
 end;
 
-procedure TTestCoreBase._TSynDictionaryLoadDuplicates;
+procedure TTestCoreBase.DoTSynDictionaryLoadDuplicates;
 const
   N = 40;
   TIX = 100;
@@ -14992,6 +15071,7 @@ const
   MAX = 10000;
 var
   nv: TSynNameValue;
+  items: TSynNameValueItemDynArray;
   i: integer;
   v: RawUtf8;
   tmp: TSynTempBuffer;
@@ -15048,6 +15128,32 @@ begin
   check(nv.InitFromJson('{a:10,b:"bee"}', false));
   checkEqual(nv.Count, 2);
   checkEqual(nv.AsCsv('=', ';'), 'a=10;b=bee;');
+  // legacy binary data may have duplicate (case-insensitive) names
+  SetLength(items, 4);
+  items[0].Name := 'a';
+  items[0].Value := 'drop';
+  items[1].Name := 'b';
+  items[1].Value := 'keep';
+  items[2].Name := 'A';
+  items[2].Value := 'drop';
+  items[3].Name := 'c';
+  items[3].Value := 'drop';
+  nv.BlobData := DynArraySave(items, TypeInfo(TSynNameValueItemDynArray));
+  CheckEqual(nv.Count, 4);
+  CheckEqual(nv.DeleteByValue('drop', 2), 2); // includes a later duplicate
+  CheckEqual(nv.Count, 2);
+  CheckEqual(nv.Find('a'), 0);
+  CheckEqual(nv.Find('b'), 1);
+  CheckEqual(nv.Find('c'), -1);
+  // deleting the indexed duplicate must make the other one findable
+  items[2].Value := 'survivor';
+  nv.BlobData := DynArraySave(items, TypeInfo(TSynNameValueItemDynArray));
+  CheckEqual(nv.DeleteByValue('drop', MaxInt), 2);
+  CheckEqual(nv.Count, 2);
+  CheckEqual(nv.Find('a'), 1);
+  CheckEqual(nv.Value('a'), 'survivor');
+  CheckEqual(nv.DeleteByValue('survivor'), 1);
+  CheckEqual(nv.Find('a'), -1);
 end;
 
 procedure TTestCoreBase.TSynUniqueIdentifierSlow(Sender: TObject);
@@ -15415,6 +15521,12 @@ var
   b: byte;
   sdk: TSDKey;
 begin
+  /// exercise dictionary bulk removal with and without timeouts
+  DoTSynDictionaryDeleteSeveral;
+  /// exercise dictionary expiration and callback fallback
+  DoTSynDictionaryDeleteDeprecated;
+  /// keep duplicate keys loaded from JSON or binary, even after expiration
+  DoTSynDictionaryLoadDuplicates;
   rnd := ThreadRandom; // use the TLecuyer of this thread
   SetDict;
   try

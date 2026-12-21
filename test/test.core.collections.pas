@@ -38,11 +38,12 @@ type
   protected
     procedure TestOne<T>(const li: IList<T>);
     procedure RunBenchmark(Sender: TObject);
+    procedure DoIListSlow(Sender: TObject);
+    procedure DoIListBulkDelete;
+    procedure DoIKeyValueBulkDelete;
   published
     procedure _IList;
-    procedure _IListBulkDelete;
     procedure _IKeyValue;
-    procedure _IKeyValueBulkDelete;
     procedure Benchmark;
   end;
 
@@ -195,6 +196,48 @@ type
   end;
 
 procedure TTestCoreCollections._IList;
+begin
+  // background run of the main IList<> validation code
+  Run(DoIListSlow, self, 'IList', true, true, false);
+  // validate and benchmark all main types using a generic sub method
+  // call NewList<> here to circumvent FPC_64 internal error 2010021502 :(
+  // - error appears only if T is coming through TestOne<T> generic method
+  // - direct call of factory methods from here works fine (as in normal code),
+  // and ensures early specifialization is triggered even on FPC x86_64/aarch64
+  TestOne<byte>(Collections.NewList<byte>);
+  TestOne<word>(Collections.NewList<word>);
+  TestOne<integer>(Collections.NewList<integer>);
+  TestOne<cardinal>(Collections.NewList<cardinal>);
+  TestOne<Int64>(Collections.NewList<Int64>);
+  TestOne<QWord>(Collections.NewList<QWord>);
+  TestOne<Single>(Collections.NewList<single>);
+  TestOne<Double>(Collections.NewList<double>);
+  TestOne<TDateTime>(Collections.NewList<TDateTime>);
+  TestOne<RawUtf8>(Collections.NewList<RawUtf8>);
+  {$ifdef OSWINDOWS} // OleString on Windows only -> = UnicodeString on POSIX
+  // disabled since SPECIALIZE_WSTRING is not set
+  //TestOne<WideString>(Collections.NewList<WideString>);
+  // note: WideString (BSTR API) is way slower than UnicodeString or RawUtf8
+  {$endif OSWINDOWS}
+  {$ifdef HASVARUSTRING}
+  TestOne<UnicodeString>(Collections.NewList<UnicodeString>);
+  {$endif HASVARUSTRING}
+  TestOne<Variant>(Collections.NewList<Variant>);
+  {$ifdef TESTHASH128}
+  TestOne<THash128>({$ifdef SPECIALIZE_HASH}
+                    Collections.NewList<THash128>
+                    {$else}
+                    Collections.NewPlainList<THash128>
+                    {$endif SPECIALIZE_HASH});
+  TestOne<TGuid>({$ifdef SPECIALIZE_HASH}
+                 Collections.NewList<TGuid>
+                 {$else}
+                 Collections.NewPlainList<TGuid>
+                 {$endif SPECIALIZE_HASH});
+  {$endif TESTHASH128}
+end;
+
+procedure TTestCoreCollections.DoIListSlow(Sender: TObject);
 const
   MAX = 1000; // not too big since here we validate also brute force searches
 var
@@ -452,42 +495,7 @@ begin
     Check(lr[i].TestName = 'n');
   for i := 0 to lr.Count - 1 do
     CheckEqual(StrToInt(lr[i].Error), i);
-  // validate and benchmark all main types using a generic sub method
-  // call NewList<> here to circumvent FPC_64 internal error 2010021502 :(
-  // - error appears only if T is coming through TestOne<T> generic method
-  // - direct call of factory methods from here works fine (as in normal code),
-  // and ensures early specifialization is triggered even on FPC x86_64/aarch64
-  TestOne<byte>(Collections.NewList<byte>);
-  TestOne<word>(Collections.NewList<word>);
-  TestOne<integer>(Collections.NewList<integer>);
-  TestOne<cardinal>(Collections.NewList<cardinal>);
-  TestOne<Int64>(Collections.NewList<Int64>);
-  TestOne<QWord>(Collections.NewList<QWord>);
-  TestOne<Single>(Collections.NewList<single>);
-  TestOne<Double>(Collections.NewList<double>);
-  TestOne<TDateTime>(Collections.NewList<TDateTime>);
-  TestOne<RawUtf8>(Collections.NewList<RawUtf8>);
-  {$ifdef OSWINDOWS} // OleString on Windows only -> = UnicodeString on POSIX
-  // disabled since SPECIALIZE_WSTRING is not set
-  //TestOne<WideString>(Collections.NewList<WideString>);
-  // note: WideString (BSTR API) is way slower than UnicodeString or RawUtf8
-  {$endif OSWINDOWS}
-  {$ifdef HASVARUSTRING}
-  TestOne<UnicodeString>(Collections.NewList<UnicodeString>);
-  {$endif HASVARUSTRING}
-  TestOne<Variant>(Collections.NewList<Variant>);
-  {$ifdef TESTHASH128}
-  TestOne<THash128>({$ifdef SPECIALIZE_HASH}
-                    Collections.NewList<THash128>
-                    {$else}
-                    Collections.NewPlainList<THash128>
-                    {$endif SPECIALIZE_HASH});
-  TestOne<TGuid>({$ifdef SPECIALIZE_HASH}
-                 Collections.NewList<TGuid>
-                 {$else}
-                 Collections.NewPlainList<TGuid>
-                 {$endif SPECIALIZE_HASH});
-  {$endif TESTHASH128}
+  DoIListBulkDelete;
 end;
 
 var
@@ -505,7 +513,7 @@ begin
   inherited Destroy;
 end;
 
-procedure TTestCoreCollections._IListBulkDelete;
+procedure TTestCoreCollections.DoIListBulkDelete;
 var
   indexed, weak, raised: boolean;
   pass, n, i, j, expected: integer;
@@ -635,6 +643,42 @@ begin
   CheckEqual(snapshot[95], 'key99');
   snapshot := nil;
 
+  // Count and Capacity truncation, including COW and indexed tail removal
+  for indexed := false to true do
+  begin
+    if indexed then
+      lu := Collections.NewList<RawUtf8>([loCreateUniqueIndex])
+    else
+      lu := Collections.NewList<RawUtf8>;
+    lu.Capacity := 64;
+    for i := 0 to 9 do
+      lu.Add(UInt32ToUtf8(i));
+    lu.Sort;
+    snapshot := lu.AsArray;
+    lu.Count := 9;
+    CheckEqual(lu.Count, 9);
+    Check(lu.Sorted);
+    CheckEqual(lu.IndexOf('9'), -1);
+    CheckEqual(snapshot[9], '9');
+    lu.Capacity := 8;
+    CheckEqual(lu.Count, 8);
+    CheckEqual(lu.Capacity, 8);
+    CheckEqual(lu.IndexOf('8'), -1);
+    CheckEqual(lu.IndexOf('7'), 7);
+    CheckEqual(snapshot[8], '8');
+    CheckEqual(lu.Add('8'), 8);
+    if not indexed then
+    begin
+      lu.Count := 8;
+      lu.Count := 9;
+      CheckEqual(lu[8], ''); // truncated managed tail has been finalized
+    end;
+    lu.Count := 0;
+    CheckEqual(lu.Count, 0);
+    CheckEqual(lu.Add('8'), 0);
+    snapshot := nil;
+  end;
+
   // managed record finalization
   lr := Collections.NewPlainList<TSynTestFailed>;
   for i := 0 to 4 do
@@ -758,7 +802,7 @@ begin
   end;
 end;
 
-procedure TTestCoreCollections._IKeyValueBulkDelete;
+procedure TTestCoreCollections.DoIKeyValueBulkDelete;
 var
   di: IKeyValue<integer, Int64>;
   du: IKeyValue<RawUtf8, RawUtf8>;
@@ -969,6 +1013,7 @@ begin
   Check(ui.TryGetValue('abc', i));
   CheckEqual(i, 10);
   CheckEqual(ui.Count, 2);
+  DoIKeyValueBulkDelete;
 end;
 
 
