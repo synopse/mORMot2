@@ -6083,6 +6083,8 @@ begin
   l := DocList('[1,2, 3,"4",5,"6", 1.0594631]');
   Check(l <> nil);
   CheckEqual(l.Len, 7);
+  Check(l.Capacity >= l.Len);
+  CheckEqual(l.Capacity, l.Value^.Capacity);
   Check(l[0] = 1);
   CheckSame(l[6], 1.0594631);
   CheckEqual(l.Json, '[1,2,3,"4",5,"6",1.0594631]');
@@ -6125,6 +6127,22 @@ begin
   CheckEqual(l.Copy(1, 2).Json, '[2]');
   CheckEqual(l.Copy(1, 3).Json, '[2,3]');
   Check(l.Copy(1, -2).ToString = '[2,3,"4"]');
+  l3 := DocList('[0,1,2,3,4,5]');
+  CheckEqual(l3.DeleteRange(1, 3), 3);
+  CheckEqual(l3.Json, '[0,4,5]');
+  CheckEqual(l3.DeleteRange(1, MaxInt), 0);
+  CheckEqual(l3.Json, '[0,4,5]');
+  l3 := DocList('[0,1,2,3,4,5]');
+  CheckEqual(l3.DeleteSeveral([1, 3, 5]), 3);
+  CheckEqual(l3.Json, '[0,2,4]');
+  CheckEqual(l3.DeleteSeveral([]), 0);
+  CheckEqual(l3.DeleteSeveral([1, 1]), 0);
+  CheckEqual(l3.Json, '[0,2,4]');
+  l3 := DocList('[1,2,1,"ONE","one",1]');
+  CheckEqual(l3.RemoveAll(1), 3);
+  CheckEqual(l3.Json, '[2,"ONE","one"]');
+  CheckEqual(l3.RemoveAll('one', true), 2);
+  CheckEqual(l3.Json, '[2]');
   {$ifdef HASIMPLICITOPERATOR}
   // validate IDocList enumerators
   for f in DocList('[{"a":0,"b":20},{"a":2,"b":22}]').D[0] do
@@ -6140,6 +6158,20 @@ begin
     end
     else
       Check(false, 'f.ab');
+  d := DocDict('{a:1,b:2}');
+  Check(d.Capacity >= d.Len);
+  n := 0;
+  for f in d.Items do
+  begin
+    if f.Key.Equals('a') then
+      CheckEqual(f.Value, 1)
+    else if f.Key.Equals('b') then
+      CheckEqual(f.Value, 2)
+    else
+      Check(false, 'd.items');
+    inc(n);
+  end;
+  CheckEqual(n, 2);
   n := 0;
   for v in l do
   begin

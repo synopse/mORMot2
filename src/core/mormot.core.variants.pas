@@ -3417,6 +3417,8 @@ type
     function Model: TDocVariantModel;
     /// how many items or name/value pairs are stored in this instance
     function Len: integer;
+    /// current allocated storage capacity
+    function Capacity: integer;
     /// returns itself as a IDocList, or nil if is a IDocDict
     function AsList: IDocList;
     /// returns itself as a IDocDic, or nil if is a IDocList
@@ -3500,6 +3502,11 @@ type
     function Count(const value: RawUtf8): integer; overload;
     /// removes the element at the specified position, not returning it
     function Del(position: integer): boolean;
+    /// removes a contiguous zero-based range of elements
+    function DeleteRange(position, count: PtrInt): PtrInt;
+    /// removes elements at several original zero-based positions
+    // - positions should be strictly increasing and without duplicates
+    function DeleteSeveral(const positions: array of integer): PtrInt;
     /// check if a specified value is present in the list
     function Exists(const value: variant;
       caseinsensitive: boolean = false): boolean; overload;
@@ -3562,6 +3569,9 @@ type
     /// removes the first occurrence of the element with the specified value
     function Remove(const value: RawUtf8;
       caseinsensitive: boolean = false): integer; overload;
+    /// removes all occurrences of the element with the specified value
+    function RemoveAll(const value: variant;
+      caseinsensitive: boolean = false): integer;
     /// reverses the sorting order of the elements
     procedure Reverse;
     /// sorts the list ascending by default
@@ -3790,6 +3800,8 @@ type
     {$ifdef HASIMPLICITOPERATOR}
     /// default iterator over all key/value pairs of this IDocDict
     function GetEnumerator: TDocDictEnumerator;
+    /// allow to iterate over all key/value pairs, as Python dict.items()
+    function Items: TDocDictEnumerator;
     /// allow to iterate over all keys of this IDocDict
     function Keys: TDocKeyEnumerator;
     /// allow to iterate over all values of this IDocDict
@@ -12551,6 +12563,7 @@ type
     function Kind: TDocVariantKind;
     function Model: TDocVariantModel;
     function Len: integer;
+    function Capacity: integer;
     procedure ToJson(W: TJsonWriter; Options: TTextWriterWriteObjectOptions); override;
     function Value: PDocVariantData;
     function AsList: IDocList;
@@ -12609,9 +12622,12 @@ type
     function PopItem(out value: variant; position: integer): boolean; overload;
     function PopItem(out value: IDocDict; position: integer): boolean; overload;
     function Del(position: integer): boolean;
+    function DeleteRange(position, count: PtrInt): PtrInt;
+    function DeleteSeveral(const positions: array of integer): PtrInt;
     function Reduce(const keys: array of RawUtf8): IDocList;
     function Remove(const value: variant): integer; overload;
     function Remove(const value: RawUtf8; caseinsens: boolean): integer; overload;
+    function RemoveAll(const value: variant; caseinsens: boolean): integer;
     procedure Reverse;
     procedure Sort(reverse: boolean; compare: TVariantCompare);
     procedure SortByKeyValue(const key: RawUtf8; reverse: boolean;
@@ -12701,6 +12717,7 @@ type
     {$ifdef HASIMPLICITOPERATOR}
     function GetV(const key: RawUtf8): TDocValue;
     function GetEnumerator: TDocDictEnumerator;
+    function Items: TDocDictEnumerator;
     function Keys: TDocKeyEnumerator;
     function Values: TDocValueEnumerator;
     {$endif HASIMPLICITOPERATOR}
@@ -13235,6 +13252,11 @@ begin
   result := fValue^.VCount;
 end;
 
+function TDocAny.Capacity: integer;
+begin
+  result := fValue^.Capacity;
+end;
+
 procedure TDocAny.ToJson(W: TJsonWriter; Options: TTextWriterWriteObjectOptions);
 begin
   DocVariantType.ToJson(W, PVarData(fValue));
@@ -13628,6 +13650,16 @@ begin
   result := fValue^.Delete(position);
 end;
 
+function TDocList.DeleteRange(position, count: PtrInt): PtrInt;
+begin
+  result := fValue^.DeleteRange(position, count);
+end;
+
+function TDocList.DeleteSeveral(const positions: array of integer): PtrInt;
+begin
+  result := fValue^.DeleteSeveral(pointer(@positions[0]), length(positions));
+end;
+
 function TDocList.Reduce(const keys: array of RawUtf8): IDocList;
 begin
   result := DocList(Model);
@@ -13646,6 +13678,11 @@ begin
   result := Index(value, caseinsens, 0);
   if result >= 0 then
     fValue^.Delete(result);
+end;
+
+function TDocList.RemoveAll(const value: variant; caseinsens: boolean): integer;
+begin
+  result := fValue^.DeleteByValue(value, caseinsens);
 end;
 
 procedure TDocList.Reverse;
@@ -14245,6 +14282,11 @@ begin
   result.Curr.Key.V := pointer(fValue^.VName);
   dec(result.Curr.Value.V); // for the first MoveNext
   dec(result.Curr.Key.V);
+end;
+
+function TDocDict.Items: TDocDictEnumerator;
+begin
+  result := GetEnumerator;
 end;
 
 function TDocDict.Keys: TDocKeyEnumerator;
