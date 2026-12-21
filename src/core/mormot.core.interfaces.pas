@@ -7216,13 +7216,22 @@ asm
    // sp       sp
    // sometimes, the entry-point is not exact ... give some room for errors
    nop
+   {$ifdef OSWINDOWS} .seh_nop {$endif}
    nop
+   {$ifdef OSWINDOWS} .seh_nop {$endif}
    // prolog
    stp  x29, x30, [sp, #-16]!
+   {$ifdef OSWINDOWS} .seh_savefplr_x -16 {$endif}
    mov  x29, sp
-   stp  x19, x19, [sp, #-16]!
+   {$ifdef OSWINDOWS} .seh_setfp {$endif}
+   str  x19, [sp, #-16]!
+   {$ifdef OSWINDOWS} .seh_savereg_x x19, -16 {$endif}
    // make space on stack
    sub	sp, sp, #MAX_EXECSTACK
+   {$ifdef OSWINDOWS}
+   .seh_stackalloc MAX_EXECSTACK
+   .seh_endprologue
+   {$endif OSWINDOWS}
    //and  sp, sp, #-16   // Always align sp.
    mov  x19, Args
    // prepare to copy (push) stack content (if any)
