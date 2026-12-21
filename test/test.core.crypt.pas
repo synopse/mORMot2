@@ -5861,10 +5861,62 @@ var
   i: PtrInt;
 begin
   timer.Start;
+  if crt.IsKem then
+  begin
+    // KEM factories are registered independently of the signature catalog
+    cka := crt.KeyAlgo;
+    Check(cka in CKA_MLKEM);
+    Check(crt.NoAsymAlgo);
+    CheckEqual(crt.JwtName, '');
+    if CryptPrivateKey[cka] = nil then
+      exit; // native X.509 factory may have no KEM provider
+    if PosEx('-int', crt.AlgoName) <> 0 then
+      c1 := CryptCertX509[caaES256].New
+    else
+      c1 := CryptCertOpenSsl[caaES256].New;
+    if CheckFailed(c1.Generate([cuCA, cuKeyCertSign, cuKeyAgreement],
+      'kem-ca', nil) <> nil, 'kem-ca') then
+      exit;
+    c2 := crt.New;
+    Check(c2.Verify('signature', 'data') = cvNotSupported);
+    if CheckFailed(c2.Generate([cuKeyEncipherment], 'kem-leaf', c1) <> nil,
+      'kem-leaf') then
+      exit;
+    Check(c2.CertAlgo = crt);
+    Check(c2.HasPrivateSecret);
+    Check(c2.Verify(c1) = cvValidSigned, 'issuer signature');
+    CheckEqual(c2.Sign('data'), '');
+    Check(c2.Verify('signature', 'data') = cvNotSupported);
+    CheckEqual(c2.JwkCompute, '');
+    CheckEqual(c2.JwtCompute([], 'issuer'), '');
+    CheckEqual(c2.Encrypt('data'), '');
+    CheckEqual(c2.Decrypt('data'), '');
+    CheckEqual(c2.SharedSecret(c1), '');
+    if PosEx('-int', crt.AlgoName) = 0 then
+    begin
+      // pure OpenSSL: a private-key-only certificate used to reach AsymAlgo
+      // in SharedSecret before keyUsage could exclude the KEM key
+      Check(not c2.Instance.GetKeyParams(x, y));
+      s := c2.Save(cccPrivateKeyOnly);
+      try
+        c3 := crt.New;
+        if not CheckFailed(c3.Load(s, cccPrivateKeyOnly), 'kem private key') then
+        begin
+          Check(not c3.Instance.GetKeyParams(x, y));
+          CheckEqual(c3.SharedSecret(c1), '');
+        end;
+      finally
+        FillZero(s);
+      end;
+    end;
+    exit;
+  end;
   check(PosEx(UpperCase(CAA_JWT[crt.AsymAlgo]), UpperCase(crt.AlgoName)) > 0);
   c1 := crt.New;
   caa := c1.AsymAlgo;
   check(caa = crt.AsymAlgo);
+  Check(crt.KeyAlgo = CAA_CKA[caa]);
+  Check(not crt.NoAsymAlgo);
   Check(c1.GetSerial = '');
   Check(not c1.HasPrivateSecret);
   Check(c1.IsVoid);
@@ -6565,7 +6617,8 @@ begin
   for a := 0 to high(alg) do
   begin
     crt := alg[a] as TCryptCertAlgo;
-    Run(CatalogRunCert, crt, crt.AlgoName, {threaded=} crt.AsymAlgo in CAA_RSA);
+    Run(CatalogRunCert, crt, crt.AlgoName,
+      {threaded=} not crt.NoAsymAlgo and (crt.AsymAlgo in CAA_RSA));
   end;
   // validate Store() High-Level Algorithms Factory
   alg := TCryptStoreAlgo.Instances;

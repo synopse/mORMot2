@@ -4150,9 +4150,9 @@ end;
 function TCryptCertX509Abstract.Verify(Sign, Data: pointer; SignLen, DataLen: integer;
   IgnoreError: TCryptCertValidities; TimeUtc: TDateTime): TCryptCertValidity;
 begin
-  if (fX509 <> nil) and
-     (fX509.Signed.SubjectPublicKeyAlgorithm in
-      [xkaMlKem512 .. xkaMlKem1024]) then
+  if NoAsymAlgo or
+     ((fX509 <> nil) and // check the actual key for provider-backed instances
+      (XKA_TO_CKA[fX509.Signed.SubjectPublicKeyAlgorithm] in CKA_MLKEM)) then
   begin
     result := cvNotSupported;
     exit;
@@ -4299,6 +4299,7 @@ begin
     ECryptCertX509.RaiseUtf8('Unexpected %.Create(%)', [self, ToText(xsa)^]);
   fXsa := xsa;
   fXka := XSA_TO_XKA[xsa];
+  fKeyAlgo := XKA_TO_CKA[fXka];
   fCaa := XSA_TO_CAA[xsa];
   inherited Create('x509-' + LowerCase(CAA_JWT[fCaa]) + suffix);
 end;
@@ -4314,6 +4315,7 @@ begin
       [self, ToText(cka)^]);
   fXsa := xsaNone;
   fXka := CKA_TO_XKA[cka];
+  fKeyAlgo := cka;
   fNoAsymAlgo := true;
   inherited Create(NAMES[cka] + suffix);
 end;
@@ -4354,10 +4356,10 @@ var
   key: ICryptPrivateKey;
 begin
   if fNoAsymAlgo then
-    RaiseError('ML-KEM cannot sign a PKCS#10 CSR');
+    RaiseError('non-signing key cannot sign a PKCS#10 CSR');
   if Subjects = '' then
     RaiseError('no Subjects');
-  cka := XKA_TO_CKA[fXka];
+  cka := fKeyAlgo;
   key := CryptPrivateKey[cka].Create;
   // load or generate a public/private key pair
   if PrivateKeyPem <> '' then
@@ -4398,15 +4400,17 @@ begin
 end;
 
 procedure TCryptCertX509.GeneratePrivateKey;
+var
+  cka: TCryptKeyAlgo;
 begin
   if HasPrivateSecret then
     RaiseErrorGenerate('duplicated GeneratePrivateKey');
-  if CryptPrivateKey[XKA_TO_CKA[AlgoXka]] = nil then
+  cka := CertAlgo.KeyAlgo;
+  if CryptPrivateKey[cka] = nil then
     RaiseError('GeneratePrivateKey: provider unavailable');
-  fPrivateKey := CryptPrivateKey[XKA_TO_CKA[AlgoXka]].Create;
-  if AlgoXka in [xkaMlKem512 .. xkaMlKem1024] then
-    fX509.Signed.SubjectPublicKey :=
-      fPrivateKey.Generate(XKA_TO_CKA[AlgoXka])
+  fPrivateKey := CryptPrivateKey[cka].Create;
+  if NoAsymAlgo then
+    fX509.Signed.SubjectPublicKey := fPrivateKey.Generate(cka)
   else
     fX509.Signed.SubjectPublicKey := fPrivateKey.Generate(XKA_TO_CAA[AlgoXka]);
   if fX509.Signed.SubjectPublicKey = '' then
@@ -4424,14 +4428,13 @@ var
 begin
   if fX509 <> nil then
     RaiseErrorGenerate('duplicated call - not a void instance');
-  if AlgoXka in [xkaMlKem512 .. xkaMlKem1024] then
-  begin
-    if Authority = nil then
-      RaiseErrorGenerate('ML-KEM needs a signing authority');
-    if (cuCA in Usages) or
-       (Usages * CU_KEY_USAGE <> [cuKeyEncipherment]) then
-      RaiseErrorGenerate('ML-KEM requires keyEncipherment only');
-  end;
+  if NoAsymAlgo and
+     (Authority = nil) then
+    RaiseErrorGenerate('non-signing key needs a signing authority');
+  if IsKem and
+     ((cuCA in Usages) or
+      (Usages * CU_KEY_USAGE <> [cuKeyEncipherment])) then
+    RaiseErrorGenerate('KEM requires keyEncipherment only');
   auth := VerifyAuthority(Authority);
   fX509 := TX509.Create;
   try
@@ -4461,8 +4464,8 @@ var
   auth: TCryptCert; // may be self
 begin
   result := nil;
-  if AlgoXka in [xkaMlKem512 .. xkaMlKem1024] then
-    exit; // ML-KEM cannot prove possession by signing PKCS#10
+  if NoAsymAlgo then
+    exit; // a non-signing key cannot sign a PKCS#10 CSR
   if fX509 <> nil then
     RaiseErrorGenerate('(FromCsr) duplicated call');
   auth := VerifyAuthority(Authority);
@@ -4492,6 +4495,7 @@ function TCryptCertX509.Load(const Saved: RawByteString;
   Content: TCryptCertContent; const PrivatePassword: SpiUtf8): boolean;
 var
   bin, der: RawByteString;
+  cka: TCryptKeyAlgo;
 begin
   result := false;
   if Saved <> '' then
@@ -4499,13 +4503,13 @@ begin
     case Content of
       cccPrivateKeyOnly:
         begin
-          if CryptPrivateKey[XKA_TO_CKA[AlgoXka]] = nil then
+          cka := CertAlgo.KeyAlgo;
+          if CryptPrivateKey[cka] = nil then
             exit; // e.g. ML-KEM without an available provider
           // try standard PKCS#8 PBES2 and our mormot.crypt.secure encryption
           der := PemToDer(Saved); // see also TCryptPrivateKey.Load
-          fPrivateKey := CryptPrivateKey[XKA_TO_CKA[AlgoXka]].Create; // replace
-          if fPrivateKey.Load(
-               XKA_TO_CKA[AlgoXka], fX509.PublicKey, der, PrivatePassword) then
+          fPrivateKey := CryptPrivateKey[cka].Create; // replace
+          if fPrivateKey.Load(cka, fX509.PublicKey, der, PrivatePassword) then
             result := true
           else
             fPrivateKey := nil;
@@ -4575,16 +4579,19 @@ begin
 end;
 
 function TCryptCertX509.SetPrivateKey(const saved: RawByteString): boolean;
+var
+  cka: TCryptKeyAlgo;
 begin
   result := false;
   fPrivateKey := nil; // always release - SetPrivateKey('') is "wipe out"
   if saved <> '' then
   begin
-    if CryptPrivateKey[XKA_TO_CKA[AlgoXka]] = nil then
+    cka := CertAlgo.KeyAlgo;
+    if CryptPrivateKey[cka] = nil then
       exit; // no key provider for this algorithm
     // note: SetPrivateKey() may be called without a public key yet
-    fPrivateKey := CryptPrivateKey[XKA_TO_CKA[AlgoXka]].Create;
-    if fPrivateKey.Load(XKA_TO_CKA[AlgoXka], fX509.PublicKey, saved, '') then
+    fPrivateKey := CryptPrivateKey[cka].Create;
+    if fPrivateKey.Load(cka, fX509.PublicKey, saved, '') then
       result := true
     else
       fPrivateKey := nil;
@@ -4595,7 +4602,7 @@ function TCryptCertX509.Sign(Data: pointer; Len: integer;
   Usage: TCryptCertUsage): RawByteString;
 begin
   FastAssignNew(result);
-  if AlgoXka in [xkaMlKem512 .. xkaMlKem1024] then
+  if NoAsymAlgo then
     exit;
   if HasPrivateSecret and
      fX509.HasUsage(Usage) then

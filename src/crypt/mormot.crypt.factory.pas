@@ -1251,6 +1251,10 @@ type
   protected
     fLastLoadFromFileName: TFileName;
     fIndexer: TObject; // a TCryptCertAbstractList owner for EnsureCanWrite
+    function NoAsymAlgo: boolean;
+      {$ifdef HASINLINE} inline; {$endif}
+    function IsKem: boolean;
+      {$ifdef HASINLINE} inline; {$endif}
     procedure RaiseError(const Msg: ShortString); overload; virtual;
     procedure RaiseError(const Fmt: RawUtf8; const Args: array of const); overload;
     procedure RaiseErrorGenerate(const api: ShortString);
@@ -1344,6 +1348,7 @@ type
   TCryptCertAlgo = class(TCryptAlgo)
   protected
     fCaa: TCryptAsymAlgo; // should be set by the overriden constructor
+    fKeyAlgo: TCryptKeyAlgo; // ckaNone for a multi-algorithm CNG/PKCS#11 factory
     fNoAsymAlgo: boolean; // for a non-signing key, e.g. ML-KEM
     function GetAsymAlgo: TCryptAsymAlgo;
   public
@@ -1399,6 +1404,15 @@ type
     // - e.g. 'ES256' for 'x509-es256' or 'syn-es256-v1'
     // - returns '' for certificates with no signing algorithm
     function JwtName: RawUtf8;
+    /// true for an encapsulation key, e.g. ML-KEM
+    function IsKem: boolean;
+      {$ifdef HASINLINE} inline; {$endif}
+    /// subject key algorithm (ckaNone for a multi-algorithm provider factory)
+    property KeyAlgo: TCryptKeyAlgo
+      read fKeyAlgo;
+    /// true if this key has no corresponding TCryptAsymAlgo
+    property NoAsymAlgo: boolean
+      read fNoAsymAlgo;
   published
     /// the asymmetric signature algorithm used for these certificates
     // - raises ECryptCert for certificates with no signing algorithm
@@ -3398,6 +3412,11 @@ end;
 
 { TCryptCertAlgo }
 
+function TCryptCertAlgo.IsKem: boolean;
+begin
+  result := fKeyAlgo in CKA_MLKEM;
+end;
+
 function TCryptCertAlgo.New: ICryptCert;
 begin
   result := nil; // unsupported
@@ -3482,6 +3501,24 @@ end;
 
 
 { TCryptCert }
+
+function TCryptCert.NoAsymAlgo: boolean;
+var
+  algo: TCryptCertAlgo;
+begin
+  algo := CertAlgo; // may be overridden by CNG or PKCS#11
+  result := (algo <> nil) and
+            algo.NoAsymAlgo;
+end;
+
+function TCryptCert.IsKem: boolean;
+var
+  algo: TCryptCertAlgo;
+begin
+  algo := CertAlgo;
+  result := (algo <> nil) and
+            algo.IsKem;
+end;
 
 procedure TCryptCert.RaiseError(const Msg: ShortString);
 begin
@@ -3831,13 +3868,10 @@ end;
 function TCryptCert.JwkCompute: RawUtf8;
 var
   x, y: RawByteString;
-  algo: TCryptCertAlgo;
 begin
   // retrieve raw public key parameters and export as JWT
   FastAssignNew(result);
-  algo := CertAlgo;
-  if (algo <> nil) and
-     algo.fNoAsymAlgo then
+  if NoAsymAlgo then
     exit; // SaveAsJwk() only supports signing key algorithms
   if GetKeyParams(x, y) then
     result := SaveAsJwk(AsymAlgo, x, y);

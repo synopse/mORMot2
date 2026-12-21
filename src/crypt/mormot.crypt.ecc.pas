@@ -5841,6 +5841,7 @@ type
 constructor TCryptCertAlgoInternal.Create(const name: RawUtf8);
 begin
   fCaa := caaES256;
+  fKeyAlgo := ckaEcc256;
   inherited Create(name);
   if name = 'syn-es256-v1' then
     fMaxVersion := 1

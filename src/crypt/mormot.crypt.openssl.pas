@@ -2557,7 +2557,6 @@ type
     fHash: PEVP_MD;
     fEvpType: integer;
     fBitsOrCurve: integer;
-    fKeyAlgo: TCryptKeyAlgo; // also supports ML-KEM (no TCryptAsymAlgo)
   public
     constructor Create(caa: TCryptAsymAlgo); reintroduce; overload;
     constructor CreateKem(cka: TCryptKeyAlgo);
@@ -2756,7 +2755,7 @@ var
   i: PtrInt;
 begin
   if fNoAsymAlgo then
-    RaiseError('ML-KEM cannot sign a PKCS#10 CSR');
+    RaiseError('non-signing key cannot sign a PKCS#10 CSR');
   if Subjects = '' then
     RaiseError('no Subjects');
   req := NewCertificateRequest;
@@ -2831,8 +2830,7 @@ end;
 function TCryptCertOpenSsl.PubKeyIsA: boolean;
 begin
   // our factory should not use a key of another algorithm with no digest
-  result := EvpKeyIsA(fX509.GetPublicKey,
-    TCryptCertAlgoOpenSsl(fCryptAlgo).fKeyAlgo);
+  result := EvpKeyIsA(fX509.GetPublicKey, CertAlgo.KeyAlgo);
 end;
 
 function TCryptCertOpenSsl.Generate(Usages: TCryptCertUsages;
@@ -2850,14 +2848,13 @@ begin
     RaiseErrorGenerate('duplicated call');
   if fCryptAlgo = nil then
     RaiseErrorGenerate('after CreateFrom');
-  if TCryptCertAlgoOpenSsl(fCryptAlgo).fKeyAlgo in CKA_MLKEM then
-  begin
-    if Authority = nil then
-      RaiseErrorGenerate('ML-KEM needs a signing authority');
-    if (cuCA in Usages) or
-       (Usages * CU_KEY_USAGE <> [cuKeyEncipherment]) then
-      RaiseErrorGenerate('ML-KEM requires keyEncipherment only');
-  end;
+  if NoAsymAlgo and
+     (Authority = nil) then
+    RaiseErrorGenerate('non-signing key needs a signing authority');
+  if IsKem and
+     ((cuCA in Usages) or
+      (Usages * CU_KEY_USAGE <> [cuKeyEncipherment])) then
+    RaiseErrorGenerate('KEM requires keyEncipherment only');
   // prepare a new X.509 OpenSSL certificate instance
   x := NewCertificate;
   if x = nil then
@@ -2939,8 +2936,8 @@ var
   req: PX509_REQ;
   der: RawByteString;
 begin
-  if TCryptCertAlgoOpenSsl(fCryptAlgo).fKeyAlgo in CKA_MLKEM then
-    RaiseErrorGenerate('ML-KEM cannot sign a PKCS#10 CSR');
+  if NoAsymAlgo then
+    RaiseErrorGenerate('non-signing key cannot sign a PKCS#10 CSR');
   result := nil; // invalid supplied CSR
   if Csr <> '' then
   try
@@ -3159,7 +3156,7 @@ begin
     fPrivKey := nil;
     fPrivKey := LoadPrivateKey(saved, PrivatePassword);
     if fPrivKey <> nil then
-      if EvpKeyIsA(fPrivKey, TCryptCertAlgoOpenSsl(fCryptAlgo).fKeyAlgo) and
+      if EvpKeyIsA(fPrivKey, CertAlgo.KeyAlgo) and
          ((fX509 = nil) or // can load just the privkey
           fX509.MatchPrivateKey(fPrivKey)) then
         result := true
@@ -3215,7 +3212,7 @@ begin
      not PubKeyIsA then
     Clear; // e.g. a ML-DSA certificate loaded from the EdDSA factory
   if (fX509 <> nil) and
-     (TCryptCertAlgoOpenSsl(fCryptAlgo).fKeyAlgo in CKA_MLKEM) then
+     IsKem then
   begin
     usages := GetUsage(nil);
     if (cuCA in usages) or
@@ -3264,7 +3261,7 @@ end;
 function TCryptCertOpenSsl.Sign(Data: pointer; Len: integer;
   Usage: TCryptCertUsage): RawByteString;
 begin
-  if TCryptCertAlgoOpenSsl(fCryptAlgo).fKeyAlgo in CKA_MLKEM then
+  if NoAsymAlgo then
   begin
     FastAssignNew(result);
     exit;
@@ -3323,7 +3320,7 @@ end;
 function TCryptCertOpenSsl.Verify(Sign, Data: pointer; SignLen, DataLen: integer;
   IgnoreError: TCryptCertValidities; TimeUtc: TDateTime): TCryptCertValidity;
 begin
-  if TCryptCertAlgoOpenSsl(fCryptAlgo).fKeyAlgo in CKA_MLKEM then
+  if NoAsymAlgo then
   begin
     result := cvNotSupported;
     exit;
@@ -3376,7 +3373,7 @@ end;
 function TCryptCertOpenSsl.Encrypt(const Message: RawByteString;
   const Cipher: RawUtf8): RawByteString;
 begin
-  if TCryptCertAlgoOpenSsl(fCryptAlgo).fKeyAlgo in CKA_MLKEM then
+  if IsKem then
   begin
     FastAssignNew(result); // await an explicit standard KEM envelope
     exit;
@@ -3400,7 +3397,7 @@ var
   priv: TEccPrivateKey;
 begin
   FastAssignNew(result);
-  if TCryptCertAlgoOpenSsl(fCryptAlgo).fKeyAlgo in CKA_MLKEM then
+  if IsKem then
     exit; // await an explicit standard KEM envelope
   if (fPrivKey <> nil) and
      (Cipher <> '') and
@@ -3424,9 +3421,11 @@ var
   sec: TEccSecretKey;
 begin
   FastAssignNew(result);
-  if (fPrivKey = nil) or
+  if NoAsymAlgo or
+     (fPrivKey = nil) or
      not Assigned(pub) or
      (PClass(pub.Instance)^ <> TCryptCertOpenSsl) or
+     TCryptCertOpenSsl(pub.Instance).NoAsymAlgo or
      (pub.Handle = nil) or
      not PX509(pub.Handle).HasUsage(kuKeyAgreement) or
      ((fX509 <> nil) and
@@ -3460,6 +3459,9 @@ function TCryptCertOpenSsl.GetKeyParams(out x, y: RawByteString): boolean;
 var
   a: TCryptAsymAlgo;
 begin
+  result := false;
+  if NoAsymAlgo then
+    exit;
   result := true;
   a := AsymAlgo;
   if a in CAA_ECC then
