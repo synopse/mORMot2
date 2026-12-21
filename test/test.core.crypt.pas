@@ -82,6 +82,10 @@ type
     /// OpenSSL minimum version and upstream security policy
     procedure OpenSslPolicy;
     {$endif USE_OPENSSL}
+    /// RFC 5869 HKDF key derivation
+    procedure DoHkdf;
+    /// RFC 3394 AES Key Wrap/UnWrap
+    procedure DoAesKeyWrap;
   published
     /// 32-bit to 128-bit hashing functions: crc32c, AesNiHash, MD5, MD4...
     procedure Hashes;
@@ -514,6 +518,8 @@ begin
   CheckEqual(TotpGenerate(sec, 8, saSha256, true, 20000000000 div 30), '77737706');
   CheckEqual(TotpGenerate(sec, 6, saSha256, true,          59 div 30), '119246');
   CheckEqual(TotpGenerate(sec, 4, saSha256, true,  1111111109 div 30), '4774');
+  // validate HKDF as defined by RFC 5869
+  DoHkdf;
 end;
 
 procedure TTestCoreCrypto._RC4;
@@ -3455,6 +3461,198 @@ begin
     dec(result, 5);  // e.g. TAesCfc -> TAesCfb
 end;
 
+procedure TTestCoreCrypto.DoHkdf;
+
+  procedure Vector(algo: TSignAlgo; const ikm, salt, info, prk, okm: RawUtf8);
+  var
+    signer: TSynSigner;
+    k, s, i, p, o: RawByteString;
+    len: integer;
+  begin
+    k := HexToBin(ikm);
+    s := HexToBin(salt);
+    i := HexToBin(info);
+    len := length(okm) shr 1;
+    p := signer.HkdfExtract(algo, k, s);
+    CheckEqualHex(p, prk);
+    o := signer.HkdfExpand(algo, p, i, len);
+    CheckEqualHex(o, okm);
+    CheckEqualHex(signer.Hkdf(algo, k, s, i, len), okm);
+    CheckEqualHex(Hkdf(algo, k, s, i, len), okm);
+  end;
+
+var
+  signer: TSynSigner;
+  k, p, o, salt, info: RawByteString;
+  a: TSignAlgo;
+begin
+  // RFC 5869 appendix A.1-A.4
+  Vector(saSha256,
+    '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b',
+    '000102030405060708090a0b0c',
+    'f0f1f2f3f4f5f6f7f8f9',
+    '077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5',
+    '3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf' +
+    '34007208d5b887185865');
+  Vector(saSha256,
+    '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f' +
+    '202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f' +
+    '404142434445464748494a4b4c4d4e4f',
+    '606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f' +
+    '808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f' +
+    'a0a1a2a3a4a5a6a7a8a9aaabacadaeaf',
+    'b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecf' +
+    'd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef' +
+    'f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff',
+    '06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244',
+    'b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c' +
+    '59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71' +
+    'cc30c58179ec3e87c14c01d5c1f3434f1d87');
+  Vector(saSha256,
+    '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b',
+    '',
+    '',
+    '19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04',
+    '8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d' +
+    '9d201395faa4b61a96c8');
+  Vector(saSha1,
+    '0b0b0b0b0b0b0b0b0b0b0b',
+    '000102030405060708090a0b0c',
+    'f0f1f2f3f4f5f6f7f8f9',
+    '9b6c18c432a7bf8f0e71c8eb88f4b30baa2ba243',
+    '085a01ea1b10f36933068b56efa5ad81a4f14b822f5b091568a9cdd4f155fda2' +
+    'c22e422478d305f3f896');
+  // additional SHA-2 vectors (cross-checked with Python cryptography)
+  Vector(saSha224,
+    '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b',
+    '000102030405060708090a0b0c',
+    'f0f1f2f3f4f5f6f7f8f9',
+    '94f65bed12265c1fa2747db60cadfcabbbbaede6be5a7a450de78231',
+    '2f21cd7cbc818ca5c561b933728e2e08e154a87e1432399a820dee13aa222d0c' +
+    'ee6152fa539ab70f8e80');
+  Vector(saSha384,
+    '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b',
+    '000102030405060708090a0b0c',
+    'f0f1f2f3f4f5f6f7f8f9',
+    '704b39990779ce1dc548052c7dc39f303570dd13fb39f7acc564680bef80e8de' +
+    'c70ee9a7e1f3e293ef68eceb072a5ade',
+    '9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f7' +
+    '48b6457763e4f0204fc5d95d1da3e62587b22eb8943d0fab6bb631a2fe9df1a6');
+  Vector(saSha512,
+    '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b',
+    '000102030405060708090a0b0c',
+    'f0f1f2f3f4f5f6f7f8f9',
+    '665799823737ded04a88e47e54a5890bb2c3d247c7a4254a8e61350723590a26' +
+    'c36238127d8661b88cf80ef802d57e2f7cebcf1e00e083848be19929c61b4237',
+    '832390086cda71fb47625bb5ceb168e4c8e26a1a16ed34d9fc7fe92c14815793' +
+    '38da362cb8d9f925d7cbcce0dff7098769cf15959867d571c1715450cb530137' +
+    'be3fb62f3cf32b84feba8f1eb1b563e2');
+  // HMAC-SHA-224 with a salt longer than the hash block size
+  Vector(saSha224,
+    '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b',
+    '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f' +
+    '202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f' +
+    '404142434445464748494a4b4c4d4e4f',
+    'f0f1f2f3f4f5f6f7f8f9',
+    'b9e94c00db5a8b57f7862df481d3e6dc98693f4edb5ce73297aa3964',
+    '2bcc600dd88654c1f49691df97f31bee204a66d98eeb6bcdbc65ca4444718d04' +
+    'beaf18cca1090eb6b1a6');
+  // empty IKM and optional parameters, length limits and unsupported modes
+  CheckEqualHex(Hkdf(saSha256, '', '', '', 32),
+    'eb70f01dede9afafa449eee1b1286504e1f62388b3f7dd4f956697b0e828fe18');
+  k := HexToBin('0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b');
+  salt := HexToBin('000102030405060708090a0b0c');
+  info := HexToBin('f0f1f2f3f4f5f6f7f8f9');
+  p := signer.HkdfExtract(saSha256, k, salt);
+  o := signer.HkdfExpand(saSha256, p, info, 255 * 32);
+  CheckEqual(length(o), 255 * 32);
+  CheckEqualHex(copy(o, 1, 42),
+    '3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf' +
+    '34007208d5b887185865');
+  CheckEqualHex(copy(o, 254 * 32 + 1, 32),
+    '76a3f78bcffe95fecf91923c22ad6ee64d48a6d1b981d7e523d5c0f22154ee88');
+  Check(signer.HkdfExpand(saSha256, p, info, 0) = '');
+  Check(signer.HkdfExpand(saSha256, p, info, -1) = '');
+  Check(signer.HkdfExpand(saSha256, p, info, 255 * 32 + 1) = '');
+  Check(signer.HkdfExpand(saSha256, copy(p, 1, 31), info, 32) = '');
+  Check(Hkdf(saSha256, k, salt, info, 255 * 32 + 1) = '');
+  for a := saSha3224 to saSha3S256 do
+  begin
+    Check(signer.HkdfExtract(a, k, salt) = '');
+    Check(signer.HkdfExpand(a, p, info, 16) = '');
+    Check(Hkdf(a, k, salt, info, 16) = '');
+  end;
+end;
+
+procedure TTestCoreCrypto.DoAesKeyWrap;
+
+  procedure Vector(const kek, key, wrapped: RawUtf8);
+  var
+    k, p, w, c: RawByteString;
+  begin
+    k := HexToBin(kek);
+    p := HexToBin(key);
+    w := HexToBin(wrapped);
+    c := AesKeyWrap(k, p);
+    CheckEqualHex(c, wrapped);
+    CheckEqualHex(AesKeyUnwrap(k, w), key);
+    Check(AesKeyUnwrap(k, c) = p);
+    // corrupted initial register, corrupted data, and wrong KEK
+    c := w;
+    c[1] := AnsiChar(ord(c[1]) xor 1);
+    Check(AesKeyUnwrap(k, c) = '');
+    c := w;
+    c[length(c)] := AnsiChar(ord(c[length(c)]) xor 1);
+    Check(AesKeyUnwrap(k, c) = '');
+    k[1] := AnsiChar(ord(k[1]) xor 1);
+    Check(AesKeyUnwrap(k, w) = '');
+  end;
+
+var
+  k, p, w: RawByteString;
+begin
+  // RFC 3394 sections 4.1-4.6
+  Vector(
+    '000102030405060708090a0b0c0d0e0f',
+    '00112233445566778899aabbccddeeff',
+    '1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5');
+  Vector(
+    '000102030405060708090a0b0c0d0e0f1011121314151617',
+    '00112233445566778899aabbccddeeff',
+    '96778b25ae6ca435f92b5b97c050aed2468ab8a17ad84e5d');
+  Vector(
+    '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f',
+    '00112233445566778899aabbccddeeff',
+    '64e8c3f9ce0f5ba263e9777905818a2a93c8191e7d6e8ae7');
+  Vector(
+    '000102030405060708090a0b0c0d0e0f1011121314151617',
+    '00112233445566778899aabbccddeeff0001020304050607',
+    '031d33264e15d33268f24ec260743edce1c6c7ddee725a936ba814915c6762d2');
+  Vector(
+    '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f',
+    '00112233445566778899aabbccddeeff0001020304050607',
+    'a8f9bc1612c68b3ff6e6f4fbe30e71e4769c8b80a32cb8958cd5d17d6b254da1');
+  Vector(
+    '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f',
+    '00112233445566778899aabbccddeeff000102030405060708090a0b0c0d0e0f',
+    '28c9f404c4b810f4cbccb35cfb87f8263f5786e2d80ed326cbc7f0e71a99f43b' +
+    'fb988b9b7a02dd21');
+  k := HexToBin('000102030405060708090a0b0c0d0e0f');
+  p := HexToBin('00112233445566778899aabbccddeeff');
+  w := AesKeyWrap(k, p);
+  Check(AesKeyWrap('', p) = '');
+  Check(AesKeyWrap(copy(k, 1, 15), p) = '');
+  Check(AesKeyWrap(k, '') = '');
+  Check(AesKeyWrap(k, copy(p, 1, 8)) = '');
+  Check(AesKeyWrap(k, p + #0) = '');
+  Check(AesKeyUnwrap('', w) = '');
+  Check(AesKeyUnwrap(copy(k, 1, 15), w) = '');
+  Check(AesKeyUnwrap(k, '') = '');
+  Check(AesKeyUnwrap(k, copy(w, 1, 16)) = '');
+  Check(AesKeyUnwrap(k, copy(w, 1, length(w) - 1)) = '');
+end;
+
+
 procedure TTestCoreCrypto._AES;
 
   procedure NistVector(aes: TAesAbstractClass; const plain, iv: RawByteString;
@@ -3469,6 +3667,7 @@ procedure TTestCoreCrypto._AES;
     CheckEqual(length(plain) and AES_MOD, 0);
     k := mormot.core.text.HexToBin(Key);
     Check(length(k) in [16, 24, 32]);
+    Check(ValidAesKeyBits(length(k) shl 3), 'bits');
     e := mormot.core.text.HexToBin(expected);
     CheckEqual(length(e) and AES_MOD, 0);
     CheckEqual(length(k) shl 3, ks);
@@ -3924,6 +4123,8 @@ begin
   finally
     cts.Free;
   end;
+  // validate AES Key Wrap and Unwrap as defined by RFC 3394
+  DoAesKeyWrap;
 end;
 
 procedure TTestCoreCrypto._AES_GCM;
