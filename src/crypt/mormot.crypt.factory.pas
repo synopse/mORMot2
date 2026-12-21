@@ -3446,7 +3446,7 @@ begin
       [self, AlgoName]);
   result := New;
   if Assigned(result) then // some classes may return nil
-    result.Generate(Usages, Subjects, Authority, ExpireDays, ValidDays, Fields);
+    result := result.Generate(Usages, Subjects, Authority, ExpireDays, ValidDays, Fields);
 end;
 
 function TCryptCertAlgo.CreateSelfSignedCsr(const Subjects: RawUtf8;
@@ -3481,7 +3481,7 @@ begin
   end;
   result := New;
   if Assigned(result) then // some classes may return nil
-    result.GenerateFromCsr(Csr, Authority, ExpireDays, ValidDays);
+    result := result.GenerateFromCsr(Csr, Authority, ExpireDays, ValidDays);
 end;
 
 function TCryptCertAlgo.GetAsymAlgo: TCryptAsymAlgo;
