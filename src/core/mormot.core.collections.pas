@@ -1158,18 +1158,17 @@ begin
 end;
 
 procedure TIListParent.SetCount(value: PtrInt);
-var
-  forcehash: boolean;
 begin
+  if value < 0 then
+    EIList.RaiseUtf8('%.Count=% is negative', [self, value]);
   if (fHasher <> nil) and
      (value > fCount) then
     EIList.RaiseUtf8('%.Count increase is not allowed with loCreateUniqueIndex: ' +
       'use Capacity and Add()', [self]);
-  forcehash := (fHasher <> nil) and
-               (value < fCount);
-  fDynArray.Count := value; // will resize the dynamic array
-  if forcehash then
-    fHasher^.ForceReHash;
+  if value < fCount then
+    DeleteRange(value, fCount - value)
+  else
+    fDynArray.Count := value;
 end;
 
 function TIListParent.GetCapacity: PtrInt;
@@ -1178,14 +1177,12 @@ begin
 end;
 
 procedure TIListParent.SetCapacity(value: PtrInt);
-var
-  forcehash: boolean;
 begin
-  forcehash := (fHasher <> nil) and
-               (value < fCount);
-  fDynArray.Capacity := value; // don't change Count, just dynamic array length
-  if forcehash then
-    fHasher^.ForceReHash;
+  if value < 0 then
+    EIList.RaiseUtf8('%.Capacity=% is negative', [self, value]);
+  if value < fCount then
+    DeleteRange(value, fCount - value);
+  fDynArray.Capacity := value; // exact capacity, if not already resized
 end;
 
 procedure TIListParent.Clear;
