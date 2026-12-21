@@ -2039,17 +2039,18 @@ begin
         try
           GetAndPrepareStatement(sql, true);
           try
-            if fStatement^.Step <> SQLITE_ROW then
-              exit;
             size := 0;
-            for f := 0 to high(BlobFields) do
+            if fStatement^.Step = SQLITE_ROW then
             begin
-              SQlite3ValueToSqlVar(fStatement^.FieldValue(f), data);
-              BlobFields[f].SetFieldSqlVar(Value, data); // OK for all blobs
-              inc(size, SqlVarLength(data));
+              for f := 0 to high(BlobFields) do
+              begin
+                SQlite3ValueToSqlVar(fStatement^.FieldValue(f), data);
+                BlobFields[f].SetFieldSqlVar(Value, data); // OK for all blobs
+                inc(size, SqlVarLength(data));
+              end;
+              result := true;
             end;
             GetAndPrepareStatementRelease(nil, KB(size));
-            result := true;
           except
             on E: Exception do
               GetAndPrepareStatementRelease(E);
