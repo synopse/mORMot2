@@ -187,6 +187,7 @@ var
   Batch: TRestBatch;
   IDs: TIDDynArray;
   i: integer;
+  bak: boolean;
 begin
   Model := TOrmModel.Create([TOrmBatchDelete]);
   try
@@ -247,7 +248,13 @@ begin
             Check(Batch.Delete(i) >= 0);
           Check(Batch.Delete(9999) >= 0);
           Check(Batch.Delete(97) >= 0);
-          Check(Server.Orm.BatchSend(Batch, IDs) <> HTTP_SUCCESS);
+          bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+          TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+          try
+            Check(Server.Orm.BatchSend(Batch, IDs) <> HTTP_SUCCESS);
+          finally
+            TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+          end;
         finally
           Batch.Free;
         end;

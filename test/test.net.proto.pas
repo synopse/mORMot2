@@ -754,7 +754,7 @@ begin
   TempDir := EnsureDirectoryExists(MakeString([Executable.ProgramFilePath, 'temp']));
   // only these expected errors originate in server-owned worker threads:
   // register before scheduling the tests, remove after all workers are joined
-  TSynLog.Family.ExceptionIgnore.Add(EHttpSocket);
+  TSynLog.Family.ExceptionIgnore.AddSeveral([EHttpSocket, ENetSock, ESizeOverflow]);
   {$ifdef USE_OPENSSL}
   TSynLog.Family.ExceptionIgnore.Add(EOpenSslNetTls);
   {$endif USE_OPENSSL}
@@ -765,7 +765,7 @@ begin
   {$ifdef USE_OPENSSL}
   TSynLog.Family.ExceptionIgnore.Remove(EOpenSslNetTls);
   {$endif USE_OPENSSL}
-  TSynLog.Family.ExceptionIgnore.Remove(EHttpSocket);
+  TSynLog.Family.ExceptionIgnore.RemoveSeveral([EHttpSocket, ENetSock, ESizeOverflow]);
   inherited CleanUp;
 end;
 
@@ -2323,7 +2323,7 @@ type
 procedure TAcmeHttpTestServer.RejectPublish(Client: TAcmeLetsEncryptClient;
   const Credential: TNetTlsCredential);
 begin
-  EAcmeLetsEncrypt.RaiseU('Test publication failure');
+  raise ESynLogSilent.Create('Test publication failure');
 end;
 
 constructor TAcmeHttpTestClient.CreateFixture;
@@ -2441,7 +2441,7 @@ var
   saved, pem1, pem2, key1, key2: RawByteString;
   tls: TNetTlsContext;
   old, current: INetTls;
-  rejected, hasTls: boolean;
+  rejected, hasTls, bak: boolean;
 
   procedure Stage(const Pem, Key: RawByteString);
   begin
@@ -2535,11 +2535,17 @@ begin
     // Corrupt accounts must fail without deleting the original or the domain.
     Check(FileFromString('corrupt-account', accountFile));
     rejected := false;
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
     try
-      acme.LoadFromKeyStoreFolder;
-    except
-      on E: EAcmeLetsEncrypt do
-        rejected := true;
+      try
+        acme.LoadFromKeyStoreFolder;
+      except
+        on E: EAcmeLetsEncrypt do
+          rejected := true;
+      end;
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
     end;
     Check(rejected, 'an unreadable ACME account was silently replaced');
     Check(StringFromFile(accountFile) = 'corrupt-account');
@@ -2570,10 +2576,16 @@ begin
     // A wrong key must fail preparation without changing either deployed file.
     Stage(pem2, key1);
     rejected := false;
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
     try
-      client.InstallCertificate(tmpCert, tmpKey);
-    except
-      rejected := true;
+      try
+        client.InstallCertificate(tmpCert, tmpKey);
+      except
+        rejected := true;
+      end;
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
     end;
     Check(rejected, 'ACME accepted a mismatched private key');
     Check(StringFromFile(certFile) = pem1);
@@ -2586,7 +2598,7 @@ begin
       try
         client.InstallCertificate(tmpCert, tmpKey);
       except
-        on E: EAcmeLetsEncrypt do
+        on E: ESynLogSilent do
           rejected := true;
       end;
     finally
@@ -2695,7 +2707,6 @@ var
   end;
 
 begin
-  TSynLog.Family.ExceptionIgnore.Add(ENetSock); // expected after TCP RST
   if fOwner.MultiThread then
     rounds := 4
   else
@@ -12788,7 +12799,6 @@ var
   hosthead, cmd: RawUtf8;
   chunked: boolean;
 begin
-  TSynLog.Family.ExceptionIgnore.Add(ENetSock);
   srv := THttpAsyncServer.Create('8887', nil, nil, 'longline', 2);
   try
     srv.OnRequest := DoExpectRequest; // never reached
@@ -17741,8 +17751,7 @@ var
   mps: THttpMultiPartStream;
   mpssize: Int64;
 begin
-  TSynLog.Family.ExceptionIgnore.AddSeveral([
-    EWriteError, ESizeOverflow, ENetSock]);
+  TSynLog.Family.ExceptionIgnore.Add(EWriteError);
   try
     body8mb := RandomWinAnsi(8 shl 20); // 8MB of data, way above any socket buf
     CheckEqual(length(body8mb), 8 shl 20);
@@ -18171,8 +18180,7 @@ begin
       Check(DeleteFile(keepfile), 'keep deleted');
     end;
   finally
-    TSynLog.Family.ExceptionIgnore.RemoveSeveral([
-      EWriteError, ESizeOverflow, ENetSock]);
+    TSynLog.Family.ExceptionIgnore.Remove(EWriteError);
   end;
 end;
 

@@ -30,6 +30,7 @@ uses
   mormot.core.data,
   mormot.core.collections,
   mormot.core.perf,
+  mormot.core.log,
   mormot.core.test;
 
 type
@@ -515,7 +516,7 @@ end;
 
 procedure TTestCoreCollections.DoIListBulkDelete;
 var
-  indexed, weak, raised: boolean;
+  indexed, weak, raised, bak: boolean;
   pass, n, i, j, expected: integer;
   li: IList<integer>;
   lu: IList<RawUtf8>;
@@ -564,6 +565,8 @@ begin
         CheckEqual(li[i], i);
       if indexed then
       begin
+        bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+        TSynLog.Family.ExceptionIgnoreCurrentThread := true;
         raised := false;
         try
           li.Count := n + 1;
@@ -571,6 +574,7 @@ begin
           on EIList do
             raised := true;
         end;
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
         Check(raised, 'indexed Count cannot grow');
         CheckEqual(li.Count, n);
       end;
@@ -761,22 +765,28 @@ begin
     if not weak then
     begin
       objects := lo.AsArray;
-      raised := false;
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
       try
-        lo.DeleteRange(1, 1);
-      except
-        on EDynArray do
-          raised := true;
-      end;
-      Check(raised, 'shared owned array');
-      CheckEqual(lo.Count, length(refs));
-      CheckEqual(lo.IndexOf(refs[1]), 1);
-      raised := false;
-      try
-        lo.DeleteSeveral([1, 3]); // sparse mapped path must also fail safely
-      except
-        on EDynArray do
-          raised := true;
+        raised := false;
+        try
+          lo.DeleteRange(1, 1);
+        except
+          on EDynArray do
+            raised := true;
+        end;
+        Check(raised, 'shared owned array');
+        CheckEqual(lo.Count, length(refs));
+        CheckEqual(lo.IndexOf(refs[1]), 1);
+        raised := false;
+        try
+          lo.DeleteSeveral([1, 3]); // sparse mapped path must also fail safely
+        except
+          on EDynArray do
+            raised := true;
+        end;
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
       end;
       Check(raised, 'shared owned array, scattered deletion');
       CheckEqual(lo.Count, length(refs));

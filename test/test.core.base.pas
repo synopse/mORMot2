@@ -4700,7 +4700,7 @@ begin
   SeenPid := pid;
   ThreadIndex := TSynLog.ThreadIndex;
   if RaiseOnText then
-    raise Exception.Create('test output callback failure');
+    raise ESynLogSilent.Create('test output callback failure');
   result := false;
 end;
 

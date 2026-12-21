@@ -221,6 +221,7 @@ var
     expectedStatus, expectedCount: integer; direct: boolean);
   var
     cli: TRestHttpClientSocket;
+    bak: boolean;
     data, resp: RawUtf8;
   begin
     fRetryRequestCount := 0;
@@ -260,8 +261,14 @@ var
       data := 'item=42';
       if method = 'GET' then
         data := '';
-      CheckEqual(cli.Uri('root/retry', method, @resp, nil, @data),
-        expectedStatus, 'retry status');
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        CheckEqual(cli.Uri('root/retry', method, @resp, nil, @data),
+          expectedStatus, 'retry status');
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+      end;
       CheckEqual(fRetryRequestCount, expectedCount, 'server execution count');
       if expectedStatus = HTTP_SUCCESS then
         CheckEqual(resp, 'ok', 'successful retry response');

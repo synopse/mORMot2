@@ -3164,7 +3164,7 @@ var
     other: TRestStorageInMemory;
     fn, tmp, blocked: TFileName;
     previous: RawByteString;
-    binary, failed: boolean;
+    binary, failed, bak: boolean;
   begin
     orm := TRestOrmServerFullMemory(mem.OrmInstance);
     other := orm.GetStorage(TOrmTracked);
@@ -3198,10 +3198,16 @@ var
             CheckEqual(StringFromFile(fn), previous);
             Check(storage.EngineUpdate(ndx, 1, '{"X":7}'));
             failed := false;
+            bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+            TSynLog.Family.ExceptionIgnoreCurrentThread := true;
             try
-              orm.UpdateToFile;
-            except
-              failed := true;
+              try
+                orm.UpdateToFile;
+              except
+                failed := true;
+              end;
+            finally
+              TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
             end;
             Check(failed, 'snapshot creation failure');
             Check(storage.Modified);
@@ -3215,10 +3221,16 @@ var
             other.Modified := true;
             orm.FileName := blocked;
             failed := false;
+            bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+            TSynLog.Family.ExceptionIgnoreCurrentThread := true;
             try
-              orm.UpdateToFile;
-            except
-              failed := true;
+              try
+                orm.UpdateToFile;
+              except
+                failed := true;
+              end;
+            finally
+              TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
             end;
             Check(failed, 'snapshot replacement failure');
             Check(storage.Modified);

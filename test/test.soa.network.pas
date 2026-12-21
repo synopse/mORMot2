@@ -826,8 +826,13 @@ begin
   Check(port <> 0);
   Run(useBidirSocket, ToUtf8(port + 3), false);
   Run(useBidirAsync,  ToUtf8(port + 4), false);
-  Run(useBidirSocket, ToUtf8(port + 5), true);
-  Run(useBidirAsync,  ToUtf8(port + 6), true);
+  TSynLog.Family.ExceptionIgnore.Add(ERestHttpClient);
+  try
+    Run(useBidirSocket, ToUtf8(port + 5), true);
+    Run(useBidirAsync,  ToUtf8(port + 6), true);
+  finally
+    TSynLog.Family.ExceptionIgnore.Remove(ERestHttpClient);
+  end;
 end;
 
 procedure TTestBidirectionalRemoteConnection.RelayStart;
