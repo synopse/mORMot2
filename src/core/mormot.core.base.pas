@@ -1989,7 +1989,7 @@ function AddByte(var Values: TByteDynArray; Value: byte): PtrInt; overload;
 /// add a 64-bit integer value at the end of a dynamic array of integers
 function AddInt64(var Values: TInt64DynArray; var ValuesCount: integer;
   Value: Int64): PtrInt; overload;
-  {$ifdef HASINLINE}inline;{$endif}
+  {$ifdef HASSAFEINLINE}inline;{$endif}
 
 /// add a 64-bit integer value at the end of a dynamic array
 function AddInt64(var Values: TInt64DynArray; Value: Int64): PtrInt; overload;

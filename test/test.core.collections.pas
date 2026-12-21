@@ -743,9 +743,9 @@ begin
     lr.Add(r);
   end;
   CheckEqual(lr.DeleteRange(1, 2), 2);
-  CheckEqual(lr[1].Error, '3');
+  Check(lr[1].Error = '3', 'lr1');
   CheckEqual(lr.DeleteSeveral([0, 2]), 2);
-  CheckEqual(lr[0].Error, '3');
+  Check(lr[0].Error = '3', 'lr0');
   lr := nil;
 
   // owned objects and weak references, including rejection of shared

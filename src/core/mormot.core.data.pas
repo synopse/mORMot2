@@ -1150,7 +1150,7 @@ type
     // in-range Indexes (non-nil if DeleteCount > 0) not aliasing the array
     // - no index validation is performed; zero DeleteCount is a no-op
     function DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt): PtrInt;
-      {$ifdef HASINLINE} inline; {$endif}
+      {$ifdef HASSAFEINLINE} inline; {$endif}
     /// prepare an encoded old-to-new mapping for several independent hashers
     // - same unchecked Indexes/DeleteCount contract as DeleteSeveral()
     // - Map[0]=0; Map[old index+1]=new index+1 or 0 if deleted

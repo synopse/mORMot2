@@ -750,7 +750,7 @@ type
     fTrackChangesFieldBitsOffset: PtrUInt;
     fTrackChangesPersistence: IRestOrm;
     fTrackChangesDeleted: TInt64DynArray; // TIDDynArray
-    fTrackChangesDeletedCount: integer;
+    fTrackChangesDeletedCount: integer;   // not PtrInt
     fCommitShouldNotUpdateFile: boolean;
     function UniqueFieldsUpdateOK(aRec: TOrm; aUpdateIndex: integer;
       aFields: PFieldBits): boolean;
