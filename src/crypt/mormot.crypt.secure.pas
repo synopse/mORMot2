@@ -1164,6 +1164,23 @@ function HashFileSha512(const FileName: TFileName): RawUtf8;
 // - this function maps the THashFile signature as defined in mormot.core.buffers
 function HashFileSha512_256(const FileName: TFileName): RawUtf8;
 
+/// RFC 5869 HMAC-based key derivation (Extract then Expand)
+// - wraps TSynSigner.Hkdf() for HMAC-SHA-1 and HMAC-SHA-2
+// - returns binary destlen bytes, or '' on invalid input/algorithm
+function Hkdf(algo: TSignAlgo; const secret, salt, info: RawByteString;
+  destlen: integer): RawByteString;
+
+/// RFC 3394 AES Key Wrap with the default initial value
+// - kek should be 16, 24 or 32 bytes; key should be at least 16 bytes
+// and a multiple of 8 bytes (no padding as in RFC 5649)
+// - returns length(key)+8 binary bytes, or '' on invalid input
+function AesKeyWrap(const kek, key: RawByteString): RawByteString;
+
+/// RFC 3394 AES Key Unwrap with integrity checking of the default initial value
+// - returns the unwrapped binary key, or '' on invalid input or integrity failure
+// - caller should FillZero() the returned sensitive key once used
+function AesKeyUnwrap(const kek, wrapped: RawByteString): RawByteString;
+
 /// compute the SHA-3-256 checksum of a given file
 // - this function maps the THashFile signature as defined in mormot.core.buffers
 function HashFileSha3_256(const FileName: TFileName): RawUtf8;
@@ -3887,6 +3904,111 @@ begin
   if Digest.Algo <= high(THashAlgo) then // avoid buffer overflow
     FillZero(Digest.Bin, HASH_SIZE[Digest.Algo]);
   Digest.Algo := low(Digest.Algo);
+end;
+
+
+function Hkdf(algo: TSignAlgo; const secret, salt, info: RawByteString;
+  destlen: integer): RawByteString;
+var
+  signer: TSynSigner;
+begin
+  result := signer.Hkdf(algo, secret, salt, info, destlen);
+end;
+
+const
+  AES_KEYWRAP_IV = QWord($a6a6a6a6a6a6a6a6);
+
+function AesKeyWrap(const kek, key: RawByteString): RawByteString;
+var
+  b: THash128Rec;
+  i, j, n, len, bits: integer;
+  p: PInt64;
+  aes: TAes;
+begin
+  FastAssignNew(result);
+  bits := length(kek) shl 3;
+  if not ValidAesKeyBits(bits) then
+    exit;
+  len := length(key);
+  if (len < 16) or
+     (len and 7 <> 0) then
+    exit;
+  aes.InitOnStack;
+  try
+    if not aes.EncryptInit(pointer(kek)^, bits) then
+      exit;
+    p := FastNewRawByteString(result, len + 8);
+    inc(p);
+    MoveFast(pointer(key)^, p^, len);
+    n := len shr 3;
+    b.L := AES_KEYWRAP_IV;
+    for j := 0 to 5 do
+    begin
+      p := pointer(result);
+      inc(p);
+      for i := 1 to n do
+      begin
+        b.H := p^;
+        aes.Encrypt(b.b);
+        b.L := b.L xor bswap64(QWord(n) * j + i);
+        p^ := b.H;
+        inc(p);
+      end;
+    end;
+    PInt64(result)^ := b.L;
+  finally
+    FillZero(b.b);
+    aes.Done;
+  end;
+end;
+
+function AesKeyUnwrap(const kek, wrapped: RawByteString): RawByteString;
+var
+  aes: TAes;
+  b: THash128Rec;
+  i, j, n, len, bits: integer;
+  p: PInt64;
+  ok: boolean;
+begin
+  FastAssignNew(result);
+  bits := length(kek) shl 3;
+  if not ValidAesKeyBits(bits) then
+    exit;
+  len := length(wrapped);
+  if (len < 24) or
+     (len and 7 <> 0) then
+    exit;
+  dec(len, 8);
+  aes.InitOnStack;
+  ok := false;
+  try
+    if not aes.DecryptInit(pointer(kek)^, bits) then
+      exit;
+    p := pointer(wrapped);
+    b.L := p^;
+    inc(p);
+    MoveFast(p^, PByte(FastNewRawByteString(result, len))^, len);
+    n := len shr 3;
+    for j := 5 downto 0 do
+    begin
+      p := pointer(result);
+      inc(PByte(p), len);
+      for i := n downto 1 do
+      begin
+        dec(p);
+        b.H := p^;
+        b.L := b.L xor bswap64(QWord(n) * j + i);
+        aes.Decrypt(b.b);
+        p^ := b.H;
+      end;
+    end;
+    ok := b.L = AES_KEYWRAP_IV; // check all 64 bits before releasing the key
+  finally
+    if not ok then
+      FillZero(result); // also resets result to ''
+    FillZero(b.b);
+    aes.Done;
+  end;
 end;
 
 
