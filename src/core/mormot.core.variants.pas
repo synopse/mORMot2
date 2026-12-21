@@ -1092,6 +1092,7 @@ type
     procedure InternalNotFound(var Dest: variant; aIndex: integer); overload;
     function InternalNotFound(aName: PUtf8Char): PVariant; overload;
     function InternalNotFound(aIndex: integer): PDocVariantData; overload;
+    procedure InternalDelete(Indexes: PIntegerArray; Index, DeleteCount: PtrInt);
     function RangeVoid(var Offset, Limit: integer): boolean;
     procedure ClearFast;
       {$ifdef HASINLINE}inline;{$endif}
@@ -2179,6 +2180,12 @@ type
     /// delete a value/item in this document, from its index
     // - return TRUE on success, FALSE if the supplied index is not correct
     function Delete(Index: PtrInt): boolean; overload;
+    /// stable deletion of a contiguous range of items
+    // - returns the number deleted, or 0 if the range is invalid
+    function DeleteRange(Index, DeleteCount: PtrInt): PtrInt;
+    /// stable deletion of strictly increasing original zero-based indexes
+    // - returns 0 for invalid or duplicate indexes, without changing the document
+    function DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt): PtrInt;
     /// delete a value/item in this document, from its name
     // - return TRUE on success, FALSE if the supplied name does not exist
     function Delete(const aName: RawUtf8; aValue: PVariant = nil): boolean; overload;
@@ -10024,6 +10031,85 @@ begin
   TSynVarData(v[n]).VType := varEmpty; // avoid GPF
 end;
 
+procedure TDocVariantData.InternalDelete(Indexes: PIntegerArray; Index, DeleteCount: PtrInt);
+var
+  j, ndx: PtrInt;
+begin
+  if DeleteCount = VCount then
+  begin
+    Void;
+    exit;
+  end;
+  if VName <> nil then
+    EnsureUnique(VName); // as SetLength() does
+  EnsureUnique(VValue);
+  for j := DeleteCount - 1 downto 0 do // backwards as usual deletion
+  begin
+    if Indexes = nil then
+      ndx := Index + j
+    else
+      ndx := Indexes[j];
+    if VName <> nil then
+      FastAssignNew(VName[ndx]);
+    VarClear(VValue[ndx]);
+  end;
+  if Indexes = nil then
+  begin
+    if VName <> nil then
+      DynArrayCompactRange(pointer(VName), VCount, SizeOf(pointer), Index, DeleteCount);
+    DynArrayCompactRange(pointer(VValue), VCount, SizeOf(variant), Index, DeleteCount);
+  end
+  else
+  begin
+    if VName <> nil then
+      DynArrayCompactSeveral(pointer(VName), VCount, SizeOf(pointer), Indexes, DeleteCount);
+    DynArrayCompactSeveral(pointer(VValue), VCount, SizeOf(variant), Indexes, DeleteCount);
+  end;
+  dec(VCount, DeleteCount);
+end;
+
+function TDocVariantData.DeleteRange(Index, DeleteCount: PtrInt): PtrInt;
+begin
+  result := 0;
+  if (DeleteCount <= 0) or
+     (PtrUInt(Index) >= PtrUInt(VCount)) or
+     (DeleteCount > VCount - Index) then
+    exit;
+  if DeleteCount = 1 then
+    Delete(Index)
+  else
+    InternalDelete(nil, Index, DeleteCount);
+  result := DeleteCount;
+end;
+
+function TDocVariantData.DeleteSeveral(Indexes: PIntegerArray;
+  DeleteCount: PtrInt): PtrInt;
+var
+  j, ndx, previous: PtrInt;
+begin
+  result := 0;
+  if (Indexes = nil) or
+     (DeleteCount <= 0) or
+     (DeleteCount > VCount) then
+    exit;
+  previous := -1;
+  for j := 0 to DeleteCount - 1 do
+  begin
+    ndx := Indexes[j];
+    if (ndx <= previous) or
+       (ndx >= VCount) then
+      exit;
+    previous := ndx;
+  end;
+  if previous - Indexes[0] + 1 = DeleteCount then
+    result := DeleteRange(Indexes[0], DeleteCount)
+  else
+  begin
+    InternalDelete(Indexes, Indexes[0], DeleteCount);
+    result := DeleteCount;
+  end;
+end;
+
 function TDocVariantData.Extract(aIndex: integer; var aValue: variant;
   aName: PRawUtf8): boolean;
 var
@@ -10183,31 +10269,38 @@ end;
 function TDocVariantData.DeleteByValue(const aValue: Variant;
   CaseInsensitive: boolean): integer;
 var
-  ndx: PtrInt;
+  j: PtrInt;
+  n: integer; // not PtrInt
+  v: PVarData;
+  ndx: TIntegerDynArray;
 begin
-  result := 0;
+  n := 0;
+  v := pointer(VValue);
   if VarIsEmptyOrNull(aValue) then
   begin
-    for ndx := VCount - 1 downto 0 do
-      if VarDataIsEmptyOrNull(@VValue[ndx]) then
-      begin
-        Delete(ndx);
-        inc(result);
-      end;
+    for j := 0 to VCount - 1 do
+    begin
+      if VarDataIsEmptyOrNull(v) then
+        AddInteger(ndx, n, j);
+      inc(v);
+    end;
   end
   else
-    for ndx := VCount - 1 downto 0 do
-      if FastVarDataComp(@VValue[ndx], @aValue, CaseInsensitive) = 0 then
-      begin
-        Delete(ndx);
-        inc(result);
-      end;
+    for j := 0 to VCount - 1 do
+    begin
+      if FastVarDataComp(v, @aValue, CaseInsensitive) = 0 then
+        AddInteger(ndx, n, j);
+      inc(v);
+    end;
+  result := DeleteSeveral(pointer(ndx), n);
 end;
 
 function TDocVariantData.DeleteByStartName(
   aStartName: PUtf8Char; aStartNameLen: integer): integer;
 var
   ndx: PtrInt;
+  n: integer; // not PtrInt
+  indexes: TIntegerDynArray;
   up: TByteToAnsiChar;
 begin
   result := 0;
@@ -10218,12 +10311,11 @@ begin
      (aStartNameLen = 0) then
     exit;
   UpperCopy255Buf(@up, aStartName, aStartNameLen)^ := #0;
-  for ndx := Count - 1 downto 0 do
-    if IdemPChar(pointer(names[ndx]), up) then
-    begin
-      Delete(ndx);
-      inc(result);
-    end;
+  n := 0;
+  for ndx := 0 to VCount - 1 do
+    if IdemPChar(pointer(VName[ndx]), up) then
+      AddInteger(indexes, n, ndx);
+  result := DeleteSeveral(pointer(indexes), n);
 end;
 
 function TDocVariantData.IsVoid: boolean;
@@ -10431,8 +10523,7 @@ begin
   MoveFast(enabled, aEnabled, r.Size);
   MoveFast(disabled, aDisabled, r.Size);
   if aDeleteFoundEntries then
-    for j := result - 1 downto 0 do
-      Delete(found[j]); // keep the earlier indexes valid
+    DeleteSeveral(@found, result);
 end;
 
 function TDocVariantData.GetAsDocVariant(const aName: RawUtf8;

@@ -7893,6 +7893,99 @@ type
 
 procedure TTestCoreProcess._TDocVariant;
 
+  procedure CheckBulkDelete;
+  var
+    doc, copydoc: TDocVariantData;
+    ndx: array[0..2] of integer;
+    i: PtrInt;
+    json: RawUtf8;
+  begin
+    try
+      Check(doc.InitJson('["head",null,{"a":"b"},[1,2],"tail",null]', JSON_FAST));
+      doc.Capacity := 32;
+      copydoc := doc;
+      json := doc.ToJson;
+      ndx[0] := 1;
+      ndx[1] := 1;
+      CheckEqual(doc.DeleteSeveral(pointer(@ndx[0]), 2), 0); // duplicate
+      ndx[0] := 3;
+      CheckEqual(doc.DeleteSeveral(pointer(@ndx[0]), 2), 0); // unsorted
+      ndx[0] := -1;
+      CheckEqual(doc.DeleteSeveral(pointer(@ndx[0]), 2), 0);
+      ndx[0] := 1;
+      ndx[1] := doc.Count;
+      CheckEqual(doc.DeleteSeveral(pointer(@ndx[0]), 2), 0);
+      CheckEqual(doc.DeleteSeveral(nil, 0), 0);
+      CheckEqual(doc.DeleteRange(1, MaxInt), 0);
+      CheckEqual(doc.ToJson, json);
+      ndx[0] := 0;
+      ndx[1] := 2;
+      ndx[2] := 5;
+      CheckEqual(doc.DeleteSeveral(pointer(@ndx[0]), 3), 3);
+      CheckEqual(doc.ToJson, '[null,[1,2],"tail"]');
+      CheckEqual(doc.Capacity, 32);
+      CheckEqual(copydoc.ToJson, json);
+      for i := doc.Count to doc.Capacity - 1 do
+        Check(VarIsEmpty(doc.Values[i]));
+      CheckEqual(doc.DeleteRange(1, 2), 2); // tail range
+      CheckEqual(doc.ToJson, '[null]');
+      CheckEqual(doc.DeleteRange(0, 1), 1);
+      CheckEqual(doc.ToJson, '[]');
+      CheckEqual(doc.Capacity, 0);
+      doc.AddItem(42);
+      CheckEqual(doc.ToJson, '[42]');
+      doc.Clear;
+      Check(doc.InitJson('[0,1,2,3,4]', JSON_FAST));
+      ndx[0] := 1;
+      ndx[1] := 2;
+      CheckEqual(doc.DeleteSeveral(pointer(@ndx[0]), 2), 2);
+      CheckEqual(doc.ToJson, '[0,3,4]');
+      copydoc.Clear;
+      copydoc := doc;
+      CheckEqual(doc.DeleteRange(0, 3), 3);
+      CheckEqual(doc.Capacity, 0);
+      CheckEqual(copydoc.ToJson, '[0,3,4]');
+      doc.Clear;
+      copydoc.Clear;
+      Check(doc.InitJson('{"dropA":"x","keep":{"x":1},"DROPb":[2],"tail":3}',
+        JSON_FAST));
+      doc.Capacity := 32;
+      copydoc := doc;
+      json := doc.ToJson;
+      CheckEqual(doc.DeleteByStartName('missing', 0), 0);
+      CheckEqual(doc.DeleteByStartName('drop', 0), 2);
+      CheckEqual(doc.ToJson, '{"keep":{"x":1},"tail":3}');
+      CheckEqual(doc.Capacity, 32);
+      CheckEqual(copydoc.ToJson, json);
+      for i := doc.Count to doc.Capacity - 1 do
+      begin
+        CheckEqual(doc.Names[i], '');
+        Check(VarIsEmpty(doc.Values[i]));
+      end;
+      CheckEqual(doc.DeleteRange(0, 2), 2);
+      CheckEqual(doc.ToJson, '{}');
+      CheckEqual(doc.Capacity, 0);
+      doc.AddValue('new', 42);
+      CheckEqual(doc.ToJson, '{"new":42}');
+      doc.Clear;
+      Check(doc.InitJson('[null,1,null,2,null]', JSON_FAST));
+      CheckEqual(doc.DeleteByValue(Null), 3);
+      CheckEqual(doc.ToJson, '[1,2]');
+      CheckEqual(doc.DeleteByValue(Null), 0);
+      doc.Clear;
+      Check(doc.InitJson('{"a":null,"b":1,"c":null}', JSON_FAST));
+      CheckEqual(doc.DeleteByValue(Null), 2);
+      CheckEqual(doc.ToJson, '{"b":1}');
+      doc.Clear;
+      Check(doc.InitJson('[null,null]', JSON_FAST));
+      CheckEqual(doc.DeleteByValue(Null), 2);
+      CheckEqual(doc.Capacity, 0);
+    finally
+      doc.Clear;
+      copydoc.Clear;
+    end;
+  end;
+
   procedure CheckSetFromBooleans;
   var
     doc: TDocVariantData;
@@ -8410,6 +8503,7 @@ var
   uu: TRawUtf8DynArray;
 begin
   CheckSetFromBooleans;
+  CheckBulkDelete;
   Check(GetBoolean('true'));
   Check(GetBoolean('TRue'));
   Check(GetBoolean('yes'));
