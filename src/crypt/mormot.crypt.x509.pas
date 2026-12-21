@@ -164,7 +164,10 @@ type
     xkaEdDSA,
     xkaMlDsa44,
     xkaMlDsa65,
-    xkaMlDsa87);
+    xkaMlDsa87,
+    xkaMlKem512,
+    xkaMlKem768,
+    xkaMlKem1024);
 
   /// store the CSV of the values of each kind of known attributes
   // - as used in TXName.Name and TX509.Issuer
@@ -355,7 +358,10 @@ const
     'Ed25519 ECDSA',       // xkaEdDSA
     'ML-DSA-44',           // xkaMlDsa44
     'ML-DSA-65',           // xkaMlDsa65
-    'ML-DSA-87');          // xkaMlDsa87
+    'ML-DSA-87',          // xkaMlDsa87
+    'ML-KEM-512',         // xkaMlKem512
+    'ML-KEM-768',         // xkaMlKem768
+    'ML-KEM-1024');       // xkaMlKem1024
 
   /// internal lookup table from X.509 Public Key Algorithm to our key algorithm
   XKA_TO_CKA: array[TXPublicKeyAlgorithm] of TCryptKeyAlgo = (
@@ -368,7 +374,10 @@ const
     ckaEdDSA,     // xkaEdDSA
     ckaMlDsa44,   // xkaMlDsa44
     ckaMlDsa65,   // xkaMlDsa65
-    ckaMlDsa87);  // xkaMlDsa87
+    ckaMlDsa87,   // xkaMlDsa87
+    ckaMlKem512,  // xkaMlKem512
+    ckaMlKem768,  // xkaMlKem768
+    ckaMlKem1024);// xkaMlKem1024
 
   /// internal lookup table from our key algorithm to X.509 Public Key Algorithm
   // - this unit does not support all key types yet
@@ -384,14 +393,15 @@ const
     xkaMlDsa44,   // ckaMlDsa44
     xkaMlDsa65,   // ckaMlDsa65
     xkaMlDsa87,   // ckaMlDsa87
-    xkaNone,      // ckaMlKem512
-    xkaNone,      // ckaMlKem768
-    xkaNone);     // ckaMlKem1024
+    xkaMlKem512,  // ckaMlKem512
+    xkaMlKem768,  // ckaMlKem768
+    xkaMlKem1024);// ckaMlKem1024
 
   /// internal lookup table from X.509 Public Key Algorithm to our key algorithm
   // - this unit does not support all key types yet
   // - default to 256-bit hash for RSA and RSA-PSS
-  XKA_TO_CAA: array[TXPublicKeyAlgorithm] of TCryptAsymAlgo = (
+  // KEM keys have no TCryptAsymAlgo: intentionally exclude them from this table.
+  XKA_TO_CAA: array[xkaNone .. xkaMlDsa87] of TCryptAsymAlgo = (
     caaES256,  // xkaNone
     caaRS256,  // xkaRsa
     caaPS256,  // xkaRsaPss
@@ -1389,9 +1399,9 @@ begin
   result := (AsnNextRaw(pos, der, seq) = ASN1_SEQ) and
             (AsnNext(posseq, seq, @oid) = ASN1_OBJID); // decode OID as text
   if result and
-     (OidToCka(oid, '') in [ckaMlDsa44 .. ckaMlDsa87]) then
+     (OidToCka(oid, '') in (CKA_MLDSA + CKA_MLKEM)) then
   begin
-    result := posseq > length(seq); // RFC 9881: parameters MUST be absent
+    result := posseq > length(seq); // RFC 9881 / RFC 9935: no parameters
     exit;
   end;
   if result then
@@ -2473,11 +2483,24 @@ begin
      not OidToXka(oid, oid2, SubjectPublicKeyAlgorithm) or
      (AsnNextRaw(pos, der, SubjectPublicKey) <> ASN1_BITSTR) then
     exit;
+  // RFC 9935: require the exact uncompressed encapsulation key size
+  if (SubjectPublicKeyAlgorithm in [xkaMlKem512 .. xkaMlKem1024]) and
+     (length(SubjectPublicKey) <>
+      MLKEM_PUBSIZE[XKA_TO_CKA[SubjectPublicKeyAlgorithm]]) then
+    exit;
   // handle X.509 v3 extensions
   if (Version = 3) and
      (AsnNext(pos, der) = ASN1_CTC3) and
      (AsnNext(pos, der) = ASN1_SEQ) then
     AddNextExtensions(pos, der);
+  if SubjectPublicKeyAlgorithm in [xkaMlKem512 .. xkaMlKem1024] then
+  begin
+    if Extension[xeBasicConstraints] = 'CA' then
+      exit; // a KEM key cannot issue certificates
+    if (ExtensionRaw[xeKeyUsage] <> '') and
+       (KeyUsages <> [xuKeyEncipherment]) then
+      exit; // RFC 9935: sole keyUsage bit is keyEncipherment
+  end;
   result := true;
 end;
 
@@ -2550,6 +2573,9 @@ function X509SubjectAlgo(x: TX509): TCryptAsymAlgo;
 var
   issuer: TCryptAsymAlgo;
 begin
+  if x.Signed.SubjectPublicKeyAlgorithm in
+     [xkaMlKem512 .. xkaMlKem1024] then
+    EX509.RaiseU('ML-KEM subject key has no signature algorithm');
   issuer := XSA_TO_CAA[x.SignatureAlgorithm];
   result := XKA_TO_CAA[x.Signed.SubjectPublicKeyAlgorithm];
   if [issuer, result] <= CAA_RSA then
@@ -2559,6 +2585,14 @@ end;
 
 function X509KeyMatches(x: TX509; expected: TXPublicKeyAlgorithm): boolean;
 begin
+  // KEM parameter sets are distinct and never compatible with signing keys
+  if (expected in [xkaMlKem512 .. xkaMlKem1024]) or
+     (x.Signed.SubjectPublicKeyAlgorithm in
+      [xkaMlKem512 .. xkaMlKem1024]) then
+  begin
+    result := x.Signed.SubjectPublicKeyAlgorithm = expected;
+    exit;
+  end;
   result := (x.Signed.SubjectPublicKeyAlgorithm = expected) or
             ([XKA_TO_CAA[x.Signed.SubjectPublicKeyAlgorithm],
               XKA_TO_CAA[expected]] * CAA_PURESIGNATURE = []);
@@ -2616,6 +2650,12 @@ end;
 function TX509.Verify(Sig, Data: pointer; SigLen, DataLen: integer;
   IgnoreError: TCryptCertValidities; TimeUtc: TDateTime): TCryptCertValidity;
 begin
+  if (self <> nil) and
+     (Signed.SubjectPublicKeyAlgorithm in [xkaMlKem512 .. xkaMlKem1024]) then
+  begin
+    result := cvNotSupported; // issuer signature verification is separate
+    exit;
+  end;
   if self = nil then
     result := cvBadParameter
   else
@@ -2627,6 +2667,10 @@ function TX509.VerifyData(Algorithm: TCryptAsymAlgo; Sig, Data: pointer;
   SigLen, DataLen: integer; IgnoreError: TCryptCertValidities;
   TimeUtc: TDateTime): TCryptCertValidity;
 begin
+  result := cvNotSupported;
+  if (self <> nil) and
+     (Signed.SubjectPublicKeyAlgorithm in [xkaMlKem512 .. xkaMlKem1024]) then
+    exit;
   result := cvBadParameter;
   if (self = nil) or
      (SigLen <= 0) or
@@ -4107,6 +4151,13 @@ function TCryptCertX509Abstract.Verify(Sign, Data: pointer; SignLen, DataLen: in
   IgnoreError: TCryptCertValidities; TimeUtc: TDateTime): TCryptCertValidity;
 begin
   if (fX509 <> nil) and
+     (fX509.Signed.SubjectPublicKeyAlgorithm in
+      [xkaMlKem512 .. xkaMlKem1024]) then
+  begin
+    result := cvNotSupported;
+    exit;
+  end;
+  if (fX509 <> nil) and
      (CAA_CKA[AsymAlgo] = XKA_TO_CKA[fX509.Signed.SubjectPublicKeyAlgorithm]) then
     // as Sign(), e.g. an explicit RSA factory may select another digest
     result := fX509.VerifyData(AsymAlgo, Sign, Data, SignLen, DataLen,
@@ -4202,6 +4253,7 @@ type
   public
     constructor Create(xsa: TXSignatureAlgorithm;
       const suffix: RawUtf8); reintroduce; overload;
+    constructor CreateKem(cka: TCryptKeyAlgo; const suffix: RawUtf8);
     // TCryptCertAlgo methods
     function New: ICryptCert; override; // = TCryptCertX509.Create(self)
     function FromHandle(Handle: pointer): ICryptCert; override;
@@ -4251,6 +4303,21 @@ begin
   inherited Create('x509-' + LowerCase(CAA_JWT[fCaa]) + suffix);
 end;
 
+constructor TCryptCertAlgoX509.CreateKem(cka: TCryptKeyAlgo;
+  const suffix: RawUtf8);
+const
+  NAMES: array[ckaMlKem512 .. ckaMlKem1024] of RawUtf8 = (
+    'x509-ml-kem-512', 'x509-ml-kem-768', 'x509-ml-kem-1024');
+begin
+  if not (cka in CKA_MLKEM) then
+    ECryptCertX509.RaiseUtf8('Unexpected %.CreateKem(%)',
+      [self, ToText(cka)^]);
+  fXsa := xsaNone;
+  fXka := CKA_TO_XKA[cka];
+  fNoAsymAlgo := true;
+  inherited Create(NAMES[cka] + suffix);
+end;
+
 function TCryptCertAlgoX509.New: ICryptCert;
 begin
   result := TCryptCertX509.Create(self);
@@ -4286,6 +4353,8 @@ var
   cka: TCryptKeyAlgo;
   key: ICryptPrivateKey;
 begin
+  if fNoAsymAlgo then
+    RaiseError('ML-KEM cannot sign a PKCS#10 CSR');
   if Subjects = '' then
     RaiseError('no Subjects');
   cka := XKA_TO_CKA[fXka];
@@ -4332,8 +4401,14 @@ procedure TCryptCertX509.GeneratePrivateKey;
 begin
   if HasPrivateSecret then
     RaiseErrorGenerate('duplicated GeneratePrivateKey');
+  if CryptPrivateKey[XKA_TO_CKA[AlgoXka]] = nil then
+    RaiseError('GeneratePrivateKey: provider unavailable');
   fPrivateKey := CryptPrivateKey[XKA_TO_CKA[AlgoXka]].Create;
-  fX509.Signed.SubjectPublicKey := fPrivateKey.Generate(XKA_TO_CAA[AlgoXka]);
+  if AlgoXka in [xkaMlKem512 .. xkaMlKem1024] then
+    fX509.Signed.SubjectPublicKey :=
+      fPrivateKey.Generate(XKA_TO_CKA[AlgoXka])
+  else
+    fX509.Signed.SubjectPublicKey := fPrivateKey.Generate(XKA_TO_CAA[AlgoXka]);
   if fX509.Signed.SubjectPublicKey = '' then
     RaiseError('GeneratePrivateKey(%) failed', [ToText(AlgoXka)^]);
   fX509.Signed.SubjectPublicKeyAlgorithm := AlgoXka;
@@ -4349,6 +4424,14 @@ var
 begin
   if fX509 <> nil then
     RaiseErrorGenerate('duplicated call - not a void instance');
+  if AlgoXka in [xkaMlKem512 .. xkaMlKem1024] then
+  begin
+    if Authority = nil then
+      RaiseErrorGenerate('ML-KEM needs a signing authority');
+    if (cuCA in Usages) or
+       (Usages * CU_KEY_USAGE <> [cuKeyEncipherment]) then
+      RaiseErrorGenerate('ML-KEM requires keyEncipherment only');
+  end;
   auth := VerifyAuthority(Authority);
   fX509 := TX509.Create;
   try
@@ -4378,6 +4461,8 @@ var
   auth: TCryptCert; // may be self
 begin
   result := nil;
+  if AlgoXka in [xkaMlKem512 .. xkaMlKem1024] then
+    exit; // ML-KEM cannot prove possession by signing PKCS#10
   if fX509 <> nil then
     RaiseErrorGenerate('(FromCsr) duplicated call');
   auth := VerifyAuthority(Authority);
@@ -4414,6 +4499,8 @@ begin
     case Content of
       cccPrivateKeyOnly:
         begin
+          if CryptPrivateKey[XKA_TO_CKA[AlgoXka]] = nil then
+            exit; // e.g. ML-KEM without an available provider
           // try standard PKCS#8 PBES2 and our mormot.crypt.secure encryption
           der := PemToDer(Saved); // see also TCryptPrivateKey.Load
           fPrivateKey := CryptPrivateKey[XKA_TO_CKA[AlgoXka]].Create; // replace
@@ -4493,6 +4580,8 @@ begin
   fPrivateKey := nil; // always release - SetPrivateKey('') is "wipe out"
   if saved <> '' then
   begin
+    if CryptPrivateKey[XKA_TO_CKA[AlgoXka]] = nil then
+      exit; // no key provider for this algorithm
     // note: SetPrivateKey() may be called without a public key yet
     fPrivateKey := CryptPrivateKey[XKA_TO_CKA[AlgoXka]].Create;
     if fPrivateKey.Load(XKA_TO_CKA[AlgoXka], fX509.PublicKey, saved, '') then
@@ -4505,6 +4594,9 @@ end;
 function TCryptCertX509.Sign(Data: pointer; Len: integer;
   Usage: TCryptCertUsage): RawByteString;
 begin
+  FastAssignNew(result);
+  if AlgoXka in [xkaMlKem512 .. xkaMlKem1024] then
+    exit;
   if HasPrivateSecret and
      fX509.HasUsage(Usage) then
     result := fPrivateKey.Sign(XSA_TO_CAA[AlgoXsa], Data, Len)
@@ -5002,6 +5094,9 @@ begin
   end;
 end;
 
+var
+  CryptCertX509Kem: array[ckaMlKem512 .. ckaMlKem1024] of TCryptCertAlgo;
+
 function X509Load(const Cert: RawByteString): ICryptCert;
 var
   x: TX509;
@@ -5017,9 +5112,16 @@ begin
     if x.LoadFromDer(der) and
        (x.SignatureAlgorithm <> xsaNone) then
     begin
-      algo := CryptCertX509[X509SubjectAlgo(x)];
-      if algo = nil then // e.g. a P-384 key with no OpenSSL keeps the issuer
-        algo := CryptCertX509[XSA_TO_CAA[x.SignatureAlgorithm]];
+      if x.Signed.SubjectPublicKeyAlgorithm in
+         [xkaMlKem512 .. xkaMlKem1024] then
+        algo := CryptCertX509Kem[
+          XKA_TO_CKA[x.Signed.SubjectPublicKeyAlgorithm]]
+      else
+      begin
+        algo := CryptCertX509[X509SubjectAlgo(x)];
+        if algo = nil then // fallback to issuer factory for conventional keys
+          algo := CryptCertX509[XSA_TO_CAA[x.SignatureAlgorithm]];
+      end;
       if algo <> nil then
         result := algo.FromHandle(x);
       if result <> nil then
@@ -5078,6 +5180,13 @@ begin
       if CryptCert[caa] = nil then
         CryptCert[caa] := CryptCertX509[caa];
     end;
+  // KEM certificates have no TCryptAsymAlgo: register by subject key, not CAA
+  CryptCertX509Kem[ckaMlKem512] :=
+    TCryptCertAlgoX509.CreateKem(ckaMlKem512, '-int');
+  CryptCertX509Kem[ckaMlKem768] :=
+    TCryptCertAlgoX509.CreateKem(ckaMlKem768, '-int');
+  CryptCertX509Kem[ckaMlKem1024] :=
+    TCryptCertAlgoX509.CreateKem(ckaMlKem1024, '-int');
   // register 'x509-pki' store to our catalog
   CryptStoreX509 := TCryptStoreAlgoX509.Create('x509-pki');
   // use our class for X.509 parsing - unless mormot.crypt.openssl is included

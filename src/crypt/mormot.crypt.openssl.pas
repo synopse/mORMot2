@@ -2557,8 +2557,10 @@ type
     fHash: PEVP_MD;
     fEvpType: integer;
     fBitsOrCurve: integer;
+    fKeyAlgo: TCryptKeyAlgo; // also supports ML-KEM (no TCryptAsymAlgo)
   public
     constructor Create(caa: TCryptAsymAlgo); reintroduce; overload;
+    constructor CreateKem(cka: TCryptKeyAlgo);
     function NewPrivateKey: PEVP_PKEY;
     function New: ICryptCert; override; // = TCryptCertOpenSsl.Create(self)
     function FromHandle(Handle: pointer): ICryptCert; override;
@@ -2665,10 +2667,26 @@ type
 constructor TCryptCertAlgoOpenSsl.Create(caa: TCryptAsymAlgo);
 begin
   fCaa := caa;
+  fKeyAlgo := CAA_CKA[caa];
   fHash := OpenSslGetMd(caa);
   fEvpType := CAA_EVPTYPE[caa];
   fBitsOrCurve := CAA_BITSORCURVE[caa];
   Create('x509-' + LowerCase(CAA_JWT[caa]));
+end;
+
+constructor TCryptCertAlgoOpenSsl.CreateKem(cka: TCryptKeyAlgo);
+const
+  NAMES: array[ckaMlKem512 .. ckaMlKem1024] of RawUtf8 = (
+    'x509-ml-kem-512', 'x509-ml-kem-768', 'x509-ml-kem-1024');
+begin
+  if not (cka in CKA_MLKEM) then
+    ECryptCert.RaiseUtf8('Unexpected %.CreateKem(%)', [self, ToText(cka)^]);
+  fNoAsymAlgo := true;
+  fKeyAlgo := cka;
+  fHash := nil;
+  fEvpType := CKA_EVPTYPE[cka];
+  fBitsOrCurve := CKA_BITSORCURVE[cka];
+  inherited Create(NAMES[cka]);
 end;
 
 function TCryptCertAlgoOpenSsl.NewPrivateKey: PEVP_PKEY;
@@ -2737,6 +2755,8 @@ var
   key: PEVP_PKEY;
   i: PtrInt;
 begin
+  if fNoAsymAlgo then
+    RaiseError('ML-KEM cannot sign a PKCS#10 CSR');
   if Subjects = '' then
     RaiseError('no Subjects');
   req := NewCertificateRequest;
@@ -2811,7 +2831,8 @@ end;
 function TCryptCertOpenSsl.PubKeyIsA: boolean;
 begin
   // our factory should not use a key of another algorithm with no digest
-  result := EvpKeyIsA(fX509.GetPublicKey, CAA_CKA[AsymAlgo]);
+  result := EvpKeyIsA(fX509.GetPublicKey,
+    TCryptCertAlgoOpenSsl(fCryptAlgo).fKeyAlgo);
 end;
 
 function TCryptCertOpenSsl.Generate(Usages: TCryptCertUsages;
@@ -2824,11 +2845,20 @@ var
   x: PX509;
   key: PEVP_PKEY;
 begin
+  // validate the supplied context
   if fX509 <> nil then
     RaiseErrorGenerate('duplicated call');
-  // prepare a new X.509 OpenSSL certificate instance
   if fCryptAlgo = nil then
     RaiseErrorGenerate('after CreateFrom');
+  if TCryptCertAlgoOpenSsl(fCryptAlgo).fKeyAlgo in CKA_MLKEM then
+  begin
+    if Authority = nil then
+      RaiseErrorGenerate('ML-KEM needs a signing authority');
+    if (cuCA in Usages) or
+       (Usages * CU_KEY_USAGE <> [cuKeyEncipherment]) then
+      RaiseErrorGenerate('ML-KEM requires keyEncipherment only');
+  end;
+  // prepare a new X.509 OpenSSL certificate instance
   x := NewCertificate;
   if x = nil then
     RaiseErrorGenerate('NewCertificate');
@@ -2889,6 +2919,7 @@ begin
         Sign(Authority);
       except
         fX509 := nil; // on error, rollback (and call x.Free)
+        raise; // never return a certificate whose CA signing failed
       end;
     // the certificate was generated so can be stored within this instance
     fX509 := x;
@@ -2908,6 +2939,8 @@ var
   req: PX509_REQ;
   der: RawByteString;
 begin
+  if TCryptCertAlgoOpenSsl(fCryptAlgo).fKeyAlgo in CKA_MLKEM then
+    RaiseErrorGenerate('ML-KEM cannot sign a PKCS#10 CSR');
   result := nil; // invalid supplied CSR
   if Csr <> '' then
   try
@@ -3116,6 +3149,7 @@ function TCryptCertOpenSsl.Load(const Saved: RawByteString;
 var
   cert, priv: RawByteString;
   pkcs12: PPKCS12;
+  usages: TCryptCertUsages;
 begin
   result := false;
   if Content = cccPrivateKeyOnly then
@@ -3125,7 +3159,7 @@ begin
     fPrivKey := nil;
     fPrivKey := LoadPrivateKey(saved, PrivatePassword);
     if fPrivKey <> nil then
-      if EvpKeyIsA(fPrivKey, CAA_CKA[AsymAlgo]) and
+      if EvpKeyIsA(fPrivKey, TCryptCertAlgoOpenSsl(fCryptAlgo).fKeyAlgo) and
          ((fX509 = nil) or // can load just the privkey
           fX509.MatchPrivateKey(fPrivKey)) then
         result := true
@@ -3180,6 +3214,15 @@ begin
   if (fX509 <> nil) and
      not PubKeyIsA then
     Clear; // e.g. a ML-DSA certificate loaded from the EdDSA factory
+  if (fX509 <> nil) and
+     (TCryptCertAlgoOpenSsl(fCryptAlgo).fKeyAlgo in CKA_MLKEM) then
+  begin
+    usages := GetUsage(nil);
+    if (cuCA in usages) or
+       ((usages * CU_KEY_USAGE <> []) and
+        (usages * CU_KEY_USAGE <> [cuKeyEncipherment])) then
+      Clear; // RFC 9935: only keyEncipherment if keyUsage is present
+  end;
   result := fX509 <> nil;
 end;
 
@@ -3221,6 +3264,11 @@ end;
 function TCryptCertOpenSsl.Sign(Data: pointer; Len: integer;
   Usage: TCryptCertUsage): RawByteString;
 begin
+  if TCryptCertAlgoOpenSsl(fCryptAlgo).fKeyAlgo in CKA_MLKEM then
+  begin
+    FastAssignNew(result);
+    exit;
+  end;
   if HasPrivateSecret and
      EvpKeyIsA(fPrivKey, CAA_CKA[AsymAlgo]) and
      ((fX509 = nil) or
@@ -3275,6 +3323,11 @@ end;
 function TCryptCertOpenSsl.Verify(Sign, Data: pointer; SignLen, DataLen: integer;
   IgnoreError: TCryptCertValidities; TimeUtc: TDateTime): TCryptCertValidity;
 begin
+  if TCryptCertAlgoOpenSsl(fCryptAlgo).fKeyAlgo in CKA_MLKEM then
+  begin
+    result := cvNotSupported;
+    exit;
+  end;
   if (SignLen <= 0) or
      (DataLen <= 0) then
     result := cvBadParameter
@@ -3323,6 +3376,11 @@ end;
 function TCryptCertOpenSsl.Encrypt(const Message: RawByteString;
   const Cipher: RawUtf8): RawByteString;
 begin
+  if TCryptCertAlgoOpenSsl(fCryptAlgo).fKeyAlgo in CKA_MLKEM then
+  begin
+    FastAssignNew(result); // await an explicit standard KEM envelope
+    exit;
+  end;
   if (fX509 <> nil) and
      (Cipher <> '') and
      (fX509.HasUsage(kuDataEncipherment) or
@@ -3342,6 +3400,8 @@ var
   priv: TEccPrivateKey;
 begin
   FastAssignNew(result);
+  if TCryptCertAlgoOpenSsl(fCryptAlgo).fKeyAlgo in CKA_MLKEM then
+    exit; // await an explicit standard KEM envelope
   if (fPrivKey <> nil) and
      (Cipher <> '') and
      ((fX509 = nil) or
@@ -3483,15 +3543,31 @@ begin
 end;
 
 // takes ownership of x, including on failure to select a factory
+var
+  CryptCertOpenSslKem: array[ckaMlKem512 .. ckaMlKem1024] of TCryptCertAlgo;
+
 function OpenSslCertFromHandle(x: PX509): ICryptCert;
 var
   algo: TCryptCertAlgo;
+  key: PEVP_PKEY;
+  cka: TCryptKeyAlgo;
 begin
   result := nil;
   if x = nil then
     exit;
   try
-    algo := CryptCertOpenSsl[X509Algo(x)];
+    // KEM subject keys do not have a TCryptAsymAlgo: bypass X509Algo().
+    algo := nil;
+    key := x.GetPublicKey;
+    for cka := ckaMlKem512 to ckaMlKem1024 do
+      if (key <> nil) and
+         EvpKeyIsA(key, cka) then
+      begin
+        algo := CryptCertOpenSslKem[cka];
+        break;
+      end;
+    if algo = nil then
+      algo := CryptCertOpenSsl[X509Algo(x)];
     if algo <> nil then
       result := algo.FromHandle(x);
     if result <> nil then
@@ -4092,6 +4168,7 @@ begin
     begin
       CryptPublicKey[cka]  := TCryptPublicKeyOpenSsl;
       CryptPrivateKey[cka] := TCryptPrivateKeyOpenSsl;
+      CryptCertOpenSslKem[cka] := TCryptCertAlgoOpenSsl.CreateKem(cka);
     end;
   CryptStoreOpenSsl := TCryptStoreAlgoOpenSsl.Implements(['x509-store']);
   // OpenSSL is slower than our SSE2 mormot.crypt.other.pas RawSCrypt() :)
