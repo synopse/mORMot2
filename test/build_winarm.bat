@@ -34,7 +34,7 @@ for %%D in ("%~dp0..") do set LIB2=%%~fD
 set SRC=%LIB2%\src
 set BIN=%LIB2%\test\bin\fpc-aarch64-win64
 
-set UNITS=%SRC%\app;%SRC%\core;%SRC%\crypt;%SRC%\db;%SRC%\lib;%SRC%\net;%SRC%\orm;%SRC%\rest;%SRC%\soa;%SRC%\script;%SRC%\misc;%SRC%\tools\agl;%SRC%\tools\ecc;%SRC%\tools\mab;%SRC%\tools\mget;%SRC%\tools\mopenapi
+set UNITS=%SRC%\app;%SRC%\core;%SRC%\crypt;%SRC%\db;%SRC%\lib;%SRC%\net;%SRC%\orm;%SRC%\rest;%SRC%\soa;%SRC%\script;%SRC%\misc;%SRC%\tools\agl;%SRC%\tools\ecc;%SRC%\tools\jop;%SRC%\tools\mab;%SRC%\tools\mget;%SRC%\tools\mopenapi
 set INCLUDES=%SRC%;%SRC%\core;%SRC%\net
 
 rem  Used fpc command line switches:
