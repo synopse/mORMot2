@@ -2476,9 +2476,7 @@ end;
 
 function TSynNameValue.DeleteByValue(const aValue: RawUtf8; Limit: integer): integer;
 begin
-  result := PDynArray(@DynArray)^.FindAndDeleteAll(aValue, CompByValue, Limit);
-  if result > 0 then
-    DynArray.ForceReHash; // required after direct DynArray.Delete()
+  result := DynArray.FindAndDeleteAll(aValue, CompByValue, Limit);
 end;
 
 function TSynNameValue.Value(const aName: RawUtf8; const aDefaultValue: RawUtf8): RawUtf8;
