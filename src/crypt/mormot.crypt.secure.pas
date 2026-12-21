@@ -976,6 +976,22 @@ type
     function Pbkdf2ModularCrypt(aAlgo: TModularCryptFormat; const aPassword: RawUtf8;
       aRounds: cardinal = 0; aSaltSize: cardinal = 16;
       const aSalt: RawUtf8 = ''; aHashPos: PInteger = nil): RawUtf8;
+    /// RFC 5869 HKDF-Extract: derive a pseudorandom key from input key material
+    // - only HMAC-based SHA-1 and SHA-2 algorithms are supported
+    // - an empty aSalt is equivalent to HashLen zero bytes
+    // - returns binary HashLen bytes, or '' for an unsupported algorithm
+    function HkdfExtract(aAlgo: TSignAlgo;
+      const aSecret, aSalt: RawByteString): RawByteString;
+    /// RFC 5869 HKDF-Expand: derive key material from a pseudorandom key
+    // - aPrk should contain at least HashLen bytes, as from HkdfExtract()
+    // - returns aDestLen binary bytes, or '' on invalid input/algorithm
+    // - aDestLen should be in 0..255*HashLen (0 returns an empty string)
+    function HkdfExpand(aAlgo: TSignAlgo; const aPrk, aInfo: RawByteString;
+      aDestLen: integer): RawByteString;
+    /// RFC 5869 HKDF-Extract followed by HKDF-Expand
+    // - caller should FillZero() the returned sensitive key once used
+    function Hkdf(aAlgo: TSignAlgo; const aSecret, aSalt, aInfo: RawByteString;
+      aDestLen: integer): RawByteString;
     /// compute NIST SP800-108 KDF in counter mode (section 5.1)
     // - as used e.g. by RFC 8009 for Kerberos AES-CTS HMAC-SHA2 modes
     function KdfSP800(aAlgo: TSignAlgo; aDestLen: cardinal;
@@ -3299,7 +3315,11 @@ begin
   end;
   FillCharFast(k0, fBlockSize, 0);
   if aSecretLen > fBlockSize then
-    fHasher.Full(a, aSecret, aSecretLen, PHash512Rec(@k0)^)
+  begin
+    fHasher.Full(a, aSecret, aSecretLen, PHash512Rec(@k0)^);
+    if aAlgo = saSha224 then
+      k0[7] := 0; // TSha256.Final() writes 32 bytes but SHA-224 uses 28
+  end
   else
     MoveFast(aSecret^, k0, aSecretLen);
   Xor32By128(@fStep7data, @k0, fBlockMax, $5c5c5c5c);
@@ -3560,6 +3580,87 @@ begin
   Base64uriEncode(b64append(result, siz, aHashPos), @dig, siz, @HASH64_ENC);
   FillZero(bin);
   FillZero(b64);
+end;
+
+function TSynSigner.HkdfExtract(aAlgo: TSignAlgo;
+  const aSecret, aSalt: RawByteString): RawByteString;
+var
+  dig: THash512Rec;
+  p: PByte;
+begin
+  FastAssignNew(result);
+  if BLOCK_SIZE[aAlgo] <> 0 then // SHA-3 direct modes are not standard
+  try
+    Init(aAlgo, pointer(aSalt), length(aSalt)); // HMAC pads an empty key with zeros
+    Update(aSecret);
+    Final(@dig);
+    p := FastNewRawByteString(result, fSignatureSize);
+    MoveFast(dig, p^, fSignatureSize);
+  finally
+    FillZero(dig.b);
+    Done;
+  end;
+end;
+
+function TSynSigner.HkdfExpand(aAlgo: TSignAlgo;
+  const aPrk, aInfo: RawByteString; aDestLen: integer): RawByteString;
+var
+  dig: THash512Rec;
+  diglen, n, remaining: integer;
+  counter: byte;
+  p: PByte;
+begin
+  FastAssignNew(result);
+  diglen := SIGN_SIZE[aAlgo];
+  if (BLOCK_SIZE[aAlgo] = 0) or
+     (length(aPrk) < diglen) or
+     (aDestLen <= 0) or
+     (aDestLen > 255 * diglen) then
+    exit;
+  p := FastNewRawByteString(result, aDestLen);
+  remaining := aDestLen;
+  counter := 1;
+  try
+    repeat
+      Init(aAlgo, pointer(aPrk), length(aPrk));
+      // T(i) = HMAC(PRK, T(i-1) | info | i), with T(0) empty
+      if counter <> 1 then
+        Update(@dig, diglen);
+      Update(aInfo);
+      Update(@counter, 1);
+      Final(@dig);
+      n := diglen;
+      if n > remaining then
+        n := remaining;
+      MoveFast(dig, p^, n);
+      inc(p, n);
+      dec(remaining, n);
+      if remaining = 0 then
+        break;
+      inc(counter);
+    until false;
+  finally
+    FillZero(dig.b);
+    Done;
+  end;
+end;
+
+function TSynSigner.Hkdf(aAlgo: TSignAlgo;
+  const aSecret, aSalt, aInfo: RawByteString; aDestLen: integer): RawByteString;
+var
+  prk: RawByteString;
+begin
+  FastAssignNew(result);
+  if (BLOCK_SIZE[aAlgo] = 0) or
+     (aDestLen <= 0) or
+     (aDestLen > 255 * SIGN_SIZE[aAlgo]) then
+    exit;
+  prk := HkdfExtract(aAlgo, aSecret, aSalt);
+  try
+    result := HkdfExpand(aAlgo, prk, aInfo, aDestLen);
+  finally
+    FillZero(prk);
+  end;
 end;
 
 function TSynSigner.KdfSP800(aAlgo: TSignAlgo; aDestLen: cardinal;
