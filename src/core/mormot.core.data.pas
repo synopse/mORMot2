@@ -2137,6 +2137,18 @@ function DynArraySortOne(Kind: TRttiParserType; CaseInsensitive: boolean): TDynA
 procedure ObjArraySort(var aValue; Compare: TDynArraySortCompare;
   CountPointer: PInteger = nil);
 
+/// compact a raw array after deleting a contiguous range, clearing its tail
+// - caller should finalize the deleted items first, ensure unique storage,
+// and update the logical count afterwards; capacity is untouched
+// - the supplied range must be valid and DeleteCount positive
+procedure DynArrayCompactRange(P: PAnsiChar; Count, ItemSize, Index, DeleteCount: PtrUInt);
+
+/// compact a raw array after deleting several original indexes, clearing its tail
+// - same rules as DynArrayCompactRange(), with non-empty, strictly increasing
+// valid zero-based Indexes[] which must not alias the storage
+procedure DynArrayCompactSeveral(P: PAnsiChar; Count, ItemSize: PtrUInt;
+  Indexes: PIntegerArray; DeleteCount: PtrInt);
+
 /// delete a contiguous range and optionally maintain a single associated hasher
 // - returns DeleteCount, or 0 for an empty or invalid range
 // - Hasher, when not nil, must index DA; aRehash=false requires unique keys
@@ -6941,11 +6953,23 @@ begin
   result := true;
 end;
 
+procedure DynArrayCompactRange(P: PAnsiChar; Count, ItemSize, Index, DeleteCount: PtrUInt);
+var
+  src, tomove: PtrUInt;
+begin
+  src := Index + DeleteCount;
+  tomove := Count - src;
+  if tomove <> 0 then
+    MoveFast(P[src * ItemSize], P[Index * ItemSize], tomove * ItemSize);
+  FillCharFast(P[(Count - DeleteCount) * ItemSize], DeleteCount * ItemSize, 0);
+end;
+
 function DynArrayDeleteRange(DA: PDynArray; Index, DeleteCount: PtrInt;
   Hasher: PDynArrayHasher; aRehash: boolean): PtrInt;
 var
-  n, siz, src, tomove: PtrUInt;
+  n, siz: PtrUInt;
   P: PAnsiChar;
+  nfo: TRttiCustom;
   wassorted: boolean;
 begin
   result := 0;
@@ -6963,18 +6987,13 @@ begin
     Hasher^.HashDeleteRange(Index, DeleteCount);
   siz := DA^.fInfo.Cache.ItemSize;
   P := DA^.fValue^;
-  if (DA^.fInfo.ArrayRtti <> nil) and
+  nfo := DA^.fInfo.ArrayRtti;
+  if (nfo <> nil) and
      not DA^.fNoFinalize then
-    FastFinalizeArray(pointer(P + PtrUInt(Index) * siz),
-      DA^.fInfo.ArrayRtti.Info, DeleteCount);
-  src := PtrUInt(Index) + PtrUInt(DeleteCount);
-  tomove := n - src;
-  if tomove <> 0 then
-    MoveFast(P[src * siz], P[PtrUInt(Index) * siz], tomove * siz);
-  dec(n, DeleteCount);
-  FillCharFast(P[n * siz], PtrUInt(DeleteCount) * siz, 0);
+    FastFinalizeArray(pointer(P + PtrUInt(Index) * siz), nfo.Info, DeleteCount);
+  DynArrayCompactRange(P, n, siz, Index, DeleteCount);
   wassorted := DA^.fSorted;
-  DA^.SetCount(n);
+  DA^.SetCount(n - PtrUInt(DeleteCount));
   DA^.fSorted := wassorted;
   if (Hasher <> nil) and
      aRehash then
@@ -7031,12 +7050,38 @@ begin
   Hasher^.HashDeleteSeveral(Indexes, DeleteCount, pointer(Map));
 end;
 
+procedure DynArrayCompactSeveral(P: PAnsiChar; Count, ItemSize: PtrUInt;
+  Indexes: PIntegerArray; DeleteCount: PtrInt);
+var
+  i: PtrInt;
+  src, dst, run: PtrUInt;
+begin
+  dst := Indexes[0];
+  src := dst + 1;
+  for i := 1 to DeleteCount - 1 do // one-pass data deletion
+  begin
+    run := PtrUInt(Indexes[i]) - src;
+    if run <> 0 then
+    begin
+      MoveFast(P[src * ItemSize], P[dst * ItemSize], run * ItemSize);
+      inc(dst, run);
+    end;
+    src := Indexes[i] + 1;
+  end;
+  run := Count - src;
+  if run <> 0 then
+    MoveFast(P[src * ItemSize], P[dst * ItemSize], run * ItemSize);
+  FillCharFast(P[(Count - PtrUInt(DeleteCount)) * ItemSize],
+    PtrUInt(DeleteCount) * ItemSize, 0);
+end;
+
 function DynArrayDeleteSeveral(DA: PDynArray; Indexes: PIntegerArray;
   DeleteCount: PtrInt; Hasher: PDynArrayHasher; aRehash: boolean): PtrInt;
 var
   i: PtrInt;
-  n, src, dst, run, siz: PtrUInt;
+  n, siz: PtrUInt;
   P: PAnsiChar;
+  nfo: TRttiCustom;
   wassorted: boolean;
 begin
   result := DeleteCount;
@@ -7055,29 +7100,14 @@ begin
     HashDeleteSeveralMapped(Hasher, Indexes, DeleteCount, n);
   siz := DA^.fInfo.Cache.ItemSize;
   P := DA^.fValue^;
-  if (DA^.fInfo.ArrayRtti <> nil) and // finalize first deleted items
+  nfo := DA^.fInfo.ArrayRtti;
+  if (nfo <> nil) and // finalize first deleted items
      not DA^.fNoFinalize then
     for i := 0 to result - 1 do
-      DA^.fInfo.ArrayRtti.ValueFinalizeAndClear(P + PtrUInt(Indexes[i]) * siz);
-  dst := Indexes[0];
-  src := dst + 1;
-  for i := 1 to result - 1 do // one-pass data deletion
-  begin
-    run := PtrUInt(Indexes[i]) - src;
-    if run <> 0 then
-    begin
-      MoveFast(P[src * siz], P[dst * siz], run * siz);
-      inc(dst, run);
-    end;
-    src := Indexes[i] + 1;
-  end;
-  run := n - src;
-  if run <> 0 then
-    MoveFast(P[src * siz], P[dst * siz], run * siz);
-  dec(n, result);
-  FillCharFast(P[n * siz], PtrUInt(result) * siz, 0);
+      nfo.ValueFinalizeAndClear(P + PtrUInt(Indexes[i]) * siz);
+  DynArrayCompactSeveral(P, n, siz, Indexes, DeleteCount);
   wassorted := DA^.fSorted;
-  DA^.SetCount(n);
+  DA^.SetCount(n - PtrUInt(DeleteCount));
   DA^.fSorted := wassorted;
   if (Hasher <> nil) and
      aRehash then
