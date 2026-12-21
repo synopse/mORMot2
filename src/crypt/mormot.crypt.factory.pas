@@ -1206,7 +1206,8 @@ type
     // SetPrivateKey('') will wipe any private key currently stored in memory
     // - warning: don't forget FillZero() once done with this sensitive input
     function SetPrivateKey(const saved: RawByteString): boolean;
-    /// the high-level asymmetric algorithm used for this certificate
+    /// the high-level asymmetric signature algorithm used for this certificate
+    // - raises ECryptCert for a key which cannot sign, e.g. ML-KEM
     function AsymAlgo: TCryptAsymAlgo;
     /// the high-level asymmetric algorithm class used for this certificate
     // - i.e. the factory associated with this ICryptCert instance
@@ -1343,6 +1344,8 @@ type
   TCryptCertAlgo = class(TCryptAlgo)
   protected
     fCaa: TCryptAsymAlgo; // should be set by the overriden constructor
+    fNoAsymAlgo: boolean; // for a non-signing key, e.g. ML-KEM
+    function GetAsymAlgo: TCryptAsymAlgo;
   public
     /// main factory to create a new Certificate instance with this algorithm
     // - return a new void instance, ready to call e.g. ICryptCert.Load
@@ -1394,11 +1397,13 @@ type
       ValidDays: integer = -1): ICryptCert; virtual;
     /// return the corresponding JWT algorithm name, computed from AsymAlgo
     // - e.g. 'ES256' for 'x509-es256' or 'syn-es256-v1'
+    // - returns '' for certificates with no signing algorithm
     function JwtName: RawUtf8;
   published
-    /// the asymmetric algorithm used for these certificates
+    /// the asymmetric signature algorithm used for these certificates
+    // - raises ECryptCert for certificates with no signing algorithm
     property AsymAlgo: TCryptAsymAlgo
-      read fCaa;
+      read GetAsymAlgo;
   end;
 
   /// define the available source of trust for ICryptStore.IsValid/IsValidChain
@@ -3416,6 +3421,10 @@ function TCryptCertAlgo.Generate(Usages: TCryptCertUsages;
   const Subjects: RawUtf8; const Authority: ICryptCert; ExpireDays: integer;
   ValidDays: integer; Fields: PCryptCertFields): ICryptCert;
 begin
+  if fNoAsymAlgo and
+     (Authority = nil) then
+    ECryptCert.RaiseUtf8('%.Generate: % requires a signing authority',
+      [self, AlgoName]);
   result := New;
   if Assigned(result) then // some classes may return nil
     result.Generate(Usages, Subjects, Authority, ExpireDays, ValidDays, Fields);
@@ -3428,6 +3437,8 @@ var
   csr: ICryptCert; // temporary certificate instance
 begin
   FastAssignNew(result);
+  if fNoAsymAlgo then
+    exit; // a KEM key cannot sign its own CSR
   if PrivateKeyPem <> '' then
     ECryptCert.RaiseUtf8('%.CreateSelfSignedCsr % does not support ' +
       'a custom private key', [self, AlgoName]);
@@ -3444,14 +3455,29 @@ end;
 function TCryptCertAlgo.GenerateFromCsr(const Csr: RawByteString;
   const Authority: ICryptCert; ExpireDays, ValidDays: integer): ICryptCert;
 begin
+  if fNoAsymAlgo then
+  begin
+    result := nil; // the default CSR mechanism requires a signing key
+    exit;
+  end;
   result := New;
   if Assigned(result) then // some classes may return nil
     result.GenerateFromCsr(Csr, Authority, ExpireDays, ValidDays);
 end;
 
+function TCryptCertAlgo.GetAsymAlgo: TCryptAsymAlgo;
+begin
+  if fNoAsymAlgo then
+    ECryptCert.RaiseUtf8('% has no asymmetric signature algorithm', [AlgoName]);
+  result := fCaa;
+end;
+
 function TCryptCertAlgo.JwtName: RawUtf8;
 begin
-  result := CAA_JWT[fCaa];
+  if fNoAsymAlgo then
+    FastAssignNew(result)
+  else
+    result := CAA_JWT[fCaa];
 end;
 
 
@@ -3706,12 +3732,17 @@ function TCryptCert.JwtCompute(const DataNameValue: array of const;
   ExpirationMinutes: integer; Signature: PRawByteString): RawUtf8;
 var
   payload: TDocVariantData;
-  headpayload: RawUtf8;
+  headpayload, algo: RawUtf8;
   sig: RawByteString;
 begin
   FastAssignNew(result);
   if not HasPrivateSecret then
     exit;
+  if CertAlgo = nil then
+    exit;
+  algo := CertAlgo.JwtName;
+  if algo = '' then
+    exit; // e.g. ML-KEM cannot sign a JWT
   // cut-down version of TJwtAbstract.PayloadToJson
   payload.InitObject(DataNameValue, JSON_FAST);
   if Issuer <> '' then
@@ -3727,7 +3758,7 @@ begin
   if payload.Count = 0 then
     exit; // we need something to sign
   // see TJwtAbstract.Compute
-  headpayload := BinToBase64Uri(FormatUtf8('{"alg":"%"}', [CertAlgo.JwtName])) +
+  headpayload := BinToBase64Uri(FormatUtf8('{"alg":"%"}', [algo])) +
            '.' + BinToBase64Uri(payload.ToJson);
   sig := self.Sign(headpayload);
   if sig = '' then
@@ -3745,10 +3776,16 @@ var
   P, S: PUtf8Char;
   pl: TDocVariantData;
   ms: Int64;
-  head, payl, sig: RawUtf8;
+  head, payl, sig, algo: RawUtf8;
 begin
   // same logic than TJwtAbstract.Verify, but (slower and) with no cache
   // -> TJwtAbstract is to be preferred if the ICryptCert is reused
+  result := cvNotSupported;
+  if CertAlgo = nil then
+    exit;
+  algo := CertAlgo.JwtName;
+  if algo = '' then
+    exit;
   result := cvWrongUsage;
   P := PosCharU(Jwt, '.'); // use fast SSE2 asm on x86_64
   if P = nil then
@@ -3757,7 +3794,7 @@ begin
   if S = nil then
     exit;
   head := Base64UriToBin(pointer(Jwt), P - pointer(Jwt));
-  if JsonDecode(head, 'alg') <> CertAlgo.JwtName then
+  if JsonDecode(head, 'alg') <> algo then
     exit;
   inc(P);
   payl := Base64UriToBin(pointer(P), S - P);
@@ -3794,9 +3831,14 @@ end;
 function TCryptCert.JwkCompute: RawUtf8;
 var
   x, y: RawByteString;
+  algo: TCryptCertAlgo;
 begin
   // retrieve raw public key parameters and export as JWT
   FastAssignNew(result);
+  algo := CertAlgo;
+  if (algo <> nil) and
+     algo.fNoAsymAlgo then
+    exit; // SaveAsJwk() only supports signing key algorithms
   if GetKeyParams(x, y) then
     result := SaveAsJwk(AsymAlgo, x, y);
 end;
