@@ -679,6 +679,57 @@ begin
     snapshot := nil;
   end;
 
+  // value-based bulk removal: one original match per requested value
+  li := Collections.NewList<integer>;
+  li.Add(1);
+  li.Add(2);
+  li.Add(1);
+  li.Add(3);
+  li.Add(1);
+  CheckEqual(li.RemoveSeveral([]), 0);
+  CheckEqual(li.RemoveSeveral([2, 1, 1, -1]), 2);
+  CheckEqual(li.Count, 3);
+  CheckEqual(li[0], 1);
+  CheckEqual(li[1], 3);
+  CheckEqual(li[2], 1);
+  CheckEqual(li.RemoveAll(1), 2);
+  CheckEqual(li.RemoveAll(1), 0);
+  CheckEqual(li.Count, 1);
+  CheckEqual(li[0], 3);
+  CheckEqual(li.RemoveSeveral([3]), 1);
+  CheckEqual(li.Count, 0);
+
+  // case-insensitive comparison and shared managed array
+  for indexed := false to true do
+  begin
+    if indexed then
+      lu := Collections.NewList<RawUtf8>([loCreateUniqueIndex, loCaseInsensitive])
+    else
+      lu := Collections.NewList<RawUtf8>([loCaseInsensitive]);
+    for i := 0 to 39 do
+      lu.Add('key' + UInt32ToUtf8(i));
+    snapshot := lu.AsArray;
+    CheckEqual(lu.RemoveSeveral(['KEY2', 'key0', 'key2', 'absent']), 2);
+    CheckEqual(lu.IndexOf('KEY2'), -1);
+    CheckEqual(lu.IndexOf('KEY3'), 1);
+    CheckEqual(lu.RemoveAll('KEY3'), 1);
+    CheckEqual(lu.RemoveAll('KEY3'), 0);
+    CheckEqual(lu.Add('KEY2'), 37);
+    CheckEqual(snapshot[0], 'key0');
+    CheckEqual(snapshot[2], 'key2');
+    CheckEqual(snapshot[39], 'key39');
+    snapshot := nil;
+  end;
+  // no explicit comparer: fall back to RTTI as IndexOf() does
+  lu := Collections.NewList<RawUtf8>;
+  lu.Add('one');
+  lu.Add('two');
+  lu.Add('one');
+  lu.Comparer := nil;
+  CheckEqual(lu.RemoveAll('one'), 2);
+  CheckEqual(lu.Count, 1);
+  CheckEqual(lu[0], 'two');
+
   // managed record finalization
   lr := Collections.NewPlainList<TSynTestFailed>;
   for i := 0 to 4 do
@@ -740,6 +791,9 @@ begin
     Check(lo[0] = refs[3]);
     CheckEqual(lo.IndexOf(refs[3]), 0);
     CheckEqual(BulkDeleteDestroyed, 4 * ord(not weak));
+    CheckEqual(lo.RemoveSeveral([refs[5], refs[6], refs[5]]), 2);
+    CheckEqual(lo.RemoveAll(refs[7]), 1);
+    CheckEqual(BulkDeleteDestroyed, 7 * ord(not weak));
     lo := nil;
     if weak then
       for i := 0 to high(refs) do

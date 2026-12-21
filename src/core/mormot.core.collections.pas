@@ -304,6 +304,13 @@ type
     function DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt): PtrInt; overload;
     /// stable deletion of strictly increasing original zero-based indexes as open array
     function DeleteSeveral(const Indexes: array of integer): PtrInt; overload;
+    /// delete one matching item per distinct index resolved by IndexOf()
+    // - all values are looked up before deletion: repeated matches are ignored
+    // - returns the number of deleted items; also works with indexed lists
+    function RemoveSeveral(const Values: array of T): PtrInt;
+    /// delete all matching items, or at most one for an indexed list
+    // - returns the number of deleted items
+    function RemoveAll(const Value: T): PtrInt;
   end;
 
   /// abstract parent of TIList<T> to reduce code size
@@ -318,6 +325,8 @@ type
     fHasher: PDynArrayHasher;
     function DoPop(var dest; opt: TListPop): boolean;
     function DoRemove(const value): boolean;
+    function DoRemoveSeveral(Values: pointer; ValueCount: PtrInt): PtrInt;
+    function DoRemoveAll(const Value): PtrInt;
     function DoAdd(const value; var added: boolean): PtrInt;
     function DoAddSorted(const value; wasadded: PBoolean): integer;
     procedure DoAddFrom(Another: PDynArray; Offset, Limit: PtrInt);
@@ -431,6 +440,10 @@ type
     function IndexOf(const value: T; customcompare: TDynArraySortCompare = nil): PtrInt;
     /// IList<> method to delete one item inside the collection from its value
     function Remove(const value: T): boolean;
+    /// IList<T> method to delete several matching values
+    function RemoveSeveral(const Values: array of T): PtrInt;
+    /// IList<T> method to delete all matching values
+    function RemoveAll(const Value: T): PtrInt;
     /// IList<T> method to search and add an item inside a sorted collection
     function AddSorted(const value: T; wasadded: PBoolean = nil): integer;
     /// IList<T> method to return a dynamic array of this collection items
@@ -1056,6 +1069,73 @@ begin
             fDynArray.Delete(ndx);
 end;
 
+function TIListParent.DoRemoveSeveral(Values: pointer; ValueCount: PtrInt): PtrInt;
+var
+  i, ndx, siz: PtrInt;
+  n: integer;
+  P: PAnsiChar;
+  indexes: TIntegerDynArray;
+begin
+  result := 0;
+  if (Values = nil) or
+     (ValueCount <= 0) or
+     (fCount = 0) then
+    exit;
+  if ValueCount = 1 then
+  begin
+    ndx := DoFind(Values^, nil); // fast path
+    if ndx >= 0 then
+      result := DeleteRange(ndx, 1);
+    exit;
+  end;
+  P := Values;
+  siz := fDynArray.ItemSize;
+  n := 0;
+  for i := 1 to ValueCount do
+  begin
+    ndx := DoFind(P^, nil);
+    if ndx >= 0 then
+      AddInteger(indexes, n, ndx);
+    inc(P, siz);
+  end;
+  if n = 0 then
+    exit;
+  if n > 1 then
+  begin
+    QuickSortInteger(pointer(indexes), 0, n - 1);
+    n := DeduplicateIntegerSorted(pointer(indexes), n - 1) + 1;
+  end;
+  result := DeleteSeveral(pointer(indexes), n);
+end;
+
+function TIListParent.DoRemoveAll(const Value): PtrInt;
+var
+  i: PtrInt;
+  n: integer;
+  indexes: TIntegerDynArray;
+begin
+  result := 0;
+  if fCount = 0 then
+    exit;
+  if fHasher <> nil then
+  begin
+    i := DoFind(Value, nil);
+    if i >= 0 then
+      result := DeleteRange(i, 1);
+  end
+  else if Assigned(fDynArray.Compare) then
+    result := fDynArray.FindAndDeleteAll(Value, nil, MaxInt)
+  else
+  begin
+    // as with IndexOf(), support RTTI comparison if no Comparer is assigned
+    n := 0;
+    for i := 0 to fCount - 1 do
+      if fDynArray.ItemEquals(fDynArray.ItemPtr(i), @Value, false) then
+        AddInteger(indexes, n, i);
+    result := DeleteSeveral(pointer(indexes), n);
+  end;
+end;
+
 function TIListParent.DoAdd(const value; var added: boolean): PtrInt;
 var
   n: PtrInt;
@@ -1407,6 +1487,16 @@ end;
 function TIList<T>.Remove(const value: T): boolean;
 begin
   result := DoRemove(value);
+end;
+
+function TIList<T>.RemoveSeveral(const Values: array of T): PtrInt;
+begin
+  result := DoRemoveSeveral(pointer(@Values[0]), length(Values));
+end;
+
+function TIList<T>.RemoveAll(const Value: T): PtrInt;
+begin
+  result := DoRemoveAll(Value);
 end;
 
 function TIList<T>.AddSorted(const value: T; wasadded: PBoolean): integer;
