@@ -1421,6 +1421,12 @@ type
     // - this method is NOT thread-safe so should be protected by fSafe.Lock/UnLock
     function Count: integer;
       {$ifdef HASINLINE} inline; {$endif}
+    /// wrapper to quickly check if TimeOutSeconds is set
+    function HasTimeout: boolean;
+      {$ifdef HASINLINE} inline; {$endif}
+    /// wrapper to quickly check if the associated fSafe lock is activated
+    function HasLock: boolean;
+      {$ifdef HASINLINE} inline; {$endif}
     /// direct access to the primary key identifiers
     // - if you want to access the keys, you should use fSafe.Lock/Unlock
     property Keys: TDynArrayHashed
@@ -9520,6 +9526,16 @@ begin // we need a function to avoid URW1111 Internal Error on Delphi
   result := fSafe.Padding[DIC_KEYCOUNT].VInteger;
 end;
 
+function TSynDictionary.HasTimeout: boolean;
+begin
+  result := fSafe.Padding[DIC_TIMESEC].VInteger <> 0;
+end;
+
+function TSynDictionary.HasLock: boolean;
+begin
+  result := fSafe.RWUse <> uNoLock;
+end;
+
 function TSynDictionary.GetTimeOutSeconds: cardinal;
 begin // we need a function to avoid URW1111 Internal Error on Delphi
   result := fSafe.Padding[DIC_TIMESEC].VInteger;
@@ -9715,7 +9731,8 @@ var
   tim: cardinal;
 begin
   tim := ComputeNextTimeOut;
-  fSafe.Lock; // = RWLock(cWrite) - cReadWrite is not possible here
+  if fSafe.RWUse <> uNoLock then
+    fSafe.Lock; // = RWLock(cWrite) - cReadWrite is not possible here
   try
     result := fKeys.FindHashedForAdding(aKey^, added);
     if added then
@@ -9739,7 +9756,8 @@ begin
     else
       result := -1;
   finally
-    fSafe.UnLock;
+    if fSafe.RWUse <> uNoLock then
+      fSafe.UnLock;
   end;
 end;
 
@@ -9760,11 +9778,13 @@ begin
     result := fKeys.FindHashed(aKey);
     if result >= 0 then
     begin
-      fSafe.Lock;
+      if fSafe.RWUse <> uNoLock then
+        fSafe.Lock;
       fValues.ItemClear(fValues.ItemPtr(result));
       if fSafe.Padding[DIC_TIMESEC].VInteger > 0 then
         fTimeOut[result] := 0;
-      fSafe.UnLock;
+      if fSafe.RWUse <> uNoLock then
+        fSafe.UnLock;
     end;
   finally
     fSafe.ReadWriteUnLock;
@@ -9957,8 +9977,7 @@ end;
 function TSynDictionary.Find(const aKey; aUpdateTimeOut: boolean): PtrInt;
 var
   tim: cardinal;
-begin
-  // caller is expected to call fSafe.Lock/Unlock
+begin // caller is expected to have called fSafe.Lock/Unlock
   if self <> nil then
   begin
     result := fKeys.Hasher.FindOrNew(fKeys.Hasher.HashOne(@aKey), @aKey);
@@ -10023,7 +10042,8 @@ begin
   if (self = nil) or
      (fSafe.Padding[DIC_KEYCOUNT].VInteger = 0) then // no entry
     exit;
-  fSafe.ReadLock;
+  if fSafe.RWUse <> uNoLock then
+    fSafe.ReadLock;
   {$ifdef HASFASTTRYFINALLY}
   try
   {$else}
@@ -10038,7 +10058,8 @@ begin
   {$ifdef HASFASTTRYFINALLY}
   finally
   {$endif HASFASTTRYFINALLY}
-    fSafe.ReadUnLock;
+    if fSafe.RWUse <> uNoLock then
+      fSafe.ReadUnLock;
   end;
 end;
 
@@ -10096,7 +10117,8 @@ begin
   if (self = nil) or
      (fSafe.Padding[DIC_KEYCOUNT].VInteger = 0) then // no entry
     exit;
-  fSafe.ReadWriteLock;
+  if fSafe.RWUse <> uNoLock then
+    fSafe.ReadWriteLock;
   try
     ndx := fKeys.FindHashedAndDelete(aKey);
     if ndx < 0 then
@@ -10115,7 +10137,8 @@ begin
     fSafe.UnLock;
     result := true;
   finally
-    fSafe.ReadWriteUnLock;
+    if fSafe.RWUse <> uNoLock then
+      fSafe.ReadWriteUnLock;
   end;
 end;
 
@@ -10125,7 +10148,8 @@ begin
   if (self = nil) or
      (fSafe.Padding[DIC_KEYCOUNT].VInteger = 0) then // no entry
     exit;
-  fSafe.ReadLock;
+  if fSafe.RWUse <> uNoLock then
+    fSafe.ReadLock;
   {$ifdef HASFASTTRYFINALLY}
   try
   {$else}
@@ -10135,7 +10159,8 @@ begin
   {$ifdef HASFASTTRYFINALLY}
   finally
   {$endif HASFASTTRYFINALLY}
-    fSafe.ReadUnLock;
+    if fSafe.RWUse <> uNoLock then
+      fSafe.ReadUnLock;
   end;
 end;
 
@@ -10146,11 +10171,13 @@ begin
   if (self = nil) or
      (fSafe.Padding[DIC_KEYCOUNT].VInteger = 0) then // no entry
     exit;
-  fSafe.ReadLock;
+  if fSafe.RWUse <> uNoLock then
+    fSafe.ReadLock;
   try
     result := fValues.Find(aValue, aCompare) >= 0;
   finally
-    fSafe.ReadUnLock;
+    if fSafe.RWUse <> uNoLock then
+      fSafe.ReadUnLock;
   end;
 end;
 
