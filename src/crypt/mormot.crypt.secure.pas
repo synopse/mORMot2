@@ -3670,7 +3670,7 @@ begin
   FastAssignNew(result);
   if (BLOCK_SIZE[aAlgo] = 0) or
      (aDestLen <= 0) or
-     (aDestLen > 255 * SIGN_SIZE[aAlgo]) then
+     (aDestLen > 255 * integer(SIGN_SIZE[aAlgo])) then
     exit;
   prk := HkdfExtract(aAlgo, aSecret, aSalt);
   try

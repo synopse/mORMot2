@@ -1201,6 +1201,32 @@ type
     ulParameterLen: CK_ULONG;
   end;
 
+  /// parameters supplied to CKM_HKDF_DERIVE or CKM_HKDF_DATA
+  CK_HKDF_PARAMS = record
+    bExtract, bExpand: byte; // CK_BBOOL
+    prfHashMechanism: CK_MECHANISM_TYPE_ULONG;
+    ulSaltType: CK_ULONG;
+    pSalt: PByte;
+    ulSaltLen: CK_ULONG;
+    hSaltKey: CK_OBJECT_HANDLE;
+    pInfo: PByte;
+    ulInfoLen: CK_ULONG;
+  end;
+  CK_HKDF_PARAMS_PTR = ^CK_HKDF_PARAMS;
+
+  /// parameters supplied to CKM_AES_GCM
+  CK_GCM_PARAMS = record
+    pIv: PByte;
+    ulIvLen, ulIvBits: CK_ULONG;
+    pAAD: PByte;
+    ulAADLen, ulTagBits: CK_ULONG;
+  end;
+  CK_GCM_PARAMS_PTR = ^CK_GCM_PARAMS;
+
+const
+  CKF_HKDF_SALT_NULL = $00000001;
+
+type
   /// Mechanism Information Flags
   CKM_FLAG = (
    CKF_HW,
@@ -2227,6 +2253,16 @@ type
     function Decapsulate(const Cipher: RawByteString; PrivKey: CK_OBJECT_HANDLE;
       var Mechanism: CK_MECHANISM; SecretLen: integer;
       out Secret: RawByteString): boolean;
+    /// check the current session's support of opaque CMS KEM decryption
+    // - only missing mechanisms allow the caller to choose software decryption
+    function SupportsKemDecrypt: boolean;
+    /// decapsulate, derive, unwrap and authenticate CMS content within the token
+    // - all intermediate objects are sensitive non-extractable session keys
+    // - RFC 9936 HKDF-SHA256 / AES-Wrap / AES-GCM, with a 12-byte nonce
+    function KemDecrypt(const KemCt, Info, Wrapped: RawByteString;
+      PrivKey: CK_OBJECT_HANDLE; KekLen, CekLen: integer;
+      Nonce, Cipher, Tag: pointer; CipherLen, TagLen: PtrInt;
+      out Plain: RawByteString): boolean;
     /// digitally verify a memory buffer signature using a supplied Public Key
     // - you must supply a mechanism - method won't setup any default parameter
     // - raise an EPkcs11 exception on error
@@ -4383,6 +4419,146 @@ begin
   end;
 end;
 
+function TPkcs11.SupportsKemDecrypt: boolean;
+const
+  MECH: array[0..2] of CK_MECHANISM_TYPE =
+    (CKM_HKDF_DERIVE, CKM_AES_KEY_WRAP, CKM_AES_GCM);
+  FLAG: array[0..2] of CKM_FLAG =
+    (CKF_DERIVE, CKF_UNWRAP, CKF_DECRYPT);
+var
+  i: integer;
+  info: CK_MECHANISM_INFO;
+  rv: CK_RVULONG;
+begin
+  result := false;
+  EnsureSession('SupportsKemDecrypt');
+  if not Assigned(fDecapsulateKey) then
+    exit;
+  for i := 0 to high(MECH) do
+  begin
+    rv := fC.GetMechanismInfo(fSessionSlot, ToULONG(MECH[i]), info);
+    if rv = ToULONG(CKR_MECHANISM_INVALID) then
+      exit;
+    Check(rv, 'GetMechanismInfo');
+    if not (FLAG[i] in CKM_FLAGS(cardinal(info.flags))) then
+      exit;
+  end;
+  result := true;
+end;
+
+function TPkcs11.KemDecrypt(const KemCt, Info, Wrapped: RawByteString;
+  PrivKey: CK_OBJECT_HANDLE; KekLen, CekLen: integer;
+  Nonce, Cipher, Tag: pointer; CipherLen, TagLen: PtrInt;
+  out Plain: RawByteString): boolean;
+var
+  a: CK_ATTRIBUTES;
+  mech: CK_MECHANISM;
+  hkdf: CK_HKDF_PARAMS;
+  gcm: CK_GCM_PARAMS;
+  secret, kek, cek: CK_OBJECT_HANDLE;
+  encrypted: RawByteString;
+begin
+  result := false;
+  FastAssignNew(Plain);
+  if not Assigned(fDecapsulateKey) or
+     (PrivKey = CK_INVALID_HANDLE) or
+     (KemCt = '') or
+     ((KekLen <> 16) and (KekLen <> 32)) or
+     ((CekLen <> 16) and (CekLen <> 32)) or
+     (length(Wrapped) <> CekLen + 8) or
+     (Nonce = nil) or
+     (Tag = nil) or
+     (TagLen < 12) or
+     (TagLen > 16) or
+     (CipherLen < 0) or
+     ((CipherLen <> 0) and (Cipher = nil)) then
+    exit;
+  EnsureSession('KemDecrypt');
+  secret := CK_INVALID_HANDLE;
+  kek := CK_INVALID_HANDLE;
+  cek := CK_INVALID_HANDLE;
+  try
+    // decapsulate to a non-extractable generic session secret
+    a.New(CKO_SECRET_KEY);
+    a.Add(CKK_GENERIC_SECRET);
+    a.Add(CKA_TOKEN, false);
+    a.Add(CKA_SENSITIVE, true);
+    a.Add(CKA_EXTRACTABLE, false);
+    a.Add(CKA_DERIVE, true);
+    mech.mechanism := ToULONG(CKM_ML_KEM);
+    mech.pParameter := nil;
+    mech.ulParameterLen := 0;
+    Check(fDecapsulateKey(fSession, mech, PrivKey, pointer(a.Attrs), a.Count,
+      pointer(KemCt), length(KemCt), secret), 'DecapsulateKey');
+    if secret = CK_INVALID_HANDLE then
+      exit;
+    // RFC 9936: HKDF with empty salt and DER CMSORIforKEMOtherInfo
+    FillCharFast(hkdf, SizeOf(hkdf), 0);
+    hkdf.bExtract := 1;
+    hkdf.bExpand := 1;
+    hkdf.prfHashMechanism := ToULONG(CKM_SHA256);
+    hkdf.ulSaltType := CKF_HKDF_SALT_NULL;
+    hkdf.pInfo := pointer(Info);
+    hkdf.ulInfoLen := length(Info);
+    mech.mechanism := ToULONG(CKM_HKDF_DERIVE);
+    mech.pParameter := @hkdf;
+    mech.ulParameterLen := SizeOf(hkdf);
+    a.New(CKO_SECRET_KEY);
+    a.Add(CKK_AES);
+    a.Add(CKA_TOKEN, false);
+    a.Add(CKA_SENSITIVE, true);
+    a.Add(CKA_EXTRACTABLE, false);
+    a.Add(CKA_VALUE_LEN, CK_ULONG(KekLen));
+    a.Add(CKA_UNWRAP, true);
+    Check(fC.DeriveKey(fSession, mech, secret, pointer(a.Attrs), a.Count, kek),
+      'DeriveKey');
+    if kek = CK_INVALID_HANDLE then
+      exit;
+    // RFC 3394 AES key wrap with the standard default IV
+    mech.mechanism := ToULONG(CKM_AES_KEY_WRAP);
+    mech.pParameter := nil;
+    mech.ulParameterLen := 0;
+    a.New(CKO_SECRET_KEY);
+    a.Add(CKK_AES);
+    a.Add(CKA_TOKEN, false);
+    a.Add(CKA_SENSITIVE, true);
+    a.Add(CKA_EXTRACTABLE, false);
+    a.Add(CKA_VALUE_LEN, CK_ULONG(CekLen));
+    a.Add(CKA_DECRYPT, true);
+    Check(fC.UnwrapKey(fSession, mech, kek, pointer(Wrapped), length(Wrapped),
+      pointer(a.Attrs), a.Count, cek), 'UnwrapKey');
+    if cek = CK_INVALID_HANDLE then
+      exit;
+    // PKCS#11 expects the GCM authentication tag appended to the ciphertext
+    FillCharFast(gcm, SizeOf(gcm), 0);
+    gcm.pIv := Nonce;
+    gcm.ulIvLen := 12;
+    gcm.ulIvBits := 96;
+    gcm.ulTagBits := TagLen shl 3;
+    mech.mechanism := ToULONG(CKM_AES_GCM);
+    mech.pParameter := @gcm;
+    mech.ulParameterLen := SizeOf(gcm);
+    SetLength(encrypted, CipherLen + TagLen);
+    if CipherLen <> 0 then
+      MoveFast(Cipher^, pointer(encrypted)^, CipherLen);
+    MoveFast(Tag^, PAnsiChar(pointer(encrypted))[CipherLen], TagLen);
+    Plain := Decrypt(pointer(encrypted), length(encrypted), cek, mech);
+    result := length(Plain) = CipherLen;
+  finally
+    if (cek <> CK_INVALID_HANDLE) and
+       not SessionDestroyObject(cek) then
+      result := false;
+    if (kek <> CK_INVALID_HANDLE) and
+       not SessionDestroyObject(kek) then
+      result := false;
+    if (secret <> CK_INVALID_HANDLE) and
+       not SessionDestroyObject(secret) then
+      result := false;
+    if not result then
+      FillZero(Plain);
+  end;
+end;
+
 function TPkcs11.Verify(Data, Sig: pointer; DataLen, SigLen: PtrInt;
   PubKey: CK_OBJECT_HANDLE; var Mechanism: CK_MECHANISM): boolean;
 var
@@ -4424,9 +4600,16 @@ begin
   // decrypted data can't be bigger than its encrypted input
   reslen := Len;
   SetLength(result, reslen);
-  Check(fC.Decrypt(fSession, Data, Len, pointer(result), reslen), 'Decrypt');
-  if reslen <> PtrUInt(length(result)) then
-    SetLength(result, reslen);
+  try
+    Check(fC.Decrypt(fSession, Data, Len, pointer(result), reslen), 'Decrypt');
+    if reslen > CK_ULONG(Len) then
+      raise EPkcs11.Create('Decrypt: invalid output length');
+    if reslen <> PtrUInt(length(result)) then
+      SetLength(result, reslen);
+  except
+    FillZero(result); // a failed AEAD may have written unauthenticated plaintext
+    raise;
+  end;
 end;
 
 procedure TPkcs11.InitToken(SlotID: TPkcs11SlotID;

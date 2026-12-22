@@ -573,6 +573,9 @@ type
       pub: TCryptPublicKey): boolean; override;
     function SignDigest(const Dig: THash512Rec; DigLen: integer;
       DigAlgo: TCryptAsymAlgo): RawByteString; override;
+    function KemDecrypt(const KemCt, Info, Wrapped: RawByteString;
+      KekLen, CekLen: integer; const Nonce, Cipher, Tag: TAsnBuffer;
+      out Plain: RawByteString): boolean; override;
     function RsaModulus: integer;
     function DecryptPkcs1(Input: pointer): RawByteString;
   public
@@ -745,6 +748,46 @@ begin
   finally
     fCert.fEngine.Close;
   end;
+end;
+
+function TCryptPrivateKeyPkcs11.KemDecrypt(
+  const KemCt, Info, Wrapped: RawByteString; KekLen, CekLen: integer;
+  const Nonce, Cipher, Tag: TAsnBuffer; out Plain: RawByteString): boolean;
+var
+  obj: CK_OBJECT_HANDLE;
+  fallback: boolean;
+  log: ISynLog;
+begin
+  result := false;
+  FastAssignNew(Plain);
+  if (fCert = nil) or
+     (fCert.fX509 = nil) or
+     not (fKeyAlgo in CKA_MLKEM) or
+     (length(KemCt) <> MLKEM_CIPHERSIZE[fKeyAlgo]) or
+     not Assigned(fCert.fEngine.DecapsulateKey) then
+    exit;
+  fCert.Log.EnterLocal(log, 'KemDecrypt %', [fCert], self);
+  fallback := false;
+  obj := fCert.OpenPrivateKey;
+  if obj <> CK_INVALID_HANDLE then
+  try
+    try
+      fallback := not fCert.fEngine.SupportsKemDecrypt;
+      if not fallback then
+        result := fCert.fEngine.KemDecrypt(KemCt, Info, Wrapped,
+          obj, KekLen, CekLen, Nonce.Data, Cipher.Data, Tag.Data,
+          Cipher.Len, Tag.Len, Plain);
+    except
+      on E: Exception do
+        log.Log(sllTrace, 'KemDecrypt failed due to %', [E], self);
+    end;
+  finally
+    fCert.fEngine.Close;
+  end;
+  // only fall back on missing mechanisms, never on a failed crypto operation
+  if fallback then
+    result := inherited KemDecrypt(KemCt, Info, Wrapped,
+      KekLen, CekLen, Nonce, Cipher, Tag, Plain);
 end;
 
 function TCryptPrivateKeyPkcs11.RsaModulus: integer;

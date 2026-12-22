@@ -6452,6 +6452,7 @@ var
       exit;
     if kem then
     begin
+      caa := low(caa); // put something to please Delphi compiler
       algo := CryptCertX509Kem[cka];
       cert := algo.Generate([cuKeyEncipherment], 'ncrypt-kem', ca);
     end
@@ -7678,6 +7679,191 @@ begin
   end;
 end;
 
+// mock the opaque PKCS#11 chain: validate templates and mechanism parameters
+// and deliberately never allow CKA_VALUE access
+var
+  OpaqueStep, OpaqueFail, OpaqueDestroyed, OpaqueReads: integer;
+
+function OpaqueTemplate(p: CK_ATTRIBUTE_PTR; n: CK_ULONG;
+  Kind: CK_KEY_TYPE; Usage: CK_ATTRIBUTE_TYPE; Len: integer): boolean;
+var
+  found: set of (ocClass, ocKind, ocToken, ocSensitive, ocExtractable,
+    ocUsage, ocLen);
+begin
+  found := [];
+  while n <> 0 do
+  begin
+    case ToCKA(p^._type) of
+      CKA_CLASS:
+        if CK_ULONG_PTR(p^.pValue)^ = ToULONG(CKO_SECRET_KEY) then
+          include(found, ocClass);
+      CKA_KEY_TYPE:
+        if CK_ULONG_PTR(p^.pValue)^ = ToULONG(Kind) then
+          include(found, ocKind);
+      CKA_TOKEN:
+        if PByte(p^.pValue)^ = 0 then
+          include(found, ocToken);
+      CKA_SENSITIVE:
+        if PByte(p^.pValue)^ = 1 then
+          include(found, ocSensitive);
+      CKA_EXTRACTABLE:
+        if PByte(p^.pValue)^ = 0 then
+          include(found, ocExtractable);
+      CKA_VALUE_LEN:
+        if CK_ULONG_PTR(p^.pValue)^ = CK_ULONG(Len) then
+          include(found, ocLen);
+    else
+      if (ToCKA(p^._type) = Usage) and
+         (PByte(p^.pValue)^ = 1) then
+        include(found, ocUsage);
+    end;
+    inc(p);
+    dec(n);
+  end;
+  if Len = 0 then
+    include(found, ocLen);
+  result := found = [ocClass, ocKind, ocToken, ocSensitive, ocExtractable,
+    ocUsage, ocLen];
+end;
+
+function OpaqueDecap(hSession: CK_SESSION_HANDLE;
+  var pMechanism: CK_MECHANISM; hPrivateKey: CK_OBJECT_HANDLE;
+  pTemplate: CK_ATTRIBUTE_PTR; ulAttributeCount: CK_ULONG;
+  pCiphertext: PByte; ulCiphertextLen: CK_ULONG;
+  out phKey: CK_OBJECT_HANDLE): CK_RVULONG; cdecl;
+begin
+  result := ToULONG(CKR_GENERAL_ERROR);
+  phKey := CK_INVALID_HANDLE;
+  if (OpaqueStep <> 0) or (OpaqueFail = 1) or
+     (hSession <> 1) or (hPrivateKey <> 2) or
+     (pMechanism.mechanism <> $17) or
+     (pMechanism.ulParameterLen <> 0) or
+     (ulCiphertextLen <> 768) or
+     not OpaqueTemplate(pTemplate, ulAttributeCount, CKK_GENERIC_SECRET,
+       CKA_DERIVE, 0) then
+    exit;
+  OpaqueStep := 1;
+  phKey := 3;
+  result := CKR_SUCCESS;
+end;
+
+function OpaqueDerive(hSession: CK_SESSION_HANDLE;
+  var pMechanism: CK_MECHANISM; hBaseKey: CK_OBJECT_HANDLE;
+  pTemplate: CK_ATTRIBUTE_PTR; ulAttributeCount: CK_ULONG;
+  out phKey: CK_OBJECT_HANDLE): CK_RVULONG; cdecl;
+var
+  hkdf: CK_HKDF_PARAMS_PTR;
+begin
+  result := ToULONG(CKR_GENERAL_ERROR);
+  phKey := CK_INVALID_HANDLE;
+  hkdf := pMechanism.pParameter;
+  if (OpaqueStep <> 1) or (OpaqueFail = 2) or
+     (hSession <> 1) or (hBaseKey <> 3) or
+     (pMechanism.mechanism <> $402a) or
+     (pMechanism.ulParameterLen <> SizeOf(hkdf^)) or
+     (hkdf^.bExtract <> 1) or (hkdf^.bExpand <> 1) or
+     (hkdf^.prfHashMechanism <> $250) or
+     (hkdf^.ulSaltType <> 1) or (hkdf^.pSalt <> nil) or
+     (hkdf^.ulSaltLen <> 0) or (hkdf^.hSaltKey <> 0) or
+     (hkdf^.ulInfoLen <> 1) or (hkdf^.pInfo^ <> ord('i')) or
+     not OpaqueTemplate(pTemplate, ulAttributeCount, CKK_AES, CKA_UNWRAP, 16) then
+    exit;
+  OpaqueStep := 2;
+  phKey := 4;
+  result := CKR_SUCCESS;
+end;
+
+function OpaqueUnwrap(hSession: CK_SESSION_HANDLE;
+  var pMechanism: CK_MECHANISM; hUnwrappingKey: CK_OBJECT_HANDLE;
+  pWrappedKey: PByte; ulWrappedKeyLen: CK_ULONG;
+  pTemplate: CK_ATTRIBUTE_PTR; ulAttributeCount: CK_ULONG;
+  out phKey: CK_OBJECT_HANDLE): CK_RVULONG; cdecl;
+begin
+  result := ToULONG(CKR_GENERAL_ERROR);
+  phKey := CK_INVALID_HANDLE;
+  if (OpaqueStep <> 2) or (OpaqueFail = 3) or
+     (hSession <> 1) or (hUnwrappingKey <> 4) or
+     (pMechanism.mechanism <> $2109) or
+     (pMechanism.pParameter <> nil) or (pMechanism.ulParameterLen <> 0) or
+     (ulWrappedKeyLen <> 40) or
+     not OpaqueTemplate(pTemplate, ulAttributeCount, CKK_AES, CKA_DECRYPT, 32) then
+    exit;
+  OpaqueStep := 3;
+  phKey := 5;
+  result := CKR_SUCCESS;
+end;
+
+function OpaqueDecryptInit(hSession: CK_SESSION_HANDLE;
+  var pMechanism: CK_MECHANISM; hKey: CK_OBJECT_HANDLE): CK_RVULONG; cdecl;
+var
+  gcm: CK_GCM_PARAMS_PTR;
+begin
+  result := ToULONG(CKR_GENERAL_ERROR);
+  gcm := pMechanism.pParameter;
+  if (OpaqueStep <> 3) or (hSession <> 1) or (hKey <> 5) or
+     (pMechanism.mechanism <> $1087) or
+     (pMechanism.ulParameterLen <> SizeOf(gcm^)) or
+     (gcm^.ulIvLen <> 12) or (gcm^.pIv^ <> ord('n')) or
+     (gcm^.pAAD <> nil) or (gcm^.ulAADLen <> 0) or
+     (gcm^.ulTagBits <> 96) then
+    exit;
+  OpaqueStep := 4;
+  result := CKR_SUCCESS;
+end;
+
+function OpaqueDecrypt(hSession: CK_SESSION_HANDLE; pEncryptedData: PByte;
+  ulEncryptedDataLen: CK_ULONG; pData: PByte;
+  var DataLen: CK_ULONG): CK_RVULONG; cdecl;
+begin
+  result := ToULONG(CKR_GENERAL_ERROR);
+  if (OpaqueStep <> 4) or (hSession <> 1) or
+     (ulEncryptedDataLen <> 13) or (DataLen < 1) or
+     (pEncryptedData^ <> ord('c')) or
+     (PByteArray(pEncryptedData)^[1] <> ord('t')) then
+    exit;
+  pData^ := ord('p'); // even failed authentication might write plaintext
+  DataLen := 1;
+  if OpaqueFail = 4 then
+    exit;
+  OpaqueStep := 5;
+  result := CKR_SUCCESS;
+end;
+
+function OpaqueGetValue(hSession: CK_SESSION_HANDLE;
+  hObject: CK_OBJECT_HANDLE; pTemplate: CK_ATTRIBUTE_PTR;
+  ulCount: CK_ULONG): CK_RVULONG; cdecl;
+begin
+  inc(OpaqueReads);
+  result := ToULONG(CKR_ATTRIBUTE_SENSITIVE);
+end;
+
+function OpaqueDestroy(hSession: CK_SESSION_HANDLE;
+  hObject: CK_OBJECT_HANDLE): CK_RVULONG; cdecl;
+begin
+  result := ToULONG(CKR_GENERAL_ERROR);
+  if (hSession <> 1) or (hObject < 3) or (hObject > 5) then
+    exit;
+  OpaqueDestroyed := OpaqueDestroyed * 10 + integer(hObject);
+  if (OpaqueFail <> 5) or (hObject <> 5) then
+    result := CKR_SUCCESS;
+end;
+
+function OpaqueMechanism(slotID: CK_SLOT_ID; _type: CK_MECHANISM_TYPE_ULONG;
+  out pInfo: CK_MECHANISM_INFO): CK_RVULONG; cdecl;
+begin
+  FillCharFast(pInfo, SizeOf(pInfo), 0);
+  result := CKR_SUCCESS;
+  case _type of
+    $402a: pInfo.flags := 1 shl ord(CKF_DERIVE);
+    $2109: pInfo.flags := 1 shl ord(CKF_UNWRAP);
+    $1087: pInfo.flags := 1 shl ord(CKF_DECRYPT);
+  else
+    result := ToULONG(CKR_MECHANISM_INVALID);
+  end;
+  if (OpaqueFail = 6) and (_type = $402a) then
+    result := ToULONG(CKR_MECHANISM_INVALID);
+end;
+
 procedure TTestCoreCrypto.Pkcs11;
 var
   o: CK_OBJECT_CLASS;
@@ -7691,7 +7877,9 @@ var
   mech: CK_MECHANISM;
   engine: TPkcs11KemMock;
   list: CK_FUNCTION_LIST;
-  cipher, secret: RawByteString;
+  cipher, secret, wrapped, nonce, tag, ct: RawByteString;
+  ok: boolean;
+  fail: integer;
 begin
   CheckEqual(1 shl ord(CKF_ERROR_STATE), $01000000);
   CheckEqual(ord(CKK_SHA512_T_HMAC), $00000045 + 1);
@@ -7728,6 +7916,16 @@ begin
   CheckEqual(ToULONG(CKM_ML_DSA), $1d);
   CheckEqual(SizeOf(CK_FUNCTION_LIST_3_2),
     SizeOf(CK_FUNCTION_LIST) + 26 * SizeOf(pointer));
+  // native PKCS#11 parameter ABI: packed on Windows, naturally aligned on POSIX
+  CheckEqual(SizeOf(CK_GCM_PARAMS),
+    4 * SizeOf(CK_ULONG) + 2 * SizeOf(pointer));
+  {$ifdef OSWINDOWS}
+  CheckEqual(SizeOf(CK_HKDF_PARAMS),
+    2 + 5 * SizeOf(CK_ULONG) + 2 * SizeOf(pointer));
+  {$else}
+  CheckEqual(SizeOf(CK_HKDF_PARAMS),
+    6 * SizeOf(CK_ULONG) + 2 * SizeOf(pointer));
+  {$endif OSWINDOWS}
   for caa := low(MLDSA_SIGSIZE) to high(MLDSA_SIGSIZE) do
   begin
     Pkcs11SetMechanism(caa, mech);
@@ -7767,6 +7965,51 @@ begin
     Check(not engine.Decapsulate(cipher, 2, mech, 32, secret), 'KEM destroy failure');
     CheckEqual(secret, '');
     CheckEqual(Pkcs11KemDestroyed, 3);
+    // opaque mode, with failure injected at each stage and during cleanup
+    list.GetMechanismInfo := @OpaqueMechanism;
+    list.GetAttributeValue := @OpaqueGetValue;
+    list.DestroyObject := @OpaqueDestroy;
+    list.DeriveKey := @OpaqueDerive;
+    list.UnwrapKey := @OpaqueUnwrap;
+    list.DecryptInit := @OpaqueDecryptInit;
+    list.Decrypt := @OpaqueDecrypt;
+    engine.Setup(list, @OpaqueDecap);
+    wrapped := '0123456789012345678901234567890123456789';
+    nonce := 'nnnnnnnnnnnn';
+    tag := 'tttttttttttt';
+    ct := 'c';
+    OpaqueReads := 0;
+    OpaqueFail := 6;
+    Check(not engine.SupportsKemDecrypt, 'missing HKDF');
+    for fail := 0 to 5 do
+    begin
+      OpaqueFail := fail;
+      OpaqueStep := 0;
+      OpaqueDestroyed := 0;
+      Check(engine.SupportsKemDecrypt);
+      ok := false;
+      try
+        ok := engine.KemDecrypt(cipher, 'i', wrapped, 2, 16, 32,
+          pointer(nonce), pointer(ct), pointer(tag), length(ct), length(tag),
+          secret);
+      except
+        on E: EPkcs11 do
+          Check(OpaqueFail in [1..4], 'unexpected PKCS#11 exception');
+      end;
+      Check(ok = (OpaqueFail = 0));
+      if ok then
+        CheckEqual(secret, 'p')
+      else
+        CheckEqual(secret, '');
+      case OpaqueFail of
+        1: CheckEqual(OpaqueDestroyed, 0);
+        2: CheckEqual(OpaqueDestroyed, 3);
+        3: CheckEqual(OpaqueDestroyed, 43);
+      else
+        CheckEqual(OpaqueDestroyed, 543);
+      end;
+    end;
+    CheckEqual(OpaqueReads, 0, 'no CKA_VALUE exported');
   finally
     FillZero(secret);
     engine.Free;

@@ -510,6 +510,11 @@ type
   /// abstract private key parent class, as returned by the CryptPrivateKey[] factory
   TCryptPrivateKey = class(TCryptAbstractKey, ICryptPrivateKey)
   protected
+    /// decrypt CMS KEM content after all ASN.1 and algorithm validation
+    // - override to keep intermediate secret keys within a HSM
+    function KemDecrypt(const KemCt, Info, Wrapped: RawByteString;
+      KekLen, CekLen: integer; const Nonce, Cipher, Tag: TAsnBuffer;
+      out Plain: RawByteString): boolean; virtual;
     /// default Load() will call PrivateKeyDecrypt() then FromDer()
     function FromDer(algo: TCryptKeyAlgo; const der: RawByteString;
       pub: TCryptPublicKey): boolean; virtual;
@@ -5579,6 +5584,51 @@ begin
   end;
 end;
 
+// common software path, also for third-party ICryptPrivateKey implementations
+function CmsKemDecryptSoftware(const Key: ICryptPrivateKey;
+  const KemCt, Info, Wrapped: RawByteString; KekLen, CekLen: integer;
+  const Nonce, Cipher, Tag: TAsnBuffer; out Plain: RawByteString): boolean;
+var
+  secret, kek, cek, tmp: RawByteString;
+  gcm: TAesGcmEngine;
+begin
+  result := false;
+  FastAssignNew(Plain);
+  try
+    if not Key.Decapsulate(KemCt, secret) or
+       (length(secret) <> MLKEM_SECRETSIZE) then
+      exit;
+    kek := Hkdf(saSha256, secret, '', info, keklen);
+    if length(kek) <> keklen then
+      exit;
+    cek := AesKeyUnwrap(kek, Wrapped);
+    if length(cek) <> ceklen then
+      exit; // also detects ML-KEM implicit rejection
+    FastNewRawByteString(tmp, Cipher.Len);
+    if not gcm.FullDecryptAndVerify(pointer(cek)^, ceklen shl 3,
+             nonce.Data, nil, Cipher.Data, pointer(tmp), tag.Data,
+             nonce.Len, 0, Cipher.Len, tag.Len) then
+      exit;
+    Plain := tmp;
+    result := true;
+  finally
+    if not result then
+      FillZero(tmp);
+    FillZero(secret);
+    FillZero(kek);
+    FillZero(cek);
+    FillCharFast(gcm, SizeOf(gcm), 0);
+  end;
+end;
+
+function TCryptPrivateKey.KemDecrypt(const KemCt, Info, Wrapped: RawByteString;
+  KekLen, CekLen: integer; const Nonce, Cipher, Tag: TAsnBuffer;
+  out Plain: RawByteString): boolean;
+begin
+  result := CmsKemDecryptSoftware(self, KemCt, Info, Wrapped,
+    KekLen, CekLen, Nonce, Cipher, Tag, Plain);
+end;
+
 function CmsKemDecrypt(const Key: ICryptPrivateKey;
   const IssuerSerial, SubjectKeyID, Cms: RawByteString;
   out Message: RawByteString; KeyBits: integer): boolean;
@@ -5586,9 +5636,9 @@ var
   cka: TCryptKeyAlgo;
   inp, root, env, recips, ori, kri, enc, alg, params, nonce, ct, tag,
   tmp, ukm, ukmraw: TAsnBuffer;
-  wrap, kemct, wrapped, info, ukmder, secret, kek, cek, plain: RawByteString;
+  wrap, kemct, wrapped, info, ukmder: RawByteString;
   keklen, ceklen, taglen, vt: integer;
-  gcm: TAesGcmEngine;
+  inst: TCryptAbstractKey;
 begin
   result := false;
   FastAssignNew(Message);
@@ -5698,31 +5748,13 @@ begin
      (root.Len <> 0) then
     exit; // no detached content or attributes in this profile
   info := Asn(ASN1_SEQ, [wrap, Asn(keklen), ukmder]);
-  try
-    if not Key.Decapsulate(kemct, secret) or
-       (length(secret) <> MLKEM_SECRETSIZE) then
-      exit;
-    kek := Hkdf(saSha256, secret, '', info, keklen);
-    if length(kek) <> keklen then
-      exit;
-    cek := AesKeyUnwrap(kek, wrapped);
-    if length(cek) <> ceklen then
-      exit; // also detects ML-KEM implicit rejection
-    FastNewRawByteString(plain, ct.Len);
-    if not gcm.FullDecryptAndVerify(pointer(cek)^, ceklen shl 3,
-             nonce.Data, nil, ct.Data, pointer(plain), tag.Data,
-             nonce.Len, 0, ct.Len, tag.Len) then
-      exit;
-    Message := plain;
-    result := true;
-  finally
-    if not result then
-      FillZero(plain);
-    FillZero(secret);
-    FillZero(kek);
-    FillZero(cek);
-    FillCharFast(gcm, SizeOf(gcm), 0);
-  end;
+  inst := Key.Instance;
+  if inst is TCryptPrivateKey then
+    result := TCryptPrivateKey(inst).KemDecrypt(kemct, info, wrapped,
+      keklen, ceklen, nonce, ct, tag, Message)
+  else
+    result := CmsKemDecryptSoftware(Key, kemct, info, wrapped,
+      keklen, ceklen, nonce, ct, tag, Message);
 end;
 
 
