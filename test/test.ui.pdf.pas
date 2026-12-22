@@ -12,6 +12,7 @@ interface
 uses
   classes,
   sysutils,
+  types,
   mormot.core.base,
   mormot.core.buffers,
   mormot.core.os,
@@ -796,7 +797,7 @@ begin
     pdf.Canvas.SetFont('No Such mORMot Font', 10, []); // resolved and cached
     // sorts first: every index after it moves
     Check(pdf.AddTrueTypeFont('AAA mORMot Test Font'));
-    CheckEqual(pdf.FontFallBackName, 'Tahoma', 'fallback kept');
+    Check(pdf.FontFallBackName = 'Tahoma', 'fallback kept');
     CheckEqual(pdf.GetTrueTypeFontIndex('Verdana'), i + 1, 'name cache');
     Check(pdf.Canvas.SetFont('Verdana', 10, []) = verdana, 'created font reused');
     // a style not created yet: made from the cached index of the raster font
@@ -3056,8 +3057,8 @@ begin
     txt := LineAfterEndedPathEmf(k);
     CheckEqual(CountOccurrences(#10'S'#10, txt), STROKES[k], WHAT[k]);
     CheckEqual(CountOccurrences(' l'#10, txt), LINES[k], WHAT[k]);
-    Check(ValidPaths(txt), WHAT[k]);
-    Check(PosBefore(txt, 'endstream', ' l'#10) <
+    CheckUtf8(ValidPaths(txt), WHAT[k]);
+    CheckUtf8(PosBefore(txt, 'endstream', ' l'#10) <
       MaxPtrInt(PosBefore(txt, 'endstream', #10'S'#10),
         PosBefore(txt, 'endstream', #10'n'#10)), WHAT[k]); // no path left open
   end;
@@ -3205,14 +3206,14 @@ begin
     txt := TextInPathEmf(k);
     CheckEqual(CountOccurrences(#10'BT'#10, txt), TEXTS[k], WHAT[k]);
     if MODES[k] <> '' then
-      Check(PosEx(#10 + MODES[k] + #10, txt) > 0, WHAT[k])
+      CheckUtf8(PosEx(#10 + MODES[k] + #10, txt) > 0, WHAT[k])
     else
-      Check(PosEx(' Tr'#10, txt) = 0, WHAT[k]);
-    Check(ValidPaths(txt), WHAT[k]);
+      CheckUtf8(PosEx(' Tr'#10, txt) = 0, WHAT[k]);
+    CheckUtf8(ValidPaths(txt), WHAT[k]);
     CheckEqual(OpenBefore(txt, 'endstream'), 0, WHAT[k]);
     // the text colour only for the text drawn at once
-    Check((PosEx(#10'0 0 1 rg'#10, txt) > 0) = (k = 8), WHAT[k]);
-    Check(PosEx(#10'0 Tz'#10, txt) = 0, WHAT[k]); // no text scaled to nothing
+    CheckUtf8((PosEx(#10'0 0 1 rg'#10, txt) > 0) = (k = 8), WHAT[k]);
+    CheckUtf8(PosEx(#10'0 Tz'#10, txt) = 0, WHAT[k]); // no text scaled to nothing
     case k of
       6:
         begin
