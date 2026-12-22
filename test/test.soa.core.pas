@@ -1187,6 +1187,14 @@ begin
     end;
   end;
   {$endif HASNOSTATICRTTI}
+  with TInterfaceFactory.Get(TypeInfo(IComplexCalculator)) do
+  begin // ICalculator methods, then IComplexCalculator methods
+    CheckEqual(Methods[0].Uri, 'Add');
+    Check(imfIsInherited in Methods[0].Flags, 'inherited');
+    i := FindMethodIndex('Substract');
+    Check((i > 0) and
+          not (imfIsInherited in Methods[i].Flags), 'own');
+  end;
   Check(TServiceCalculator(nil).Test(1, 2) = '3');
   Check(TServiceCalculator(nil).ToTextFunc(777) = '777');
   for i := 0 to high(ExpectedURI) do // SpecialCall interface not checked
@@ -1200,6 +1208,7 @@ begin
       Check(Args[0].ValueDirection = imdConst);
       Check(Args[0].ValueType = imvSelf);
       Check(Args[0].ArgTypeName^ = 'ICalculator');
+      Check(not (imfIsInherited in Flags), 'own');
       Check(Args[1].ValueType = ExpectedType[i]);
       if i < 3 then
       begin

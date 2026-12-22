@@ -64,6 +64,7 @@ type
     procedure EmfAnsiStockFont;
     procedure EmfStockCodePages;
     procedure EmfDIBitsKept;
+    procedure EmfBitmapPixels;
     procedure EmfPrinterResZero;
     procedure ReducedFontSearchFields;
     procedure EmfRecordLayout;
@@ -2128,6 +2129,58 @@ begin
   end;
   CheckEqual(CountOccurrences('/Subtype/Image', first), 1, 'the bitmap');
   CheckEqual(second, first, 'drawn the same twice');
+end;
+
+procedure TTestUiPdf.EmfBitmapPixels;
+var
+  mf: TMetaFile;
+  mc: TMetaFileCanvas;
+  bmi: TBitmapInfo;
+  pix: array[0..15] of cardinal;
+  pdf: RawUtf8;
+  p, i: integer;
+begin
+  { the bitmap pixels must reach the PDF image: on FPC/LCL, StretchDIBits()
+    resolved to the widgetset stub and the GDI-drawn pixels never reached
+    the TBitmap RawImage read through ScanLine, so it came out all black }
+  mf := TMetaFile.Create;
+  try
+    mf.Width := 100;
+    mf.Height := 100;
+    mc := TMetaFileCanvas.Create(mf, 0);
+    try
+      FillChar(bmi, SizeOf(bmi), 0);
+      bmi.bmiHeader.biSize := SizeOf(bmi.bmiHeader);
+      bmi.bmiHeader.biWidth := 4;
+      bmi.bmiHeader.biHeight := 4;
+      bmi.bmiHeader.biPlanes := 1;
+      bmi.bmiHeader.biBitCount := 32;
+      for i := 0 to high(pix) do
+        if (i mod 4) < 2 then
+          pix[i] := $00FF0000 // BGRX: red
+        else
+          pix[i] := $000000FF; // BGRX: blue
+      StretchDIBits(mc.Handle, 10, 10, 4, 4, 0, 0, 4, 4, @pix, bmi,
+        DIB_RGB_COLORS, SRCCOPY);
+    finally
+      mc.Free;
+    end;
+    pdf := RenderedEmf(mf);
+  finally
+    mf.Free;
+  end;
+  CheckEqual(CountOccurrences('/Subtype/Image', pdf), 1, 'the bitmap');
+  // RenderedEmf uses cmNone: the image stream is the raw 4x4 RGB bitmap
+  p := PosEx('/Subtype/Image', pdf);
+  p := PosEx('stream'#10, pdf, p);
+  Check(p > 0, 'image stream');
+  inc(p, length('stream'#10));
+  CheckEqual(copy(pdf, p, 48), BinaryOf([
+    $FF, $00, $00, $FF, $00, $00, $00, $00, $FF, $00, $00, $FF,
+    $FF, $00, $00, $FF, $00, $00, $00, $00, $FF, $00, $00, $FF,
+    $FF, $00, $00, $FF, $00, $00, $00, $00, $FF, $00, $00, $FF,
+    $FF, $00, $00, $FF, $00, $00, $00, $00, $FF, $00, $00, $FF]),
+    'bitmap RGB pixels');
 end;
 
 procedure TTestUiPdf.EmfPrinterResZero;
