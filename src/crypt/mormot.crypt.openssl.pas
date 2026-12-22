@@ -2577,6 +2577,8 @@ type
     fGenerateCsr: PX509_REQ;
     function GetMD: PEVP_MD;
     function PubKeyIsA: boolean;
+    function CmsKem(const Message: RawByteString; const Cipher: RawUtf8;
+      Encoding: boolean): RawByteString;
   public
     destructor Destroy; override;
     procedure Clear;
@@ -2674,16 +2676,20 @@ begin
 end;
 
 // oldest OpenSSL may parse the certificate but not decode its subject key
-function X509KemSubject(x: PX509; out spkiDer: RawByteString): TCryptKeyAlgo;
+// optionally retrieve the original DER issuerAndSerialNumber for CMS
+function X509KemSubject(x: PX509; out spkiDer: RawByteString;
+  IssuerSerial: PRawByteString = nil): TCryptKeyAlgo;
 var
-  der, name: RawByteString;
-  inp, cert, tbs, spki, alg, val: TAsnBuffer;
+  der, name, issuerder, serialder: RawByteString;
+  inp, cert, tbs, spki, alg, val, serial, issuer: TAsnBuffer;
   vt, i: integer;
   start: pointer;
   len: PtrInt;
 begin
   result := ckaNone;
   FastAssignNew(spkiDer);
+  if IssuerSerial <> nil then
+    FastAssignNew(IssuerSerial^);
   der := x.ToBinary;
   inp.Data := pointer(der);
   inp.Len := length(der);
@@ -2693,9 +2699,17 @@ begin
   vt := AsnNextDer(tbs, val);
   if vt = ASN1_CTC0 then
     vt := AsnNextDer(tbs, val); // optional version
-  if vt <> ASN1_INT then // serial number
+  if (vt <> ASN1_INT) or
+     (val.Len = 0) then
     exit;
-  for i := 1 to 4 do // signature, issuer, validity, subject
+  serial := val;
+  if AsnNextDer(tbs, val) <> ASN1_SEQ then // signature
+    exit;
+  issuer := tbs;
+  if AsnNextDer(tbs, val) <> ASN1_SEQ then // issuer
+    exit;
+  dec(issuer.Len, tbs.Len);
+  for i := 1 to 2 do // validity, subject
     if AsnNextDer(tbs, val) <> ASN1_SEQ then
       exit;
   start := tbs.Data;
@@ -2707,7 +2721,16 @@ begin
   AsnDecOidBuffer(val.Data, val.Len, RawUtf8(name));
   result := OidToCka(name, '');
   if result in CKA_MLKEM then
-    FastSetRawByteString(spkiDer, start, len - tbs.Len)
+  begin
+    FastSetRawByteString(spkiDer, start, len - tbs.Len);
+    if IssuerSerial <> nil then
+    begin
+      // preserve the Name DER and signed INTEGER bytes (including sign padding)
+      FastSetRawByteString(issuerder, issuer.Data, issuer.Len);
+      AsnTyped(serial.Data, serial.Len, ASN1_INT, serialder);
+      IssuerSerial^ := Asn(ASN1_SEQ, [issuerder, serialder]);
+    end;
+  end
   else
     result := ckaNone;
 end;
@@ -2719,7 +2742,8 @@ begin
   result := X509KemSubject(x, spki) in CKA_MLKEM;
 end;
 
-function X509KemValid(x: PX509; expected: TCryptKeyAlgo): boolean;
+function X509KemValid(x: PX509; expected: TCryptKeyAlgo;
+  IssuerSerial: PRawByteString = nil): boolean;
 var
   loc: integer;
   raw, spki: RawByteString;
@@ -2727,7 +2751,7 @@ begin
   result := false;
   if (x = nil) or
      not (expected in CKA_MLKEM) or
-     (X509KemSubject(x, spki) <> expected) or
+     (X509KemSubject(x, spki, IssuerSerial) <> expected) or
      (length(SeqToEccPubKey(expected, spki)) <> MLKEM_PUBSIZE[expected]) then
     exit; // exact SPKI, including absent parameters and byte-aligned key
   // RFC 9935: keyUsage may be absent, otherwise exactly keyEncipherment:
@@ -3473,12 +3497,112 @@ begin
       result := cvValidSelfSigned
 end;
 
+type
+  // temporary adapters: no key export, re-import or ownership transfer
+  // - the calling TCryptCertOpenSsl keeps both EVP_PKEY handles alive
+  TCryptPublicKeyOpenSslBorrowed = class(TCryptPublicKeyOpenSsl)
+  public
+    constructor Create(cka: TCryptKeyAlgo; key: PEVP_PKEY); reintroduce;
+    destructor Destroy; override;
+  end;
+
+  TCryptPrivateKeyOpenSslBorrowed = class(TCryptPrivateKeyOpenSsl)
+  public
+    constructor Create(cka: TCryptKeyAlgo; key: PEVP_PKEY); reintroduce;
+    destructor Destroy; override;
+  end;
+
+constructor TCryptPublicKeyOpenSslBorrowed.Create(cka: TCryptKeyAlgo;
+  key: PEVP_PKEY);
+begin
+  inherited Create;
+  fKeyAlgo := cka;
+  fPubKey := key;
+end;
+
+destructor TCryptPublicKeyOpenSslBorrowed.Destroy;
+begin
+  fPubKey := nil;
+  inherited Destroy;
+end;
+
+constructor TCryptPrivateKeyOpenSslBorrowed.Create(cka: TCryptKeyAlgo;
+  key: PEVP_PKEY);
+begin
+  inherited Create;
+  fKeyAlgo := cka;
+  fPrivKey := key;
+end;
+
+destructor TCryptPrivateKeyOpenSslBorrowed.Destroy;
+begin
+  fPrivKey := nil; // still owned by the calling TCryptCertOpenSsl
+  inherited Destroy;
+end;
+
+// get the binary SKI from its extension DER, not its formatted hexadecimal text
+function X509KemSubjectKeyID(x: PX509): RawByteString;
+var
+  loc: integer;
+  raw: RawByteString;
+  inp, val: TAsnBuffer;
+begin
+  FastAssignNew(result);
+  loc := X509_get_ext_by_NID(x, NID_subject_key_identifier, -1);
+  if (loc < 0) or
+     (X509_get_ext_by_NID(x, NID_subject_key_identifier, loc) >= 0) then
+    exit;
+  raw := X509_EXTENSION_get_data(X509_get_ext(x, loc)).ToBinary;
+  inp.Data := pointer(raw);
+  inp.Len := length(raw);
+  if (AsnNextDer(inp, val) = ASN1_OCTSTR) and
+     (inp.Len = 0) then
+    FastSetRawByteString(result, val.Data, val.Len);
+end;
+
+function TCryptCertOpenSsl.CmsKem(const Message: RawByteString;
+  const Cipher: RawUtf8; Encoding: boolean): RawByteString;
+var
+  bits: integer;
+  cka: TCryptKeyAlgo;
+  rid: RawByteString;
+  pub: PEVP_PKEY;
+  pk: ICryptPublicKey;
+  key: ICryptPrivateKey;
+begin
+  FastAssignNew(result);
+  bits := CmsKemCipherBits(Cipher);
+  if (bits = 0) or
+     (fX509 = nil) or
+     (not Encoding and (fPrivKey = nil)) then
+    exit;
+  cka := CertAlgo.KeyAlgo;
+  if not X509KemValid(fX509, cka, @rid) then
+    exit;
+  if Encoding then
+  begin
+    pub := fX509.GetPublicKey;
+    if (pub = nil) or
+       not EvpKeyIsA(pub, cka) then
+      exit;
+    pk := TCryptPublicKeyOpenSslBorrowed.Create(cka, pub);
+    result := CmsKemEncrypt(pk, rid, Message, bits);
+  end
+  else if EvpKeyIsA(fPrivKey, cka) and
+          fX509.MatchPrivateKey(fPrivKey) then
+  begin
+    key := TCryptPrivateKeyOpenSslBorrowed.Create(cka, fPrivKey);
+    CmsKemDecrypt(key, rid, X509KemSubjectKeyID(fX509), Message, result, bits);
+  end;
+end;
+
 function TCryptCertOpenSsl.Encrypt(const Message: RawByteString;
   const Cipher: RawUtf8): RawByteString;
 begin
+  FastAssignNew(result);
   if IsKem then
   begin
-    FastAssignNew(result); // await an explicit standard KEM envelope
+    result := CmsKem(Message, Cipher, {encoding=}true);
     exit;
   end;
   if (fX509 <> nil) and
@@ -3489,9 +3613,7 @@ begin
       result := fX509.GetPublicKey.RsaSeal(
         EVP_get_cipherbyname(pointer(Cipher)), Message)
     else if AsymAlgo = caaES256 then
-      result := EciesSeal(Cipher, GetEs256Public(fX509.GetPublicKey), Message)
-  else
-    FastAssignNew(result);
+      result := EciesSeal(Cipher, GetEs256Public(fX509.GetPublicKey), Message);
 end;
 
 function TCryptCertOpenSsl.Decrypt(const Message: RawByteString;
@@ -3501,7 +3623,10 @@ var
 begin
   FastAssignNew(result);
   if IsKem then
-    exit; // await an explicit standard KEM envelope
+  begin
+    result := CmsKem(Message, Cipher, {encoding=}false);
+    exit;
+  end;
   if (fPrivKey <> nil) and
      (Cipher <> '') and
      ((fX509 = nil) or

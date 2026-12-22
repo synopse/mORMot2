@@ -9,6 +9,7 @@ unit mormot.crypt.factory;
    High-Level Cryptographic Algorithms Factories shared by all framework units
     - Rnd/Hash/Sign/Cipher/Asym/Cert/Store High-Level Algorithms Factories
     - Key and Certificate Aware PEM/DER Helpers
+    - RFC 9629 / RFC 9936 CMS ML-KEM AuthEnvelopedData
 
    Uses optimized mormot.crypt.core.pas and mormot.crypt.secure.pas for the
    actual cryptographic process; the algorithm providers (mormot.crypt.ecc,
@@ -1165,21 +1166,28 @@ type
     // - is implemented by default as a wrapper to GetKeyParams() results
     function JwkCompute: RawUtf8;
     /// encrypt a message using the public key of this certificate
-    // - only RSA and ES256 algorithms do support this method by now
+    // - RSA, ES256 and ML-KEM certificates support this method
     // - 'x509-rs*' and 'x509-ps*' RSA algorithms use an OpenSSL Envelope key
     // transport then our EVP_PKEY.RsaSeal encoding (or TRsa.Seal)
     // - both 'x509-es256' and 'syn-es256' use our EciesSeal() ES256 encoding
+    // - 'x509-ml-kem-*' use RFC 9629/9936 CMS AuthEnvelopedData with
+    // 'aes-128-gcm' or 'aes-256-gcm' explicitly selected (not the CTR default)
     // - returns '' if this feature is not supported
-    // - certificate should have cuDataEncipherment or cuEncipherOnly usage
+    // - certificate should have cuDataEncipherment or cuEncipherOnly usage,
+    // or cuKeyEncipherment for ML-KEM; caller must validate trust and dates
     function Encrypt(const Message: RawByteString;
       const Cipher: RawUtf8 = 'aes-128-ctr'): RawByteString;
     /// decrypt a message using the private key of this certificate
-    // - not all algorithms support key transport, only RSA and ES256 by now
+    // - not all algorithms support encryption: RSA, ES256 and ML-KEM do
     // - 'x509-rs*' and 'x509-ps*' RSA algorithms use an OpenSSL Envelope key
     // transport then our EVP_PKEY.RsaOpen decoding (or TRsa.Open)
     // - both 'x509-es256' and 'syn-es256' use our EciesOpen() ES256 decoding
+    // - 'x509-ml-kem-*' authenticate and decrypt the RFC 9629/9936 CMS
+    // envelope with the explicitly selected 'aes-128-gcm' or 'aes-256-gcm'
+    // (must match the content cipher); requires the recipient certificate
     // - returns '' if this feature is not supported, or Message is incorrect
-    // - certificate should have cuDataEncipherment or cuDecipherOnly usage
+    // - certificate should have cuDataEncipherment or cuDecipherOnly usage,
+    // or cuKeyEncipherment for ML-KEM
     function Decrypt(const Message: RawByteString;
       const Cipher: RawUtf8 = 'aes-128-ctr'): RawByteString;
     /// compute a shared secret from the private key of this certificate and the
@@ -2177,6 +2185,31 @@ function WinX509Parse(const Cert: RawByteString; out Info: TX509Parsed): boolean
 procedure WinInfoToParse(const c: TWinCertInfo; out Info: TX509Parsed);
 
 {$endif OSWINDOWS}
+
+
+{ **************** RFC 9629 / RFC 9936 CMS ML-KEM AuthEnvelopedData }
+
+/// map 'aes-128-gcm' or 'aes-256-gcm' to the CMS content key size
+// - returns 0 for an unsupported cipher, e.g. the legacy CTR default
+function CmsKemCipherBits(const Cipher: RawUtf8): integer;
+
+/// encrypt id-data into a single-recipient DER CMS AuthEnvelopedData
+// - Key is an ML-KEM public key, IssuerSerial is the DER issuerAndSerialNumber
+// - caller must check certificate trust, dates, usage and key association
+// - returns '' on failure; provider exceptions may propagate
+function CmsKemEncrypt(const Key: ICryptPublicKey;
+  const IssuerSerial, Message: RawByteString; KeyBits: integer = 256): RawByteString;
+
+/// authenticate and decrypt the supported single-recipient DER CMS profile
+// - caller must check certificate usage and that Key matches its public key
+// - IssuerSerial is the DER issuerAndSerialNumber, SubjectKeyID the raw SKI;
+// use '' for an unavailable identifier (the received identifier must match)
+// - KeyBits = 0 accepts both AES-GCM sizes; otherwise requires exact match
+// - returns false and no plaintext on failure; true also supports empty plaintext
+// - Message and Cms must be distinct variables; provider exceptions may propagate
+function CmsKemDecrypt(const Key: ICryptPrivateKey;
+  const IssuerSerial, SubjectKeyID, Cms: RawByteString;
+  out Message: RawByteString; KeyBits: integer = 0): boolean;
 
 
 implementation
@@ -5307,7 +5340,7 @@ end;
 
 function ParsedToText(const c: TX509Parsed): RawUtf8;
 
-  procedure KeyUsage(l, h: TCryptCertUsage; const ext: RawUtf8);
+  procedure AppendKeyUsage(l, h: TCryptCertUsage; const ext: RawUtf8);
   var
     cu: TCryptCertUsage;
     usage: RawUtf8;
@@ -5350,8 +5383,8 @@ begin
     exit;
   // append the X.509 v3 known extensions
   Append(result, '  X509v3 extensions:'#13#10);
-  KeyUsage(cuCrlSign,   cuDigitalSignature, 'Key Usage: critical');
-  KeyUsage(cuTlsServer, cuTimestamp,        'Extended Key Usage:');
+  AppendKeyUsage(cuCrlSign,   cuDigitalSignature, 'Key Usage: critical');
+  AppendKeyUsage(cuTlsServer, cuTimestamp,        'Extended Key Usage:');
   if cuCA in c.Usage then
     bits := 'TRUE'
   else
@@ -5408,8 +5441,302 @@ end;
 {$endif OSWINDOWS}
 
 
+{ **************** RFC 9629 / RFC 9936 CMS ML-KEM AuthEnvelopedData }
+
+const
+  CMS_OID_AUTHENV = '1.2.840.113549.1.9.16.1.23';
+  CMS_OID_KEMORI  = '1.2.840.113549.1.9.16.13.3';
+  CMS_OID_DATA    = '1.2.840.113549.1.7.1';
+  CMS_OID_HKDF256 = '1.2.840.113549.1.9.16.3.28';
+  CMS_OID_WRAP128 = '2.16.840.1.101.3.4.1.5';
+  CMS_OID_WRAP256 = '2.16.840.1.101.3.4.1.45';
+  CMS_OID_GCM128  = '2.16.840.1.101.3.4.1.6';
+  CMS_OID_GCM256  = '2.16.840.1.101.3.4.1.46';
+
+var
+  CMS_AUTHENV, CMS_KEMORI, CMS_DATA, CMS_HKDF256,
+  CMS_WRAP128, CMS_WRAP256, CMS_GCM128, CMS_GCM256: TAsnObject;
+
+function CmsKemCipherBits(const Cipher: RawUtf8): integer;
+begin
+  if Cipher = 'aes-128-gcm' then
+    result := 128
+  else if Cipher = 'aes-256-gcm' then
+    result := 256
+  else
+    result := 0;
+end;
+
+// RFC 9936 mandatory-to-implement key wrapping profile
+function CmsKemWrap(cka: TCryptKeyAlgo; out len: integer): TAsnObject;
+begin
+  if cka = ckaMlKem512 then
+  begin
+    len := 16;
+    result := CMS_WRAP128;
+  end
+  else
+  begin
+    len := 32;
+    result := CMS_WRAP256;
+  end;
+end;
+
+// exact DER comparison of one bounded TLV (including AlgorithmIdentifier params)
+function CmsNextMatch(var inp: TAsnBuffer; const der: RawByteString): boolean;
+var
+  p: pointer;
+  len: PtrInt;
+  v: TAsnBuffer;
+begin
+  p := inp.Data;
+  len := inp.Len;
+  result := (AsnNextDer(inp, v) > 0) and
+            (len - inp.Len = length(der)) and
+            CompareMem(p, pointer(der), length(der));
+end;
+
+// outer shape of issuerAndSerialNumber; Name policy belongs to the certificate
+function CmsKemIssuerSerialValid(const der: RawByteString): boolean;
+var
+  inp, seq, val: TAsnBuffer;
+begin
+  inp.Data := pointer(der);
+  inp.Len := length(der);
+  result := (AsnNextDer(inp, seq) = ASN1_SEQ) and
+            (inp.Len = 0) and
+            (AsnNextDer(seq, val) = ASN1_SEQ) and
+            (AsnNextDer(seq, val) = ASN1_INT) and
+            (val.Len > 0) and
+            (seq.Len = 0);
+end;
+
+function CmsKemEncrypt(const Key: ICryptPublicKey;
+  const IssuerSerial, Message: RawByteString; KeyBits: integer): RawByteString;
+var
+  cka: TCryptKeyAlgo;
+  ct, secret, kek, cek, nonce, cipher, wrap, info, ori, alg, wrapped,
+  mac: RawByteString;
+  keklen: integer;
+  tag: TAesBlock;
+  gcm: TAesGcmEngine;
+begin
+  FastAssignNew(result);
+  if (Key = nil) or
+     not CmsKemIssuerSerialValid(IssuerSerial) or
+     ((KeyBits <> 128) and (KeyBits <> 256)) then
+    exit;
+  cka := Key.KeyAlgo;
+  if not (cka in CKA_MLKEM) then
+    exit;
+  wrap := CmsKemWrap(cka, keklen);
+  info := Asn(ASN1_SEQ, [wrap, Asn(keklen)]);
+  try
+    if not Key.Encapsulate(ct, secret) or
+       (length(ct) <> MLKEM_CIPHERSIZE[cka]) or
+       (length(secret) <> MLKEM_SECRETSIZE) then
+      exit;
+    kek := Hkdf(saSha256, secret, '', info, keklen);
+    if length(kek) <> keklen then
+      exit;
+    TAesPrng.Main.FillRandomVar(cek, KeyBits shr 3);
+    wrapped := AesKeyWrap(kek, cek);
+    if length(wrapped) <> length(cek) + 8 then
+      exit;
+    TAesPrng.Main.FillRandomVar(nonce, 12);
+    FastNewRawByteString(cipher, length(Message));
+    if not gcm.FullEncryptAndAuthenticate(pointer(cek)^, KeyBits,
+      pointer(nonce), nil, pointer(Message), pointer(cipher),
+      length(nonce), 0, length(Message), tag) then
+      exit;
+    // OtherRecipientInfo [4] IMPLICIT, not an EXPLICIT SEQUENCE
+    ori := Asn(ASN1_CTC4, [
+             CMS_KEMORI,
+             Asn(ASN1_SEQ, [
+               Asn(0), IssuerSerial, CkaToSeq(cka), AsnOctStr(ct), CMS_HKDF256,
+               Asn(keklen), wrap, AsnOctStr(wrapped)])]);
+    if KeyBits = 128 then
+      alg := CMS_GCM128
+    else
+      alg := CMS_GCM256;
+    alg := Asn(ASN1_SEQ, [alg, Asn(ASN1_SEQ, [AsnOctStr(nonce), Asn(16)])]);
+    AsnTyped(@tag, SizeOf(tag), ASN1_OCTSTR, mac);
+    // ContentInfo containing AuthEnvelopedData: id-data needs no authAttrs
+    result := Asn(ASN1_SEQ, [
+                CMS_AUTHENV,
+                Asn(ASN1_CTC0, [
+                  Asn(ASN1_SEQ, [
+                    Asn(0),
+                    Asn(ASN1_SETOF, [ori]),
+                    Asn(ASN1_SEQ, [
+                      CMS_DATA, alg, AsnTyped(cipher, ASN1_CTX0)]),
+                    mac])])]);
+  finally
+    FillZero(secret);
+    FillZero(kek);
+    FillZero(cek);
+    FillCharFast(gcm, SizeOf(gcm), 0);
+  end;
+end;
+
+function CmsKemDecrypt(const Key: ICryptPrivateKey;
+  const IssuerSerial, SubjectKeyID, Cms: RawByteString;
+  out Message: RawByteString; KeyBits: integer): boolean;
+var
+  cka: TCryptKeyAlgo;
+  inp, root, env, recips, ori, kri, enc, alg, params, nonce, ct, tag,
+  tmp, ukm, ukmraw: TAsnBuffer;
+  wrap, kemct, wrapped, info, ukmder, secret, kek, cek, plain: RawByteString;
+  keklen, ceklen, taglen, vt: integer;
+  gcm: TAesGcmEngine;
+begin
+  result := false;
+  FastAssignNew(Message);
+  if Key = nil then
+    exit;
+  cka := Key.KeyAlgo;
+  if not (cka in CKA_MLKEM) then
+    exit;
+  wrap := CmsKemWrap(cka, keklen);
+  inp.Data := pointer(Cms);
+  inp.Len := length(Cms);
+  if (AsnNextDer(inp, root) <> ASN1_SEQ) or
+     (inp.Len <> 0) or
+     not CmsNextMatch(root, CMS_AUTHENV) or
+     (AsnNextDer(root, env) <> ASN1_CTC0) or
+     (root.Len <> 0) or
+     (AsnNextDer(env, root) <> ASN1_SEQ) or
+     (env.Len <> 0) or
+     not CmsNextMatch(root, Asn(0)) or
+     (AsnNextDer(root, recips) <> ASN1_SETOF) or
+     (AsnNextDer(recips, ori) <> ASN1_CTC4) or
+     (recips.Len <> 0) or
+     not CmsNextMatch(ori, CMS_KEMORI) or
+     (AsnNextDer(ori, kri) <> ASN1_SEQ) or
+     (ori.Len <> 0) or
+     not CmsNextMatch(kri, Asn(0)) then
+    exit;
+  if kri.Len = 0 then
+    exit;
+  vt := PByte(kri.Data)^;
+  case vt of
+    ASN1_SEQ:
+      if not CmsKemIssuerSerialValid(IssuerSerial) or
+         not CmsNextMatch(kri, IssuerSerial) then
+        exit;
+    ASN1_CTX0:
+      if (SubjectKeyID = '') or
+         not CmsNextMatch(kri, AsnTyped(SubjectKeyID, ASN1_CTX0)) then
+        exit;
+  else
+    exit;
+  end;
+  if not CmsNextMatch(kri, CkaToSeq(cka)) or
+     (AsnNextDer(kri, tmp) <> ASN1_OCTSTR) or
+     (tmp.Len <> MLKEM_CIPHERSIZE[cka]) then
+    exit;
+  FastSetRawByteString(kemct, tmp.Data, tmp.Len);
+  if not CmsNextMatch(kri, CMS_HKDF256) or
+     not CmsNextMatch(kri, Asn(keklen)) then
+    exit;
+  // optional user keying material is included verbatim in DER KDF info
+  if (kri.Len > 0) and
+     (PByte(kri.Data)^ = ASN1_CTC0) then
+  begin
+    ukmraw := kri;
+    if (AsnNextDer(kri, ukm) <> ASN1_CTC0) or
+       (AsnNextDer(ukm, tmp) <> ASN1_OCTSTR) or
+       (ukm.Len <> 0) then
+      exit;
+    FastSetRawByteString(ukmder, ukmraw.Data, ukmraw.Len - kri.Len);
+  end;
+  if not CmsNextMatch(kri, wrap) or
+     (AsnNextDer(kri, tmp) <> ASN1_OCTSTR) or
+     ((tmp.Len <> 24) and (tmp.Len <> 40)) or
+     (kri.Len <> 0) then
+    exit;
+  FastSetRawByteString(wrapped, tmp.Data, tmp.Len);
+  if (AsnNextDer(root, enc) <> ASN1_SEQ) or
+     not CmsNextMatch(enc, CMS_DATA) or
+     (AsnNextDer(enc, alg) <> ASN1_SEQ) then
+    exit;
+  // save position because CmsNextMatch consumes a TLV even if not equal
+  tmp := alg;
+  if CmsNextMatch(alg, CMS_GCM128) then
+    ceklen := 16
+  else
+  begin
+    alg := tmp;
+    if not CmsNextMatch(alg, CMS_GCM256) then
+      exit;
+    ceklen := 32;
+  end;
+  if ((KeyBits <> 0) and
+      (KeyBits <> ceklen shl 3)) or
+     (length(wrapped) <> ceklen + 8) or
+     (AsnNextDer(alg, params) <> ASN1_SEQ) or
+     (alg.Len <> 0) or
+     (AsnNextDer(params, nonce) <> ASN1_OCTSTR) or
+     (nonce.Len <> 12) then
+    exit;
+  taglen := 12; // RFC 5084 DEFAULT aes-ICVlen
+  if params.Len <> 0 then
+  begin
+    if (AsnNextDer(params, tmp) <> ASN1_INT) or
+       (tmp.Len <> 1) or
+       (params.Len <> 0) then
+      exit;
+    taglen := PByte(tmp.Data)^;
+    if (taglen < 12) or
+       (taglen > 16) then
+      exit;
+  end;
+  if (AsnNextDer(enc, ct) <> ASN1_CTX0) or
+     (enc.Len <> 0) or
+     (AsnNextDer(root, tag) <> ASN1_OCTSTR) or
+     (tag.Len <> taglen) or
+     (root.Len <> 0) then
+    exit; // no detached content or attributes in this profile
+  info := Asn(ASN1_SEQ, [wrap, Asn(keklen), ukmder]);
+  try
+    if not Key.Decapsulate(kemct, secret) or
+       (length(secret) <> MLKEM_SECRETSIZE) then
+      exit;
+    kek := Hkdf(saSha256, secret, '', info, keklen);
+    if length(kek) <> keklen then
+      exit;
+    cek := AesKeyUnwrap(kek, wrapped);
+    if length(cek) <> ceklen then
+      exit; // also detects ML-KEM implicit rejection
+    FastNewRawByteString(plain, ct.Len);
+    if not gcm.FullDecryptAndVerify(pointer(cek)^, ceklen shl 3,
+             nonce.Data, nil, ct.Data, pointer(plain), tag.Data,
+             nonce.Len, 0, ct.Len, tag.Len) then
+      exit;
+    Message := plain;
+    result := true;
+  finally
+    if not result then
+      FillZero(plain);
+    FillZero(secret);
+    FillZero(kek);
+    FillZero(cek);
+    FillCharFast(gcm, SizeOf(gcm), 0);
+  end;
+end;
+
+
 procedure InitializeUnit;
 begin
+  // pre-compute some OID as raw ObjectID/SEQ binary
+  AsnOid(CMS_OID_AUTHENV, CMS_AUTHENV);
+  AsnOid(CMS_OID_KEMORI, CMS_KEMORI);
+  AsnOid(CMS_OID_DATA, CMS_DATA);
+  CMS_HKDF256 := AsnSeq(AsnOid(CMS_OID_HKDF256));
+  CMS_WRAP128 := AsnSeq(AsnOid(CMS_OID_WRAP128));
+  CMS_WRAP256 := AsnSeq(AsnOid(CMS_OID_WRAP256));
+  AsnOid(CMS_OID_GCM128, CMS_GCM128);
+  AsnOid(CMS_OID_GCM256, CMS_GCM256);
   // Rnd/Sign/Hash/Cipher/Asym/Cert/Store are registered in GlobalCryptAlgoInit
   {$ifdef OSWINDOWS}
   X509Parse         := @WinX509Parse; // use mormot.lib.sspi.pas WinCertDecode()

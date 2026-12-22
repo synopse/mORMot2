@@ -5773,10 +5773,14 @@ const
     '0LhBb2HECoJ8VcHAaW6FXHllMD0GCSqGSIb3DQEHATAbBglghkgBZQMEAQYwDgQMAAEC' +
     'AwQFBgcICQoLgBPGJ+ruB3WTdC+3B+tDzwQox0d9BAzz+XWpYsktEdaaTCw=';
 var
-  ca, cert: ICryptCert;
+  ca, cert, pub, other: ICryptCert;
+  {$ifdef USE_OPENSSL}
+  osl: ICryptCert;
+  {$endif USE_OPENSSL}
   key, wrong: ICryptPrivateKey;
   x: TX509;
-  cms, second, plain, priv, msg, bad: RawByteString;
+  cms, second, plain, priv, msg, bad, rid, ski: RawByteString;
+  cipher, mismatch: RawUtf8;
   bits, i: integer;
 
   procedure Reject(const data: RawByteString; const reason: string);
@@ -5812,6 +5816,33 @@ begin
       CheckEqual(plain, 'Hello, world!');
       Check(X509CmsKemDecrypt(x, key, Base64ToBin(UKM_CMS), plain), 'UKM/default tag');
       CheckEqual(plain, 'UKM and default tag');
+      // The factory accepts the raw SKI with no native TX509 dependency.
+      ski := HumanHexToBin(x.Signed.Extension[xeSubjectKeyIdentifier]);
+      Check(CmsKemDecrypt(key, '', ski, cms, plain, 128), 'CMS factory RFC 9936');
+      CheckEqual(plain, 'Hello, world!');
+      Check(not CmsKemDecrypt(key, '', ski + #0, cms, plain), 'CMS wrong SKI');
+      CheckEqual(plain, '');
+      cert := X509Load(Base64ToBin(RFC_CERT));
+      if not CheckFailed(cert <> nil, 'CMS native RFC certificate') then
+        if not CheckFailed(cert.Load(Base64ToBin(RFC_KEY), cccPrivateKeyOnly),
+            'CMS native RFC key') then
+          CheckEqual(cert.Decrypt(cms, 'aes-128-gcm'), 'Hello, world!');
+      {$ifdef USE_OPENSSL}
+      if CryptPrivateKey[cka] = TCryptPrivateKeyOpenSsl then
+      begin
+        osl := OpenSslLoad(Base64ToBin(RFC_CERT));
+        if not CheckFailed(osl <> nil, 'CMS OpenSSL RFC certificate') then
+          if not CheckFailed(osl.Load(Base64ToBin(RFC_KEY), cccPrivateKeyOnly),
+              'CMS OpenSSL RFC key') then
+          begin
+            CheckEqual(osl.Decrypt(cms, 'aes-128-gcm'), 'Hello, world!',
+              'CMS OpenSSL RFC 9936 SKI');
+            CheckEqual(osl.Decrypt(Base64ToBin(UKM_CMS), 'aes-128-gcm'),
+              'UKM and default tag', 'CMS OpenSSL UKM/default tag');
+          end;
+        osl := nil;
+      end;
+      {$endif USE_OPENSSL}
       // fixed offsets from Appendix C (Pascal strings are 1-based)
       Corrupt(26 + 2, 'CMS version');
       Corrupt(59, 'recipient SKI');
@@ -5836,11 +5867,28 @@ begin
     if CheckFailed(cert <> nil, 'CMS recipient') or
        CheckFailed(x.LoadFromDer(cert.Save), 'CMS certificate') then
       exit;
+    pub := X509Load(cert.Save);
+    other := CryptCertX509Kem[cka].Generate([cuKeyEncipherment], 'cms-other', ca);
+    if CheckFailed(pub <> nil, 'CMS public certificate') or
+       CheckFailed(other <> nil, 'CMS other recipient') then
+      exit;
+    rid := Asn(ASN1_SEQ, [x.Signed.Issuer.ToBinary,
+                          AsnTyped(x.Signed.SerialNumber, ASN1_INT)]);
     key := CryptPrivateKey[cka].Create;
     priv := cert.GetPrivateKey;
     try
       if CheckFailed(key.Load(cka, x.PublicKey, priv, ''), 'CMS private key') then
         exit;
+      {$ifdef USE_OPENSSL}
+      if CryptPrivateKey[cka] = TCryptPrivateKeyOpenSsl then
+      begin
+        osl := OpenSslLoad(cert.Save);
+        if CheckFailed(osl <> nil, 'CMS OpenSSL certificate') then
+          exit;
+        if CheckFailed(osl.Load(priv, cccPrivateKeyOnly), 'CMS OpenSSL key') then
+          exit;
+      end;
+      {$endif USE_OPENSSL}
     finally
       FillZero(priv);
     end;
@@ -5849,23 +5897,84 @@ begin
     for i := 0 to 1 do
     begin
       bits := 128 shl i;
+      if i = 0 then
+      begin
+        cipher := 'aes-128-gcm';
+        mismatch := 'aes-256-gcm';
+      end
+      else
+      begin
+        cipher := 'aes-256-gcm';
+        mismatch := 'aes-128-gcm';
+      end;
       msg := 'binary CMS'#0#1#$7f + RandomAnsi7(1025);
       cms := X509CmsKemEncrypt(x, msg, bits);
       if CheckFailed(cms <> '', 'CMS encrypt') then
         exit;
-      second := X509CmsKemEncrypt(x, msg, bits);
+      second := CmsKemEncrypt(x.PublicKey, rid, msg, bits);
+      Check(second <> '', 'CMS factory encrypt');
       Check(second <> cms, 'fresh CEK/nonce/encapsulation');
+      Check(CmsKemDecrypt(key, rid, '', second, plain, bits), 'CMS factory decrypt');
+      CheckEqual(plain, msg);
+      Check(not CmsKemDecrypt(key, rid + #0, '', second, plain), 'CMS wrong RID');
+      CheckEqual(plain, '');
       Check(X509CmsKemDecrypt(x, key, cms, plain, bits), 'CMS decrypt');
       Check(plain = msg, 'CMS plaintext');
+      // Both ICryptCert wrappers must use the exact same standard DER format.
+      CheckEqual(cert.Decrypt(cms, cipher), msg, 'CMS native decrypt');
+      second := pub.Encrypt(msg, cipher);
+      Check(second <> '', 'CMS native encrypt');
+      Check(X509CmsKemDecrypt(x, key, second, plain, bits), 'CMS native wire');
+      CheckEqual(plain, msg);
+      CheckEqual(cert.Decrypt(second, cipher), msg);
+      CheckEqual(pub.Decrypt(second, cipher), '', 'CMS public only');
+      CheckEqual(other.Decrypt(second, cipher), '', 'CMS other recipient');
+      CheckEqual(cert.Decrypt(second, mismatch), '', 'CMS cipher mismatch');
+      {$ifdef USE_OPENSSL}
+      if osl <> nil then
+      begin
+        CheckEqual(osl.Decrypt(second, cipher), msg, 'CMS native to OpenSSL');
+        CheckEqual(osl.Decrypt(cms, cipher), msg, 'CMS codec to OpenSSL');
+        second := osl.Encrypt(msg, cipher);
+        Check(second <> '', 'CMS OpenSSL encrypt');
+        CheckEqual(osl.Decrypt(second, cipher), msg, 'CMS OpenSSL roundtrip');
+        CheckEqual(cert.Decrypt(second, cipher), msg, 'CMS OpenSSL to native');
+        CheckEqual(osl.Decrypt(second, mismatch), '', 'CMS OpenSSL mismatch');
+        CheckEqual(osl.Decrypt(second + #0, cipher), '', 'CMS OpenSSL trailing');
+        if second <> '' then
+        begin
+          second[length(second)] := AnsiChar(ord(second[length(second)]) xor 1);
+          CheckEqual(osl.Decrypt(second, cipher), '', 'CMS OpenSSL tamper');
+        end;
+        // The temporary adapters must not release either EVP_PKEY.
+        CheckEqual(osl.Decrypt(cms, cipher), msg, 'CMS borrowed key still valid');
+        CheckEqual(cert.Decrypt(osl.Encrypt(msg, cipher), cipher), msg,
+          'CMS borrowed public key still valid');
+      end;
+      {$endif USE_OPENSSL}
       Check(not X509CmsKemDecrypt(x, wrong, cms, plain), 'wrong key');
       Check(plain = '');
       Corrupt(length(cms), 'tampered GCM tag');
+      CheckEqual(cert.Decrypt(bad, cipher), '', 'CMS native tamper');
       Reject(cms + #0, 'trailing CMS');
       cms := X509CmsKemEncrypt(x, '', bits);
       Check(cms <> '', 'empty content encrypt');
       Check(X509CmsKemDecrypt(x, key, cms, plain, bits), 'empty content decrypt');
       Check(plain = '');
     end;
+    CheckEqual(cert.Encrypt(msg), '', 'CMS no implicit CTR');
+    CheckEqual(cert.Encrypt(msg, 'aes-192-gcm'), '', 'CMS unsupported GCM');
+    CheckEqual(cert.Decrypt(cms), '', 'CMS no implicit CTR decrypt');
+    {$ifdef USE_OPENSSL}
+    if osl <> nil then
+    begin
+      CheckEqual(osl.Encrypt(msg), '', 'CMS OpenSSL no implicit CTR');
+      CheckEqual(osl.Encrypt(msg, 'aes-192-gcm'), '', 'CMS OpenSSL unsupported GCM');
+      CheckEqual(osl.Decrypt(cms), '', 'CMS OpenSSL no implicit CTR decrypt');
+    end;
+    {$endif USE_OPENSSL}
+    CheckEqual(CmsKemEncrypt(x.PublicKey, rid + #0, msg), '', 'CMS invalid RID');
+    CheckEqual(CmsKemEncrypt(nil, rid, msg), '', 'CMS nil public key');
     Check(X509CmsKemEncrypt(x, msg, 192) = '', 'unsupported GCM');
     Check(X509CmsKemEncrypt(nil, msg) = '', 'nil recipient');
     Check(not X509CmsKemDecrypt(x, nil, cms, plain), 'nil private key');

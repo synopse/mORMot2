@@ -52,11 +52,9 @@ Authentication and Security types shared by all framework units.
 ### mormot.crypt.factory
 
 High-Level Cryptographic Algorithms Factories shared by all framework units.
-- `ICryptHash`/`ICryptCipher`/`ICryptCert`/`ICryptStore` interfaces and their `TCrypt*` abstract classes
 - `Rnd`/`Hash`/`Sign`/`Cipher`/`Asym`/`Cert`/`Store` High-Level Algorithms Factories
-- Algorithm registration, as used by the `mormot.crypt.ecc`/`rsa`/`x509`/`openssl`/`pkcs11`/`win` providers
-- `TCryptCertCache`/`TCryptCertList` certificates collections and `TCryptCertPerUsage` lookup
-- Key and Certificate aware PEM/DER helpers, e.g. `X509PubKeyToDer`, `PrivateKeyToPkcs8`, `TX509Parsed` and the `X509Parse` hook
+- Key and Certificate Aware PEM/DER Helpers
+- RFC 9629 / RFC 9936 CMS ML-KEM AuthEnvelopedData
 
 ### mormot.crypt.ecc256r1
 
