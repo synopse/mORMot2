@@ -500,7 +500,10 @@ end;
 
 function TWrapperContextRest.CustomType(rtti: TRttiCustom): TWrapperType;
 begin
-  result := TYPES_ORM[GetOrmFieldType(rtti.Info)];
+  if rtti.Info = nil then // e.g. nested array defined from text
+    result := wUnknown
+  else
+    result := TYPES_ORM[GetOrmFieldType(rtti.Info)];
 end;
 
 procedure TWrapperContextRest.AfterContextSet(rtti: TRttiCustom;
