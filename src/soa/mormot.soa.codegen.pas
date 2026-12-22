@@ -500,7 +500,8 @@ end;
 
 function TWrapperContextRest.CustomType(rtti: TRttiCustom): TWrapperType;
 begin
-  if rtti.Info = nil then // e.g. nested array defined from text
+  if (rtti.Info = nil) or // e.g. nested array defined from text
+     (rtti.Parser = ptRawJson) then // not oftUtf8Text
     result := wUnknown
   else
     result := TYPES_ORM[GetOrmFieldType(rtti.Info)];

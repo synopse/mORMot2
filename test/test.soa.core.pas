@@ -2089,6 +2089,7 @@ type
       Sku: RawUtf8;
       Qty: integer;
     end;
+    Extra: RawJson;
   end;
 
   INestedOrder = interface(IInvokable)
@@ -2120,7 +2121,7 @@ var
 begin
   // the nested array of a record registered from text has no TRttiCustom.Info
   Rtti.RegisterFromText(TypeInfo(TNestedOrder),
-    'Id:Int64 Lines:[Sku:RawUtf8 Qty:integer]');
+    'Id:Int64 Lines:[Sku:RawUtf8 Qty:integer] Extra:RawJson');
   server := TRestServerFullMemory.CreateWithOwnModel([]);
   try
     Check(server.ServiceRegister(TServiceNestedOrder,
@@ -2130,7 +2131,7 @@ begin
       'result Result: TNestedOrder; )' +
       '|T2=Sku: RawUtf8; Qty: Integer; ' +
       '|TNestedOrder=Id: Int64; Lines: TLines1; ' +
-      '[Sku: RawUtf8; Qty: Integer; ]');
+      '[Sku: RawUtf8; Qty: Integer; ]Extra: RawJson; ');
   finally
     server.Free;
   end;
