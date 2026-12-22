@@ -62,7 +62,7 @@ function Pkcs11SetPssParams(Algo: TCryptAsymAlgo;
 function Pkcs11KeyAlgorithm(const obj: TPkcs11Object): TXPublicKeyAlgorithm;
 
 /// properly extract the raw public-key material from a given slot
-// - CKA_VALUE is not the public-key material of CKO_PUBLIC_KEY
+// - PQC public keys use CKA_VALUE if CKA_PUBLIC_KEY_INFO is unavailable
 function Pkcs11PublicKey(Engine: TPkcs11; const StorageID: TPkcs11ObjectID;
   xka: TXPublicKeyAlgorithm): RawByteString;
 
@@ -81,11 +81,17 @@ type
   // - inherit from ICryptCert so has all the main Certificates methods
   // - as implemented by TCryptCertPkcs11 instances
   // - values are retrieved in the constructor - may have changed on HW
+  // - pure ML-DSA and ML-KEM require the corresponding PKCS#11 v3.2 token
+  // mechanisms on Windows or POSIX (not tied to a specific OS version)
+  // - ML-KEM needs C_DecapsulateKey and a token allowing the per-message shared
+  // secret to be read from a temporary extractable session object; the
+  // long-term private key stays inside the token
   ICryptCertPkcs11 = interface(ICryptCert)
     /// change the high-level asymmetric algorithm used for this certificate
     // - by default, it is guessed with 256-bit RSA hash via XKA_TO_CAA[] lookup
     // - you can refine the expected hash algorithm used for Verify/Sign
     // - by design, any key algorithm switch (e.g. from RSA to ECC) will fail
+    // - ML-KEM has no signature algorithm
     procedure SetAsymAlgo(caa: TCryptAsymAlgo);
     /// set the PIN code to be used to access the CKO_PRIVATE_KEY object
     // - same as Load('', cccPrivateKeyOnly, PinCode)
@@ -279,7 +285,7 @@ implementation
 
 const
   /// the CK_MECHANISM for each high-level Framework algorithm
-  // - the hash is made on SW side, before calling the PKCS#11 library
+  // - classical hashes are made on SW side; ML-DSA signs the message itself
   CAA_TO_CKM: array[TCryptAsymAlgo] of CK_MECHANISM_TYPE = (
     CKM_ECDSA,        // caaES256
     CKM_ECDSA,        // caaES384
@@ -292,9 +298,9 @@ const
     CKM_RSA_PKCS_PSS, // caaPS384
     CKM_RSA_PKCS_PSS, // caaPS512
     CKM_EDDSA,        // caaEdDSA
-    CKM_none,         // caaMlDsa44 is not supported yet
-    CKM_none,         // caaMlDsa65
-    CKM_none);        // caaMlDsa87
+    CKM_ML_DSA,       // caaMlDsa44
+    CKM_ML_DSA,       // caaMlDsa65
+    CKM_ML_DSA);      // caaMlDsa87
 
   /// the DER encoding of an ANSI X9.62 OID to be supplied as CKA_EC_PARAMS
   // - see e.g. openssl ecparam -name prime256v1 -outform DER | hexdump -C
@@ -396,12 +402,48 @@ begin
     end;
 end;
 
+// PQC keys are identified by their key type and actual parameter set, not
+// by CKA_MODULUS_BITS or the X.509 issuer's signature algorithm
+function Pkcs11PqcKeyAlgorithm(Engine: TPkcs11;
+  obj: CK_OBJECT_HANDLE): TXPublicKeyAlgorithm;
+var
+  raw: RawByteString;
+  kt, param: CK_ULONG;
+begin
+  result := xkaNone;
+  if obj = CK_INVALID_HANDLE then
+    exit;
+  raw := Engine.SessionGetAttribute(obj, CKA_KEY_TYPE);
+  if length(raw) <> SizeOf(kt) then
+    exit;
+  kt := CK_ULONG_PTR(pointer(raw))^;
+  if not (ToCKK(kt) in [CKK_ML_DSA, CKK_ML_KEM]) then
+    exit;
+  raw := Engine.SessionGetAttribute(obj, CKA_PARAMETER_SET);
+  if length(raw) <> SizeOf(param) then
+    exit;
+  param := CK_ULONG_PTR(pointer(raw))^;
+  if ToCKK(kt) = CKK_ML_DSA then
+    case param of
+      CKP_ML_DSA_44: result := xkaMlDsa44;
+      CKP_ML_DSA_65: result := xkaMlDsa65;
+      CKP_ML_DSA_87: result := xkaMlDsa87;
+    end
+  else
+    case param of
+      CKP_ML_KEM_512:  result := xkaMlKem512;
+      CKP_ML_KEM_768:  result := xkaMlKem768;
+      CKP_ML_KEM_1024: result := xkaMlKem1024;
+    end;
+end;
+
 function Pkcs11PublicKey(Engine: TPkcs11; const StorageID: TPkcs11ObjectID;
   xka: TXPublicKeyAlgorithm): RawByteString;
 var
   obj: CK_OBJECT_HANDLE;
   spki: RawByteString;
   rsa: TRsaPublicKey;
+  cka: TCryptKeyAlgo;
 begin
   FastAssignNew(result);
   if (Engine = nil) or
@@ -412,6 +454,26 @@ begin
     CKO_PUBLIC_KEY, '', HexToBin(StorageID));
   if obj = CK_INVALID_HANDLE then
     exit;
+  cka := XKA_TO_CKA[xka];
+  // PKCS#11 3.2 PQC public keys expose their raw FIPS 203/204 CKA_VALUE
+  if cka in CKA_MLDSA + CKA_MLKEM then
+  begin
+    if Pkcs11PqcKeyAlgorithm(Engine, obj) <> xka then
+      exit;
+    spki := Engine.SessionGetAttribute(obj, CKA_PUBLIC_KEY_INFO);
+    if spki <> '' then
+      result := SeqToEccPubKey(cka, spki) // strict OID check
+    else
+      result := Engine.SessionGetAttribute(obj, CKA_VALUE);
+    if cka in CKA_MLDSA then
+    begin
+      if length(result) <> MLDSA_PUBSIZE[XKA_TO_CAA[xka]] then
+        FastAssignNew(result);
+    end
+    else if length(result) <> MLKEM_PUBSIZE[cka] then
+      FastAssignNew(result);
+    exit;
+  end;
   // PKCS#11 2.40+ may expose the complete DER SubjectPublicKeyInfo
   spki := Engine.SessionGetAttribute(obj, CKA_PUBLIC_KEY_INFO);
   if spki <> '' then
@@ -453,7 +515,7 @@ begin
     include(result, cuDataEncipherment);
   if posDerive in pos then
     include(result, cuKeyAgreement);
-  if [posWrap, posUnWrap] * pos <> [] then
+  if [posWrap, posUnWrap, posEncapsulate, posDecapsulate] * pos <> [] then
     include(result, cuKeyEncipherment);
   if posEncrypt in pos then
     include(result, cuEncipherOnly);
@@ -524,6 +586,12 @@ type
     function ToDer: RawByteString; override;
     /// return the associated public key as stored in the associated TX509
     function ToSubjectPublicKey: RawByteString; override;
+    /// pure ML-DSA signs the message itself, not its hash
+    function Sign(Algorithm: TCryptAsymAlgo; Data: pointer;
+      DataLen: integer): RawByteString; overload; override;
+    /// decapsulate ML-KEM with a non-exported token private key
+    function Decapsulate(const Cipher: RawByteString;
+      out Secret: RawByteString): boolean; override;
     /// decryption with this private key
     function Open(const Message: RawByteString;
       const Cipher: RawUtf8): RawByteString; override;
@@ -599,6 +667,80 @@ begin
     except
       on E: Exception do
         log.Log(sllTrace, 'SignDigest failed due to %', [E], self);
+    end;
+  finally
+    fCert.fEngine.Close;
+  end;
+end;
+
+function TCryptPrivateKeyPkcs11.Sign(Algorithm: TCryptAsymAlgo;
+  Data: pointer; DataLen: integer): RawByteString;
+var
+  obj: CK_OBJECT_HANDLE;
+  mech: CK_MECHANISM;
+  log: ISynLog;
+begin
+  FastAssignNew(result);
+  if not (Algorithm in CAA_MLDSA) then
+  begin
+    if not (fKeyAlgo in CKA_MLDSA + CKA_MLKEM) then
+      result := inherited Sign(Algorithm, Data, DataLen);
+    exit;
+  end;
+  if (fCert = nil) or
+     (fCert.fX509 = nil) or
+     (Algorithm <> fCert.fCaa) or
+     (CAA_CKA[Algorithm] <> fKeyAlgo) or
+     (DataLen < 0) or
+     ((DataLen <> 0) and (Data = nil)) then
+    exit;
+  fCert.Log.EnterLocal(log, 'Sign % %', [ToText(Algorithm)^, fCert], self);
+  obj := fCert.OpenPrivateKey;
+  if obj <> CK_INVALID_HANDLE then
+  try
+    try
+      // CKM_ML_DSA with no parameter: empty context and hedged preferred
+      Pkcs11SetMechanism(Algorithm, mech);
+      result := fCert.fEngine.Sign(Data, DataLen, obj, mech);
+      if length(result) <> MLDSA_SIGSIZE[Algorithm] then
+        FastAssignNew(result);
+    except
+      on E: Exception do
+        log.Log(sllTrace, 'Sign failed due to %', [E], self);
+    end;
+  finally
+    fCert.fEngine.Close;
+  end;
+end;
+
+function TCryptPrivateKeyPkcs11.Decapsulate(const Cipher: RawByteString;
+  out Secret: RawByteString): boolean;
+var
+  obj: CK_OBJECT_HANDLE;
+  mech: CK_MECHANISM;
+  log: ISynLog;
+begin
+  result := false;
+  FastAssignNew(Secret);
+  if (fCert = nil) or
+     (fCert.fX509 = nil) or
+     not (fKeyAlgo in CKA_MLKEM) or
+     (length(Cipher) <> MLKEM_CIPHERSIZE[fKeyAlgo]) or
+     not Assigned(fCert.fEngine.DecapsulateKey) then
+    exit;
+  fCert.Log.EnterLocal(log, 'Decapsulate %', [fCert], self);
+  obj := fCert.OpenPrivateKey;
+  if obj <> CK_INVALID_HANDLE then
+  try
+    try
+      mech.mechanism := ToULONG(CKM_ML_KEM);
+      mech.pParameter := nil;
+      mech.ulParameterLen := 0;
+      result := fCert.fEngine.Decapsulate(Cipher, obj, mech,
+        MLKEM_SECRETSIZE, Secret);
+    except
+      on E: Exception do
+        log.Log(sllTrace, 'Decapsulate failed due to %', [E], self);
     end;
   finally
     fCert.fEngine.Close;
@@ -906,6 +1048,9 @@ begin
      (PinCode = '') or
      (binid = '') then
     exit;
+  if CertWithPrivKey.CertAlgo.NoAsymAlgo or
+     (CertWithPrivKey.AsymAlgo in CAA_MLDSA) then
+    exit; // PQC provisioning belongs to the token for now
   der := CertWithPrivKey.Save; // X.509 DER to be stored as CKO_CERTIFICATE
   if der = '' then
     exit;
@@ -983,6 +1128,8 @@ end;
 function TCryptCertPkcs11.OpenPrivateKey: CK_OBJECT_HANDLE;
 var
   pin: RawUtf8;
+  spki: RawByteString;
+  cka: TCryptKeyAlgo;
 begin
   result := CK_INVALID_HANDLE;
   if (self = nil) or
@@ -995,7 +1142,25 @@ begin
   try
     fEngine.Open(fSlotID, pin);
     try
-      result := fEngine.GetObject(CKO_PRIVATE_KEY, '', HexToBin(fStorageID));
+      try
+        result := fEngine.GetObject(CKO_PRIVATE_KEY, '', HexToBin(fStorageID));
+        cka := XKA_TO_CKA[fX509.Signed.SubjectPublicKeyAlgorithm];
+        if (result <> CK_INVALID_HANDLE) and
+           (cka in CKA_MLDSA + CKA_MLKEM) then
+          if Pkcs11PqcKeyAlgorithm(fEngine, result) <>
+             fX509.Signed.SubjectPublicKeyAlgorithm then
+            result := CK_INVALID_HANDLE // CKA_ID matches but not key type/size
+          else
+          begin
+            spki := fEngine.SessionGetAttribute(result, CKA_PUBLIC_KEY_INFO);
+            if (spki <> '') and
+               (SeqToEccPubKey(cka, spki) <> fX509.Signed.SubjectPublicKey) then
+              result := CK_INVALID_HANDLE;
+          end;
+      except
+        result := CK_INVALID_HANDLE;
+        raise;
+      end;
     finally
       if result = CK_INVALID_HANDLE then
         fEngine.Close;
@@ -1016,6 +1181,7 @@ var
   o: ^TPkcs11Object;
   n, i, pub: PtrInt;
   xka, xkaKey: TXPublicKeyAlgorithm;
+  obj: CK_OBJECT_HANDLE;
   sub: RawByteString;
 begin
   fStorageID := aStorageID; // set both first for RaiseError()
@@ -1048,7 +1214,14 @@ begin
             begin
               if pub >= 0 then
                 RaiseError('Create: duplicated public key');
-              xkaKey := Pkcs11KeyAlgorithm(o^); // wild guess
+              if o^.KeyType in [CKK_ML_DSA, CKK_ML_KEM] then
+              begin
+                obj := aOwner.Engine.GetObject(CKO_PUBLIC_KEY, '',
+                  HexToBin(o^.StorageID));
+                xkaKey := Pkcs11PqcKeyAlgorithm(aOwner.Engine, obj);
+              end
+              else
+                xkaKey := Pkcs11KeyAlgorithm(o^); // wild guess
               if xka = xkaNone then
                 if xkaKey = xkaNone then
                   RaiseError('Create: unsupported %-% type',
@@ -1079,8 +1252,6 @@ begin
     end;
     if xka = xkaNone then
       RaiseError('Create: no matching object');
-    if XKA_TO_CKA[xka] in CKA_MLKEM then
-      RaiseError('Create: KEM certificates not supported by this provider');
     if pub >= 0 then
     begin
       // retrieve the raw public-key binary from all potential attributes
@@ -1095,7 +1266,10 @@ begin
         fX509.Signed.Version := 3;
         fX509.Signed.SubjectPublicKeyAlgorithm := xka;
         fX509.Signed.SubjectPublicKey := sub;
-        fX509.Signed.SubjectPublicKeyBits := o^.KeyBits;
+        if XKA_TO_CKA[xka] in CKA_MLKEM + CKA_MLDSA then
+          fX509.Signed.SubjectPublicKeyBits := length(sub) * 8
+        else
+          fX509.Signed.SubjectPublicKeyBits := o^.KeyBits;
         fX509.Signed.SerialNumberHex := Sha1(sub); // fake but genuine serial
         fX509.Signed.SerialNumber := HexToBin(fX509.Signed.SerialNumberHex);
         fX509.Signed.CertUsages := Pkcs11FlagsToCertUsages(o^.StorageFlags);
@@ -1119,7 +1293,8 @@ begin
   // we have a new ICryptCert instance with a valid TX509: store parameters
   fCryptAlgo := aOwner;
   fEngine := aOwner.Engine;
-  fCaa := XKA_TO_CAA[xka]; // approximate guess with 256-bit RSA hash
+  if not (XKA_TO_CKA[xka] in CKA_MLKEM) then
+    fCaa := XKA_TO_CAA[xka]; // approximate guess with 256-bit RSA hash
   fSlot := slt^;
   fToken := tok^;
   fPinSecret := TAesCtr.CreateTemp(128); // anti-forensic PIN storage
@@ -1143,7 +1318,10 @@ end;
 function TCryptCertPkcs11.AsymAlgo: TCryptAsymAlgo;
 begin
   // don't return fCryptAlgo.AsymAlgo which is not relevant here
-  result := fCaa;
+  if IsKem then
+    result := CertAlgo.AsymAlgo // raises: KEM has no signature algorithm
+  else
+    result := fCaa;
 end;
 
 function TCryptCertPkcs11.CertAlgo: TCryptCertAlgo;
@@ -1199,6 +1377,7 @@ function TCryptCertPkcs11.Sign(Data: pointer; Len: integer;
 begin
   if HasPrivateSecret and
      (fX509 <> nil) and
+     not IsKem and
      (Usage in fX509.Usages) then
     result := fPrivateKey.Sign(fCaa, Data, Len)
   else
@@ -1214,6 +1393,8 @@ end;
 
 procedure TCryptCertPkcs11.SetAsymAlgo(caa: TCryptAsymAlgo);
 begin
+  if IsKem then
+    RaiseError('SetAsymAlgo: KEM has no signature algorithm');
   if caa = fCaa then
     exit;
   if fX509 = nil then
@@ -1234,7 +1415,7 @@ begin
         exit;
       end;
   else
-    // ECC curves should remain compatible with their actual key type
+    // ECC and ML-DSA should remain compatible with their actual key type
     if CAA_CKA[fCaa] = CAA_CKA[caa] then
     begin
       fCaa := caa;

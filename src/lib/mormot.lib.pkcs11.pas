@@ -34,7 +34,7 @@ uses
 
 {
   Notes:
-  - we manually translated latest PKCS#11 v3.0 specs
+  - we manually translated PKCS#11 v3.0 specs, with selected v3.2 PQC additions
     https://docs.oasis-open.org/pkcs11/pkcs11-base/v3.0/pkcs11-base-v3.0.html
   - we wrote struct fields as CK_ULONG, but defined the proper enums/sets with
     associated ToULONG/ToCK? wrapper functions, to leverage types and RTTI
@@ -461,6 +461,11 @@ type
     CKK_SHA512_224_HMAC,
     CKK_SHA512_256_HMAC,
     CKK_SHA512_T_HMAC,
+    CKK_HSS,
+    CKK_XMSS,
+    CKK_XMSSMT,
+    CKK_ML_KEM,
+    CKK_ML_DSA,
     CKK_VENDOR_DEFINED);
 
 const
@@ -629,6 +634,9 @@ type
     CKA_X2RATCHET_NS,
     CKA_X2RATCHET_PNS,
     CKA_X2RATCHET_RK,
+    CKA_PARAMETER_SET,
+    CKA_ENCAPSULATE,
+    CKA_DECAPSULATE,
     CKA_VENDOR_DEFINED);
 
   /// the CK_ULONG integer value mapping CK_ATTRIBUTE_TYPE high-level enum
@@ -636,6 +644,14 @@ type
 
 const
   CKF_ARRAY_ATTRIBUTE = $40000000;
+
+  // PKCS#11 v3.2 CKA_PARAMETER_SET values (CK_ULONG)
+  CKP_ML_DSA_44 = 1;
+  CKP_ML_DSA_65 = 2;
+  CKP_ML_DSA_87 = 3;
+  CKP_ML_KEM_512 = 1;
+  CKP_ML_KEM_768 = 2;
+  CKP_ML_KEM_1024 = 3;
 
 function ToULONG(cka: CK_ATTRIBUTE_TYPE): CK_ATTRIBUTE_TYPE_ULONG; overload;
   {$ifdef FPC} inline; {$endif}
@@ -698,6 +714,7 @@ type
     CKM_SHA1_RSA_X9_31,
     CKM_RSA_PKCS_PSS,
     CKM_SHA1_RSA_PKCS_PSS,
+    CKM_ML_KEM_KEY_PAIR_GEN,
     CKM_DSA_KEY_PAIR_GEN,
     CKM_DSA,
     CKM_DSA_SHA1,
@@ -705,10 +722,13 @@ type
     CKM_DSA_SHA256,
     CKM_DSA_SHA384,
     CKM_DSA_SHA512,
+    CKM_ML_KEM,
     CKM_DSA_SHA3_224,
     CKM_DSA_SHA3_256,
     CKM_DSA_SHA3_384,
     CKM_DSA_SHA3_512,
+    CKM_ML_DSA_KEY_PAIR_GEN,
+    CKM_ML_DSA,
     CKM_DH_PKCS_KEY_PAIR_GEN,
     CKM_DH_PKCS_DERIVE,
     CKM_X9_42_DH_KEY_PAIR_GEN,
@@ -1493,7 +1513,7 @@ type
     out ppFunctionList: CK_FUNCTION_LIST_PTR): CK_RVULONG; cdecl;
 
   /// the list of all Cryptoki API functions, in its regular 2.x revision
-  // - we don't support the extended 3.0 functions yet
+  // - extended functions are optional and retrieved via C_GetInterface()
   CK_FUNCTION_LIST = record
     /// the version of this function list API
     Version: CK_VERSION;
@@ -1759,6 +1779,43 @@ type
       out pSlot: CK_SLOT_ID; pReserved: pointer = nil): CK_RVULONG; cdecl;
   end;
 
+type
+  CK_INTERFACE_PTR = ^CK_INTERFACE;
+
+  /// standard PKCS#11 3.x interface descriptor
+  CK_INTERFACE = record
+    pInterfaceName: PAnsiChar;
+    pFunctionList: pointer;
+    flags: CK_ULONG;
+  end;
+
+  TfC_GetInterface = function(pInterfaceName: PAnsiChar;
+    pVersion: CK_VERSION_PTR; out ppInterface: CK_INTERFACE_PTR;
+    flags: CK_ULONG): CK_RVULONG; cdecl;
+
+  TfC_DecapsulateKey = function(hSession: CK_SESSION_HANDLE;
+    var pMechanism: CK_MECHANISM; hPrivateKey: CK_OBJECT_HANDLE;
+    pTemplate: CK_ATTRIBUTE_PTR; ulAttributeCount: CK_ULONG;
+    pCiphertext: PByte; ulCiphertextLen: CK_ULONG;
+    out phKey: CK_OBJECT_HANDLE): CK_RVULONG; cdecl;
+
+  CK_FUNCTION_LIST_3_2_PTR = ^CK_FUNCTION_LIST_3_2;
+
+  /// prefix of PKCS#11 v3.2 function table, through C_DecapsulateKey
+  // - keep the C ABI alignment above: packed on Windows, native on POSIX
+  CK_FUNCTION_LIST_3_2 = record
+    /// unchanged 2.x table
+    V2: CK_FUNCTION_LIST;
+    /// the 24 raw v3.0 function pointers
+    // - GetInterfaceList, GetInterface, LoginUser, SessionCancel, then 5 each
+    // for message encryption, decryption, signing and verification
+    V3_0: array[0 .. 23] of pointer;
+    /// optional PKCS#11 v3.2 encapsulation entry point
+    EncapsulateKey: pointer;
+    /// optional PKCS#11 v3.2 decapsulation entry point
+    DecapsulateKey: TfC_DecapsulateKey;
+  end;
+
 { ------------ 3.7 Locking-related types }
 
 type
@@ -1811,10 +1868,6 @@ type
     /// reserved for future use - should be nil for this version of Cryptoki
     pReserved: pointer;
   end;
-
-
-// TO BE DONE (if really needed):
-//  - CK_FUNCTION_LIST_3_0
 
 
 { ***************** PKCS#11 High-Level Wrappers }
@@ -1907,7 +1960,9 @@ type
     posLocal,
     posX509,
     posX509Attr,
-    posWtls);
+    posWtls,
+    posEncapsulate,
+    posDecapsulate);
 
   /// set of flags for PKCS#11 Storage Object
   // - see AddToAttributes() wrapper function to convert them to attributes
@@ -2025,6 +2080,7 @@ type
   TPkcs11 = class(TSynPersistent)
   protected
     fC: CK_FUNCTION_LIST_PTR;
+    fDecapsulateKey: TfC_DecapsulateKey;
     fHandle: TLibHandle;
     fLibraryName: TFileName;
     fApi, fVersion, fManufacturer, fDescription: RawUtf8;
@@ -2165,6 +2221,12 @@ type
     // - return the signature as a binary blob
     function Sign(Data: pointer; Len: PtrInt; PrivKey: CK_OBJECT_HANDLE;
       var Mechanism: CK_MECHANISM): RawByteString;
+    /// decapsulate a KEM ciphertext to a temporary extractable session secret
+    // - requires the PKCS#11 v3.2 interface and a token allowing CKA_VALUE
+    // - the temporary object is destroyed immediately, even on failure
+    function Decapsulate(const Cipher: RawByteString; PrivKey: CK_OBJECT_HANDLE;
+      var Mechanism: CK_MECHANISM; SecretLen: integer;
+      out Secret: RawByteString): boolean;
     /// digitally verify a memory buffer signature using a supplied Public Key
     // - you must supply a mechanism - method won't setup any default parameter
     // - raise an EPkcs11 exception on error
@@ -2220,6 +2282,9 @@ type
     /// access to the internal Cryptoki API raw functions, once loaded
     property C: CK_FUNCTION_LIST_PTR
       read fC;
+    /// optional PKCS#11 v3.2 decapsulation entry point (nil on older libraries)
+    property DecapsulateKey: TfC_DecapsulateKey
+      read fDecapsulateKey;
     /// access to the internal Cryptoki API raw session handle, once logged
     property RawSession: CK_SESSION_HANDLE
       read fSession;
@@ -2475,6 +2540,9 @@ const
    $00000610,                         // CKA_X2RATCHET_NS
    $00000611,                         // CKA_X2RATCHET_PNS
    $00000612,                         // CKA_X2RATCHET_RK
+   $0000061D,                         // CKA_PARAMETER_SET
+   $00000633,                         // CKA_ENCAPSULATE
+   $00000634,                         // CKA_DECAPSULATE
    $80000000);                        // CKA_VENDOR_DEFINED
 
 function ToULONG(cka: CK_ATTRIBUTE_TYPE): CK_ATTRIBUTE_TYPE_ULONG;
@@ -2518,6 +2586,7 @@ const
     $000C, // CKM_SHA1_RSA_X9_31
     $000D, // CKM_RSA_PKCS_PSS
     $000E, // CKM_SHA1_RSA_PKCS_PSS
+    $000F, // CKM_ML_KEM_KEY_PAIR_GEN
     $0010, // CKM_DSA_KEY_PAIR_GEN
     $0011, // CKM_DSA
     $0012, // CKM_DSA_SHA1
@@ -2525,10 +2594,13 @@ const
     $0014, // CKM_DSA_SHA256
     $0015, // CKM_DSA_SHA384
     $0016, // CKM_DSA_SHA512
+    $0017, // CKM_ML_KEM
     $0018, // CKM_DSA_SHA3_224
     $0019, // CKM_DSA_SHA3_256
     $001A, // CKM_DSA_SHA3_384
     $001B, // CKM_DSA_SHA3_512
+    $001C, // CKM_ML_DSA_KEY_PAIR_GEN
+    $001D, // CKM_ML_DSA
     $0020, // CKM_DH_PKCS_KEY_PAIR_GEN
     $0021, // CKM_DH_PKCS_DERIVE
     $0030, // CKM_X9_42_DH_KEY_PAIR_GEN
@@ -2969,6 +3041,10 @@ begin
       mt := CKM_X9_42_DH_KEY_PAIR_GEN;
     CKK_EC_EDWARDS:
       mt := CKM_EC_EDWARDS_KEY_PAIR_GEN;
+    CKK_ML_DSA:
+      mt := CKM_ML_DSA_KEY_PAIR_GEN;
+    CKK_ML_KEM:
+      mt := CKM_ML_KEM_KEY_PAIR_GEN;
   else
     exit;
   end;
@@ -3031,6 +3107,8 @@ begin
       mt := CKM_ECDSA_SHA512;
     CKK_EC_EDWARDS:
       mt := CKM_EDDSA;
+    CKK_ML_DSA:
+      mt := CKM_ML_DSA;
   else
     exit;
   end;
@@ -3561,6 +3639,10 @@ begin
     if s in Flags then
       if Attr.Find(POS2CKA[s]) = nil then
         Attr.Add(POS2CKA[s], true);
+  if posEncapsulate in Flags then
+    Attr.Add(CKA_ENCAPSULATE, true);
+  if posDecapsulate in Flags then
+    Attr.Add(CKA_DECAPSULATE, true);
   if posX509 in Flags then
     Attr.Add(CKA_CERTIFICATE_TYPE, ToULONG(CKC_X_509))
   else if posX509Attr in Flags then
@@ -3578,8 +3660,11 @@ begin
     CKK_DH:
       result := [posDerive];
     CKK_DSA,
-    CKK_EC_EDWARDS:
+    CKK_EC_EDWARDS,
+    CKK_ML_DSA:
       result := [posSign, posVerify];
+    CKK_ML_KEM:
+      result := [posEncapsulate, posDecapsulate];
     CKK_EC:
       result := [posDerive, posSign, posVerify];
   else
@@ -3731,6 +3816,10 @@ end;
 function TPkcs11.Load(const aLibraryName: TFileName): boolean;
 var
   getlist: TfC_GetFunctionList;
+  getinterface: TfC_GetInterface;
+  intf: CK_INTERFACE_PTR;
+  ver: CK_VERSION;
+  list: CK_FUNCTION_LIST_3_2_PTR;
   info: CK_INFO;
 begin
   result := false;
@@ -3741,7 +3830,33 @@ begin
   getlist := LibraryResolve(fHandle, 'C_GetFunctionList');
   if not Assigned(getlist) or
      (getlist(fC) <> CKR_SUCCESS) or
-     (fC^.Initialize(nil) <> CKR_SUCCESS) then // Initialize() may take 10 secs
+     (fC = nil) then
+  begin
+    UnLoad;
+    exit;
+  end;
+  // C_GetFunctionList only guarantees the legacy 2.x layout
+  // - ask explicitly for the standard v3.2 interface before reading its tail
+  getinterface := LibraryResolve(fHandle, 'C_GetInterface');
+  if Assigned(getinterface) then
+  begin
+    ver.major := 3;
+    ver.minor := 2;
+    intf := nil;
+    if (getinterface('PKCS 11', @ver, intf, 0) = CKR_SUCCESS) and
+       (intf <> nil) and
+       (intf^.pFunctionList <> nil) then
+    begin
+      list := intf^.pFunctionList;
+      if (list^.V2.Version.major = 3) and
+         (list^.V2.Version.minor >= 2) then
+      begin
+        fC := @list^.V2;
+        fDecapsulateKey := list^.DecapsulateKey;
+      end;
+    end;
+  end;
+  if fC^.Initialize(nil) <> CKR_SUCCESS then // Initialize() may take 10 secs
   begin
     UnLoad;
     exit;
@@ -3774,6 +3889,7 @@ begin
     fInitialized := false;
   end;
   fC := nil;
+  fDecapsulateKey := nil;
   LibraryClose(fHandle);
   fHandle := 0;
   fLibraryName := '';
@@ -4053,6 +4169,9 @@ begin
     arr.Add(CKA_DEFAULT);
     for s := low(POS2CKA) to high(POS2CKA) do
       arr.Add(POS2CKA[s]);
+    if Assigned(fDecapsulateKey) or
+       ((fApiNum.major = 3) and (fApiNum.minor >= 2)) then
+      arr.Add([CKA_ENCAPSULATE, CKA_DECAPSULATE]);
     if Values <> nil then
       arr.Add(CKA_VALUE);
     repeat
@@ -4080,6 +4199,10 @@ begin
           for s := low(POS2CKA) to high(POS2CKA) do
             if arr.Find(POS2CKA[s], b) and b then
               include(StorageFlags, s);
+          if arr.Find(CKA_ENCAPSULATE, b) and b then
+            include(StorageFlags, posEncapsulate);
+          if arr.Find(CKA_DECAPSULATE, b) and b then
+            include(StorageFlags, posDecapsulate);
           arr.Find(CKA_LABEL, StorageLabel);
           arr.Find(CKA_APPLICATION, Application);
           arr.Find(CKA_ID, StorageID, {hex=}true);
@@ -4197,12 +4320,17 @@ function TPkcs11.Sign(Data: pointer; Len: PtrInt; PrivKey: CK_OBJECT_HANDLE;
   var Mechanism: CK_MECHANISM): RawByteString;
 var
   reslen: CK_ULONG;
+  empty: byte;
 begin
   FastAssignNew(result);
-  if (Data = nil) or
-     (Len <= 0) or
+  if (Len < 0) or
+     ((Data = nil) and
+      (Len <> 0)) or
      (PrivKey = CK_INVALID_HANDLE) then
     exit;
+  empty := 0;
+  if Data = nil then
+    Data := @empty; // pure ML-DSA can sign an empty message
   EnsureSession('Sign');
   Check(fC.SignInit(fSession, Mechanism, PrivKey), 'SignInit');
   Check(fC.Sign(fSession, Data, Len, nil, reslen), 'Sign');
@@ -4210,6 +4338,49 @@ begin
   Check(fC.Sign(fSession, Data, Len, pointer(result), reslen), 'Sign');
   if reslen <> PtrUInt(length(result)) then
     SetLength(result, reslen);
+end;
+
+function TPkcs11.Decapsulate(const Cipher: RawByteString;
+  PrivKey: CK_OBJECT_HANDLE; var Mechanism: CK_MECHANISM;
+  SecretLen: integer; out Secret: RawByteString): boolean;
+var
+  a: CK_ATTRIBUTES;
+  value: CK_ATTRIBUTE;
+  obj: CK_OBJECT_HANDLE;
+begin
+  result := false;
+  FastAssignNew(Secret);
+  if not Assigned(fDecapsulateKey) or
+     (Cipher = '') or
+     (SecretLen <= 0) or
+     (PrivKey = CK_INVALID_HANDLE) then
+    exit;
+  EnsureSession('Decapsulate');
+  a.New(CKO_SECRET_KEY);
+  a.Add(CKK_GENERIC_SECRET);
+  a.Add(CKA_TOKEN, false); // never persist the shared secret on the token
+  a.Add(CKA_SENSITIVE, false);
+  a.Add(CKA_EXTRACTABLE, true);
+  obj := CK_INVALID_HANDLE;
+  try
+    // the KEM private key never leaves the device; only this per-message secret
+    // may leave it, if permitted by token policy
+    Check(fDecapsulateKey(fSession, Mechanism, PrivKey, pointer(a.Attrs), a.Count,
+      pointer(Cipher), length(Cipher), obj), 'DecapsulateKey');
+    if obj = CK_INVALID_HANDLE then
+      exit;
+    value._type := ToULONG(CKA_VALUE);
+    value.ulValueLen := SecretLen;
+    value.pValue := FastNewRawByteString(Secret, SecretLen);
+    result := (fC.GetAttributeValue(fSession, obj, @value, 1) = CKR_SUCCESS) and
+              (value.ulValueLen = CK_ULONG(SecretLen));
+  finally
+    if obj <> CK_INVALID_HANDLE then
+      if not SessionDestroyObject(obj) then
+        result := false;
+    if not result then
+      FillZero(Secret);
+  end;
 end;
 
 function TPkcs11.Verify(Data, Sig: pointer; DataLen, SigLen: PtrInt;

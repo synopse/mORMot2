@@ -29,6 +29,7 @@ uses
   mormot.core.variants,
   mormot.core.threads, // for TLoggedWorker inlining
   mormot.lib.pkcs11,
+  mormot.crypt.pkcs11,
   mormot.lib.openssl11,
   mormot.net.sock,     // for NetBinToBase64()
   mormot.crypt.jwt,
@@ -7581,6 +7582,102 @@ begin
   end;
 end;
 
+// mock the PKCS#11 3.2 decapsulation path without a vendor driver or token
+type
+  TPkcs11KemMock = class(TPkcs11)
+  public
+    procedure Setup(var List: CK_FUNCTION_LIST; Decap: TfC_DecapsulateKey);
+  end;
+
+procedure TPkcs11KemMock.Setup(var List: CK_FUNCTION_LIST;
+  Decap: TfC_DecapsulateKey);
+begin
+  fC := @List;
+  fSession := 1;
+  fDecapsulateKey := Decap;
+end;
+
+var
+  Pkcs11KemReadFails, Pkcs11KemDestroyFails: boolean;
+  Pkcs11KemDestroyed: integer;
+
+function Pkcs11MockDecap(hSession: CK_SESSION_HANDLE;
+  var pMechanism: CK_MECHANISM; hPrivateKey: CK_OBJECT_HANDLE;
+  pTemplate: CK_ATTRIBUTE_PTR; ulAttributeCount: CK_ULONG;
+  pCiphertext: PByte; ulCiphertextLen: CK_ULONG;
+  out phKey: CK_OBJECT_HANDLE): CK_RVULONG; cdecl;
+var
+  i: CK_ULONG;
+  attrs: set of (maClass, maType, maToken, maSensitive, maExtractable);
+begin
+  result := ToULONG(CKR_GENERAL_ERROR);
+  phKey := CK_INVALID_HANDLE;
+  if (hSession <> 1) or
+     (hPrivateKey <> 2) or
+     (pMechanism.mechanism <> $17) or
+     (pMechanism.pParameter <> nil) or
+     (pMechanism.ulParameterLen <> 0) or
+     (ulCiphertextLen <> 768) or
+     (pCiphertext = nil) then
+    exit;
+  attrs := [];
+  for i := 1 to ulAttributeCount do
+  begin
+    case ToCKA(pTemplate^._type) of
+      CKA_CLASS:
+        if CK_ULONG_PTR(pTemplate^.pValue)^ = ToULONG(CKO_SECRET_KEY) then
+          include(attrs, maClass);
+      CKA_KEY_TYPE:
+        if CK_ULONG_PTR(pTemplate^.pValue)^ = ToULONG(CKK_GENERIC_SECRET) then
+          include(attrs, maType);
+      CKA_TOKEN:
+        if PByte(pTemplate^.pValue)^ = 0 then
+          include(attrs, maToken);
+      CKA_SENSITIVE:
+        if PByte(pTemplate^.pValue)^ = 0 then
+          include(attrs, maSensitive);
+      CKA_EXTRACTABLE:
+        if PByte(pTemplate^.pValue)^ = 1 then
+          include(attrs, maExtractable);
+    end;
+    inc(pTemplate);
+  end;
+  if attrs <> [maClass, maType, maToken, maSensitive, maExtractable] then
+    exit;
+  phKey := 3;
+  result := CKR_SUCCESS;
+end;
+
+function Pkcs11MockGetValue(hSession: CK_SESSION_HANDLE;
+  hObject: CK_OBJECT_HANDLE; pTemplate: CK_ATTRIBUTE_PTR;
+  ulCount: CK_ULONG): CK_RVULONG; cdecl;
+begin
+  result := ToULONG(CKR_GENERAL_ERROR);
+  if (hSession <> 1) or
+     (hObject <> 3) or
+     (ulCount <> 1) or
+     (pTemplate^._type <> ToULONG(CKA_VALUE)) or
+     (pTemplate^.ulValueLen <> 32) or
+     (pTemplate^.pValue = nil) then
+    exit;
+  FillCharFast(pTemplate^.pValue^, 32, $a5);
+  if not Pkcs11KemReadFails then
+    result := CKR_SUCCESS;
+end;
+
+function Pkcs11MockDestroy(hSession: CK_SESSION_HANDLE;
+  hObject: CK_OBJECT_HANDLE): CK_RVULONG; cdecl;
+begin
+  result := ToULONG(CKR_GENERAL_ERROR);
+  if (hSession = 1) and
+     (hObject = 3) then
+  begin
+    inc(Pkcs11KemDestroyed);
+    if not Pkcs11KemDestroyFails then
+      result := CKR_SUCCESS;
+  end;
+end;
+
 procedure TTestCoreCrypto.Pkcs11;
 var
   o: CK_OBJECT_CLASS;
@@ -7590,6 +7687,11 @@ var
   a: CK_ATTRIBUTE_TYPE;
   t: CK_MECHANISM_TYPE;
   r: CK_RV;
+  caa: TCryptAsymAlgo;
+  mech: CK_MECHANISM;
+  engine: TPkcs11KemMock;
+  list: CK_FUNCTION_LIST;
+  cipher, secret: RawByteString;
 begin
   CheckEqual(1 shl ord(CKF_ERROR_STATE), $01000000);
   CheckEqual(ord(CKK_SHA512_T_HMAC), $00000045 + 1);
@@ -7616,6 +7718,59 @@ begin
     Check(ToULONG(succ(r)) > ToULONG(r));
   for r := low(r) to high(r) do
     Check(ToCKR(ToULONG(r)) = r);
+  // PKCS#11 v3.2 wire values and function table layout (LLP64 / LP64)
+  CheckEqual(ToULONG(CKK_ML_KEM), $49);
+  CheckEqual(ToULONG(CKK_ML_DSA), $4a);
+  CheckEqual(ToULONG(CKA_PARAMETER_SET), $61d);
+  CheckEqual(ToULONG(CKA_ENCAPSULATE), $633);
+  CheckEqual(ToULONG(CKA_DECAPSULATE), $634);
+  CheckEqual(ToULONG(CKM_ML_KEM), $17);
+  CheckEqual(ToULONG(CKM_ML_DSA), $1d);
+  CheckEqual(SizeOf(CK_FUNCTION_LIST_3_2),
+    SizeOf(CK_FUNCTION_LIST) + 26 * SizeOf(pointer));
+  for caa := low(MLDSA_SIGSIZE) to high(MLDSA_SIGSIZE) do
+  begin
+    Pkcs11SetMechanism(caa, mech);
+    CheckEqual(mech.mechanism, $1d, 'pure ML-DSA');
+    Check(mech.pParameter = nil);
+    CheckEqual(mech.ulParameterLen, 0);
+  end;
+  Check(Pkcs11FlagsToCertUsages([posEncapsulate]) = [cuKeyEncipherment]);
+  // decapsulation extracts the shared secret, not the long-term key, and
+  // always destroys the session object, including on an extraction error
+  FillCharFast(list, SizeOf(list), 0);
+  list.GetAttributeValue := @Pkcs11MockGetValue;
+  list.DestroyObject := @Pkcs11MockDestroy;
+  engine := TPkcs11KemMock.Create;
+  try
+    mech.mechanism := ToULONG(CKM_ML_KEM);
+    mech.pParameter := nil;
+    mech.ulParameterLen := 0;
+    SetLength(cipher, 768);
+    FillCharFast(pointer(cipher)^, length(cipher), 0);
+    Pkcs11KemDestroyed := 0;
+    Pkcs11KemReadFails := false;
+    Pkcs11KemDestroyFails := false;
+    engine.Setup(list, nil);
+    Check(not engine.Decapsulate(cipher, 2, mech, 32, secret), 'legacy API');
+    engine.Setup(list, @Pkcs11MockDecap);
+    Check(engine.Decapsulate(cipher, 2, mech, 32, secret), 'PKCS#11 KEM');
+    CheckEqual(length(secret), 32);
+    CheckEqual(Pkcs11KemDestroyed, 1);
+    FillZero(secret);
+    Pkcs11KemReadFails := true;
+    Check(not engine.Decapsulate(cipher, 2, mech, 32, secret), 'KEM read failure');
+    CheckEqual(secret, '');
+    CheckEqual(Pkcs11KemDestroyed, 2);
+    Pkcs11KemReadFails := false;
+    Pkcs11KemDestroyFails := true;
+    Check(not engine.Decapsulate(cipher, 2, mech, 32, secret), 'KEM destroy failure');
+    CheckEqual(secret, '');
+    CheckEqual(Pkcs11KemDestroyed, 3);
+  finally
+    FillZero(secret);
+    engine.Free;
+  end;
 end;
 
 const
