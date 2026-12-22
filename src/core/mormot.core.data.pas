@@ -1622,7 +1622,7 @@ type
       read fCompare write SetCompare;
     /// must be TRUE if the array is currently in sorted order according to
     // the compare function
-    // - Add/Delete/Insert/Load* methods will reset this property to false
+    // - Add/Insert/Load*/Reverse methods will reset this property to false
     // - Sort method will set this property to true
     // - you MUST set this property to false if you modify the dynamic array
     // content in your code, so that Find() won't try to wrongly use binary
@@ -7262,6 +7262,7 @@ begin
   n := GetCount - 1;
   if n > 0 then
   begin
+    fSorted := false;
     siz := fInfo.Cache.ItemSize;
     P1 := fValue^;
     case siz of
@@ -7420,6 +7421,7 @@ procedure TDynArray.LoadFromReader(var Read: TFastReader);
 begin
   if fValue <> nil then
   begin
+    fSorted := false;
     _BL_DynArray(pointer(fValue), Read, Info.Info);
     if fCountP <> nil then // _BL_DynArray() set length -> reflect on Count
       if fValue^ = nil then
@@ -7507,6 +7509,7 @@ function TDynArray.LoadFromJson(P: PUtf8Char; EndOfObject: PUtf8Char;
   Interning: TRawUtf8InterningAbstract): PUtf8Char;
 begin
   Clear; // faster to use our own routine now
+  fSorted := false; // Clear does nothing on a void array
   GetDataFromJson(fValue, P,
     EndOfObject, Info, CustomVariantOptions, Tolerant, Interning);
   if fCountP <> nil then
@@ -8326,6 +8329,7 @@ begin
      (fValue = nil) or
      (fValue^ = nil) then
     exit; // nothing to sort
+  fSorted := false; // aCompare order is not fCompare order
   qs.CompareEvent := aCompare;
   qs.Value := fValue^;
   qs.ElemSize := fInfo.Cache.ItemSize;
