@@ -15315,6 +15315,7 @@ procedure TTestCoreBase.Debugging;
     data: TSystemUseData;
     idl, krn, usr: single;
     su: TSystemUse;
+    sys: boolean;
     {$ifdef OSLINUXANDROID}
     stat: RawUtf8;
     idleTicks: Int64;
@@ -15393,25 +15394,31 @@ procedure TTestCoreBase.Debugging;
     Check(k2 + u2 > k1 + u1, 'cpu time');
     Check(not RetrieveProcessInfo($7ffffff0, k1, u1, work, virt), 'no pid');
     // TProcessInfo
+    sys := RetrieveSystemTimes(pk, k2, u2);
+    {$ifndef OSANDROID} // /proc/stat may be denied to Android applications
+    Check(sys, 'system times');
+    {$endif OSANDROID}
     Check(info.Init, 'init');
     {$ifdef OSWINDOWS}
     Check(not info.PerSystem(idl, krn, usr), 'no Start');
     {$else}
-    Check(info.PerSystem(idl, krn, usr), 'since boot');
-    CheckSame(idl + krn + usr, 100, 0.01, 'sum');
+    Check(info.PerSystem(idl, krn, usr) = sys, 'since boot');
+    if sys then
+      CheckSame(idl + krn + usr, 100, 0.01, 'sum');
     {$endif OSWINDOWS}
-    Check(info.Start, 'start');
+    Check(info.Start = sys, 'start');
     pk := 0;
     pu := 0;
     Check(info.PerProcess(pid, nil, data, pk, pu), 'perprocess1');
     Check(pk + pu > 0, 'prev');
     Spin(200);
-    Check(info.Start, 'start2');
+    Check(info.Start = sys, 'start2');
     Check(info.PerProcess(pid, nil, data, pk, pu), 'perprocess2');
-    Check(data.Kernel + data.User > 0, 'percent');
+    Check((data.Kernel + data.User > 0) = sys, 'percent');
     Check(data.WorkKB > 0, 'data.workkb');
-    Check(info.PerSystem(idl, krn, usr), 'persystem');
-    CheckSame(idl + krn + usr, 100, 0.01, 'sum2');
+    Check(info.PerSystem(idl, krn, usr) = sys, 'persystem');
+    if sys then
+      CheckSame(idl + krn + usr, 100, 0.01, 'sum2');
     {$ifdef OSLINUXANDROID}
     pk := high(Int64);
     pu := high(Int64);
@@ -15426,7 +15433,7 @@ procedure TTestCoreBase.Debugging;
       su.OnTimerExecute(nil);
       Spin(200);
       su.OnTimerExecute(nil);
-      Check(su.Percent > 0, 'su.percent');
+      Check((su.Percent > 0) = sys, 'su.percent');
       Check(su.KB > 0, 'su.kb');
       {$ifdef OSLINUXANDROID}
       data := su.Data;
