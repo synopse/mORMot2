@@ -6676,12 +6676,10 @@ var
 begin
   getter := TGetRttiInterface.Create;
   try
-    getter.AddMethodsFromTypeInfo(pointer(aTypeInfo));
-    // Level was incremented from the farthest ancestor: make it 0 for the
-    // methods of aTypeInfo itself, as documented for TRttiMethod
+    getter.AddMethodsFromTypeInfo(pointer(aTypeInfo));    
     m := pointer(getter.Definition.Methods);
-    for n := 1 to getter.MethodCount do
-    begin
+    for n := 1 to getter.MethodCount do 
+    begin // Level was incremented from the farthest ancestor
       m^.HierarchyLevel := getter.Level - m^.HierarchyLevel;
       inc(m);
     end;
