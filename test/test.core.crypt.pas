@@ -8704,6 +8704,10 @@ begin
   CheckEqualHex(AsnEncOid('2.5.4.3'), '550403');
   CheckEqualHex(AsnEncOid('1.2.4294967295'), '2A8FFFFFFF7F');
   CheckEqualHex(AsnEncOid('2.4294967215'), '8FFFFFFF7F');
+  CheckEqualHex(AsnEncOid('1.2.840.10045.4.3.2'), '2a8648ce3d040302');
+  CheckEqualHex(AsnOid('1.2.840.10045.4.3.2'), '06082a8648ce3d040302');
+  AsnOid('1.2.840.10045.4.3.2', bin);
+  CheckEqualHex(bin, '06082a8648ce3d040302');
   CheckEqual(AsnEncOid(''), '');
   CheckEqual(AsnEncOid('1'), '');
   CheckEqual(AsnEncOid('3.1'), '');

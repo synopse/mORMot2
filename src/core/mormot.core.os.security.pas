@@ -2120,14 +2120,14 @@ function AsnEncInt(Value: Int64): TAsnObject; overload;
 /// encode a raw binary-encoded integer value into ASN.1 binary
 function AsnEncInt(Value: pointer; ValueLen: PtrUInt): TAsnObject; overload;
 
-/// create an ASN.1 ObjectID from '1.x.x.x.x' text
+/// create an ASN.1 binary from '1.x.x.x.x' ObjectID text - not as ASN1_OBJID
 function AsnEncOid(OidText: PUtf8Char): TAsnObject;
   {$ifdef HASINLINE} inline; {$endif}
 
-/// create an ASN.1 ObjectID from '1.x.x.x.x' text
+/// create an ASN.1 binary from '1.x.x.x.x' ObjectID text - not as ASN1_OBJID
 procedure AsnEncOidVar(OidText: PUtf8Char; var Dest: TAsnObject);
 
-/// create an ASN.1 ObjectID from '1.x.x.x.x' text into a ShortString buffer
+/// create an ASN.1 binary from '1.x.x.x.x' text into a ShortString
 procedure AsnEncOidShort(OidText: PUtf8Char; var Dest: ShortString);
 
 /// encode the len of a ASN.1 binary item into a temporary 1..5 bytes buffer
@@ -2197,6 +2197,9 @@ function AsnOid(OidText: PUtf8Char): TAsnObject; overload;
 
 /// create an ASN.1 ObjectID from 'x.x.x.x.x' text
 procedure AsnOid(OidText: PUtf8Char; var Dest: TAsnObject); overload;
+
+/// create an ASN.1 ObjectID and its SEQ from 'x.x.x.x.x' text
+procedure AsnOidSeq(OidText: PUtf8Char; var Oid, Seq: TAsnObject);
 
 /// create an ASN.1 PrintableString or UTF8String from some UTF-8 text
 // - will prefer ASN1_PRINTSTRING if the charset of the supplied text do suffice
@@ -7697,6 +7700,12 @@ var
 begin
   AsnEncOidShort(OidText, tmp);
   AsnTyped(@tmp[1], ord(tmp[0]), ASN1_OBJID, Dest);
+end;
+
+procedure AsnOidSeq(OidText: PUtf8Char; var Oid, Seq: TAsnObject);
+begin
+  AsnOid(OidText, Oid);
+  AsnTyped(pointer(Oid), length(Oid), ASN1_SEQ, Seq);
 end;
 
 function AsnOid(OidText: PUtf8Char): TAsnObject;

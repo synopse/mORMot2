@@ -1395,6 +1395,15 @@ begin
   result := TXAttr(FindPropName(@XA_TEXT[succ(low(TXAttrOs))], Rdn, high(TXAttrOs)) + 1);
 end;
 
+var
+  // fast OID binary comparison search - initialized at unit startup
+  XE_OID_ASN:  array[TXExtension] of TAsnObject;
+  XCE_OID_ASN: array[TXCrlExtension] of TAsnObject;
+  XKU_OID_ASN: array[TXExtendedKeyUsage] of TAsnObject;
+  // some other pre-computed ASN.1 constants
+  XSA_OBJ_ASN, XSA_SEQ_ASN: array[TXSignatureAlgorithm] of TAsnObject;
+  PKCS9_EXTREQ_ASN, STATEMENT_OF_POSSESSION_ASN: TAsnObject;
+
 function XsaToSeq(xsa: TXSignatureAlgorithm): TAsnObject;
 begin
   case xsa of
@@ -1403,7 +1412,7 @@ begin
                       Asn(ASN1_OBJID, [])]); // e.g. for fUnsignedCrl
     xsaSha256Rsa .. xsaSha512Rsa:
       result := Asn(ASN1_SEQ, [
-                  AsnOid(pointer(ASN1_OID_SIGNATURE[xsa])),
+                  XSA_OBJ_ASN[xsa],
                   ASN1_NULL_VALUE // optional parameters
                 ]);
     xsaSha256RsaPss .. xsaSha512RsaPss:
@@ -1413,14 +1422,14 @@ begin
           AsnOid(pointer(CKA_OID[ckaRsaPss])),
           Asn(ASN1_SEQ, [ // RSASSA-PSS-params - see RFC 8017 A.2.3
             Asn(ASN1_CTC0, [Asn(ASN1_SEQ, [ // HashAlgorithm
-                              AsnOid(pointer(ASN1_OID_SIGNATURE[xsa])),
+                              XSA_OBJ_ASN[xsa],
                               ASN1_NULL_VALUE
                               ])
                            ]),
             Asn(ASN1_CTC1, [Asn(ASN1_SEQ, [ // MaskGenAlgorithm
                               AsnOid(ASN1_OID_PKCS1_MGF),
                               Asn(ASN1_SEQ, [
-                                AsnOid(pointer(ASN1_OID_SIGNATURE[xsa])),
+                                XSA_OBJ_ASN[xsa],
                                 ASN1_NULL_VALUE
                               ])
                             ])
@@ -1429,9 +1438,7 @@ begin
           ])
         ]);
     xsaSha256Ecc256 .. xsaMlDsa87: // with no parameters
-      result := Asn(ASN1_SEQ, [
-                  AsnOid(pointer(ASN1_OID_SIGNATURE[xsa]))
-                ]);
+      result := XSA_SEQ_ASN[xsa];
   end;
 end;
 
@@ -1497,13 +1504,6 @@ begin
   xka := CKA_TO_XKA[OidToCka(oid, oid2)];
   result := xka <> xkaNone;
 end;
-
-var
-  // fast OID binary comparison search - initialized at unit startup
-  XE_OID_ASN:  array[TXExtension] of TAsnObject;
-  XCE_OID_ASN: array[TXCrlExtension] of TAsnObject;
-  XKU_OID_ASN: array[TXExtendedKeyUsage] of TAsnObject;
-  PKCS9_EXTREQ_ASN, STATEMENT_OF_POSSESSION_ASN: TAsnObject;
 
 function OidToXa(bin: pointer; len: PtrInt): TXAttr;
 begin
@@ -3150,7 +3150,7 @@ begin
      ((xsa in [xsaSha256RsaPss .. xsaSha512RsaPss]) or
       ((sa <> XsaToSeq(xsa)) and
        not ((xsa in [xsaSha256Rsa .. xsaSha512Rsa]) and
-            (sa = AsnSeq(AsnOid(pointer(ASN1_OID_SIGNATURE[xsa]))))))) then
+            (sa = XSA_SEQ_ASN[xsa])))) then
     exit;
   FastSetRawByteString(sig, bits.Data, bits.Len);
   if exts <> '' then
@@ -5703,7 +5703,7 @@ var
   o: TXExtension;
   c: TXCrlExtension;
   k: TXExtendedKeyUsage;
-  xsa: TXSignatureAlgorithm;
+  x: TXSignatureAlgorithm;
   caa: TCryptAsymAlgo;
 begin
   for o := succ(low(o)) to high(o) do
@@ -5712,6 +5712,8 @@ begin
     AsnEncOidVar(XCE_OID[c], XCE_OID_ASN[c]);
   for k := succ(low(k)) to high(k) do
     AsnEncOidVar(XKU_OID[k], XKU_OID_ASN[k]);
+  for x := succ(low(x)) to high(x) do
+    AsnOidSeq(pointer(ASN1_OID_SIGNATURE[x]), XSA_OBJ_ASN[x], XSA_SEQ_ASN[x]);
   AsnEncOidVar(ASN1_OID_PKCS9_EXTREQ, PKCS9_EXTREQ_ASN);
   AsnEncOidVar(ASN1_OID_STATEMENT_OF_POSSESSION, STATEMENT_OF_POSSESSION_ASN);
   // register this unit to our high-level cryptographic catalog
@@ -5724,11 +5726,11 @@ begin
   // 'x509-ps512' and 'x509-es256' certificates
   // - may be overriden by the faster mormot.crypt.openssl if included
   // - but still accessible from CryptCertX509[] global factories
-  for xsa := succ(low(xsa)) to high(xsa) do
-    if CryptPublicKey[XKA_TO_CKA[XSA_TO_XKA[xsa]]] <> nil then
+  for x := succ(low(x)) to high(x) do
+    if CryptPublicKey[XKA_TO_CKA[XSA_TO_XKA[x]]] <> nil then
     begin
-      caa := XSA_TO_CAA[xsa];
-      CryptCertX509[caa] := TCryptCertAlgoX509.Create(xsa, '');
+      caa := XSA_TO_CAA[x];
+      CryptCertX509[caa] := TCryptCertAlgoX509.Create(x, '');
       if CryptCert[caa] = nil then
         CryptCert[caa] := CryptCertX509[caa];
     end;
