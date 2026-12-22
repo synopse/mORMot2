@@ -156,6 +156,9 @@ type
     /// return current pipeline status
     function PipelineStatus: integer;
     /// read PipelineSync result and check it's OK
+    // - may raise an ESqlDBPostgres, e.g. if the implicit COMMIT did fail
+    // - after such an exception, or one from GetPipelineResult, call it again
+    // to be able to read the results of the next statements
     procedure CheckPipelineSync;
     /// direct access to the associated PPGconn connection
     property Direct: pointer
@@ -279,7 +282,8 @@ type
   ESqlDBPostgresAsync = class(ESynException);
 
   /// tune TSqlDBPostgresConnectionProperties.NewAsyncStatementPrepared()
-  // - asoForcePipelineSync will call PipelineSync for each ExecuteAsync
+  // - asoForcePipelineSync will call PipelineSync for each ExecuteAsync, so
+  // that a SQL error won't affect the other statements
   // - asoForceConnectionFlush will call Connection.Flush (for modified libpq)
   TSqlDBPostgresAsyncStatementOptions = set of (
     asoForcePipelineSync,
@@ -289,7 +293,7 @@ type
   /// event signature for TSqlDBPostgresAsyncStatement.ExecuteAsync() callback
   // - implementation should retrieve the data from Statement.Column*(), then
   // process it using the opaque Context - typically a TConnectionAsyncHandle
-  // - is called with Statement = nil on any DB fatal error
+  // - is called with Statement = nil on any SQL or DB fatal error
   TOnSqlDBPostgresAsyncEvent = procedure(
     Statement: TSqlDBPostgresAsyncStatement; Context: PtrInt) of object;
 
@@ -359,6 +363,9 @@ type
     fName: RawUtf8;
     fOnThreadStart: TOnNotifyThread;
     fProcessing: boolean;
+    /// return the executed statement, or nil if it did fail on its own
+    function GetTaskResult(
+      const Task: TSqlDBPostgresAsyncTask): TSqlDBPostgresAsyncStatement;
     procedure Execute; override;
   public
     /// initialize the thread
@@ -669,6 +676,8 @@ var
   err: integer;
 begin
   res := PQ.getResult(fPGConn);
+  if res = nil then
+    res := PQ.getResult(fPGConn); // skip the end of a failed statement
   PQ.Check(fPGConn, 'GetResult', res, @res, {andclear=}false);
   err := PQ.ResultStatus(res);
   if err <> PGRES_PIPELINE_SYNC then
@@ -1514,10 +1523,32 @@ begin
   inherited Create({suspended=}false);
 end;
 
+function TSqlDBPostgresAsyncThread.GetTaskResult(
+  const Task: TSqlDBPostgresAsyncTask): TSqlDBPostgresAsyncStatement;
+begin
+  result := Task.Statement;
+  if asoForcePipelineSync in Task.Options then
+    try
+      result.GetPipelineResult;
+      fOwner.fConnection.CheckPipelineSync; // raise e.g. on COMMIT error
+    except
+      on E: Exception do
+      begin
+        fOwner.fConnection.CheckPipelineSync; // raise again if disconnected
+        SynDBLog.Add.Log(sllWarning, 'GetTaskResult: % during %',
+          [PClass(E)^, result.Sql], self);
+        result := nil; // the next statements are not affected
+      end;
+    end
+  else
+    result.GetPipelineResult; // an error aborts all statements up to the Sync
+end;
+
 procedure TSqlDBPostgresAsyncThread.Execute;
 var
   res: TNetEvents;
   task: TSqlDBPostgresAsyncTask;
+  st: TSqlDBPostgresAsyncStatement;
   {%H-}log: ISynLog;
 begin
   fProcessing := true;
@@ -1556,18 +1587,16 @@ begin
           while not Terminated and
                 fOwner.fTasks.Pop(task) do
           begin
-            task.Statement.GetPipelineResult;
+            st := GetTaskResult(task);
             if Terminated then
               break;
             try
-              task.OnFinished(task.Statement, task.Context);
+              task.OnFinished(st, task.Context);
             except
               // continue anyway on error in the end-user callback (paranoid)
             end;
             task.OnFinished := nil; // was notified
             task.Statement.ReleaseRows;
-            if asoForcePipelineSync in task.Options then
-              fOwner.fConnection.CheckPipelineSync;
             // warning: won't check for the socket state witin the loop: some
             // results may be pending at TLS level, but not at socket/TCP level
           end;
