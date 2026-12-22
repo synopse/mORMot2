@@ -135,11 +135,14 @@ end;
 const
   // RunAsync() special requests - any other value is a divisor
   COMMIT_ERROR = -1;
+  TERMINATE_CONNECTION = -2;
 
 procedure TTestPostgres.OnAsync(Statement: TSqlDBPostgresAsyncStatement;
   Context: PtrInt);
 begin
   // called from the asynchronous background thread
+  if GetCurrentThreadId = MainThreadID then
+    Append(fAsyncResult, 'mainthread ');
   if Statement = nil then
     Append(fAsyncResult, [Context, '=error '])
   else if Context < 0 then
@@ -153,7 +156,7 @@ end;
 
 procedure TTestPostgres.RunAsync(async: TSqlDBPostgresAsync);
 var
-  divide, commit: TSqlDBPostgresAsyncStatement;
+  divide, commit, terminate: TSqlDBPostgresAsyncStatement;
 
   procedure Execute(const requests: array of integer; const expected: RawUtf8);
   var
@@ -167,6 +170,8 @@ var
         case requests[i] of
           COMMIT_ERROR:
             commit.ExecuteAsync(COMMIT_ERROR, OnAsync);
+          TERMINATE_CONNECTION:
+            terminate.ExecuteAsync(TERMINATE_CONNECTION, OnAsync);
         else
           begin
             divide.Bind(1, requests[i]);
@@ -186,12 +191,26 @@ begin
   commit := async.Prepare('do $$ begin create temp table t ' +
     '(i integer unique deferrable initially deferred); ' +
     'insert into t values (1), (1); end $$', false, [asoForcePipelineSync]);
+  terminate := async.Prepare('select pg_terminate_backend(pg_backend_pid())',
+    true, [asoForcePipelineSync]);
   // a SQL error is notified to its own request only
   Execute([1, 0, 4], '1=1000 0=error 4=250 ');
   // also when it comes from the final commit of its implicit transaction
   Execute([5, COMMIT_ERROR, 8], '5=200 -1=error 8=125 ');
   // nothing remains on the connection for the next requests
   Execute([10, 20], '10=100 20=50 ');
+  // all requests are notified, in any order, once the connection is lost
+  Execute([TERMINATE_CONNECTION, TERMINATE_CONNECTION], '-2=error -2=error ');
+  Execute([1], '1=error ');
+  Check(async.Connection.Socket = nil, 'disconnected');
+  // a new statement should not replace the SQL of the previous ones
+  try
+    async.Prepare('select -cast(? as integer)', true, [asoForcePipelineSync]);
+    Check(false, 'Prepare after a lost connection');
+  except
+    on ESqlDBPostgresAsync do; // the connection is not opened again
+  end;
+  Execute([1], '1=error ');
 end;
 
 procedure TTestPostgres.Pipeline;
@@ -208,6 +227,8 @@ begin
       native := @PQ.sendPipelineSync;
       Check(Assigned(native) = (PQ.LibVersion >= 170000), 'libpq 17+');
       RunPipeline(conn);
+      RunAsync(props.Async);
+      props.ClearConnectionPool; // to be able to connect again
       RunAsync(props.Async);
       if native = nil then
         exit;

@@ -165,7 +165,7 @@ type
       read fPGConn;
     /// how many prepared statements are currently cached for this connection
     function PreparedCount: integer;
-    /// access to the raw socket of this connection
+    /// access to the raw socket of this connection, or nil if disconnected
     // - warning: over TLS, the socket state may not match the actual data state
     function Socket: TNetSocket;
     /// check if there is some pending input at the raw socket of this connection
@@ -379,6 +379,10 @@ type
   // - allow to execute several statements within an PostgreSQL pipeline, and
   // return the results using asynchronous callbacks from a background thread
   // - inherits from TSynLocked so you can use Lock/UnLock
+  // - once the connection is lost, all requests on this engine will fail: call
+  // TSqlDBPostgresConnectionProperties.ClearConnectionPool then Async again
+  // - set DeleteConnectionInOwnThread=true before, if ClearConnectionPool is
+  // called from a callback, or if several threads are using Async
   TSqlDBPostgresAsync = class(TObjectOSLock)
   protected
     fConnection: TSqlDBPostgresConnection;
@@ -698,12 +702,16 @@ begin
 end;
 
 function TSqlDBPostgresConnection.Socket: TNetSocket;
+var
+  sock: integer;
 begin
+  result := nil;
   if (self = nil) or
      not Assigned(PQ.socket) then
-    result := nil
-  else
-    result := pointer(PtrUInt(PQ.socket(fPGConn))); // transtype to our wrapper
+    exit;
+  sock := PQ.socket(fPGConn);
+  if sock >= 0 then // -1 once disconnected, on which poll() waits forever
+    result := pointer(PtrUInt(sock)); // transtype to our wrapper
 end;
 
 function TSqlDBPostgresConnection.SocketHasData: boolean;
@@ -1488,7 +1496,10 @@ begin
       fOwner.Connection.Flush; // may be needed on modified libpq
   except
     // on fatal error don't go any further and notify the pending callbacks
-    fOwner.DoExecuteAsyncError;
+    if fOwner.fConnection.Socket <> nil then
+      fOwner.DoExecuteAsyncError;
+    // if disconnected, the background thread will notify them, because
+    // THttpAsyncServer.AsyncResponse() is ignored from within its own request
   end;
 end;
 
@@ -1571,14 +1582,18 @@ begin
         else
           res := fOwner.fConnection.Socket.WaitFor(-1, [neRead, neError]);
         if Terminated or
-           (neRead in res) then
+           (neRead in res) or
+           fOwner.fTasks.Pending then // to be notified if disconnected
           break;
         SleepHiRes(10); // loop on broken or not yet established connection
       until Terminated;
       if Terminated then
         break;
-      if not fOwner.fTasks.Pending then // happens e.g. during statement parsing
-        continue; // no sleep(): just loop to WaitFor() syscall again
+      if not fOwner.fTasks.Pending then
+      begin
+        SleepHiRes(1); // e.g. statement parsing, or closed by the server
+        continue;
+      end;
       // handle incoming responses from PostgreSQL
       task.OnFinished := nil;
       try
@@ -1711,6 +1726,10 @@ begin
   // initialize the new statement within the acquired lock
   try
     try
+      // result.Prepare() would reconnect, but the statements already prepared
+      // by this engine do not exist on the new connection
+      if not fConnection.IsConnected then
+        ESqlDBPostgresAsync.RaiseUtf8('%.Prepare: connection lost', [self]);
       result := TSqlDBPostgresAsyncStatement.Create(fConnection);
       result.fOwner := self;
       result.fAsyncOptions := Options;
