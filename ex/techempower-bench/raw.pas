@@ -350,7 +350,7 @@ begin
   begin
     pStmt.Bind(1, ComputeRandomWorld(gen));
     pStmt.SendPipelinePrepared;
-    pConn.PipelineSync; // mandatory in TFB requirements (but not realistic)
+    pConn.SendPipelineSync; // mandatory in TFB requirements (but not realistic)
   end;
   for i := 0 to cnt - 1 do
   begin

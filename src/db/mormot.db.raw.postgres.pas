@@ -210,6 +210,7 @@ type
     enterPipelineMode: function(conn: PPGconn): integer; cdecl;
     exitPipelineMode: function(conn: PPGconn): integer; cdecl;
     pipelineSync: function(conn: PPGconn): integer; cdecl;
+    sendPipelineSync: function(conn: PPGconn): integer; cdecl; // libpq 17+
     sendFlushRequest: function(conn: PPGconn): integer; cdecl;
     pipelineStatus: function(const conn: PPGconn): integer; cdecl;
     flush: function(conn: PPGconn): integer; cdecl;
@@ -336,7 +337,7 @@ end;
 { ************ PostgreSQL Client Library Loading }
 
 const
-  PQ_ENTRIES: array[0..36] of PAnsiChar = ( // will be prefixed by 'PQ' chars
+  PQ_ENTRIES: array[0..37] of PAnsiChar = ( // will be prefixed by 'PQ' chars
     'libVersion',
     'isthreadsafe',
     'setdbLogin',
@@ -367,6 +368,7 @@ const
     'enterPipelineMode',
     'exitPipelineMode',
     'pipelineSync',
+    'sendPipelineSync',
     'sendFlushRequest',
     'pipelineStatus',
     'flush',
