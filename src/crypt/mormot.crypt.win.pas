@@ -150,17 +150,27 @@ type
   // smart card/hardware KSP, or a transient PKCS#12/PFX identity
   // - the certificate is represented internally by TX509 whereas all private
   // key operations remain inside the Windows CNG Key Storage Provider
+  // - ML-DSA/ML-KEM are expected on Windows 11 24H2/25H2 and Server 2025
+  // with the November 2025 cumulative update KB5068861 or later, and newer
+  // releases: CNG primitives and certificate support are available since then
+  // - the actual KSP must support the key, and ML-KEM needs the optional
+  // NCryptDecapsulate() export (still documented as a Windows Insider API)
+  // - don't infer KSP support from OSVersion, nor assume that the TPM or a
+  // smart card supports either algorithm
   // - instances could be returned from a Windows store via TCryptCertAlgoCng,
   // or from a PKCS#12/PFX identity from TCryptCertCng.LoadPkcs12()
   ICryptCertCng = interface(ICryptCert)
     /// change the asymmetric signing algorithm used with this certificate
     // - regular RSA keys may use RSxxx or PSxxx
     // - RSA-PSS restricted keys only accept PSxxx
-    // - ECC keys only accept their matching curve
+    // - ECC and ML-DSA keys only accept their matching algorithm
+    // - ML-KEM keys have no signature algorithm
     procedure SetAsymAlgo(caa: TCryptAsymAlgo);
     /// allow or forbid user interface from the underlying CNG provider
     // - false allows e.g. a smart-card PIN dialog when signing
     // - true is typically required for services and other unattended processes
+    // - for ML-KEM this applies to key acquisition only: NCryptDecapsulate()
+    // has no silent flag, so unattended use requires a non-interactive KSP
     procedure SetSilent(Value: boolean);
     /// return true if KSP user interface has been disabled
     function Silent: boolean;
@@ -334,7 +344,13 @@ type
     function ToDer: RawByteString; override;
     /// return the public key stored in the associated X.509 certificate
     function ToSubjectPublicKey: RawByteString; override;
-    /// private key decryption is not implemented yet
+    /// sign a message using pure ML-DSA, or the inherited RSA/ECC signing
+    function Sign(Algorithm: TCryptAsymAlgo;
+      Data: pointer; DataLen: integer): RawByteString; overload; override;
+    /// decapsulate ML-KEM using a KSP key without exporting the private key
+    function Decapsulate(const Cipher: RawByteString;
+      out Secret: RawByteString): boolean; override;
+    /// decrypt an RSA-sealed message using the CNG private key
     function Open(const Message: RawByteString;
       const Cipher: RawUtf8): RawByteString; override;
   end;
@@ -664,6 +680,94 @@ begin
     end;
   finally
     key.Done; // release the private key handle ASAP for safety
+  end;
+end;
+
+function TCryptPrivateKeyCng.Sign(Algorithm: TCryptAsymAlgo;
+  Data: pointer; DataLen: integer): RawByteString;
+var
+  key: TWinCertCngKey;
+  log: ISynLog;
+  len, flags: cardinal;
+  err: integer;
+  empty: byte;
+begin
+  FastAssignNew(result);
+  if not (Algorithm in CAA_MLDSA) then
+  begin
+    if not (fKeyAlgo in CKA_MLKEM + CKA_MLDSA) then
+      result := inherited Sign(Algorithm, Data, DataLen);
+    exit;
+  end;
+  if (fCert = nil) or
+     (fCert.fX509 = nil) or
+     (Algorithm <> fCert.fCaa) or
+     (CAA_CKA[Algorithm] <> fKeyAlgo) or
+     (DataLen < 0) or
+     ((DataLen <> 0) and (Data = nil)) or
+     not Assigned(NCrypt.SignHash) or
+     not KeyInit(key, log, 'Sign') then
+    exit;
+  try
+    // pure ML-DSA signs the message itself with an empty context, not a hash
+    // - no size query or private key export, as for the classical KSP path
+    flags := 0;
+    if wckSilent in fCert.fKeyOptions then
+      flags := NCRYPT_SILENT_FLAG;
+    len := MLDSA_SIGSIZE[Algorithm];
+    if Data = nil then
+    begin
+      empty := 0;
+      Data := @empty; // non-nil buffer for a zero-length message
+    end;
+    err := NCrypt.SignHash(key.Handle, nil, Data, DataLen,
+      FastNewRawByteString(result, len), len, len, flags);
+    if (err <> NO_ERROR) or
+       (len <> MLDSA_SIGSIZE[Algorithm]) then
+    begin
+      FastAssignNew(result);
+      if Assigned(log) then
+        log.Log(sllTrace, 'Sign: NCryptSignHash failed as % len=%',
+          [OsErrorShort(err), len], self);
+    end;
+  finally
+    key.Done;
+  end;
+end;
+
+function TCryptPrivateKeyCng.Decapsulate(const Cipher: RawByteString;
+  out Secret: RawByteString): boolean;
+var
+  key: TWinCertCngKey;
+  log: ISynLog;
+  slen: cardinal;
+  err: integer;
+begin
+  result := false;
+  if (fCert = nil) or
+     (fCert.fX509 = nil) or
+     not (fKeyAlgo in CKA_MLKEM) or
+     (length(Cipher) <> MLKEM_CIPHERSIZE[fKeyAlgo]) or
+     not Assigned(NCrypt.Decapsulate) or
+     not KeyInit(key, log, 'Decapsulate') then
+    exit;
+  try
+    slen := MLKEM_SECRETSIZE;
+    // implicit rejection may return success with an unrelated secret as FIPS 203
+    // - NCryptDecapsulate reserves dwFlags (no NCRYPT_SILENT_FLAG), whereas
+    // KeyInit above honors wckSilent at acquisition time
+    err := NCrypt.Decapsulate(key.Handle, pointer(Cipher), length(Cipher),
+      FastNewRawByteString(Secret, slen), slen, slen, 0);
+    result := (err = NO_ERROR) and
+              (slen = MLKEM_SECRETSIZE);
+    if not result then
+      if Assigned(log) then
+        log.Log(sllTrace, 'Decapsulate: NCryptDecapsulate failed as % len=%',
+          [OsErrorShort(err), slen], self);
+  finally
+    if not result then
+      FillZero(Secret);
+    key.Done;
   end;
 end;
 
@@ -1404,11 +1508,14 @@ begin
   if not fX509.LoadFromDer(der) then
     RaiseError('Create: invalid X.509 certificate');
   xka := fX509.Signed.SubjectPublicKeyAlgorithm;
-  if not (xka in [xkaRsa, xkaRsaPss, xkaEcc256, xkaEcc384, xkaEcc512]) then
+  if not (xka in [xkaRsa, xkaRsaPss, xkaEcc256, xkaEcc384, xkaEcc512,
+                  xkaMlDsa44 .. xkaMlDsa87, xkaMlKem512 .. xkaMlKem1024]) then
     RaiseError('Create: unsupported public key algorithm %',
       [ToText(xka)^]);
   // XKA_TO_CAA defaults RSA/RSA-PSS to SHA-256, as with PKCS#11
-  fCaa := XKA_TO_CAA[xka];
+  // - its range excludes ML-KEM, which has no signature algorithm
+  if not (XKA_TO_CKA[xka] in CKA_MLKEM) then
+    fCaa := XKA_TO_CAA[xka];
   // safe access of its own private key using the Windows CNG API
   fPrivateKey := TCryptPrivateKeyCng.Create(self);
 end;
@@ -1559,13 +1666,16 @@ end;
 function TCryptCertCng.AsymAlgo: TCryptAsymAlgo;
 begin
   // don't return fCryptAlgo.AsymAlgo which is not relevant here
-  result := fCaa;
+  if IsKem then
+    result := CertAlgo.AsymAlgo // raises: KEM has no signature algorithm
+  else
+    result := fCaa;
 end;
 
 function TCryptCertCng.CertAlgo: TCryptCertAlgo;
 begin
   // certificate parsing/verification still uses the regular TX509 engine
-  result := CryptCertX509[fCaa];
+  result := ResolveCertAlgo(fCaa);
 end;
 
 function TCryptCertCng.Generate(Usages: TCryptCertUsages;
@@ -1614,6 +1724,7 @@ function TCryptCertCng.Sign(Data: pointer; Len: integer;
 begin
   if HasPrivateSecret and
      (fX509 <> nil) and
+     not IsKem and
      (Usage in fX509.Usages) then
     result := fPrivateKey.Sign(fCaa, Data, Len)
   else
@@ -1630,6 +1741,8 @@ end;
 
 procedure TCryptCertCng.SetAsymAlgo(caa: TCryptAsymAlgo);
 begin
+  if IsKem then
+    RaiseError('SetAsymAlgo: KEM has no signature algorithm');
   if caa = fCaa then
     exit;
   if fX509 = nil then
@@ -1650,7 +1763,7 @@ begin
         exit;
       end;
   else
-    // ECC curves should remain exactly compatible with their key algorithm
+    // ECC and ML-DSA should remain exactly compatible with their key algorithm
     if CAA_CKA[fCaa] = CAA_CKA[caa] then
     begin
       fCaa := caa;

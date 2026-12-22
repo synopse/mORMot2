@@ -2995,7 +2995,7 @@ type
     // - does not delete a persisted key from its provider
     // - returns ERROR_SUCCESS on success, or a NTE_* error code
     FreeObject: function(hObject: NCRYPT_HANDLE): integer; stdcall;
-    /// create a RSA or ECDSA signature over an already computed hash
+    /// sign a hash (RSA/ECDSA), or a message (pure ML-DSA)
     SignHash: function(hKey: NCRYPT_KEY_HANDLE; pPaddingInfo: pointer;
       pbHashValue: PByte; cbHashValue: cardinal; pbSignature: PByte;
       cbSignature: cardinal; var pcbResult: cardinal;
@@ -3034,6 +3034,12 @@ type
     ImportKey: function(hProvider: NCRYPT_PROV_HANDLE; hImportKey: NCRYPT_KEY_HANDLE;
       BlobType: PWideChar; Parameters: PWinNCryptBufferDesc;
       var hKey: NCRYPT_KEY_HANDLE; Data: pointer; DataLen, Flags: cardinal): integer; stdcall;
+    /// retrieve a shared secret from its encapsulation using a KSP private key
+    // - optional Windows 11 PQC API, first documented for Insider Preview
+    // - dwFlags is reserved and must be 0
+    Decapsulate: function(hKey: NCRYPT_KEY_HANDLE; pbCipherText: pointer;
+      cbCipherText: cardinal; pbSecretKey: pointer; cbSecretKey: cardinal;
+      var pcbSecretKey: cardinal; dwFlags: cardinal): integer; stdcall;
     /// resolve the ncrypt.dll API; false on old Windows or incomplete Wine CNG
     function Load(RaiseExceptionOnFailure: ExceptionClass = nil): boolean;
   end;
@@ -8838,7 +8844,7 @@ end;
 
 function TWinNCryptApi.Load(RaiseExceptionOnFailure: ExceptionClass): boolean;
 const
-  NAMES: array[0 .. 14] of PAnsiChar = (
+  NAMES: array[0 .. 15] of PAnsiChar = (
     'OpenStorageProvider',
     'OpenKey',
     'CreatePersistedKey',
@@ -8853,6 +8859,7 @@ const
     '?UnprotectSecret',
     '?CloseProtectionDescriptor',
     '?ImportKey',
+    '?Decapsulate', // Windows 11 PQC-capable ncrypt.dll
     nil);
 begin
   result := (OSVersion >= wVista) and

@@ -1149,7 +1149,7 @@ end;
 function TCryptCertPkcs11.CertAlgo: TCryptCertAlgo;
 begin
   // don't return fCryptAlgo which is not relevant here
-  result := CryptCertX509[fCaa];
+  result := ResolveCertAlgo(fCaa);
 end;
 
 function TCryptCertPkcs11.Generate(Usages: TCryptCertUsages;

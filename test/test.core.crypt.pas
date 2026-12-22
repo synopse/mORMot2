@@ -36,6 +36,9 @@ uses
   mormot.crypt.rsa,
   mormot.crypt.x509,
   mormot.crypt.win,
+  {$ifdef OSWINDOWS}
+  mormot.lib.sspi,
+  {$endif OSWINDOWS}
   mormot.misc.pecoff;
 
 type
@@ -6420,6 +6423,104 @@ var
   sk: ICryptPrivateKey;
   caa: TCryptAsymAlgo;
   asy: TCryptAsym;
+
+  {$ifdef USE_OPENSSL}
+  procedure CheckKsp(cka: TCryptKeyAlgo);
+  const
+    MSG: RawByteString = 'NCrypt PQC'#0'message';
+    PWD = 'mormot-test';
+  var
+    algo: TCryptCertAlgo;
+    caa: TCryptAsymAlgo;
+    cert, ca, osl: ICryptCert;
+    cng: ICryptCertCng;
+    priv, pfx, sig, cms: RawByteString;
+    kem: boolean;
+  begin
+    // use an independently generated PKCS#12, imported into an ephemeral KSP
+    // - BCrypt primitives may be available although Crypt32 / the KSP does
+    // not yet accept these certificate/private key OIDs
+    if CryptPrivateKey[cka] <> TCryptPrivateKeyOpenSsl then
+      exit;
+    kem := cka in CKA_MLKEM;
+    if kem and
+       not Assigned(NCrypt.Decapsulate) then
+      exit;
+    ca := CryptCertX509[caaES256].Generate([cuCA, cuKeyCertSign], 'ncrypt-ca', nil);
+    if CheckFailed(ca <> nil, 'NCrypt PQC CA') then
+      exit;
+    if kem then
+    begin
+      algo := CryptCertX509Kem[cka];
+      cert := algo.Generate([cuKeyEncipherment], 'ncrypt-kem', ca);
+    end
+    else
+    begin
+      caa := TCryptAsymAlgo(ord(caaMlDsa44) + ord(cka) - ord(ckaMlDsa44));
+      algo := CryptCertX509[caa];
+      if CheckFailed(algo <> nil, 'NCrypt ML-DSA factory') then
+        exit;
+      cert := algo.Generate([cuDigitalSignature], 'ncrypt-mldsa', ca);
+    end;
+    if CheckFailed(cert <> nil, 'NCrypt PQC certificate') then
+      exit;
+    osl := OpenSslLoad(cert.Save);
+    if CheckFailed(osl <> nil, 'NCrypt OpenSSL certificate') then
+      exit;
+    priv := cert.GetPrivateKey;
+    try
+      if CheckFailed(osl.Load(priv, cccPrivateKeyOnly), 'NCrypt OpenSSL key') then
+        exit;
+      pfx := osl.Save(cccCertWithPrivateKey, PWD, ccfBinary);
+    finally
+      FillZero(priv);
+    end;
+    try
+      cng := TCryptCertCng.LoadPkcs12(pfx, PWD);
+    finally
+      FillZero(pfx);
+    end;
+    if cng = nil then
+    begin
+      AddConsole('NCrypt % PFX not supported - skipped', [ToText(cka)^]);
+      exit;
+    end;
+    Check(cng.CertAlgo = algo, 'NCrypt certificate algo');
+    Check(cng.HasPrivateSecret, 'NCrypt private key');
+    CheckEqual(cng.GetPrivateKey, '', 'NCrypt key stays in KSP');
+    Check(algo.IsKem = kem, 'NCrypt IsKem');
+    Check(algo.NoAsymAlgo = kem, 'NCrypt NoAsymAlgo');
+    if kem then
+    begin
+      CheckEqual(cng.Sign(MSG), '', 'NCrypt KEM cannot sign');
+      Check(cng.Verify('invalid', MSG) = cvNotSupported, 'NCrypt KEM verify');
+      cms := cert.Encrypt(MSG, 'aes-256-gcm');
+      Check(cms <> '', 'NCrypt CMS encryption');
+      CheckEqual(cng.Decrypt(cms, 'aes-256-gcm'), MSG, 'NCrypt CMS decryption');
+      CheckEqual(cng.Decrypt(cms, 'aes-128-gcm'), '', 'NCrypt CMS wrong cipher');
+      if cms <> '' then
+        cms[length(cms)] := AnsiChar(ord(cms[length(cms)]) xor 1);
+      CheckEqual(cng.Decrypt(cms, 'aes-256-gcm'), '', 'NCrypt CMS tampered tag');
+      cms := cng.Encrypt(MSG, 'aes-128-gcm');
+      Check(cms <> '', 'NCrypt CMS public encryption');
+      CheckEqual(cert.Decrypt(cms, 'aes-128-gcm'), MSG, 'NCrypt CMS interop');
+    end
+    else
+    begin
+      Check(cng.AsymAlgo = caa, 'NCrypt ML-DSA algo');
+      sig := cng.Sign(MSG);
+      CheckEqual(length(sig), MLDSA_SIGSIZE[caa], 'NCrypt ML-DSA signature');
+      Check(osl.Verify(sig, MSG) = cvValidSigned, 'NCrypt ML-DSA verification');
+      Check(cng.Verify(sig, MSG + #0) = cvInvalidSignature, 'NCrypt ML-DSA tampered');
+      sig := cng.Sign('');
+      CheckEqual(length(sig), MLDSA_SIGSIZE[caa], 'NCrypt ML-DSA empty message');
+      // certificate Verify() rejects empty content, so test the raw key API
+      Check(TX509(cert.Handle).PublicKey.Verify(caa, pointer(MSG), pointer(sig), 0,
+        length(sig)), 'NCrypt ML-DSA empty verification');
+    end;
+  end;
+  {$endif USE_OPENSSL}
+
 begin
   overridden := [];
   for cka := low(pub) to high(pub) do
@@ -6434,6 +6535,9 @@ begin
     end;
     CatalogCross(cka, TCryptPrivateKeyCngMl, TCryptPublicKeyCngMl,
       TCryptPrivateKeyCngMl, TCryptPublicKeyCngMl);
+    {$ifdef USE_OPENSSL}
+    CheckKsp(cka);
+    {$endif USE_OPENSSL}
     if priv[cka] = TCryptPrivateKeyCngMl then
     begin
       Check(pub[cka] = TCryptPublicKeyCngMl, 'cng'); // the tests above ran on it

@@ -1320,6 +1320,9 @@ type
     // may be nil or a TCryptPrivateKeyRsa, TCryptPrivateKeyEcc,
     // TCryptPrivateKeyOpenSsl, TCryptPrivateKeyPkcs11 or TCryptPrivateKeyCng
     fPrivateKey: ICryptPrivateKey;
+    // retrieve the actual subject key factory for a provider-backed certificate
+    // - caa is the selected signature algorithm, irrelevant for a KEM key
+    function ResolveCertAlgo(caa: TCryptAsymAlgo): TCryptCertAlgo;
     // overriden to use a faster search with no temporary memory allocation
     class procedure InternalFind(Cert: PICryptCert; const Value: RawByteString;
       Method: TCryptCertComparer; Count, MaxCount: integer;
@@ -4741,6 +4744,23 @@ end;
 function TCryptCertX509Abstract.HasPrivateSecret: boolean;
 begin
   result := fPrivateKey <> nil;
+end;
+
+function TCryptCertX509Abstract.ResolveCertAlgo(
+  caa: TCryptAsymAlgo): TCryptCertAlgo;
+var
+  cka: TCryptKeyAlgo;
+begin
+  if fX509 <> nil then
+  begin
+    cka := XKA_TO_CKA[fX509.Signed.SubjectPublicKeyAlgorithm];
+    if cka in CKA_MLKEM then
+    begin
+      result := CryptCertX509Kem[cka];
+      exit;
+    end;
+  end;
+  result := CryptCertX509[caa];
 end;
 
 function TCryptCertX509Abstract.GetPrivateKey: RawByteString;
