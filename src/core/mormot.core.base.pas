@@ -1362,21 +1362,21 @@ procedure CurrencyToVariant(const c: currency; var v: variant);
   {$ifdef HASINLINE}inline;{$endif}
 
 /// convert a double value into a currency
-// - using truncated multiplication by CURR_RES (=10000)
+// - using rounded multiplication by CURR_RES (=10000)
 // - warning: FPC Win64 to Win32 cross-compiler doesn't support currency
 // values properly -> use FPC Win32 compiler only on Windows
 procedure DoubleToCurrency(const d: double; out c: currency); overload;
   {$ifdef HASINLINE}inline;{$endif}
 
 /// convert a double value into a currency
-// - using truncated multiplication by CURR_RES (=10000)
+// - using rounded multiplication by CURR_RES (=10000)
 // - warning: FPC Win64 to Win32 cross-compiler doesn't support currency
 // values properly -> use FPC Win32 compiler only on Windows
 procedure DoubleToCurrency(const d: double; c: PCurrency); overload;
   {$ifdef HASINLINE}inline;{$endif}
 
 /// convert a double value into a currency
-// - using truncated multiplication by CURR_RES (=10000)
+// - using rounded multiplication by CURR_RES (=10000)
 // - warning: FPC Win64 to Win32 cross-compiler doesn't support currency
 // values properly -> use FPC Win32 compiler only on Windows
 function DoubleToCurrency(const d: double): currency; overload;
@@ -5098,19 +5098,19 @@ end;
 
 procedure DoubleToCurrency(const d: double; out c: currency);
 begin
-  PInt64(@c)^ := trunc(d * CURR_RES);
+  PInt64(@c)^ := round(d * CURR_RES);
 end;
 
 procedure DoubleToCurrency(const d: double; c: PCurrency);
 begin
-  PInt64(c)^ := trunc(d * CURR_RES);
+  PInt64(c)^ := round(d * CURR_RES);
 end;
 
 function DoubleToCurrency(const d: double): currency;
 var
   curr: currency; // safer with an explicit local variable
 begin
-  PInt64(@curr)^ := trunc(d * CURR_RES);
+  PInt64(@curr)^ := round(d * CURR_RES);
   result := curr;
 end;
 

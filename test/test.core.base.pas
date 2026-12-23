@@ -838,6 +838,7 @@ var
   i, err: Integer;
   V1: currency;
   V2: TSynExtended;
+  d: double;
   i64: Int64;
   v: RawUtf8;
 begin
@@ -897,6 +898,19 @@ begin
   Check(tmp = '0.0123');
   tmp[0] := AnsiChar(Curr64ToPChar(1234, @tmp[1]));
   Check(tmp = '0.1234');
+  for i := -5000 to 5000 do
+  begin
+    d := i / 100; // e.g. 19.99 * 10000 = 199899.99999999997
+    i64 := i * 100;
+    DoubleToCurrency(d, V1);
+    CheckEqual(PInt64(@V1)^, i64);
+    DoubleToCurrency(d, PCurrency(@V1));
+    CheckEqual(PInt64(@V1)^, i64);
+    V1 := DoubleToCurrency(d);
+    CheckEqual(PInt64(@V1)^, i64);
+  end;
+  Check(VariantToCurrency(19.99, V1));
+  CheckEqual(CurrencyToStr(V1), '19.99');
   for i := 0 to 5000 do
   begin
     if i < 500 then
