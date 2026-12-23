@@ -915,6 +915,15 @@ const
   /// a contemporary, but elapsed, TUnixTimeMS millisecond-based value
   UNIXTIMEMS_MINIMAL = QWord(UNIXTIME_MINIMAL) * MilliSecsPerSec;
 
+  /// the last day of year 9999 as TDateTime, i.e. 9999-12-31 with no time
+  DATETIME_MAXIMAL = 2958465;
+  /// the last second of year 9999 as TUnixTime
+  // - corresponds to 9999-12-31T23:59:59
+  UNIXTIME_MAXIMAL = QWord(253402300799);
+  /// the last millisecond of year 9999 as TUnixMSTime
+  // - corresponds to 9999-12-31T23:59:59.999
+  UNIXTIMEMS_MAXIMAL = UNIXTIME_MAXIMAL * MilliSecsPerSec + 999;
+
 /// returns UnixTimeUtc - UNIXTIME_MINIMAL so has no "Year 2038" overflow issue
 function UnixTimeMinimalUtc: TUnixTimeMinimal;
   {$ifdef HASINLINE}inline;{$endif}
@@ -998,6 +1007,8 @@ function UnixMSTimePeriodToString(const UnixMSTime: TUnixMSTime;
 
 /// convert some text encoded as TUnixTime/TUnixMSTime 64-bit integer value or
 // double/COM floating point value into a TDateTime
+// - an integer is read as days up to DATETIME_MAXIMAL, then as Unix seconds up
+// to UNIXTIME_MAXIMAL, then as Unix milliseconds
 // - a used e.g. by _JL_DateTime from mormot.core.json to unserialize TDateTime
 // - P = nil or 'null' would be recognized as V = 0
 procedure UnixTimeOrDoubleToDateTime(P: PUtf8Char; Len: PtrInt; var V: TDateTime);
@@ -4048,9 +4059,9 @@ begin
   else
   begin
     SetQWord(P, u64);
-    if u64 > UNIXTIMEMS_MINIMAL then
+    if u64 > UNIXTIME_MAXIMAL then
       V := UnixMSTimeToDateTime(u64) // likely to have millisecond resolution
-    else if u64 > UNIXTIME_MINIMAL then
+    else if u64 > DATETIME_MAXIMAL then
       V := UnixTimeToDateTime(u64)   // likely to have second resolution
     else
       V := u64; // likely to have day resolution, i.e. TDate

@@ -11654,6 +11654,18 @@ procedure TTestCoreBase.Iso8601DateAndTime;
     CheckUtf8(not noTime, S);
   end;
 
+  procedure TestNumber(const Number, Expected: RawUtf8);
+  var
+    dt: TDateTimeDynArray;
+  begin
+    CheckEqual(DateTimeToIso8601Text(UnixTimeAnyToDateTime(Number)), Expected);
+    // the main use case is a TDateTime stored as a number in some JSON
+    CheckUtf8(DynArrayLoadJson(dt, Join(['[', Number, ']']),
+      TypeInfo(TDateTimeDynArray)), Number);
+    if CheckEqual(length(dt), 1, Number) then
+      CheckEqual(DateTimeToIso8601Text(dt[0]), Expected, Number);
+  end;
+
 var
   i: integer;
   D, D2: TDateTime;
@@ -11907,6 +11919,25 @@ begin
       true, 'T', true), '2026-01-01T12:00:23.123');
   CheckEqual(DateTimeToIso8601(Iso8601ToDateTime('2026-01-01T12:00:23.123456Z'),
       true, 'T', true), '2026-01-01T12:00:23.123');
+  // TDateTime from a JSON number: days, Unix seconds or Unix milliseconds
+  TestNumber('null', '');
+  TestNumber('42005', '2015-01-01');
+  TestNumber('42005.5', '2015-01-01T12:00:00');
+  TestNumber('1767225600', '2026-01-01');
+  TestNumber('1767225600000', '2026-01-01');
+  TestNumber('1420070400', '2015-01-01');
+  TestNumber('1420070400000', '2015-01-01');
+  TestNumber('631152000', '1990-01-01');
+  TestNumber('631152000000', '1990-01-01');
+  // each unit is recognized up to year 9999
+  CheckEqual(DateTimeToUnixTime(DATETIME_MAXIMAL + 1) - 1, UNIXTIME_MAXIMAL);
+  CheckEqual(DateTimeToUnixMSTime(DATETIME_MAXIMAL + 1) - 1,
+    UNIXTIMEMS_MAXIMAL);
+  TestNumber('2958465', '9999-12-31');
+  TestNumber('2958466', '1970-02-04T05:47:46');
+  TestNumber('253402300799', '9999-12-31T23:59:59');
+  TestNumber('253402300800', '1978-01-11T21:31:40');
+  TestNumber('253402300799999', '9999-12-31T23:59:59');
 end;
 
 {$R ..\src\mormot.tz.res} // validate our Win11-generated resource file
