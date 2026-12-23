@@ -3564,7 +3564,7 @@ var
          '[Server]'#13#10 +
          'Port = 809'#13#10 +
          'ThreadCount = 7'#13#10;
-    for i := 1 to 6 do
+    for i := 1 to 7 do
     begin
       ps := TMySettings.Create;
       try
@@ -3635,6 +3635,8 @@ var
           5:
             j := ObjectToIni(ps, 'Main', [], 0,
               [ifClassValue, ifMultiLineSections]);
+          6:
+            j := ObjectToIni(ps); // [Main] with default [Url#0] [Url#1]
         end;
       finally
         ps.Free;
@@ -11840,6 +11842,55 @@ type
       read fName write fName;
   end;
 
+  TIniRule = class(TSynPersistent)
+  protected
+    fName: RawUtf8;
+    fInfo: RawUtf8;
+  published
+    property Name: RawUtf8
+      read fName write fName;
+    property Info: RawUtf8
+      read fInfo write fInfo;
+  end;
+  TIniRuleObjArray = array of TIniRule;
+
+  TIniRoute = class(TSynAutoCreateFields)
+  protected
+    fName: RawUtf8;
+    fFirst: TIniRule;
+    fRules: TIniRuleObjArray;
+  published
+    property Name: RawUtf8
+      read fName write fName;
+    property First: TIniRule
+      read fFirst;
+    property Rules: TIniRuleObjArray
+      read fRules;
+  end;
+  TIniRouteObjArray = array of TIniRoute;
+
+  TIniRulesTest = class(TSynJsonFileSettings)
+  protected
+    fRules: TIniRuleObjArray;
+  published
+    property Rules: TIniRuleObjArray
+      read fRules;
+  end;
+
+  TIniRoutesTest = class(TIniRulesTest)
+  protected
+    fName: RawUtf8;
+    fRoutes: TIniRouteObjArray;
+    fDefault: TIniRoute;
+  published
+    property Name: RawUtf8
+      read fName write fName;
+    property Routes: TIniRouteObjArray
+      read fRoutes;
+    property Default: TIniRoute
+      read fDefault;
+  end;
+
 function TSettingsFileTest.AfterLoad(const aText: RawUtf8): boolean;
 begin
   if fRejectLoad then
@@ -11891,6 +11942,11 @@ const
         RejectLoad;
         Check(not a.SaveIfNeeded, 'malformed INI header');
         CheckEqual(StringFromFile(fn), '[Other]'#10'Name=keep'#10'[Main'#10'Port=81');
+        Check(FileFromString('[Name]'#10'a'#10'b'#10'[Main]'#10, fn));
+        a.fRejectLoad := true;
+        RejectLoad;
+        Check(not a.SaveIfNeeded, 'rejected with a void INI section');
+        a.fRejectLoad := false;
       end;
       if Ext = 'toml' then
         a.SettingsOptions := [fsoWriteIni, fsoWriteYaml, fsoWriteHjson];
@@ -11963,9 +12019,158 @@ const
     end;
   end;
 
+  procedure CheckIniArrays;
+  var
+    a: TIniRoutesTest;
+    b: TIniRulesTest;
+    fn: TFileName;
+    ini: RawUtf8;
+
+    procedure Load(const Expected: RawUtf8);
+    begin
+      a.Free;
+      a := TIniRoutesTest.Create;
+      Check(a.LoadFromFile(fn));
+      a.Name := TrimRight(a.Name); // as ObjectToIni() with multi-line text
+      CheckEqual(ObjectToJson(a, [woDontStoreVoid]), Expected);
+    end;
+
+    procedure SaveAndLoad(const Expected: RawUtf8);
+    begin
+      Check(a.SaveIfNeeded, 'save');
+      Check(not a.SaveIfNeeded, 'saved');
+      Load(Expected);
+      Check(not a.SaveIfNeeded, 'loaded');
+    end;
+
+    procedure AddRule(var Rules: TIniRuleObjArray; const Name: RawUtf8);
+    var
+      rule: TIniRule;
+    begin
+      rule := TIniRule.Create;
+      rule.Name := Name;
+      ObjArrayAdd(Rules, rule);
+    end;
+
+    procedure AddRoute(const Name: RawUtf8);
+    var
+      route: TIniRoute;
+    begin
+      route := TIniRoute.Create;
+      route.Name := Name;
+      ObjArrayAdd(a.fRoutes, route);
+    end;
+
+    function Entry(const Section, Name: RawUtf8): RawUtf8;
+    begin
+      result := FindIniEntry(RawUtf8FromFile(fn), Section, Name);
+    end;
+
+  begin
+    Rtti.RegisterObjArrays([
+      TypeInfo(TIniRuleObjArray), TIniRule,
+      TypeInfo(TIniRouteObjArray), TIniRoute]);
+    fn := TemporaryFileName(WorkDir, 'test-settings-arrays', 'ini');
+    a := nil;
+    b := nil;
+    try
+      // sections named by hand should be updated, not duplicated
+      Check(FileFromString('[Routes-my.name]'#10'Name=1'#10'[Main]'#10 +
+        '[Routes two]'#10'Name=2'#10'[Routes-notes]'#10'Text=keep'#10 +
+        '[Rules-main]'#10'Name=m'#10'[Default]'#10'Name=def'#10 +
+        '[Default.Rules-x]'#10'; comment'#10'Name=x'#10'Info='#10, fn));
+      Load('{"Rules":[{"Name":"m"}],"Routes":[{"Name":"1"},{"Name":"2"}],' +
+        '"Default":{"Name":"def","Rules":[{"Name":"x"}]}}');
+      a.Routes[1].Name := '2b';
+      a.Default.Rules[0].Name := 'y';
+      SaveAndLoad('{"Rules":[{"Name":"m"}],' +
+        '"Routes":[{"Name":"1"},{"Name":"2b"}],' +
+        '"Default":{"Name":"def","Rules":[{"Name":"y"}]}}');
+      CheckEqual(Entry('Routes two', 'Name'), '2b');
+      CheckEqual(GetSectionContent(RawUtf8FromFile(fn), 'Default.Rules-x'),
+        '; comment'#10'Name=y'#10'Info='#10);
+      // the items of a nested array are not items of the main array
+      ObjArrayClear(a.fRules);
+      AddRule(a.Routes[0].fRules, 'r1');
+      AddRule(a.Routes[0].fRules, 'r2');
+      SaveAndLoad(
+        '{"Routes":[{"Name":"1","Rules":[{"Name":"r1"},{"Name":"r2"}]},' +
+        '{"Name":"2b"}],"Default":{"Name":"def","Rules":[{"Name":"y"}]}}');
+      // removed items should not come back, nor their nested items
+      ObjArrayDelete(a.Routes[0].fRules, 0);
+      ObjArrayClear(a.Default.fRules);
+      SaveAndLoad('{"Routes":[{"Name":"1","Rules":[{"Name":"r2"}]},' +
+        '{"Name":"2b"}],"Default":{"Name":"def"}}');
+      ObjArrayDelete(a.fRoutes, 0);
+      AddRule(a.Routes[0].fRules, 'r3');
+      a.Routes[0].First.Name := 'c'#10'd'; // multi-line text in its own section
+      AddRule(a.Default.fRules, 'z');
+      SaveAndLoad('{"Routes":[{"Name":"2b","First":{"Name":"c\nd\n\n"},' +
+        '"Rules":[{"Name":"r3"}]}],' +
+        '"Default":{"Name":"def","Rules":[{"Name":"z"}]}}');
+      ObjArrayClear(a.fRoutes);
+      SaveAndLoad('{"Default":{"Name":"def","Rules":[{"Name":"z"}]}}');
+      AddRoute('new');
+      SaveAndLoad('{"Routes":[{"Name":"new"}],' +
+        '"Default":{"Name":"def","Rules":[{"Name":"z"}]}}');
+      CheckEqual(Entry('Routes-notes', 'Text'), 'keep');
+      // the nested object has its own Name, even if the main one is multi-line
+      a.Name := 'a'#10'b';
+      SaveAndLoad('{"Name":"a\nb","Routes":[{"Name":"new"}],' +
+        '"Default":{"Name":"def","Rules":[{"Name":"z"}]}}');
+      // [Default.Info] if [Default.First] is stored as First.Name=
+      a.Default.First.Info := 'e'#10'f';
+      Check(FileFromString(ObjectToIni(a, 'Main', [], 0,
+        [ifClassValue, ifMultiLineSections, ifArraySection]), fn));
+      Load('{"Name":"a\nb","Routes":[{"Name":"new"}],"Default":' +
+        '{"Name":"def","First":{"Info":"e\nf\n\n"},"Rules":[{"Name":"z"}]}}');
+      // inlined JSON is replaced by its own sections
+      Check(FileFromString(
+        '[Main]'#10'Routes=[{"Name":"6"},{"Name":"7"}]'#10, fn));
+      Load('{"Routes":[{"Name":"6"},{"Name":"7"}]}');
+      SaveAndLoad('{"Routes":[{"Name":"6"},{"Name":"7"}]}');
+      // keep any section which was not loaded: here [Default] is missing
+      Check(FileFromString('[Main]'#10'[Routes-one]'#10'Name=1'#10 +
+        '[Default.Rules-x]'#10'Name=x'#10'Info='#10, fn));
+      Load('{"Routes":[{"Name":"1"}]}');
+      a.Routes[0].Name := '1b';
+      Check(a.SaveIfNeeded);
+      a.Routes[0].Name := '1c';
+      SaveAndLoad('{"Routes":[{"Name":"1c"}],' +
+        '"Default":{"Rules":[{"Name":"x"}]}}');
+      // [Main] is void when there is only an array with no item
+      DeleteFile(fn);
+      b := TIniRulesTest.Create;
+      Check(not b.LoadFromFile(fn));
+      Check(b.SaveIfNeeded);
+      Check(b.LoadFromFile(fn), 'void');
+      Check(FileFromString(
+        RawUtf8FromFile(fn) + '[Other]'#10'Name=keep'#10, fn));
+      Check(b.LoadFromFile(fn), 'void with other sections');
+      AddRule(b.fRules, 'first');
+      Check(b.SaveIfNeeded);
+      ObjArrayClear(b.fRules);
+      Check(b.LoadFromFile(fn));
+      CheckEqual(ObjectToJson(b, [woDontStoreVoid]),
+        '{"Rules":[{"Name":"first"}]}');
+      CheckEqual(Entry('Other', 'Name'), 'keep');
+      Check(FileFromString('[Main]'#10'unknown=1'#10, fn));
+      Check(not b.LoadFromFile(fn), 'not void');
+    finally
+      b.Free;
+      a.Free;
+      DeleteFile(fn);
+    end;
+    ini := '[a]'#10'[b]'#10'c=1'#10;
+    Check(not DeleteSection(ini, 'a', {header=}false), 'already void');
+    Check(DeleteSection(ini, 'a'), 'void first section');
+    CheckEqual(ini, '[b]'#10'c=1'#10);
+  end;
+
 var
   s: TSettingsFileTest;
 begin
+  CheckIniArrays;
   // loading must not overwrite the original file
   CheckFile('json', BADJSON, GOODJSON);
   CheckFile('jsonc', BADJSON, GOODJSON);
