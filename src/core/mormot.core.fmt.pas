@@ -3528,7 +3528,8 @@ end;
 type
   TYamlLine = record
     Indent: PtrInt;   // count of leading space characters
-    Content: RawUtf8; // trimmed of leading spaces and trailing \r
+    Trailing: PtrInt; // count of trailing space characters
+    Content: RawUtf8; // trimmed of leading/trailing spaces and trailing \r
   end;
   TYamlLines = array of TYamlLine;
   PYamlLine = ^TYamlLine;
@@ -4007,95 +4008,60 @@ procedure TYamlToJson.EmitCollectBlockScalar(MinIndent, ExplicitIndent: integer;
   Folded, Chomp: AnsiChar);
 var
   blockIndent, blankRun: integer;
-  prevWasContent: boolean;
+  hasContent, spaced, prevSpaced: boolean;
   c: PYamlLine;
   buf: TSynTempAdder;
 begin
-  // skip leading blank lines; stop at the first non-blank line
-  c := SkipBlankLines;
+  // an explicit indent indicator is relative to the parent, i.e. MinIndent - 1
+  // - otherwise, blockIndent is detected from the first non-blank line
+  blockIndent := 0;
   if ExplicitIndent > 0 then
-  begin
-    // YAML 1.2 §8.1.1.1 explicit indent indicator: the content indent is
-    // fixed at parent_indent + ExplicitIndent, NOT auto-detected. MinIndent
-    // equals parent_indent + 1 at this point, so parent_indent = MinIndent-1
     blockIndent := MinIndent - 1 + ExplicitIndent;
-    // if the first non-blank line is shallower than blockIndent, the block is
-    // empty (blockIndent reset to -1 so the existing "empty block" path below
-    // takes over)
-    if (fIdx >= fCount) or
-       (c^.Indent < blockIndent) then
-      blockIndent := -1;
-  end
-  else
-  begin
-    // detect block indent from the first non-blank line whose indent >= MinIndent
-    blockIndent := -1;
-    if c^.Indent >= MinIndent then
-      blockIndent := c^.Indent;
-  end;
-  if blockIndent < 0 then
-    // empty block no chomping needed
-    exit;
   buf.Init;
   try
     blankRun := 0;
-    prevWasContent := false;
+    hasContent := false;
+    prevSpaced := false;
+    c := pointer(fLines);
+    inc(c, fIdx);
     while fIdx < fCount do
     begin
-      if c^.Content = '' then
-      begin
-        inc(blankRun);
-        inc(fIdx);
-        inc(c);
-        continue;
-      end;
-      if c^.Indent < blockIndent then
-        break;
-      // block content line: strip blockIndent prefix
-      if prevWasContent then
-        if blankRun = 0 then
-          buf.AddDirect(folded)
-        else
-          // preserve blank-line runs literally as \n * blankRun
-          buf.AddChars(#10, blankRun)
+      if (c^.Content = '') and
+         ((blockIndent = 0) or
+          (c^.Indent <= blockIndent)) then // additional spaces are some content
+        inc(blankRun)
       else
-        // leading blanks before first content: keep them
+      begin
+        if blockIndent = 0 then
+          blockIndent := MaxPtrInt(c^.Indent, MinIndent);
+        if c^.Indent < blockIndent then
+          break; // end of block - or an empty block
+        // fold the line break, unless literal or next to a more indented line
+        spaced := (Folded <> ' ') or
+                  (c^.Indent > blockIndent);
+        if hasContent then
+          if spaced or
+             prevSpaced then
+            inc(blankRun)
+          else if blankRun = 0 then
+            buf.AddDirect(' ');
         buf.AddChars(#10, blankRun);
-      buf.AddChars(' ', c^.Indent - blockIndent);
-      buf.Add(c^.Content);
-      prevWasContent := true;
-      blankRun := 0;
+        buf.AddChars(' ', c^.Indent - blockIndent);
+        buf.Add(c^.Content);
+        buf.AddChars(' ', c^.Trailing);
+        hasContent := true;
+        prevSpaced := spaced;
+        blankRun := 0;
+      end;
       inc(fIdx);
       inc(c);
     end;
-    // apply chomping to the trailing content
-    case Chomp of
-      '-':
-        // strip all trailing newlines
-        while (buf.Store.added > 0) and
-              (PUtf8Char(buf.Buffer)[buf.Store.added - 1] in [#13, #10]) do
-          dec(buf.Store.added);
-      '+':
-        // keep trailing newlines exactly; ensure at least one
-        if (buf.Store.added = 0) or
-           not (PUtf8Char(buf.Buffer)[buf.Store.added - 1] in [#13, #10]) then
-        begin
-          PUtf8Char(buf.Buffer)[buf.Store.added] := #10; // append
-          inc(buf.Store.added);
-        end;
-      else
-        // clip: collapse trailing newlines to a single one
-        while (buf.Store.added >= 2) and
-              (PUtf8Char(buf.Buffer)[buf.Store.added - 1] = #10) and
-              (PUtf8Char(buf.Buffer)[buf.Store.added - 2] = #10) do
-          dec(buf.Store.added);
-        if (buf.Store.added <= 0) or
-           (PUtf8Char(buf.Buffer)[buf.Store.added - 1] <> #10) then
-         begin
-           PUtf8Char(buf.Buffer)[buf.Store.added] := #10; // append
-           inc(buf.Store.added);
-         end;
-    end;
+    // apply chomping to the trailing line breaks
+    if Chomp = '+' then
+      buf.AddChars(#10, blankRun + ord(hasContent)) // keep them all
+    else if hasContent and
+            (Chomp <> '-') then
+      buf.AddDirect(#10);                           // clip to a single one
     fOut.AddJsonStringBuffer(buf.Buffer, buf.Store.added);
   finally
     buf.Store.Done; // almost never any allocation
@@ -4131,7 +4097,11 @@ begin
         else
           Error(fIdx, 'malformed block-scalar header (double indent indicator)');
     else
-      break; // #32 #9 '#' or unexpected
+      if GotoNextNotSpaceSameLine(PUtf8Char(pointer(rest)) + i - 1)^ in
+           [#0, '#'] then
+        break // ignore any comment
+      else
+        Error(fIdx, 'unexpected text in block-scalar header');
     end;
   inc(fIdx); // advance past the key-line marker
   EmitCollectBlockScalar(BaseIndent + 1, explicitIndent, folded, chomp);
@@ -4836,9 +4806,11 @@ begin
            else
              Error(fCount, 'multi-document streams are not supported');
     // store trimmed content
+    c^.Trailing := len;
     while (len > 0) and
           (lineStart[len - 1] = ' ') do
       dec(len); // trim right
+    dec(c^.Trailing, len);
     FastSetString(c^.Content, lineStart, len);
     inc(fCount);
     // ignore a single CRLF/LF and go to next line
