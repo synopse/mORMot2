@@ -10882,6 +10882,57 @@ begin
 end;
 
 procedure TTestCoreProcess.YamlRoundtrip;
+
+  procedure PlainScalars;
+  const
+    // plain scalars as YAML, and their expected JSON
+    PLAIN: array[0..8, boolean] of RawUtf8 = (
+      ('a: True'#10'b: FALSE'#10'c: [TRUE, False, Trueman, Falsely]',
+       '{"a":true,"b":false,"c":[true,false,"Trueman","Falsely"]}'),
+      ('What''s new: 3 # it''s new'#10'19" rack: don''t # "do"',
+       '{"What''s new":3,"19\" rack":"don''t"}'),
+      ('- user''s name: it''s me'#10'- "a: b" : ''c # d'' # e',
+       '[{"user''s name":"it''s me"},{"a: b":"c # d"}]'),
+      ('- say "hello: world"', '[{"say \"hello":"world\""}]'),
+      ('--- # comment'#10'a: ...'#10'b:'#10'  - ---'#10'  - ...',
+       '{"a":"...","b":["---","..."]}'),
+      // the text may start below its key
+      ('a:'#10'  one'#10'  two'#10'b: 1', '{"a":"one two","b":1}'),
+      ('a:'#10'  "one'#10'  two'#10'  three"'#10'b: 1',
+       '{"a":"one two three","b":1}'),
+      ('- a:'#10'    one, isn''t'#10'    it?'#10'-'#10'  two'#10'  three',
+       '[{"a":"one, isn''t it?"},"two three"]'),
+      ('one'#10'two', '"one two"'));
+    // texts which should be read back as such
+    TEXT: array[0..8] of RawUtf8 = (
+      'True', 'FALSE', 'C:', '^docs:', '...', '---', 'What''s up?', '19" rack',
+      'it''s # not');
+  var
+    i: PtrInt;
+    doc: TDocVariantData;
+    json, yaml: RawUtf8;
+  begin
+    for i := 0 to high(PLAIN) do
+    begin
+      CheckUtf8(TryYamlToJson(PLAIN[i, false], json), PLAIN[i, false]);
+      CheckEqual(json, PLAIN[i, true], PLAIN[i, false]);
+    end;
+    YamlExpectRaise(' for a second document', 'a: 1'#10'--- # next'#10'b: 2');
+    yaml := ' "a # b"  # c';
+    YamlStripLineComment(yaml);
+    CheckEqual(yaml, ' "a # b"');
+    for i := 0 to high(TEXT) do
+    begin
+      doc.InitObject([
+        TEXT[i], TEXT[i],
+        'list',  _ArrFast([TEXT[i], i])], JSON_FAST);
+      yaml := VariantToYaml(variant(doc));
+      CheckUtf8(TryYamlToJson(yaml, json), yaml);
+      CheckEqual(json, doc.ToJson, yaml);
+      doc.Clear;
+    end;
+  end;
+
 var
   i: PtrInt;
   doc1, doc2: TDocVariantData;
@@ -10905,6 +10956,7 @@ begin
     doc1.Clear;
     doc2.Clear;
   end;
+  PlainScalars;
 end;
 
 procedure TTestCoreProcess.YamlErrorCases;
