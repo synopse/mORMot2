@@ -6481,6 +6481,14 @@ begin
         ['2', '57 2 3 4 1', '2 3', '41', '4 3', '3 5"7', '1 4 57', '1 4 6']);
     Test('1 - ( 4 & ( 5* + 6* ) )', ['1', '1 2 3', '2 1', '1 4', '1 57', '1 6'],
         ['2', '57 2 3 4 1', '2 3', '41', '4 3', '3 5"7', '1 4 57', '1 4 6']);
+    Test('ab+cD*', ['ab', 'x ab', 'cD', 'cDe'], ['AB', 'x Ab', 'cd', 'CDE']);
+  finally
+    s.Free;
+  end;
+  s := TExprParserMatch.Create({casesensitive=}false);
+  try
+    Test('ab+cD*', ['ab', 'x ab', 'cD', 'cDe', 'AB', 'x Ab', 'cd', 'CDE'],
+                   ['abc', 'c', 'x']);
   finally
     s.Free;
   end;

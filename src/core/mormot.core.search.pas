@@ -5578,7 +5578,8 @@ type
 
 function TExprParserMatchNode.ParseWord: TExprParserResult;
 begin
-  fMatch.Prepare(fWord, (fOwner as TExprParserMatch).fCaseSensitive, {reuse=}true);
+  fMatch.Prepare(fWord,
+    not (fOwner as TExprParserMatch).fCaseSensitive, {reuse=}true);
   result := eprSuccess;
 end;
 
