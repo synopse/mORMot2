@@ -3976,6 +3976,15 @@ begin
     mormot.core.text.HexToBin('eaaf8deaaf8d'), true, false, ',', 'x');
   // Unicode zero surrounded by regular characters
   TestGetJsonField('"a\u0000b\u0000c",x', 'a?b?c', true, false, ',', 'x');
+  // jsonNoEscapeUnicode should keep \u0022 and \u005c escaped
+  J := '{"size\u0022":"12\u0022 x","path":"C:\u005ctemp\u005Cnotes"}';
+  U := JsonReformat(J, jsonNoEscapeUnicode);
+  Check(IsValidJson(U, {strict=}true));
+  CheckEqual(U, '{"size\"":"12\" x","path":"C:\\temp\\notes"}');
+  CheckEqual(JsonReformat(U, jsonNoEscapeUnicode), U);
+  CheckEqual(JsonReformat('["\u005cu0041","\\u0041","\u0041\u000a"]',
+    jsonNoEscapeUnicode), '["\\u0041","\\u0041","A\u000a"]');
+  CheckEqual(JsonUnicodeUnEscape('12\u0022 C:\u005c'), '12" C:\', 'raw text');
   // Validate high-level JSON functions
   Check(GotoEndOfJsonString(PUtf8Char(PAnsiChar('"toto"'))) = '"');
   Check(GotoEndOfJsonString(PUtf8Char(PAnsiChar('"toto",'))) = '",');
