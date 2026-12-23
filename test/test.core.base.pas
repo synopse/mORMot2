@@ -3866,6 +3866,9 @@ type
     fYearOfBirth: Int64;
     fYearOfDeath: integer;
     fEnum: TEnum;
+    fCaption: RawUtf8;
+    function GetCaption: RawUtf8;
+    procedure SetCaption(const Value: RawUtf8);
     function GetEnum: TEnum;
     procedure SetEnum(const Value: TEnum);
   published // properties are in another order
@@ -3879,6 +3882,10 @@ type
       read fYearOfDeath write fYearOfDeath;
     property Enum: TEnum
       read GetEnum write SetEnum;
+    property Caption: RawUtf8
+      read GetCaption write fCaption;
+    property OwnCaption: RawUtf8
+      read fCaption write SetCaption;
   end;
 
   TPeopleR = packed record
@@ -3909,6 +3916,18 @@ type
      Nome: RawUtf8;
      Cpf: RawUtf8;
    end;
+
+function TPeople2.GetCaption: RawUtf8;
+begin
+  result := fCaption;
+  if result = '' then
+    result := fLastName; // default value
+end;
+
+procedure TPeople2.SetCaption(const Value: RawUtf8);
+begin
+  fCaption := Value;
+end;
 
 function TPeople2.GetEnum: TEnum;
 begin
@@ -4037,6 +4056,21 @@ begin
     CheckEqual(o1.LastName, o2.LastName);
     CheckEqual(o1.YearOfBirth, o2.YearOfBirth);
     CheckEqual(o1.YearOfDeath, o2.YearOfDeath);
+    // TRttiFilter on a property with a getter and a direct field write
+    fo := TRttiFilter.Create(TPeople2);
+    try
+      fo.AddClass('Caption', [TSynValidateNonVoidText, TSynFilterUpperCase]);
+      CheckEqual(o2.Caption, 'titi');
+      Check(fo.Validate(o2) = '', 'getter validate');
+      fo.Filter(o2);
+      CheckEqual(o2.Caption, 'TITI', 'getter filter');
+      CheckEqual(o2.LastName, 'titi');
+      // and the reverse: a direct field read and a setter
+      CheckEqual(Rtti.RegisterClass(o2).Props.Find('OwnCaption')^.
+        GetValueText(o2), 'TITI', 'setter');
+    finally
+      fo.Free;
+    end;
     // TRecordPeople <--> TOrmPeople record/class mapping
     p.YearOfBirth := -1;
     CheckEqual(p.YearOfBirth, -1);
