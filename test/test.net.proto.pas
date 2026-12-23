@@ -247,6 +247,8 @@ type
     procedure DoAcmeCredential;
     /// ending a streamed response must not block the producer thread
     procedure DoHttpAsyncChunkedClose(Sender: TObject);
+    /// a client closing a silent streamed response must be noticed
+    procedure DoHttpAsyncChunkedSilent(Sender: TObject);
     {$ifdef USE_OPENSSL}
     /// validate TNetTlsContext.Groups and the negotiated group over OpenSSL
     procedure DoTlsGroups(Sender: TObject);
@@ -839,6 +841,7 @@ begin
   Run(DoHttpAsyncPort,         self, 'HttpAsyncPort',         true, false);
   Run(DoAcmeHttpPort,          self, 'AcmeHttpPort',          true, false);
   Run(DoHttpAsyncChunkedClose, self, 'HttpAsyncChunkedClose', true, false);
+  Run(DoHttpAsyncChunkedSilent, self, 'HttpAsyncChunkedSilent', true, false);
   Run(DoHttpKeepAliveOptions,  self, 'HttpKeepAliveOptions',  true, false);
   Run(DoHttpClientRetry,       self, 'HttpClientRetry',       true, false);
   Run(DoHttpAsyncEarly,        self, 'HttpAsyncEarly',        true, false);
@@ -3045,6 +3048,85 @@ begin
     CheckUtf8(res = nrClosed, 'chunked close %', [ToText(res)^]);
     CheckEqual(ChunkedPayloadLen(raw, last), PAYLOAD, 'chunked payload');
     Check(last, 'last chunk');
+  finally
+    client.Free;
+    srv.Free;
+    ctx.Free;
+  end;
+end;
+
+// a producer waiting for its own source writes nothing for a while: it polls
+// AsyncResponsePending() to know that the client is gone, so the server has to
+// notice a closed peer of an open stream without any write
+procedure TNetworkProtocols.DoHttpAsyncChunkedSilent(Sender: TObject);
+var
+  srv: THttpAsyncServer;
+  ctx: THttpAsyncChunkedRegression;
+  client: TCrtSocket;
+  line: RawUtf8;
+  chunk: RawByteString;
+  r: THttpAsyncChunkResult;
+  pending: PtrInt;
+  start, endtix: Int64;
+begin
+  ctx := THttpAsyncChunkedRegression.Create;
+  srv := nil;
+  client := nil;
+  try
+    srv := THttpAsyncServer.Create('127.0.0.1:0', nil, nil, 'asyncsilent', 1);
+    srv.OnRequest := ctx.OnRequest;
+    srv.WaitStarted(10);
+    client := TCrtSocket.Open('127.0.0.1', srv.Sock.Port, nlTcp, 5000);
+    client.SndLow('GET /stream HTTP/1.1'#13#10'Host: 127.0.0.1'#13#10#13#10);
+    if not Check(ctx.Ready.WaitFor(5000), 'silent request') then
+      exit;
+    endtix := GetTickCount64 + 5000;
+    repeat
+      r := srv.AsyncResponseStart(ctx.Handle, HTTP_SUCCESS, TEXT_CONTENT_TYPE);
+      if r <> acrBackpressure then
+        break;
+      SleepHiRes(1);
+    until GetTickCount64 > endtix;
+    if CheckFailed(r = acrAccepted, 'silent start') then
+      exit;
+    chunk := 'data: 1'#10#10;
+    repeat
+      r := srv.AsyncResponseChunk(ctx.Handle, pointer(chunk), length(chunk));
+      if r <> acrBackpressure then
+        break;
+      SleepHiRes(1);
+    until GetTickCount64 > endtix;
+    if CheckFailed(r = acrAccepted, 'silent chunk') then
+      exit;
+    // 1. the client reads the headers and the chunk: the stream stays open
+    repeat
+      client.SockRecvLn(line);
+    until line = '';
+    client.SockRecvLn(line); // chunk size
+    client.SockRecvLn(line); // chunk data
+    CheckEqual(line, 'data: 1', 'silent data');
+    SleepHiRes(200);
+    repeat
+      pending := srv.AsyncResponsePending(ctx.Handle); // -2 if busy
+      if pending <> -2 then
+        break;
+      SleepHiRes(1);
+    until GetTickCount64 > endtix;
+    CheckEqual(pending, 0, 'silent stream is open');
+    // 2. the client goes away, and the server writes nothing from now on
+    FreeAndNil(client);
+    start := GetTickCount64;
+    repeat
+      pending := srv.AsyncResponsePending(ctx.Handle);
+      if pending = -1 then
+        break;
+      SleepHiRes(10);
+    until GetTickCount64 - start > 5000;
+    CheckUtf8(pending = -1, 'silent close not seen after %ms (pending=%)',
+      [GetTickCount64 - start, pending]);
+    // 3. the stream is over for its producer
+    r := srv.AsyncResponseChunk(ctx.Handle, pointer(chunk), length(chunk));
+    CheckEqual(ord(r), ord(acrClosed), 'silent chunk after close');
   finally
     client.Free;
     srv.Free;

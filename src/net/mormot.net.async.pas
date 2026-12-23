@@ -1357,6 +1357,7 @@ type
     // caller owns the read lock: suspend or rearm ordinary HTTP reads
     function PauseHttpRead: boolean;
     function ResumeHttpRead(Buffered: boolean; CheckTls: boolean = true): boolean;
+    function ArmHttpRead: boolean;
     function ProcessResume(Sender: TSynThread): boolean; override;
   public
     /// receive the current HTTP body into a stream instead of memory
@@ -7430,8 +7431,6 @@ begin
 end;
 
 function THttpAsyncConnection.ResumeHttpRead(Buffered, CheckTls: boolean): boolean;
-var
-  mode: TPollSocketsSubscribeMode;
 begin
   result := true;
   if HasAnyFlag([fRelayActive, fHttpReadArmed]) or
@@ -7451,6 +7450,13 @@ begin
   end;
   if not HasFlagFast(fHttpUpload) then
     ClearFlag(fHttpResumeOnUnlock); // otherwise it may own a writer notification
+  result := ArmHttpRead;
+end;
+
+function THttpAsyncConnection.ArmHttpRead: boolean;
+var
+  mode: TPollSocketsSubscribeMode;
+begin
   mode := psmReadOnce;
   {$ifdef USE_WINIOCP}
   if fIocpSub <> nil then
@@ -10102,7 +10108,11 @@ begin
       result := acrAccepted;
       if (output^.Len > ASYNC_CHUNK_MAXPENDING) or
          not fAsync.fSockets.WriteNoClose(pc, output^.Buffer, output^.Len, 0) then
-        result := acrClosed;
+        result := acrClosed
+      else
+        // a silent stream has no write to notice a closed peer: arm one read,
+        // so that AsyncResponsePending() could return -1 to its producer
+        c.ArmHttpRead;
     except
       fAsync.fSockets.CloseConnection(pc, 'AsyncResponseStart raised');
       raise;
