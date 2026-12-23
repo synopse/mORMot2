@@ -6393,6 +6393,37 @@ begin
     check(match.Match('abxcy123d'));
     check(not match.Match('abcyd'));
     check(not match.Match('abxcyde'));
+    match.Prepare('?', false, reuse);
+    check(match.Match('a'));
+    check(not match.Match(''));
+    check(not match.Match('ab'));
+    match.Prepare('*.[ch]', false, reuse);
+    check(match.Match('.c'));
+    check(match.Match('a.c'));
+    check(match.Match('ab.cd.h'));
+    check(not match.Match('ls'));
+    check(not match.Match('c'));
+    check(not match.Match('a.o'));
+    check(not match.Match('a.cc'));
+    match.Prepare('disk*[0-9]', false, reuse);
+    check(match.Match('disk1'));
+    check(match.Match('disk12'));
+    check(match.Match('disk a1'));
+    check(not match.Match('disk'));
+    check(not match.Match('disk1a'));
+    match.Prepare('[a-z]*~', false, reuse);
+    check(match.Match('a~'));
+    check(match.Match('a.pas~'));
+    check(not match.Match('a'));
+    check(not match.Match('a.pas'));
+    match.Prepare('[0-9]*?', false, reuse);
+    check(match.Match('12'));
+    check(match.Match('123'));
+    check(not match.Match('1'));
+    match.Prepare('[0-9]**', false, reuse);
+    check(match.Match('1'));
+    check(match.Match('12'));
+    check(not match.Match('a1'));
     match.Prepare(
       '************************************************' +
       '************************************************' +
