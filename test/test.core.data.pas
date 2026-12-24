@@ -10652,7 +10652,7 @@ type
 
 const
   // golden cases, covering the I/O matrix of spec-yaml-support.md
-  GOLDEN: array[0..36] of TYamlGoldenCase = (
+  GOLDEN: array[0..46] of TYamlGoldenCase = (
     (Name: 'empty-flow-map';
      Yaml: '{}';
      ExpectedJson: '{}'),
@@ -10777,18 +10777,58 @@ const
      Yaml: 'k: |2'#10'      line1'#10'    line2';
      ExpectedJson: '{"k":"    line1\n  line2\n"}'),
     (Name: 'folded-explicit-indent';
-     // ">2" sibling of "|2" for folded style: same indent rule applies and
-     // line-break -> space folding still works. After stripping blockIndent=2,
-     // line1 is "    one" (4 spaces) and line2 is "  two" (2 spaces); folding
-     // injects a single space between them, yielding 3 spaces mid-output.
+     // ">2" sibling of "|2" for folded style: same indent rule applies. After
+     // stripping blockIndent=2, both lines still start with a space, so their
+     // line break is not folded (YAML 1.2 section 8.1.3)
      Yaml: 'k: >2'#10'      one'#10'    two';
-     ExpectedJson: '{"k":"    one   two\n"}'),
+     ExpectedJson: '{"k":"    one\n  two\n"}'),
     (Name: 'explicit-indent-varying-depth';
      // real GitHub REST octocat shape: content lines vary from deeper
      // to shallower but all >= parent+2; auto-detect would truncate at
      // the second line because its indent is less than the first line.
      Yaml: 'v: |2'#10'       A'#10'      B'#10'       C';
      ExpectedJson: '{"v":"     A\n    B\n     C\n"}'),
+    (Name: 'literal-blank-lines';
+     // n blank lines are n+1 line feeds: only a folded block drops the first
+     Yaml: 'k: |'#10'  a'#10#10'  b'#10#10#10'  c'#10#10'j: 1';
+     ExpectedJson: '{"k":"a\n\nb\n\n\nc\n","j":1}'),
+    (Name: 'block-trailing-spaces';
+     // e.g. two trailing spaces are a line break in Markdown
+     Yaml: 'k: |'#10'  a  '#10'  b '#10'j: >-  '#10'  c '#10'  d  '#10'i: 1  ';
+     ExpectedJson: '{"k":"a  \nb \n","j":"c  d  ","i":1}'),
+    (Name: 'literal-leading-blank-line';
+     Yaml: 'k: |'#10' '#10'  a'#10'j: 1';
+     ExpectedJson: '{"k":"\na\n","j":1}'),
+    (Name: 'literal-leading-hash';
+     // inside a block scalar, a # line is some content and not a comment
+     Yaml: 'run: |'#10'  #!/bin/sh'#10'  # first step'#10'  make'#10 +
+           '# comment'#10'text: >-'#10'  # Title'#10#10'  body';
+     ExpectedJson: '{"run":"#!/bin/sh\n# first step\nmake\n",' +
+       '"text":"# Title\nbody"}'),
+    (Name: 'literal-keep-chomp';
+     Yaml: 'k: |+'#10'  a'#10#10#10'j: |+'#10#10'i: 1';
+     ExpectedJson: '{"k":"a\n\n\n","j":"\n","i":1}'),
+    (Name: 'block-spaces-only-line';
+     // spaces after the block indentation are some content
+     Yaml: 'k: |'#10'  a'#10'    '#10'  b'#10' '#10 +
+           'j: >'#10'  c'#10'   '#10'  d';
+     ExpectedJson: '{"k":"a\n  \nb\n","j":"c\n \nd\n"}'),
+    (Name: 'folded-more-indented';
+     Yaml: 'k: >'#10'  usage:'#10'    get'#10'    set'#10'  see'#10'  below';
+     ExpectedJson: '{"k":"usage:\n  get\n  set\nsee below\n"}'),
+    (Name: 'folded-specification';
+     // YAML 1.2 examples 8.10 to 8.12
+     Yaml: 'k: >'#10#10' folded'#10' line'#10#10' next'#10' line'#10 +
+           '   * bullet'#10#10'   * list'#10'   * lines'#10#10 +
+           ' last'#10' line'#10#10'# Comment';
+     ExpectedJson: '{"k":"\nfolded line\nnext line\n  * bullet\n\n' +
+       '  * list\n  * lines\n\nlast line\n"}'),
+    (Name: 'empty-block';
+     Yaml: 'a: | # void'#10'b: >-'#10'c:'#10'  - |'#10'  - 1';
+     ExpectedJson: '{"a":"","b":"","c":["",1]}'),
+    (Name: 'empty-block-at-end';
+     Yaml: 'a: 1'#10'b: |';
+     ExpectedJson: '{"a":1,"b":""}'),
     (Name: 'nested-compact-seq-of-seq';
      // YAML 1.2 compact nested block-seq: "- - X" on one physical line
      // starts a new inner seq at (outer Indent + 2); following lines at
@@ -10816,7 +10856,7 @@ const
      ExpectedJson: '{"k":["it''s","x\"y"]}')
   );
 
-  ERRORS: array[0..21] of TYamlGoldenCase = (
+  ERRORS: array[0..22] of TYamlGoldenCase = (
     (Name: 'quoted-double-json-injection';
      Yaml: 'user: "x","admin":true,"y":"z"';
      ExpectedJson: ''),
@@ -10850,6 +10890,9 @@ const
     (Name: 'explicit-indent-zero';
      // YAML 1.2 §8.1.1.1 forbids 0 as an explicit indent indicator
      Yaml: 'k: |0'#10'  x';
+     ExpectedJson: ''),
+    (Name: 'block-scalar-unexpected-text';
+     Yaml: 'python: >=3.8'#10'os: linux';
      ExpectedJson: ''),
     // Embedded #0 is forbidden anywhere in the YAML input buffer
     (Name: 'nul-float';
