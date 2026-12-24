@@ -957,9 +957,9 @@ type
       read fOnDownstreamResponseHeaders write fOnDownstreamResponseHeaders;
     /// segment mount used by the Pascal AddFolder/AddProxy/... helpers
     // - not part of the JSON route syntax; use Path and StripPrefix there
-    property Url: RawUtf8
-      read fUrl write fUrl;
   published
+      property Url: RawUtf8
+      read fUrl write fUrl;
     /// frontend authentication object or nonempty array of alternative schemes
     property Authentication: variant
       read fAuthentication write fAuthentication;
