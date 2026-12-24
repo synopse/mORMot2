@@ -327,6 +327,8 @@ type
     procedure DoDHCPStaticRemoval;
     procedure DoDHCPSharedLeaseLifecycle;
     procedure DoDHCPPersistentHolds;
+    procedure DoDHCPDnsScript;
+    procedure DoDHCPRemoveLease;
   published
     {$ifdef USEWININET}
     {$ifdef USEHTTPSYS}
@@ -5712,6 +5714,221 @@ begin
   end;
 end;
 
+type
+  // store the DDNS commands, instead of running the script in the background
+  TDhcpProcessHook = class(TDhcpProcess)
+  protected
+    function OnBackgroundExecute(
+      const ctx: TOnDhcpBackgroundExecute): boolean; override;
+  public
+    Commands: RawUtf8;
+  end;
+
+function TDhcpProcessHook.OnBackgroundExecute(
+  const ctx: TOnDhcpBackgroundExecute): boolean;
+begin
+  Append(Commands, StringToUtf8(ctx.cmd), #10);
+  result := true;
+end;
+
+procedure TNetworkProtocols.DoDHCPDnsScript;
+const
+  IP = '192.168.1.10';
+  MAC: TNetMac = ($02, $11, $22, $33, $44, $55);
+var
+  server: TDhcpProcessHook;
+  settings: TDhcpServerSettings;
+  scope: TDhcpScopeSettings;
+  d: TDhcpState;
+  f: PAnsiChar;
+  script: RawUtf8;
+begin
+  server := TDhcpProcessHook.Create;
+  settings := TDhcpServerSettings.Create;
+  try
+    scope := settings.AddScope(TDhcpScopeSettings.Create);
+    scope.DynDnsScript := Executable.ProgramFileName; // any existing file
+    script := StringToUtf8(scope.DynDnsScript);
+    scope.Main.Min := IP;
+    scope.Main.Max := '192.168.1.11';
+    server.Setup(settings);
+    FillCharFast(d, SizeOf(d), 0);
+    d.BootTix32 := GetUptimeSec;
+    // validate the exact command lines, with the default DynDnsTrustSecs
+    f := d.ClientNew(dmtRequest, MAC);
+    DhcpAddOption32(f, doRequestedAddress, ToIP4(IP));
+    DhcpAddOptionShort(f, doHostName, 'host');
+    DhcpAddOptionU(f, doFqdn, UnescapeHex('\00\00\00host.test'));
+    d.ClientFlush(f);
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtAck);
+    CheckEqual(server.Commands,
+      script + ' IPV4 add 192.168.1.10 02:11:22:33:44:55 host.test'#10, 'add');
+    server.Commands := '';
+    d.ClientFlush(d.ClientNew(dmtRelease, MAC));
+    d.Recv.ciaddr := ToIP4(IP);
+    CheckEqual(server.ComputeResponse(d), 0);
+    CheckEqual(server.Commands,
+      script + ' IPV4 delete 192.168.1.10 02:11:22:33:44:55'#10, 'delete');
+  finally
+    server.Free;
+    settings.Free;
+  end;
+end;
+
+procedure TNetworkProtocols.DoDHCPRemoveLease;
+const
+  IP1 = '192.168.1.10';
+  IP2 = '192.168.1.11';
+  IP3 = '192.168.1.12';
+  IP4 = '192.168.1.13';
+  SUBIP = '192.168.1.14'; // in a secondary pool
+  MAC2: TNetMac = ($02, 0, 0, 0, 0, 2);
+  MAC3: TNetMac = ($02, 0, 0, 0, 0, 3);
+  SUBMAC: TNetMac = ($02, 0, 0, 0, 0, 4);
+var
+  server: TDhcpProcessHook;
+  settings: TDhcpServerSettings;
+  scope: TDhcpScopeSettings;
+  sub: TDhcpPoolSettings;
+  s: PDhcpScope;
+  pool: PDhcpPool;
+  p: PDhcpLease;
+  d: TDhcpState;
+  f: PAnsiChar;
+  sequence: cardinal;
+  txt1, txt2: RawUtf8;
+
+  procedure Request(const mac: TNetMac; const ip: RawUtf8;
+    const host: ShortString = '');
+  begin
+    f := d.ClientNew(dmtRequest, mac);
+    DhcpAddOption32(f, doRequestedAddress, ToIP4(ip));
+    if host <> '' then
+      DhcpAddOptionShort(f, doHostName, host);
+    d.ClientFlush(f);
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtAck, 'ACK');
+    CheckEqual(IP4ToText(@d.Send.yiaddr), ip);
+  end;
+
+begin
+  server := TDhcpProcessHook.Create;
+  settings := TDhcpServerSettings.Create;
+  try
+    scope := settings.AddScope(TDhcpScopeSettings.Create);
+    scope.DynDnsScript := Executable.ProgramFileName; // any existing file
+    scope.Main.Min := IP1;
+    scope.Main.Max := '192.168.1.15';
+    sub := scope.AddPool;
+    sub.Min := SUBIP;
+    sub.Max := '192.168.1.15';
+    sub.Mac := MacToText(@SUBMAC);
+    scope.LeaseTimeSeconds := 120;
+    scope.DeclineTimeSeconds := 300;
+    txt1 := MacToText(@DHCP_SETUP_MAC);
+    txt2 := MacToText(@MAC2);
+    scope.Main.Static := CsvToRawUtf8DynArray(txt1 + '=' + IP1 + ',' + txt2 + '=' + IP2);
+    server.Setup(settings);
+    s := @server.Scope[0];
+    pool := @s^.Main;
+    FillCharFast(d, SizeOf(d), 0);
+    d.BootTix32 := GetUptimeSec;
+    // nothing to remove: no persistence notification
+    sequence := server.ModifSequence;
+    Check(not server.RemoveLease(IP1), 'no lease');
+    Check(not server.RemoveLease('192.168.2.10'), 'other subnet');
+    Check(not server.RemoveLease('not an ip'), 'invalid ip');
+    CheckEqual(server.ModifSequence, sequence, 'not dirty');
+    // swap the reserved addresses of two clients with active leases
+    Request(DHCP_SETUP_MAC, IP1);
+    Request(MAC2, IP2);
+    Check(server.RemoveStatic(IP1));
+    Check(server.RemoveStatic(IP2));
+    Check(not server.AddStatic(txt2 + '=' + IP1), 'hold blocks the swap');
+    Check(PosEx('# hold ', server.SaveToText) <> 0, 'hold persisted');
+    sequence := server.ModifSequence;
+    Check(server.RemoveLease(IP1), 'remove hold 1');
+    Check(server.ModifSequence <> sequence, 'dirty');
+    sequence := server.ModifSequence;
+    Check(s^.RemoveLease(ToIP4(IP2)), 'remove hold 2');
+    Check(server.ModifSequence <> sequence, 'scope level dirty');
+    Check(pool^.FindIp4(ToIP4(IP1)) = nil);
+    Check(pool^.FindIp4(ToIP4(IP2)) = nil);
+    CheckEqual(PosEx('# hold ', server.SaveToText), 0, 'hold not persisted');
+    Check(server.AddStatic(txt2 + '=' + IP1), 'swap 1');
+    Check(server.AddStatic(txt1 + '=' + IP2), 'swap 2');
+    Request(DHCP_SETUP_MAC, IP2);
+    Request(MAC2, IP1);
+    // the reservation is kept, but its MAC binding is no longer held
+    Check(server.RemoveLease(IP2), 'active static lease');
+    Check(pool^.IsStaticIP(ToIP4(IP2)), 'reservation kept');
+    Check(not server.RemoveLease(IP2), 'static lease already removed');
+    Check(server.RemoveStatic(IP2));
+    Check(pool^.FindIp4(ToIP4(IP2)) = nil, 'no hold after RemoveLease');
+    // pending OFFER of a dynamic address
+    d.ClientFlush(d.ClientNew(dmtDiscover, MAC3));
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtOffer);
+    p := pool^.FindIp4(d.Send.yiaddr);
+    if CheckFailed(p <> nil, 'OFFER') then
+      exit;
+    Check(p^.State = lsReserved);
+    Check(server.RemoveLease(IP4ToText(@d.Send.yiaddr)), 'remove OFFER');
+    Check(pool^.FindIp4(d.Send.yiaddr) = nil);
+    // acknowledged dynamic lease, without then with a DDNS registration
+    Request(MAC3, IP3);
+    p := pool^.FindIp4(ToIP4(IP3));
+    if CheckFailed(p <> nil, 'dynamic ACK') then
+      exit;
+    Check(p^.State = lsAck);
+    Check(server.RemoveLease(IP3), 'remove ACK');
+    Check(pool^.FindIp4(ToIP4(IP3)) = nil);
+    CheckEqual(server.Commands, '', 'no DDNS command');
+    Request(MAC3, IP3, 'host');
+    p := pool^.FindIp4(ToIP4(IP3));
+    if CheckFailed(p <> nil, 'DDNS ACK') then
+      exit;
+    Check(p^.State = lsAckDdns);
+    server.Commands := ''; // only check the RemoveLease() notification
+    Check(server.RemoveLease(IP3), 'remove DDNS ACK');
+    CheckEqual(server.Commands, StringToUtf8(scope.DynDnsScript) +
+      ' IPV4 delete 192.168.1.12 02:00:00:00:00:03'#10, 'DDNS delete');
+    Check(pool^.FindIp4(ToIP4(IP3)) = nil);
+    // DECLINE quarantine
+    Request(MAC3, IP4);
+    f := d.ClientNew(dmtDecline, MAC3);
+    DhcpAddOption32(f, doRequestedAddress, ToIP4(IP4));
+    DhcpAddOption32(f, doServerIdentifier, ToIP4('192.168.1.1'));
+    d.ClientFlush(f);
+    CheckEqual(server.ComputeResponse(d), 0);
+    p := pool^.FindIp4(ToIP4(IP4));
+    if CheckFailed(p <> nil, 'DECLINE hold') then
+      exit;
+    Check(p^.State = lsUnavailable);
+    Check(server.RemoveLease(IP4), 'remove DECLINE hold');
+    Check(pool^.FindIp4(ToIP4(IP4)) = nil);
+    Request(MAC3, IP4);
+    // lease of a secondary pool
+    Request(SUBMAC, SUBIP);
+    Check(s^.FindPool(ToIP4(SUBIP)) <> pool);
+    Check(s^.FindPool(ToIP4(SUBIP))^.FindIp4(ToIP4(SUBIP)) <> nil, 'sub ACK');
+    CheckEqual(server.Count, 2, 'main + sub');
+    Check(server.RemoveLease(SUBIP), 'remove sub ACK');
+    Check(s^.FindPool(ToIP4(SUBIP))^.FindIp4(ToIP4(SUBIP)) = nil);
+    Check(pool^.FindIp4(ToIP4(IP4)) <> nil, 'main lease kept');
+    CheckEqual(server.Count, 1, 'main only');
+    // the free entries have IP 0, so it is rejected even if the subnet matches
+    s^.Subnet.ip := 0;
+    s^.Subnet.mask := 0;
+    Check(not s^.RemoveLease(0), 'free entries');
+    CheckEqual(server.Count, 1, 'free entries not reused twice');
+  finally
+    server.Free;
+    settings.Free;
+  end;
+end;
+
 procedure TNetworkProtocols.DoDHCPPersistentHolds;
 const
   IP1 = '192.168.1.10';
@@ -5987,6 +6204,8 @@ begin
   DoDHCPStaticRemoval;
   DoDHCPSharedLeaseLifecycle;
   DoDHCPPersistentHolds;
+  DoDHCPDnsScript;
+  DoDHCPRemoveLease;
   Run(DoDhcpServerShutdown, self, 'DHCPShutdown', true, false);
   rnd := ThreadRandom; // use the TLecuyer of this thread
   // validate some DHCP protocol definitions

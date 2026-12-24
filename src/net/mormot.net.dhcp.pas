@@ -907,6 +907,10 @@ type
     function AddStatic(const macip: RawUtf8): boolean; overload;
     /// remove one static IP address which was registered by AddStatic()
     function RemoveStatic(ip4: TNetIP4): boolean;
+    /// remove the lease, pending OFFER or hold of one IP address
+    // - see TDhcpProcess.RemoveLease() for the expected use and its limits
+    // - this method is thread safe and will call Safe.Lock/UnLock
+    function RemoveLease(ip4: TNetIP4): boolean;
     /// efficient search of a MAC address in all Pools[]/Main.Entry[]
     function FindMac(mac: Int64; var pool: PDhcpPool): PDhcpLease;
       {$ifdef FPC} inline; {$endif}
@@ -1552,7 +1556,9 @@ type
     function LoadFromTextInternal(const Text: RawUtf8; locked: boolean): boolean;
     function LoadFromFileInternal(const FileName: TFileName; locked: boolean): boolean;
     procedure SetMetricsFolder(const folder: TFileName);
-    function OnBackgroundExecute(const ctx: TOnDhcpBackgroundExecute): boolean;
+    // run a DDNS command in the background - may be overridden e.g. for testing
+    function OnBackgroundExecute(
+      const ctx: TOnDhcpBackgroundExecute): boolean; virtual;
     function OnBackgroundScript(Sender: TSynBackgroundQueue; Event: pointer): boolean;
     // ComputeResponse() virtual sub-methods for proper logic customization
     procedure DoLog(Level: TSynLogLevel; const Context: ShortString;
@@ -1587,7 +1593,18 @@ type
     // - those static IPs are not persisted in FileName/SaveToFile
     function AddStatic(const macip: RawUtf8): boolean;
     /// remove one static IP address which was registered by AddStatic()
+    // - a lease still in use at this IP is held until its expiration
     function RemoveStatic(const ip: RawUtf8): boolean;
+    /// remove the lease, pending OFFER or hold of one IP address
+    // - the caller is responsible for ensuring that this IP is safe to reassign,
+    // including after a DECLINE or INFORM: the server cannot know it
+    // - e.g. RemoveStatic() + RemoveLease() + AddStatic() moves a reservation
+    // to another MAC without waiting for the lease expiration
+    // - in a shared dynamic range, the address may be offered to another
+    // client between RemoveLease() and AddStatic()
+    // - a static reservation of this IP, if any, is kept
+    // - returns false if no lease, OFFER nor hold was found for this IP
+    function RemoveLease(const ip: RawUtf8): boolean;
     /// flush the internal lease lists and all Scope[] definitions
     procedure Clear;
     /// flush the internal lease lists but keep Scope[] definitions
@@ -3668,6 +3685,39 @@ begin
       pool^.Policies[i].ip := 0;
 end;
 
+// free any lease, OFFER or hold at this IP, as a client RELEASE would do
+function RemoveIpLeases(pool: PDhcpPool; ip4: TNetIP4): boolean;
+var
+  p: PDhcpLease;
+  i: integer;
+begin
+  result := false;
+  p := pointer(pool^.StaticMac);
+  for i := 1 to length(pool^.StaticMac) do
+  begin
+    if (p^.IP4 = ip4) and
+       (p^.Expired <> 0) then
+    begin
+      p^.Expired := 0; // exact MAC binding: RemoveStatic() won't hold it
+      result := true;
+    end;
+    inc(p);
+  end;
+  p := pointer(pool^.Entry);
+  for i := 1 to pool^.Count do
+  begin
+    if p^.IP4 = ip4 then
+    begin
+      if (p^.State = lsAckDdns) and
+         (pool^.Scope <> nil) then
+        pool^.Scope^.ExecuteDnsScript(ip4, @p^.Mac, nil);
+      pool^.ReuseLease(p); // set MAC=0 IP=0 State=lsFree
+      result := true;
+    end;
+    inc(p);
+  end;
+end;
+
 function TDhcpPool.RemoveStatic(ip4: TNetIP4): boolean;
 var
   i, n: PtrInt;
@@ -4132,6 +4182,30 @@ begin
   end;
 end;
 
+function TDhcpScope.RemoveLease(ip4: TNetIP4): boolean;
+var
+  i: PtrInt;
+begin
+  result := false;
+  if (@self = nil) or
+     (ip4 = 0) or // would match the free entries
+     not SubNet.Match(ip4) then
+    exit;
+  Safe.Lock;
+  try
+    // a single linear scan of all pools, including legacy entries
+    result := RemoveIpLeases(@Main, ip4);
+    for i := 0 to high(Pools) do
+      if RemoveIpLeases(@Pools[i], ip4) then
+        result := true;
+    if result and
+       (ModifSequence <> nil) then
+      inc(ModifSequence^); // a removed hold should not come back at restart
+  finally
+    Safe.UnLock;
+  end;
+end;
+
 type
   // transient state machine for TDhcpScope.TextWrite
   TDoWrite = record
@@ -4367,7 +4441,8 @@ function TDhcpScope.ExecuteDnsScript(ip4: TNetIP4; m: PNetMac;
   host: PShortString): boolean;
 var
   ctx: TOnDhcpBackgroundExecute;
-  ip, mac: TShort16;
+  ip: TShort16;
+  mac: TShort23;
 begin
   result := false;
   if (DnsScript = '') or
@@ -4377,14 +4452,13 @@ begin
     exit;
   // prepare the command to be executed
   IP4Short(@ip4, ip);
-  mac[0] := #17;
-  ToHumanHexP(@mac, @m, 6);
+  mac := MacToShort(m);
   if host <> nil then
     // from TDhcpState.AddOption81 -> add A/PTR
     ctx.cmd := MakeString([DnsScript, ' IPV4 add ', ip, ' ', mac, ' ', host^])
   else
     // from TDhcpProcess.DoError(dsmLeaseReleased) or DoOutdated -> delete
-    ctx.cmd := MakeString([DnsScript, ' IPV4 delete', ip, ' ', mac]);
+    ctx.cmd := MakeString([DnsScript, ' IPV4 delete ', ip, ' ', mac]);
   // trigger the execution in a background thread
   ctx.ip4 := ip4;
   ctx.expiredtix32 := GetUptimeSec + DnsScriptSecs;
@@ -5189,6 +5263,7 @@ begin
   fOfferHoldingSecs := 5;          // allow 5 secs between OFFER and REQUEST
   fMaxDeclinePerSecond := 5;       // detect malicious/aggressive clients
   fGraceFactor := 2;               // keep in memory expired leases twice TTL
+  fDynDnsTrustSecs := 300;         // option 81 S=1 within 5 min of a DDNS success
 end;
 
 function TDhcpScopeSettings.AddPool(one: TDhcpPoolSettings): TDhcpPoolSettings;
@@ -5766,6 +5841,21 @@ begin
     result := GetScope(ip4)^.RemoveStatic(ip4);
     if result then
       inc(fModifSequence); // a removed reservation may have created a hold
+  finally
+    fScopeSafe.ReadUnLock;
+  end;
+end;
+
+function TDhcpProcess.RemoveLease(const ip: RawUtf8): boolean;
+var
+  ip4: TNetIP4;
+begin
+  result := NetIsIP4(pointer(ip), @ip4);
+  if not result then
+    exit;
+  fScopeSafe.ReadLock;
+  try
+    result := GetScope(ip4)^.RemoveLease(ip4); // notifies fModifSequence
   finally
     fScopeSafe.ReadUnLock;
   end;
