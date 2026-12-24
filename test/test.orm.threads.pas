@@ -708,8 +708,34 @@ begin
 end;
 
 procedure TTestMultiThreadProcess.Locked;
+
+  procedure TransactionTimeOut;
+  var
+    server: TRestServerDB;
+    client: TRestClientDB;
+    people: TOrmPeople;
+  begin
+    server := TRestServerDB.Create(fModel, SQLITE_MEMORY_DATABASE_NAME);
+    client := TRestClientDB.Create(server);
+    people := TOrmPeople.Create;
+    try
+      server.Server.CreateMissingTables;
+      server.AcquireWriteTimeOut := 10;
+      Check(server.Orm.TransactionBegin(TOrmPeople, {session=}10));
+      CheckEqual(client.Orm.Add(people, true), 0, 'other session');
+      CheckEqual(client.LastErrorCode, HTTP_TIMEOUT);
+      server.Orm.Commit(10);
+      Check(client.Orm.Add(people, true) <> 0, 'after commit');
+    finally
+      people.Free;
+      client.Free;
+      server.Free;
+    end;
+  end;
+
 begin
   Test(TRestClientDB, HTTP_DEFAULT_MODE, amLocked);
+  TransactionTimeOut;
 end;
 
 procedure TTestMultiThreadProcess.Unlocked;
