@@ -3150,11 +3150,14 @@ begin
   begin
     repeat
       len := PStrLen(PPAnsiChar(c)^ - _STRLEN)^; // ColNames[] <> ''
-      if twoForceJsonExtended in CustomOptions then
+      if (twoForceJsonExtended in CustomOptions) and
+         JsonPropNameValid(PPUtf8Char(c)^) then
       begin
         SetLength(c^, len + 1); // colname: in-place
         PPUtf8Char(c)^[len] := ':';
       end
+      else if NeedsJsonEscape(PPUtf8Char(c)^, len) then
+        QuotedStrJson(c^, c^, '', ':') // e.g. SELECT max("Unit Price")
       else
       begin
         SetLength(c^, len + 3); // "colname": in-place
@@ -3179,7 +3182,7 @@ begin
     AddShort(',"values":["');
     // first row is FieldNames
     repeat
-      AddString(c^);
+      AddJsonEscape(pointer(c^));
       AddDirect('"', ',', '"');
       inc(c);
       dec(n);
@@ -3199,11 +3202,17 @@ begin
   begin
     if aColIndex = 0 then // non-expanded mode doesn't use ColNames[]
       SetLength(ColNames, aColCount);
-    if twoForceJsonExtended in CustomOptions then
+    if (twoForceJsonExtended in CustomOptions) and
+       JsonPropNameValid(aColName) then
     begin
       new := FastNewString(len + 1, CP_UTF8);
       MoveFast(aColName^, new^, len);
       new[len] := ':';
+    end
+    else if NeedsJsonEscape(aColName, len) then
+    begin
+      QuotedStrJson(aColName, len, ColNames[aColIndex], '', ':');
+      exit;
     end
     else
     begin
@@ -3223,7 +3232,7 @@ begin
       AddShort(',"values":["');
       // first row is FieldNames in non-expanded format
     end;
-    AddNoJsonEscape(aColName, len); // may be > 255 bytes
+    AddJsonEscape(aColName, len); // may be > 255 bytes
     if aColIndex = aColCount - 1 then
     begin
       // last AddColumn() call would finalize the non-expanded header

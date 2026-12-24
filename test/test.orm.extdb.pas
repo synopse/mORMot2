@@ -1244,6 +1244,8 @@ var
         res.ReleaseRows;
       end;
 
+    const
+      SQL_ESCAPED_NAME = 'select 12 as "24"" screen"';
     var
       log: ISynLog;
     begin
@@ -1364,6 +1366,18 @@ var
       CheckEqual(n1, n + length(IDs));
       proxy.ExecuteNoResult('delete from people where ID>=?', [50000]);
       CheckEqual(DoCount, n);
+      // column names may need some JSON escape, e.g. SELECT max("Unit Price")
+      res := proxy.Execute(SQL_ESCAPED_NAME, []);
+      CheckEqual(TrimU(res.FetchAllAsJson({expand=}true)),
+        '[{"24\" screen":12}]');
+      res := proxy.Execute(SQL_ESCAPED_NAME, []);
+      CheckEqual(TrimU(res.FetchAllAsJson({expand=}false)),
+        '{"fieldCount":1,"values":["24\" screen",12],"rowCount":1}');
+      stmt := proxy.NewThreadSafeStatementPrepared(
+        SQL_ESCAPED_NAME, true, true);
+      stmt.ExecutePrepared;
+      CheckEqual(stmt.StepAsJson, '{"24\" screen":12}');
+      stmt := nil;
     end;
 
   begin

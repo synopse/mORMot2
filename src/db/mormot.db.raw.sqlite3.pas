@@ -8484,7 +8484,7 @@ begin
   for f := 0 to FieldCount - 1 do
   begin
     W.AddDirect('"');
-    W.AddNoJsonEscape(sqlite3.column_name(fRequest, f));
+    W.AddJsonEscape(sqlite3.column_name(fRequest, f));
     W.AddDirect('"', ':');
     FieldToJson(W, sqlite3.column_value(Request, f), {noblob=}false);
     W.AddComma;
