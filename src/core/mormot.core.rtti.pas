@@ -3220,7 +3220,8 @@ type
     // e.g. to tune the default mapping made by this method
     function AutoMap: PRttiMap;
     /// map two fields by name
-    // - if any field A or B name is '', this field will be ignored
+    // - if any field A or B name is '', this field will be ignored by ToA/ToB
+    // - replace any previous mapping of those fields, e.g. as made by AutoMap
     // - returns self to continue manual calls to Map() in a fluent interface
     function Map(const A, B: RawUtf8): PRttiMap; overload;
     /// map fields by A,B pairs of names
@@ -10785,8 +10786,29 @@ begin
 end;
 
 function TRttiMap.Map(const A, B: RawUtf8): PRttiMap;
+var
+  ndxA, ndxB: PtrInt;
+  p: PRttiCustomProp;
 begin
-  result := _Map(aRtti.Props.FindIndex(A), bRtti.Props.FindIndex(B));
+  ndxA := aRtti.Props.FindIndex(A);
+  ndxB := bRtti.Props.FindIndex(B);
+  if (ndxA >= 0) and
+     ((ndxB >= 0) or
+      (B = '')) then
+  begin
+    p := a2b[ndxA];
+    if p <> nil then // reset the opposite direction, e.g. as set by AutoMap
+      b2a[(PtrUInt(p) - PtrUInt(bRtti.Props.List)) div SizeOf(p^)] := nil;
+  end;
+  if (ndxB >= 0) and
+     ((ndxA >= 0) or
+      (A = '')) then
+  begin
+    p := b2a[ndxB];
+    if p <> nil then
+      a2b[(PtrUInt(p) - PtrUInt(aRtti.Props.List)) div SizeOf(p^)] := nil;
+  end;
+  result := _Map(ndxA, ndxB);
 end;
 
 function TRttiMap.Map(const ABPairs: array of RawUtf8): PRttiMap;

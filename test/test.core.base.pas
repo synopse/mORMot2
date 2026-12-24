@@ -4174,6 +4174,43 @@ begin
     CheckEqual(r.YearOfBirth, o2.YearOfBirth);
     CheckEqual(r.Unused, 0);
     Check(r.Enum = e4);
+    // Map() should replace what AutoMap defined, in both directions
+    m.Init(TPeople2, TypeInfo(TPeopleR)).AutoMap.Map('LastName', 'FirstName');
+    r.LastName := 'keep';
+    m.ToB(o2, @r);
+    CheckEqual(r.FirstName, 'titi', 'map1');
+    CheckEqual(r.LastName, 'keep', 'map2');
+    CheckEqual(m.Compare(o2, @r), 0, 'map3');
+    m.Init(TPeople2, TypeInfo(TPeopleR)).AutoMap.Map('FirstName', 'LastName');
+    r.LastName := 'new';
+    r.FirstName := 'keep';
+    m.ToA(o2, @r);
+    Check(o2.FirstName = 'new', 'map4');
+    CheckEqual(o2.LastName, 'titi', 'map5');
+    CheckEqual(m.Compare(o2, @r), 0, 'map6');
+    m.Init(TPeople2, TypeInfo(TPeopleR)).AutoMap.Map([
+      'LastName', '',            // ignored
+      '',         'YearOfBirth']);
+    r.LastName := 'keep';
+    r.YearOfBirth := 1;
+    m.ToB(o2, @r);
+    CheckEqual(r.LastName, 'keep', 'map7');
+    CheckEqual(r.YearOfBirth, 1, 'map8');
+    m.ToA(o2, @r);
+    CheckEqual(o2.LastName, 'titi', 'map9');
+    CheckEqual(o2.YearOfBirth, 1926, 'map10');
+    CheckEqual(m.Compare(o2, @r), 0, 'map11');
+    // an unknown name should not remove the mapping of the other direction
+    m.Init(TPeople2, TypeInfo(TPeopleR)).AutoMap.Map([
+      'RowID',    'YearOfBirth',
+      'LastName', 'Unknown']);
+    m.ToB(o2, @r);
+    CheckEqual(r.YearOfBirth, 1926, 'map12');
+    r.LastName := 'titi';
+    o2.LastName := '';
+    m.ToA(o2, @r);
+    CheckEqual(o2.LastName, 'titi', 'map13');
+    o2.FirstName := 'toto';
     // TPeople2 <--> TPeopleR class/record custom fields mapping with TRttiMap
     m.Init(TPeople2, TypeInfo(TPeopleR)).Map([
       'firstName',   'lastname', // inverted

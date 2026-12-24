@@ -416,7 +416,7 @@ type
   end;
 
   TUserDto = packed record      // its DTO — some field names differ on purpose
-    Id: Int64;
+    Id: Int64;                  // <- ID, i.e. the primary key: also paired by AutoMap
     Email: RawUtf8;             // <- LogonName
     Name: RawUtf8;             // <- DisplayName
     YearOfBirth: integer;       // <- same name: AutoMap pairs it for free
@@ -428,7 +428,6 @@ var
 initialization
   UserMap.Init(TOrmUser, TypeInfo(TUserDto)).AutoMap   // match every same-name field
     .Map([                                             // then override the renamed ones
-      'RowID',       'Id',                             // a TOrm's key is ID/RowID
       'LogonName',   'Email',
       'DisplayName', 'Name']);
 ```
@@ -447,7 +446,7 @@ UserMap.ToArrayB(users, dtos);        // map a whole dynamic array at once
 
 Two gotchas are worth knowing before you rely on it:
 
-> **Gotcha 1 — the primary key.** A `TOrm`'s primary key is `ID`/`RowID`. If your DTO calls it anything else (`Id`, `UserId`, …), pair it explicitly — `'RowID', 'Id'` — because `AutoMap` won't match different names. If your DTO field is literally `RowID`, `AutoMap` handles it and you can drop that line.
+> **Gotcha 1 — the primary key.** The RTTI of a `TOrm` calls its primary key `ID`, never `RowID`. Names are case-insensitive, so `AutoMap` pairs it with a DTO field named `ID` or `Id`. If your DTO calls it anything else (`RowID`, `UserId`, …), pair it explicitly — `'ID', 'UserId'`.
 
 > **Gotcha 2 — enums copy by ordinal, not by name.** `TRttiMap` copies an enum field by its **integer ordinal** (a direct value copy when both sides share the enum type; via an integer otherwise) — it never matches enum *values* by name. So if a DTO and a `TOrm` use **two different enum types** whose members are declared in a different order, the copy is silently wrong: `esActive` could land as `esDeleted`. Keep both sides on the **same enum type** (the natural choice when the `TOrm` doubles as the domain object, [B.3](#b3-two-types-per-entity-not-three)), or — if the enums genuinely diverge — map that one field by hand and leave the rest to `TRttiMap`.
 
