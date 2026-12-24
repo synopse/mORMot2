@@ -1039,6 +1039,7 @@ type
     /// bind an array of fields from an existing SQL statement
     // - can be used e.g. after ColumnsToSqlInsert() method call for fast data
     // conversion between tables
+    // - Fields[]=ftUnknown will use the type of the current Rows value
     procedure BindFromRows(const Fields: TSqlDBFieldTypeDynArray; Rows: TSqlDBStatement);
     /// bind a special CURSOR parameter to be returned as a mormot.db.sql result set
     // - Cursors are not handled internally by mORMot, but some databases (e.g.
@@ -2104,7 +2105,7 @@ type
     // - the corresponding table will be created within the current connection,
     // if it does not exist
     // - if the column types are not set, they will be identified from the
-    // first row of data
+    // first row of data - but SQLite3 will bind each value with its own type
     // - INSERTs will be nested within a transaction if WithinTransaction is TRUE
     // - will raise an Exception in case of error
     function NewTableFromRows(const TableName: RawUtf8; Rows: TSqlDBStatement;
@@ -2340,6 +2341,7 @@ type
     /// bind an array of fields from an existing SQL statement
     // - can be used e.g. after ColumnsToSqlInsert() method call for fast data
     // conversion between tables
+    // - Fields[]=ftUnknown will use the type of the current Rows value
     procedure BindFromRows(
       const Fields: TSqlDBFieldTypeDynArray; Rows: TSqlDBStatement);
     /// bind a special CURSOR parameter to be returned as a mormot.db.sql result set
@@ -2678,8 +2680,7 @@ type
     procedure ColumnsToJson(WR: TResultsWriter); virtual;
     /// compute the SQL INSERT statement corresponding to this columns row
     // - and populate the Fields[] array with columns information (type and name)
-    // - if the current column value is NULL, will return ftNull: it is up to the
-    // caller to set the proper field type
+    // - if the current column value is NULL, its type will be set to ftBlob
     // - the SQL statement is prepared with bound parameters, e.g.
     // $ insert into TableName (Col1,Col2) values (?,N)
     // - used e.g. to convert some data on the fly from one database to another,
@@ -7344,15 +7345,20 @@ procedure TSqlDBStatement.BindFromRows(const Fields: TSqlDBFieldTypeDynArray;
   Rows: TSqlDBStatement);
 var
   F: integer;
+  ft: TSqlDBFieldType;
 begin
   if (self <> nil) and
      (Fields <> nil) and
      (Rows <> nil) then
     for F := 0 to high(Fields) do
+    begin
+      ft := Fields[F];
+      if ft = ftUnknown then
+        ft := Rows.ColumnType(F); // per-row column type (SQLite3 only)
       if Rows.ColumnNull(F) then
         BindNull(F + 1)
       else
-        case Fields[F] of
+        case ft of
           ftNull:
             BindNull(F + 1);
           ftInt64:
@@ -7368,6 +7374,7 @@ begin
           ftBlob:
             BindBlob(F + 1, Rows.ColumnBlob(F));
         end;
+    end;
 end;
 
 procedure TSqlDBStatement.BindCursor(Param: integer);
@@ -7853,14 +7860,10 @@ function TSqlDBConnection.NewTableFromRows(const TableName: RawUtf8;
     begin
       SetLength(ColumnForcedTypes, n);
       for i := 0 to n - 1 do
-        case fields[i].DBType of
-          ftUnknown:
-            ColumnForcedTypes[i] := ftInt64;
-          ftNull:
-            ColumnForcedTypes[i] := ftBlob; // assume NULL is a BLOB
+        if Properties.Dbms = dSQLite then
+          ColumnForcedTypes[i] := ftUnknown // each value has its own type
         else
           ColumnForcedTypes[i] := fields[i].DBType;
-        end;
     end;
     if not Properties.TableExists(TableName) then
       Properties.ExecuteNoResult(
