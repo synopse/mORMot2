@@ -905,7 +905,10 @@ type
     /// append a UTF-8 encoded JSON buffer without any \u#### Unicode escape
     // - i.e. \u#### patterns will be converted into pure UTF-8 output
     // - as used for jsonNoEscapeUnicode transformation
-    procedure AddNoJsonEscapeForcedNoUnicode(P: PUtf8Char; Len: PtrInt);
+    // - \u0022 and \u005c are written as \" and \\ to keep the JSON valid,
+    // unless RawText is true, as needed by JsonUnicodeUnEscape()
+    procedure AddNoJsonEscapeForcedNoUnicode(P: PUtf8Char; Len: PtrInt;
+      RawText: boolean = false);
     /// append an open array constant value as UTF-8, according to the specified format
     // - "" won't be added for string values, but they may be escaped, depending
     // on the supplied Escape parameter - so if you use twJsonEscape the Format
@@ -2627,7 +2630,7 @@ begin
       if esc then
         AddNoJsonEscapeForcedUnicode(pointer(s), length(s))
       else
-        AddNoJsonEscapeForcedNoUnicode(pointer(s), length(s));
+        AddNoJsonEscapeForcedNoUnicode(pointer(s), length(s), {RawText=}true);
       SetText(result);
     finally
       Free;
@@ -7657,7 +7660,8 @@ nxt:  if Len = 0 then
     until false;
 end;
 
-procedure TJsonWriter.AddNoJsonEscapeForcedNoUnicode(P: PUtf8Char; Len: PtrInt);
+procedure TJsonWriter.AddNoJsonEscapeForcedNoUnicode(P: PUtf8Char; Len: PtrInt;
+  RawText: boolean);
 var
   P2: PUtf8Char;
 begin
@@ -7694,6 +7698,13 @@ begin
       inc(B);
       P := JsonUnicodeEscapeToUtf8(B, P); // decode up to two UTF-16 surrogates
       dec(B);
+      if (B^ in ['"', '\']) and
+         not RawText then
+      begin
+        B[1] := B^; // decoded \u0022 or \u005c should still be escaped
+        B^ := '\';
+        inc(B);
+      end;
       dec(Len, P - P2);
     until Len <= 0;
 end;
