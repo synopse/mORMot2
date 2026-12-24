@@ -3530,14 +3530,15 @@ end;
 
 type
   TYamlLine = record
-    Indent: PtrInt;   // count of leading space characters
-    Trailing: PtrInt; // count of trailing space characters
-    Content: RawUtf8; // trimmed of leading/trailing spaces and trailing \r
+    Indent: integer;   // count of leading space characters
+    Trailing: integer; // count of trailing space characters
+    Content: RawUtf8;  // trimmed of leading/trailing spaces and trailing \r
   end;
   TYamlLines = array of TYamlLine;
   PYamlLine = ^TYamlLine;
 
 function YamlGotoEndQuoted(p: PUtf8Char): PUtf8Char;
+  {$ifdef HASINLINE} inline; {$endif}
 begin
   // quotes delimit a scalar only if it starts with them: return the ending
   // quote (or #0 if missing), or p itself for a plain scalar
@@ -3593,6 +3594,7 @@ begin
 end;
 
 function IsYamlBoolean(p: PUtf8Char): boolean;
+  {$ifdef HASINLINE} inline; {$endif}
 var
   c: integer;
 begin
@@ -3730,9 +3732,10 @@ function YamlLineKeyEnd(const S: RawUtf8): PtrInt;
 var
   p: PUtf8Char;
 begin
-  if S <> '' then
+  p := pointer(S);
+  if p <> nil then
   begin
-    p := YamlGotoEndQuoted(pointer(S));
+    p := YamlGotoEndQuoted(p);
     repeat
       case p^ of
         #0:
@@ -3810,7 +3813,7 @@ function YamlMultiDocument(p: PUtf8Char): boolean;
   {$ifdef HASINLINE} inline; {$endif}
 var
   c: cardinal;
-begin // caller should have ensured length>=3
+begin // caller should have ensured length >= 3
   c := PCardinal(p)^ and $ffffff;
   result := (c = ord('-') + ord('-') shl 8 + ord('-') shl 16) or
             (c = ord('.') + ord('.') shl 8 + ord('.') shl 16);
