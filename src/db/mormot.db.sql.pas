@@ -235,6 +235,7 @@ type
     // - for TSqlDBFirebirdStatement: used to store XSQLVAR.sqltype
     // - for TSqlDBDatasetStatement: indicates the TField class type, i.e.
     // 0=TField, 1=TLargeIntField, 2=TWideStringField
+    // - for TSqlDBProxyStatement: used to store the transmitted column type
     ColumnValueDBType: smallint;
     /// driver-specific encoding information
     // - for mormot.db.sql.oracle: used to store the ftUtf8 column encoding, i.e.
@@ -1278,7 +1279,8 @@ type
     cpfDeleteConnectionInOwnThread,
     cpfArrayParamsAsBinary,
     cpfSQliteUseMormotCollations,
-    cpfProxyHandleConnection);
+    cpfProxyHandleConnection,
+    cpfPreserveRowColumnTypes);
   /// store TSqlDBConnectionProperties internal flags
   // - exposed as boolean properties for mORMot 1 and existing code compatibility
   TSqlDBConnectionPropertiesFlags = set of TSqlDBConnectionPropertiesFlag;
@@ -1966,6 +1968,16 @@ type
     // - only set for TSqlDBPostgresConnectionProperties by now
     property NoBlobBindArray: boolean
       index cpfNoBlobBindArray read GetFlag write SetFlag;
+    /// let FetchAllToBinary() store each SQLite3 value with its own type
+    // - a SQLite3 expression has no column type: by default, the type of its
+    // first row is used for all rows, so 19.95 is truncated to 19 after a 7
+    // - set to TRUE to preserve all values, e.g. for ToDataSet() or TSqlDataSet
+    // - also applies to a column with a declared type if a row was already
+    // fetched, e.g. to the columns following an expression
+    // - with mormot.db.proxy, it should be set on the client side: the option of
+    // the server is not used, and older servers ignore the one of the client
+    property PreserveRowColumnTypes: boolean
+      index cpfPreserveRowColumnTypes read GetFlag write SetFlag;
     {$ifndef UNICODE}
     /// set to true to force all variant conversion to WideString instead of
     // the default faster AnsiString, for pre-Unicode version of Delphi
@@ -2191,7 +2203,8 @@ type
     dsfExpectResults,
     dsfForceBlobAsNull,
     dsfForceDateWithMS,
-    dsfShouldLogSQL);
+    dsfShouldLogSQL,
+    dsfPreserveRowColumnTypes);
   /// store TSqlDBStatement internal flags
   // - exposed as boolean properties for mORMot 1 and existing code compatibility
   TSqlDBStatementFlags = set of TSqlDBStatementFlag;
@@ -2762,6 +2775,10 @@ type
     // - used internally by the implementation units, e.g. for errors logging
     property SqlCurrent: RawUtf8
       read GetSqlCurrent;
+    /// let FetchAllToBinary() store each SQLite3 value with its own type
+    // - set from TSqlDBConnectionProperties.PreserveRowColumnTypes by default
+    property PreserveRowColumnTypes: boolean
+      index dsfPreserveRowColumnTypes read GetFlag write SetFlag;
   published
     /// the prepared SQL statement, as supplied to Prepare() method
     property Sql: RawUtf8
@@ -6195,7 +6212,10 @@ begin
   fConnection := aConnection;
   SetFlag(dsfStripSemicolon, true);
   if aConnection <> nil then
+  begin
     fDbms := aConnection.fProperties.GetDbms;
+    PreserveRowColumnTypes := aConnection.fProperties.PreserveRowColumnTypes;
+  end;
 end;
 
 function TSqlDBStatement.ColumnCount: integer;
@@ -6772,6 +6792,10 @@ begin
            (currentRow = 0) and
            Step then
           ft := ColumnType(f, @fieldsize); // e.g. SQLite3 -> fetch and guess
+        if (currentRow > 0) and
+           (fDbms = dSQLite) and
+           (dsfPreserveRowColumnTypes in fFlags) then
+          ft := ftUnknown; // this was only the type of the current row
         coltypes[f] := ft;
         W.Write1(ord(ft));
         W.WriteVarUInt32(fieldsize);
@@ -7776,6 +7800,8 @@ begin
   if result <> nil then
   begin
     stmt.Reset; // process outside the lock
+    // may have been changed since this statement was cached
+    stmt.PreserveRowColumnTypes := fProperties.PreserveRowColumnTypes;
     exit;       // return the cached statement
   end;
   // not in cache (or not cacheable) -> prepare now
