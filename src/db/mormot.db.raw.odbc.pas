@@ -471,7 +471,7 @@ type
     // either a TDateTime content (for SQL_TYPE_TIMESTAMP)
     function ToDateTime(DataType: SqlSmallint = SQL_TYPE_TIMESTAMP): TDateTime;
     /// convert an ODBC date and time into its textual expanded ISO-8601
-    // - will fill up to 21 characters, including double quotes
+    // - will fill up to 25 characters, including double quotes and milliseconds
     // - depending on the column data type specified, it will return either an
     // ISO-8601 date (for SQL_TYPE_DATE), either a time (for SQL_TYPE_TIME),
     // either a full date + time ISO-8601 content (for SQL_TYPE_TIMESTAMP)
@@ -858,37 +858,24 @@ end;
 
 function SQL_TIMESTAMP_STRUCT.ToIso8601(Dest: PUtf8Char; DataType: SqlSmallint;
   WithMS: boolean): integer;
+var
+  P: PUtf8Char;
 begin
   Dest^ := '"';
-  inc(Dest);
+  P := Dest + 1;
   if DataType <> SQL_TYPE_TIME then
-  begin
-    DateToIso8601PChar(Dest, true, Year, Month, Day);
-    inc(Dest, 10);
-  end;
+    P := DateToIso8601PChar(P, true, Year, Month, Day);
   if (DataType <> SQL_TYPE_DATE) and
-     (PInt64(@Hour)^ <> 0) and
+     ((DataType = SQL_TYPE_TIME) or // midnight is a regular time value
+      (PInt64(@Hour)^ <> 0)) and
      (Hour < 24) and
      (Minute < 60) and
      (Second < 60) then
-  begin
     // we use 'T' as TJsonWriter.AddDateTime
-    TimeToIso8601PChar(Dest, true, Hour, Minute, Second, Fraction div 1000000,
+    P := TimeToIso8601PChar(P, true, Hour, Minute, Second, Fraction div 1000000,
       'T', WithMS);
-    if WithMS then
-    begin
-      inc(Dest, 13);
-      result := 25;
-    end
-    else
-    begin
-      inc(Dest, 9);
-      result := 21;
-    end;
-  end
-  else
-    result := 12; // only date
-  Dest^ := '"';
+  P^ := '"';
+  result := P - Dest + 1;
 end;
 
 

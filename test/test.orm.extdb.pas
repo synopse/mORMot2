@@ -33,6 +33,7 @@ uses
   mormot.db.sql.ibx,
   {$endif USEIBX}
   mormot.db.nosql.bson,
+  mormot.db.raw.odbc,
   mormot.db.raw.sqlite3,
   mormot.db.raw.sqlite3.static,
   mormot.db.raw.duckdb,
@@ -361,6 +362,33 @@ var
   v: TRawUtf8DynArray;
   i: PtrInt;
 
+  procedure TestOdbcTime;
+  var
+    stamp: SQL_TIMESTAMP_STRUCT;
+    size: SqlLen;
+
+    procedure TestOne(kind: SqlSmallint; ms: boolean; const expected: RawUtf8);
+    var
+      tmp: TTemp32;
+      len: integer;
+    begin
+      len := stamp.ToIso8601(@tmp, kind, ms);
+      FastSetString(s, @tmp, len);
+      CheckEqual(s, expected);
+    end;
+
+  begin
+    stamp.From(EncodeDate(2024, 2, 29) + EncodeTime(9, 15, 30, 678), size);
+    TestOne(SQL_TYPE_DATE, false, '"2024-02-29"');
+    TestOne(SQL_TYPE_TIME, false, '"T09:15:30"');
+    TestOne(SQL_TYPE_TIME, true, '"T09:15:30.678"');
+    TestOne(SQL_TYPE_TIMESTAMP, false, '"2024-02-29T09:15:30"');
+    TestOne(SQL_TYPE_TIMESTAMP, true, '"2024-02-29T09:15:30.678"');
+    stamp.From(EncodeDate(2024, 2, 29), size); // midnight
+    TestOne(SQL_TYPE_TIME, false, '"T00:00:00"');
+    TestOne(SQL_TYPE_TIMESTAMP, false, '"2024-02-29"');
+  end;
+
   procedure Test(aDbms: TSqlDBDefinition; AdaptShouldWork: boolean;
     const SQLExpected: RawUtf8 = '');
   var
@@ -384,6 +412,7 @@ var
   end;
 
 begin
+  TestOdbcTime;
   CheckEqual(ReplaceParamsByNames('', s), 0);
   CheckEqual(s, '');
   CheckEqual(ReplaceParamsByNames('toto titi', s), 0);
