@@ -833,12 +833,26 @@ begin
 end;
 
 procedure TTestCoreBase.Curr64;
+
+  procedure CheckDouble(const d: double; expected: Int64);
+  var
+    c: currency;
+  begin
+    DoubleToCurrency(d, c);
+    CheckEqual(PInt64(@c)^, expected, 'out');
+    DoubleToCurrency(d, PCurrency(@c));
+    CheckEqual(PInt64(@c)^, expected, 'pointer');
+    c := DoubleToCurrency(d);
+    CheckEqual(PInt64(@c)^, expected, 'function');
+    Check(VariantToCurrency(d, c));
+    CheckEqual(PInt64(@c)^, expected, 'variant');
+  end;
+
 var
   tmp: string[63];
   i, err: Integer;
   V1: currency;
   V2: TSynExtended;
-  d: double;
   i64: Int64;
   v: RawUtf8;
 begin
@@ -900,17 +914,20 @@ begin
   Check(tmp = '0.1234');
   for i := -5000 to 5000 do
   begin
-    d := i / 100; // e.g. 19.99 * 10000 = 199899.99999999997
-    i64 := i * 100;
-    DoubleToCurrency(d, V1);
-    CheckEqual(PInt64(@V1)^, i64);
-    DoubleToCurrency(d, PCurrency(@V1));
-    CheckEqual(PInt64(@V1)^, i64);
-    V1 := DoubleToCurrency(d);
-    CheckEqual(PInt64(@V1)^, i64);
+    CheckDouble(i / 100, i * 100); // 19.99 * 10000 = 199899.99999999997
+    i64 := Int64(i) * 1234567;     // 4 decimals, up to +/- 617283.5
+    CheckDouble(i64 / 10000, i64);
+    CheckDouble((i * 10 - 4) / 100000, i); // 5 decimals
+    CheckDouble((i * 10 + 4) / 100000, i);
   end;
-  Check(VariantToCurrency(19.99, V1));
-  CheckEqual(CurrencyToStr(V1), '19.99');
+  CheckDouble(1234567.891249, 12345678912);
+  CheckDouble(1234567.891251, 12345678913);
+  CheckDouble(-1234567.891249, -12345678912);
+  CheckDouble(-1234567.891251, -12345678913);
+  CheckDouble(0.03125, 312); // exact half = round to even, as x87 does
+  CheckDouble(0.09375, 938);
+  CheckDouble(-0.03125, -312);
+  CheckDouble(-0.09375, -938);
   for i := 0 to 5000 do
   begin
     if i < 500 then
