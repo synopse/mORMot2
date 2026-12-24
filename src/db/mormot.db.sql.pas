@@ -6048,7 +6048,7 @@ begin
       else
         Bind(Param, 0, IO);
     varByte:
-      Bind(Param, vd.VInteger, IO);
+      Bind(Param, vd.VByte, IO);
     varSmallint:
       Bind(Param, vd.VSmallInt, IO);
     varShortInt:
