@@ -8631,7 +8631,10 @@ begin
   else
   begin
     result := PDynArray(@fColumn)^.NewPtr;
-    result^.ColumnName := ColName;
+    if ColName <> '' then
+      result^.ColumnName := ColName
+    else // e.g. SELECT count(*) FROM T on MSSQL via ODBC
+      Make(['col_', fColumnCount], result^.ColumnName);
   end;
 end;
 

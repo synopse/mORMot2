@@ -1351,6 +1351,12 @@ var
         Check(v^.I['id'] > 0);
         CheckEqual(v^.I['YearOfDeath'], 1519);
       end;
+      if proxy <> Props then // direct SQLite3 access does not use AddColumn()
+      begin
+        res := proxy.Execute('select 1 as ID,2 as "",3 as ""', []);
+        CheckEqual(TrimU(res.FetchAllAsJson({expand=}true)),
+          '[{"ID":1,"col_2":2,"col_3":3}]', 'unnamed');
+      end;
       SetLength(IDs, 50);
       FillIncreasing(pointer(IDs), 50000, length(IDs));
       proxy.ThreadSafeConnection.StartTransaction;
