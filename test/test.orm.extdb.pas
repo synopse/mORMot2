@@ -37,6 +37,7 @@ uses
   mormot.db.raw.sqlite3.static,
   mormot.db.raw.duckdb,
   mormot.db.sql.duckdb,
+  mormot.db.sql.postgres,
   mormot.db.proxy,
   mormot.orm.base,
   mormot.orm.core,
@@ -205,6 +206,7 @@ type
 
   // class hooks to access DMBS property for TTestExternalDatabase.AutoAdaptSQL
   TSqlDBConnectionPropertiesHook = class(TSqlDBConnectionProperties);
+  TSqlDBPostgresStatementHook = class(TSqlDBPostgresStatement);
   TRestStorageExternalHook = class(TRestStorageExternal);
 
   // a connection whose NewStatement always fails - as TSqlDBZeosConnection
@@ -358,6 +360,7 @@ var
   def: TSqlDBDefinition;
   Server: TRestServer;
   Ext: TRestStorageExternalHook;
+  Stmt: TSqlDBPostgresStatementHook;
   v: TRawUtf8DynArray;
   i: PtrInt;
 
@@ -514,6 +517,12 @@ begin
   s := '["a","''","c"]';
   Check(JsonArrayToBoundArray(UniqueRawUtf8(s), ftUtf8, ' ', false, v));
   CheckEqual(RawUtf8ArrayToCsv(v), '''a'','''''''',''c''');
+  s := '[null,"","null"]';
+  Check(JsonArrayToBoundArray(UniqueRawUtf8(s), ftUtf8, ' ', false, v));
+  CheckEqual(RawUtf8ArrayToCsv(v), 'null,'''',''null''');
+  s := '["2012-05-04T03:02:01",null]';
+  Check(JsonArrayToBoundArray(UniqueRawUtf8(s), ftDate, 'T', false, v));
+  CheckEqual(RawUtf8ArrayToCsv(v), '''2012-05-04T03:02:01'',null');
 
   Check(TSqlDBConnectionProperties.IsSQLKeyword(dUnknown, 'SELEct'));
   Check(not TSqlDBConnectionProperties.IsSQLKeyword(dUnknown, 'toto'));
@@ -660,6 +669,20 @@ begin
         Test(dSQLite, false);
       finally
         Ext.Free;
+      end;
+      // PostgreSQL arrays have no \n \t \u.... as JSON - no server needed here
+      TSqlDBConnectionPropertiesHook(Props).fBatchSendingAbilities := [cCreate];
+      Stmt := TSqlDBPostgresStatementHook.Create(Props.MainConnection);
+      try
+        s := '["a","b",null]';
+        Stmt.BindArrayJson(1, ftUtf8, s, 3);
+        CheckEqual(RawUtf8(Stmt.fParams[0].VData), '{"a","b",null}');
+        s := '["a\nb","\u0041","C:\\new","\"",null]';
+        Stmt.BindArrayJson(1, ftUtf8, s, 5);
+        CheckEqual(BoundArrayToJsonArray(Stmt.fParams[0].VArray),
+          '{"a'#10'b","A","C:\\new","\"",null}');
+      finally
+        Stmt.Free;
       end;
     finally
       Props.Free;

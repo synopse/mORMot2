@@ -1179,6 +1179,14 @@ procedure TSqlDBPostgresStatement.BindArrayJson(Param: integer;
 var
   p: PSqlDBParam;
 begin
+  if (ParamType = ftUtf8) and
+     (PosExChar('\', JsonArray) <> 0) then
+  begin
+    // PostgreSQL arrays have no \n \t \u....: unescape, then use BindParams
+    UniqueRawUtf8(JsonArray); // parsed in-place
+    inherited BindArrayJson(Param, ParamType, JsonArray, ValuesCount);
+    exit;
+  end;
   // PostgreSQL has its own JSON-like syntax, easy to convert from true JSON
   if (ValuesCount <= 0) or
      (JsonArray = '') or
