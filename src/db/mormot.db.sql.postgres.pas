@@ -142,6 +142,13 @@ type
     /// marks a synchronization point in a pipeline by sending a sync message
     // and flushing the send buffer
     procedure PipelineSync;
+    /// marks a synchronization point in a pipeline, with no flush
+    // - pending statements are sent by Flush, when GetPipelineResult has to wait,
+    // or once the libpq buffer is full - so several of them may be sent at once
+    // - as with PipelineSync, call it after each statement to let it have its
+    // own implicit transaction and error recovery
+    // - redirect to PipelineSync, which does flush, before libpq 17
+    procedure SendPipelineSync;
     /// flush any queued output data to the server
     procedure Flush;
     /// sends a request for the server to flush its output buffer
@@ -630,6 +637,14 @@ procedure TSqlDBPostgresConnection.PipelineSync;
 begin
   if PQ.pipelineSync(fPGConn) <> PGRES_COMMAND_OK then
     PQ.RaiseError(fPGConn, 'PipelineSync');
+end;
+
+procedure TSqlDBPostgresConnection.SendPipelineSync;
+begin
+  if not Assigned(PQ.sendPipelineSync) then
+    PipelineSync
+  else if PQ.sendPipelineSync(fPGConn) <> PGRES_COMMAND_OK then
+    PQ.RaiseError(fPGConn, 'SendPipelineSync');
 end;
 
 procedure TSqlDBPostgresConnection.Flush;
