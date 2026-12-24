@@ -3807,6 +3807,46 @@ var
     TestGetJsonField(s, v, true, false, ',', 'x');
   end;
 
+  procedure TestSingleNumber(var Value; const Json: RawUtf8; Info: PRttiInfo);
+  begin
+    Check(LoadJson(Value, Json, Info), 'LoadJson');
+    CheckEqual(SaveJson(Value, Info), Json, 'SaveJson');
+  end;
+
+  procedure SingleNumbers;
+  var
+    i32: integer;
+    i64: Int64;
+    dbl: double;
+    cur: currency;
+    enum: TSimpleEnum;
+    flags: TEnumSet;
+    ints: TIntegerDynArray;
+  begin
+    // a number alone is a valid JSON text, e.g. the body of a HTTP response
+    TestGetJsonField('12', '12', false, false, #0, #0);
+    TestGetJsonField(' -1.2e3', '-1.2e3', false, false, #0, #0);
+    TestGetJsonField('192.168.0.1', '', false, true, #0, #0); // not a number
+    i32 := 0;
+    TestSingleNumber(i32, '42', TypeInfo(integer));
+    i64 := 0;
+    TestSingleNumber(i64, '-9007199254740993', TypeInfo(Int64));
+    dbl := 0;
+    TestSingleNumber(dbl, '19.5', TypeInfo(double));
+    cur := 0;
+    TestSingleNumber(cur, '19.99', TypeInfo(currency));
+    enum := low(enum);
+    TestSingleNumber(enum, '1', TypeInfo(TSimpleEnum));
+    flags := [];
+    TestSingleNumber(flags, '3', TypeInfo(TEnumSet));
+    // those truncated contents are still refused
+    Check(not DynArrayLoadJson(ints, '[1,2,3', TypeInfo(TIntegerDynArray)));
+    CheckEqual(length(ints), 0);
+    Check(not RecordLoadJson(Cache, '{"ID":1', TypeInfo(TEntry)));
+    U := '{"one":1';
+    Check(JsonDecode(UniqueRawUtf8(U), ['one'], @V) = nil);
+  end;
+
   procedure TestJsonArrayAsCsv(const json, expected: RawUtf8);
   var
     tmp: RawUtf8;
@@ -3891,6 +3931,7 @@ begin
   TestGetJsonField('12],', '12', false, false, ']', ',');
   TestGetJsonField('1.2],', '1.2', false, false, ']', ',');
   TestGetJsonField('1.2  ],', '1.2', false, false, ']', ',');
+  SingleNumbers;
   TestGetJsonField('"123"},false', '123', true, false, '}', ',');
   TestGetJsonField('"1\\3"},false', '1\3', true, false, '}', ',');
   TestGetJsonField('"1\r\n"},false', '1'#13#10, true, false, '}', ',');
