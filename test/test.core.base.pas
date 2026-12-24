@@ -841,6 +841,32 @@ var
   d: double;
   i64: Int64;
   v: RawUtf8;
+  arr: TCurrencyDynArray;
+const
+  // numbers with an exponent, as written from a double, and their currency
+  EXPTXT: array[0..28] of RawUtf8 = (
+    '1.23456789E7', '1.0E7', '5.0E-4', '-5.0E-4', '1e-05', '1E+2', '0E5', '12E',
+    '.5E1', ' - 1.5e0',
+    '1.2345678901199999E9', '-1.2345678901199999e+9', '12345E-2',
+    '1.2345678901234499999999E9', '1.23456789003125E9', '-1.23456789003125E9',
+    '1.23456789003124999E9', '3.0000000000003003E11', '-9.2233720368547758E14',
+    '1E15', '-1E300', '5.551115123125783e-17', '9.223372036854775807E14',
+    '-9.223372036854775808E14', '9.2233720368547758075E14',
+    '-9.2233720368547758085E14', '-9223.372036854775809E11',
+    '-1.2345678901234567895E14', '-0.49999E-4');
+  EXPVAL: array[0..28] of Int64 = (
+    123456789000, 100000000000, 5, -5, 0, 1000000, 0, 120000,
+    50000, -15000,
+    12345678901200, -12345678901200, 1234500,
+    12345678901234, 12345678900313, -12345678900313,
+    12345678900312, 3000000000000300, -9223372036854775800,
+    MAX_INT64, MIN_INT64, 0, MAX_INT64,
+    MIN_INT64, MAX_INT64,
+    MIN_INT64, MIN_INT64,
+    -1234567890123456790, 0);
+  DECTXT: array[0..11] of RawUtf8 = (
+    '', '-', '.', '0', '12', '-12.', '+.5', ' - 0.0123', '1.2345', '-1.99999',
+    '1.2345678', '12 EUR');
 begin
   Check(TruncTo2Digits(1) = 1);
   Check(TruncTo2Digits(1.05) = 1.05);
@@ -890,6 +916,22 @@ begin
   Check(StrToCurr64(pointer(Curr64ToStr(12345600))) = 12345600);
   Check(StrToCurr64(pointer(Curr64ToStr(12345670))) = 12345670);
   Check(StrToCurr64(pointer(Curr64ToStr(12345678))) = 12345678);
+  for i := 0 to high(EXPTXT) do
+    CheckEqual(StrToCurr64Exp(pointer(EXPTXT[i])), EXPVAL[i], EXPTXT[i]);
+  for i := 0 to high(DECTXT) do // same as StrToCurr64() with no exponent
+    CheckEqual(StrToCurr64Exp(pointer(DECTXT[i])),
+      StrToCurr64(pointer(DECTXT[i])), DECTXT[i]);
+  Check(DynArrayLoadJson(arr, '[1.23456789E7,"5.0E-4",-1.5,null]',
+    TypeInfo(TCurrencyDynArray)));
+  if CheckEqual(length(arr), 4) then
+  begin
+    CheckEqual(PInt64(@arr[0])^, 123456789000, 'json number');
+    CheckEqual(PInt64(@arr[1])^, 5, 'json string');
+    CheckEqual(PInt64(@arr[2])^, -15000);
+    CheckEqual(PInt64(@arr[3])^, 0);
+  end;
+  Check(Rtti.RegisterType(TypeInfo(currency)).ValueSetText(@V1, '1.0E7'));
+  CheckEqual(PInt64(@V1)^, 100000000000, 'ValueSetText');
   tmp[0] := AnsiChar(Curr64ToPChar(1, @tmp[1]));
   Check(tmp = '0.0001');
   tmp[0] := AnsiChar(Curr64ToPChar(12, @tmp[1]));
@@ -927,6 +969,7 @@ begin
     CheckSame(V1, V2, 1E-4);
     i64 := StrToCurr64(pointer(v));
     CheckEqual(PInt64(@V1)^, i64);
+    CheckEqual(StrToCurr64Exp(pointer(v)), i64);
   end;
 end;
 
