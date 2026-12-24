@@ -393,6 +393,8 @@ type
     function NewClient(aClientSide: TClientSide): TRestClientDBNamed;
     /// test HTTP Basic session cookies with and without rsoCookieSecure
     procedure DoHttpBasicCookies;
+    /// test the Mustache code generation of mormot.soa.codegen.pas
+    procedure CodeGeneration;
   published
     /// test the SetWeak/SetWeakZero weak interface functions
     procedure WeakInterfaces;
@@ -2077,6 +2079,62 @@ begin
     exit;
   Test(Inst);
   Test(Inst);
+  CodeGeneration;
+end;
+
+type
+  TNestedOrder = packed record
+    Id: Int64;
+    Lines: array of record
+      Sku: RawUtf8;
+      Qty: integer;
+    end;
+    Extra: RawJson;
+  end;
+
+  INestedOrder = interface(IInvokable)
+    ['{5A65AA5E-09E9-4696-820C-CEABEA1CA686}']
+    function Echo(const Order: TNestedOrder): TNestedOrder;
+  end;
+
+  TServiceNestedOrder = class(TInterfacedObject, INestedOrder)
+  public
+    function Echo(const Order: TNestedOrder): TNestedOrder;
+  end;
+
+function TServiceNestedOrder.Echo(const Order: TNestedOrder): TNestedOrder;
+begin
+  result := Order;
+end;
+
+procedure TTestServiceOrientedArchitecture.CodeGeneration;
+const
+  TEMPLATE: RawUtf8 =
+    '{{#soa.services}}{{#methods}}{{methodName}}({{#args}}{{dirName}} ' +
+    '{{argName}}: {{typeDelphi}}; {{/args}}){{/methods}}{{/soa.services}}' +
+    '{{#records}}|{{name}}={{#fields}}{{propName}}: {{typeDelphi}}; ' +
+    '{{#nestedRecordArray}}[{{#fields}}{{propName}}: {{typeDelphi}}; ' +
+    '{{/fields}}]{{/nestedRecordArray}}{{/fields}}{{/records}}';
+var
+  server: TRestServerFullMemory;
+  rec: RawUtf8;
+begin
+  // the nested array of a record registered from text has no TRttiCustom.Info
+  Rtti.RegisterFromText(TypeInfo(TNestedOrder),
+    'Id:Int64 Lines:[Sku:RawUtf8 Qty:integer] Extra:RawJson');
+  server := TRestServerFullMemory.CreateWithOwnModel([]);
+  try
+    Check(server.ServiceRegister(TServiceNestedOrder,
+      [TypeInfo(INestedOrder)], sicShared) <> nil);
+    rec := WrapperFromModel(server, TEMPLATE, 'test', 0);
+    CheckEqual(rec, 'Echo(const Order: TNestedOrder; ' +
+      'result Result: TNestedOrder; )' +
+      '|T2=Sku: RawUtf8; Qty: Integer; ' +
+      '|TNestedOrder=Id: Int64; Lines: TLines1; ' +
+      '[Sku: RawUtf8; Qty: Integer; ]Extra: RawJson; ');
+  finally
+    server.Free;
+  end;
 end;
 
 procedure TTestServiceOrientedArchitecture.Security;
