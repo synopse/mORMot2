@@ -675,7 +675,8 @@ begin
       else
       begin
         DuckDBVectorValueToText(kvec, pointer(T^.Child), i, txt);
-        W.AddProp(pointer(txt), length(txt));
+        W.AddJsonString(txt);
+        W.AddDirect(':');
       end;
       DuckDBVectorValueToJson(vvec, @T^.Child[1], i, W);
       W.AddComma;
@@ -736,7 +737,8 @@ begin
         W.AddDirect('{');
         for i := 0 to T^.ChildCount - 1 do
         begin
-          W.AddProp(pointer(T^.Names[i]), length(T^.Names[i]));
+          W.AddJsonString(T^.Names[i]);
+          W.AddDirect(':');
           DuckDBVectorValueToJson(DuckDB.struct_vector_get_child(vec, i),
             @T^.Child[i], row, W);
           W.AddComma;
@@ -2023,7 +2025,8 @@ dotxt:    W.Add('"');
         W.Add('{');
         for n := 0 to high(V.Children) do
         begin
-          W.AddProp(pointer(t.ChildNames[n]), length(t.ChildNames[n]));
+          W.AddJsonString(t.ChildNames[n]);
+          W.AddDirect(':');
           QuackValueToJson(V.Children[n], i, W);
           W.AddComma;
         end;
@@ -2042,7 +2045,8 @@ dotxt:    W.Add('"');
             n := sv.Stored(k);
             txt := nil;
             QuackValueToText(sv.Children[0], n, RawUtf8(txt));
-            W.AddProp(txt, length(RawUtf8(txt)));
+            W.AddJsonString(RawUtf8(txt));
+            W.AddDirect(':');
             FastAssignNew(txt);
             QuackValueToJson(sv.Children[1], n, W);
             W.AddComma;
