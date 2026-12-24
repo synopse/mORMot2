@@ -113,6 +113,15 @@
 {.$define NOSQLITE3STATIC}
 // disable static SQLite3 linking - to force use external dll/so library
 
+{.$define NOLIBCSTATIC}
+// disable bundled C static libraries on FPC
+
+{.$define NOLIBDEFLATESTATIC}
+// disable static libdeflate (keep zlib streaming support)
+
+{.$define NOLIBQUICKJSSTATIC}
+// disable static QuickJS linking
+
 {.$define NOSQLITE3FPUSAVE}
 // disable SetFpuFlags() calls during SQLite3 engine - may enhance performance
 
@@ -161,7 +170,7 @@
     ASMX86 ASMX86NOTPIC ASMX64 ASMX64NOTPIC ASMX64AVX0 ASMX64AVX1
     ABIX86 ABIX64 ABIWINX64 ABISYSVX64 ABIA32 ABIA64 ABIWINA64 ABISYSVA64
     TSYNEXTENDED80 EXTENDEDTOSHORT_USESTR DOUBLETOSHORT_USEGRISU
-    OSWINDOWS OSWINTEL OSWINARM
+    OSWINDOWS OSWINTEL OSWINX86 OSWINX64 OSWINARM
     OSPOSIX OSBSD OSDARWIN OSBSDDARWIN OSOPENBSD OSFREEBSD
     OSLINUX OSANDROID OSLINUXINTEL OSLINUXX64 OSLINUXX86
     OSLINUXANDROID OSANDROIDARM64 OSELF OSFUTEX
@@ -996,6 +1005,12 @@
 {$ifdef OSWINDOWS}
   {$ifdef ABIINTEL}
     {$define OSWINTEL}
+    {$ifdef CPUX86}
+      {$define OSWINX86}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$define OSWINX64}
+    {$endif CPUX64}
   {$endif ABIINTEL}
   {$ifdef ABIARM}
     {$define OSWINARM}
@@ -1039,6 +1054,10 @@
   {$ifdef OSDARWIN}
     {$define OSBSDDARWIN}     // OSBSDDARWIN = OSBSD or OSDARWIN
     {$define HAS_IP_PKTINFO}  // SetPacketInfo/RecvFromIf/SendToIf support
+    {$ifndef CPUINTEL}
+      // Apple ARM64 uses natural stack argument alignment
+      {$define OSDARWINARM}
+    {$endif CPUINTEL}
   {$endif OSDARWIN}
   {$ifdef OSBSD}
     {$define OSBSDDARWIN}     // OSBSDDARWIN = OSBSD or OSDARWIN
@@ -1142,12 +1161,6 @@
     // Delphi for WinArm has no SQlite3/QuickJS static support yet
     {$define NOSQLITE3STATIC}
     {$undef LIBQUICKJSSTATIC}
-    {$ifdef OSDARWIN}
-      // Apple does not follow the AAPCS64 standard for the arguments passed on
-      // the stack: they are packed to their natural size there, so this Delphi
-      // target needs the same fix as FPC on aarch64-darwin
-      {$define OSDARWINARM}
-    {$endif OSDARWIN}
   {$endif CPUINTEL}
 {$endif FPC}
 

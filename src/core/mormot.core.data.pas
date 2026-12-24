@@ -8421,7 +8421,6 @@ begin
      (aSource^.fValue <> nil) and
      (fInfo.Cache.ItemInfoRaw = aSource^.Info.Cache.ItemInfoRaw) then
   begin
-    // check supplied range with (external) Source.Count
     if aStartIndex < 0 then
       aStartIndex := 0;
     n := aSource^.Count - aStartIndex;
