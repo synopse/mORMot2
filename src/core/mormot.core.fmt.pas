@@ -683,7 +683,7 @@ function TryYamlInt(p: PUtf8Char; out V: Int64): boolean;
 function IsYamlNumber(P: PUtf8Char): boolean;
 
 /// strip an unquoted trailing "# ..." YAML comment from a scalar fragment
-// - accounts for single/double quoted spans where # is literal
+// - # is literal within a scalar which starts with a single/double quote
 procedure YamlStripLineComment(var S: RawUtf8);
 
 /// emit some text as YAML string, with JSON-escaped double-quotes if needed
@@ -3537,6 +3537,20 @@ type
   TYamlLines = array of TYamlLine;
   PYamlLine = ^TYamlLine;
 
+function YamlGotoEndQuoted(p: PUtf8Char): PUtf8Char;
+begin
+  // quotes delimit a scalar only if it starts with them: return the ending
+  // quote (or #0 if missing), or p itself for a plain scalar
+  case p^ of
+    '''':
+      result := GotoEndOfQuotedString(p); // escaped as ''
+    '"':
+      result := GotoEndOfJsonString(p);   // escaped as \"
+  else
+    result := p;
+  end;
+end;
+
 procedure YamlStripLineComment(var S: RawUtf8);
 var
   p: PUtf8Char;
@@ -3544,24 +3558,12 @@ var
 begin
   if S = '' then
     exit;
-  p := pointer(S);
+  p := YamlGotoEndQuoted(GotoNextNotSpaceSameLine(pointer(S)));
   cut := -1;
   repeat
     case p^ of
       #0:
         break;
-      '''':
-        begin
-          p := GotoEndOfQuotedString(p);
-          if p^ <> '''' then
-            exit;
-        end;
-      '"':
-        begin
-          p := GotoEndOfJsonString(p);
-          if p^ <> '"' then
-            exit;
-        end;
       '#':
         if (p = pointer(S)) or
            ((p - 1)^ in [' ', #9]) then
@@ -3588,6 +3590,18 @@ begin
   result := (PWord(p)^ = ord('~')) or
             ((PInteger(p)^ and $DFDFDFDF = NULL_HI) and
              (p[4] = #0));
+end;
+
+function IsYamlBoolean(p: PUtf8Char): boolean;
+var
+  c: integer;
+begin
+  // case-insensitive: YAML 1.2 has true True TRUE false False FALSE
+  c := PInteger(p)^ and $DFDFDFDF;
+  result := ((c = TRUE_HI) and
+             (p[4] = #0)) or
+            ((c = FALSE_HI) and
+             (PWord(p + 4)^ and $FFDF = ord('E')));
 end;
 
 function IsYamlNumber(P: PUtf8Char): boolean;
@@ -3716,24 +3730,13 @@ function YamlLineKeyEnd(const S: RawUtf8): PtrInt;
 var
   p: PUtf8Char;
 begin
-  p := pointer(S);
-  if p <> nil then
+  if S <> '' then
+  begin
+    p := YamlGotoEndQuoted(pointer(S));
     repeat
       case p^ of
         #0:
           break;
-        '''':
-          begin
-            p := GotoEndOfQuotedString(p);
-            if p^ = #0 then
-              break;
-          end;
-        '"':
-          begin
-            p := GotoEndOfJsonString(p);
-            if p^ = #0 then
-              break;
-          end;
         '#':
           if (p = pointer(S)) or
              ((p - 1)^ in [' ', #9]) then
@@ -3747,6 +3750,7 @@ begin
       end;
       inc(p);
     until false;
+  end;
   result := -1;
 end;
 
@@ -3806,7 +3810,7 @@ function YamlMultiDocument(p: PUtf8Char): boolean;
   {$ifdef HASINLINE} inline; {$endif}
 var
   c: cardinal;
-begin // caller should have ensured length=3
+begin // caller should have ensured length>=3
   c := PCardinal(p)^ and $ffffff;
   result := (c = ord('-') + ord('-') shl 8 + ord('-') shl 16) or
             (c = ord('.') + ord('.') shl 8 + ord('.') shl 16);
@@ -3908,10 +3912,7 @@ end;
 
 function TYamlToJson.SkipQuoted(LineIdx: integer; p: PUtf8Char): PUtf8Char;
 begin
-  if p^ = '''' then // p^ = " or ' at calling
-    result := GotoEndOfQuotedString(p)  // escaped as ''
-  else
-    result := GotoEndOfJsonString(p);   // escaped as \"
+  result := YamlGotoEndQuoted(p); // p^ = " or ' at calling
   if result^ <> p^ then
     ErrorFmt(LineIdx, 'missing ending % quote', [p^]);
   inc(result); // return the position after ending quote
@@ -3936,9 +3937,6 @@ begin
     '!':
       Error(LineIdx, 'explicit YAML tags (!...) are not supported');
   end;
-  if (PStrLen(p - _STRLEN)^ = 3) and
-     YamlMultiDocument(p) then
-    Error(LineIdx, 'multi-document streams are not supported');
 end;
 
 procedure TYamlToJson.EmitKey(const K: RawUtf8; LineIdx: integer);
@@ -3986,11 +3984,12 @@ begin
   CheckUnsupportedScalar(LineIdx, pointer(s));
   if IsYamlNull(pointer(s)) then
     fOut.AddNull
+  else if IsYamlBoolean(pointer(s)) then
+    fOut.Add(s[1] in ['t', 'T'])            // normalized True TRUE False FALSE
   else if TryYamlInt(pointer(s), ival) then
     fOut.Add(ival)                          // normalized 0x 0o integers
-  else if IsBooleanJson(pointer(s)) or
-          IsNumberJson(pointer(s)) then
-    fOut.AddString(s)                       // valid JSON number or boolean
+  else if IsNumberJson(pointer(s)) then
+    fOut.AddString(s)                       // valid JSON number
   else
     fOut.AddJsonString(s);                  // as JSON "string"
 end;
@@ -4743,14 +4742,15 @@ begin
         EmitBlockScalar(c^.Content, fLines[fIdx].Indent)
       else if c^.Content[1] in ['"', ''''] then
       begin
-        inc(fIdx);
         MergeMultilineQuoted(c^.Content, lineIdx); // merge in-place
+        inc(fIdx); // consume the quoted-scalar close line
         EmitScalarFragment(c^.Content, lineIdx);
       end
       else
       begin
-        EmitScalarFragment(c^.Content, lineIdx);
         inc(fIdx);
+        FoldPlainScalar(c^.Content, c^.Indent - 1); // fold in-place
+        EmitScalarFragment(c^.Content, lineIdx);
       end;
     end;
   finally
@@ -4802,12 +4802,14 @@ begin
       // col 0; inside indented content (block scalars, etc.) they're literal
       if lineStart^ = '%' then
         Error(fCount, 'YAML directives (%YAML / %TAG ...) are not supported')
-      else if len = 3 then
-        if YamlMultiDocument(lineStart) then
-           if fCount = 0 then
-             len := 0 // tolerate a single leading "---" marker
-           else
-             Error(fCount, 'multi-document streams are not supported');
+      else if (len >= 3) and
+              YamlMultiDocument(lineStart) and
+              (GotoNextNotSpaceSameLine(lineStart + 3)^ in
+                [#0, #10, #13, '#']) then
+        if fCount = 0 then
+          len := 0 // tolerate a single leading "---" marker (and its comment)
+        else
+          Error(fCount, 'multi-document streams are not supported');
     // store trimmed content
     c^.Trailing := len;
     while (len > 0) and
@@ -5106,12 +5108,12 @@ begin
       // leading chars that need quoting
       (P^ in [' ', #9, '!', '&', '*', '>', '|', '%', '@', '`', '"', '''',
               '#', '-', '?', ':', '{', '[', '}', ']', ',']) or
-      // trailing whitespace triggers quotes
-      (P[L - 1] in [' ', #9]) or
+      // trailing whitespace or key separator triggers quotes
+      (P[L - 1] in [' ', #9, ':']) or
       // reserved plain-scalar forms: null, bool, numbers - must be quoted
       // to preserve string type on round-trip
       IsYamlNull(P) or
-      IsBooleanJson(P) or
+      IsYamlBoolean(P) or
       IsYamlNumber(P) or
       // quick scan for chars that require escape
       YamlSpecialChars(P) then
