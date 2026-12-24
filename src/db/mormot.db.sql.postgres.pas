@@ -462,30 +462,6 @@ begin
   DirectExecSql(sql, result);
 end;
 
-// our conversion is faster than PQUnescapeByteA - which requires libpq 8.3+
-//  and calls malloc()
-// https://github.com/postgres/postgres/blob/master/src/interfaces/libpq/fe-exec.c
-
-// checking \x for hexadecimal encoding is what UnescapeByteA() does
-// -> no need to ask server settings
-// note: bytea_output is HEX by default (at least since PostgreSQL 9.0)
-
-function BlobInPlaceDecode(P: PAnsiChar; PLen: integer): integer;
-begin
-  if (P = nil) or
-     (PLen <= 0) then
-    result := 0
-  else if PWord(P)^ = ord('\') + ord('x') shl 8 then {ssByteAasHex in fServerSettings}
-  begin
-    result := (PLen - 2) shr 1; // skip trailing \x and compute number of bytes
-    if result > 0 then
-      HexToBinFast(P + 2, PByte(P), result); // in-place conversion
-  end
-  else
-    // oldest PostgreSQL versions may stil use octal encoding (unlikely)
-    result := OctToBin(P, pointer(P)); // in-place conversion
-end;
-
 procedure SynLogNoticeProcessor({%H-}arg: pointer; message: PUtf8Char); cdecl;
 begin
   SynDBLog.Add.Log(sllTrace, 'PGINFO: %', [message], TObject(arg));
@@ -1284,14 +1260,11 @@ begin
 end;
 
 function TSqlDBPostgresStatement.ColumnBlob(Col: integer): RawByteString;
-var
-  P: pointer;
 begin
   // PGFMT_TEXT was used -> need to convert into binary
   CheckColAndRowset(Col);
-  P := PQ.GetValue(fRes, fCurrentRow, Col);
-  FastSetRawByteString(result, P,
-    BlobInPlaceDecode(P, PQ.GetLength(fRes, fCurrentRow, col)));
+  ByteaToBin(pointer(PQ.GetValue(fRes, fCurrentRow, Col)),
+    PQ.GetLength(fRes, fCurrentRow, Col), result);
 end;
 
 function TSqlDBPostgresStatement.ColumnToVariant(
@@ -1366,8 +1339,8 @@ begin
       else
       begin
         d.VAny := nil;
-        FastSetRawByteString(RawByteString(d.VAny), v,
-          BlobInPlaceDecode(v, PQ.GetLength(fRes, fCurrentRow, col)));
+        ByteaToBin(v, PQ.GetLength(fRes, fCurrentRow, Col),
+          RawByteString(d.VAny));
       end;
   end;
 end;
@@ -1420,11 +1393,7 @@ begin
         W.AddDirect('"');
       end;
     ftBlob:
-      if dsfForceBlobAsNull in fFlags then
-        W.AddNull
-      else
-        W.WrBase64(v, BlobInPlaceDecode(v,
-          PQ.GetLength(fRes, fCurrentRow, Col)), {withmagic=}true);
+      inherited ColumnToJson(Col, W); // from ColumnBlob()
   else
     ESqlDBPostgres.RaiseUtf8('%.ColumnToJson(%): ColumnType=%?',
       [self, col, ord(p^.ColumnType)]);

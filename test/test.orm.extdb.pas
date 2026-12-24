@@ -35,6 +35,7 @@ uses
   mormot.db.nosql.bson,
   mormot.db.raw.sqlite3,
   mormot.db.raw.sqlite3.static,
+  mormot.db.raw.postgres,
   mormot.db.raw.duckdb,
   mormot.db.sql.duckdb,
   mormot.db.proxy,
@@ -383,6 +384,18 @@ var
       Test(db, true, Expected);
   end;
 
+  procedure TestBytea(const Expected: RawByteString);
+  var
+    bin: RawByteString;
+    n: integer;
+  begin
+    for n := 1 to 2 do // the same column could be read several times
+    begin
+      ByteaToBin(pointer(UniqueRawUtf8(s)), length(s), bin);
+      Check(bin = Expected, 'bytea');
+    end;
+  end;
+
 begin
   CheckEqual(ReplaceParamsByNames('', s), 0);
   CheckEqual(s, '');
@@ -489,6 +502,12 @@ begin
   Check(PosEx(':IE', s) <> 0);
   Check(PosEx(':IF', s) = 0);
   CheckHash(s, $B2377655, 'excludes :IF :OF');
+  s := '\x61005c5C'; // default hexadecimal output of PostgreSQL 9.0+
+  TestBytea('a'#0'\\');
+  s := 'a\000\\\134'; // former escape output
+  TestBytea('a'#0'\\');
+  s := '\x';
+  TestBytea('');
   checkequal(BoundArrayToJsonArray(TRawUtf8DynArrayFrom([])), '');
   checkequal(BoundArrayToJsonArray(TRawUtf8DynArrayFrom(['1'])), '{1}');
   checkequal(BoundArrayToJsonArray(TRawUtf8DynArrayFrom(['''1'''])), '{"1"}');

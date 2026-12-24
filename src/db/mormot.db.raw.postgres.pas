@@ -156,6 +156,11 @@ const
 function ToArrayOid(Values: PByte; ArrayOid, ValueCount, ValueSize: integer;
   var Bin: RawByteString): boolean;
 
+/// decode the text of a BYTEA column, as returned by PQgetvalue()
+// - the P^ buffer is owned by the PPGresult and could be read again later, so
+// is left untouched
+procedure ByteaToBin(P: PAnsiChar; PLen: PtrInt; var Bin: RawByteString);
+
 
 
 { ************ PostgreSQL Client Library Loading }
@@ -330,6 +335,30 @@ begin
   //if PAnsiChar(p) - pointer(Bin) <> length(Bin) then
   //  ESqlDBPostgres.RaiseU('ToIntArrayOid');
   result := true;
+end;
+
+
+// our conversion is faster than PQUnescapeByteA - which requires libpq 8.3+
+//  and calls malloc()
+// https://github.com/postgres/postgres/blob/master/src/interfaces/libpq/fe-exec.c
+
+// checking \x for hexadecimal encoding is what UnescapeByteA() does
+// -> no need to ask server settings
+// note: bytea_output is HEX by default (at least since PostgreSQL 9.0)
+
+procedure ByteaToBin(P: PAnsiChar; PLen: PtrInt; var Bin: RawByteString);
+begin
+  if (P = nil) or
+     (PLen <= 0) then
+    FastAssignNew(Bin)
+  else if PWord(P)^ = ord('\') + ord('x') shl 8 then
+  begin
+    PLen := (PLen - 2) shr 1; // skip leading \x and compute number of bytes
+    HexToBinFast(P + 2, FastNewRawByteString(Bin, PLen), PLen);
+  end
+  else
+    // oldest PostgreSQL versions may still use octal encoding (unlikely)
+    FakeSetLength(Bin, OctToBin(P, FastNewRawByteString(Bin, PLen)));
 end;
 
 
