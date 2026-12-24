@@ -8162,9 +8162,9 @@ end;
 function TRttiCustomProp.GetValueText(Data: pointer): RawUtf8;
 begin
   if (Prop = nil) or
-     (OffsetSet >= 0) then
+     (OffsetGet >= 0) then
     // direct retrieve value from memory (classes and records)
-    Value.ValueGetText(PAnsiChar(Data) + OffsetSet, result)
+    Value.ValueGetText(PAnsiChar(Data) + OffsetGet, result)
   else
     // need a class property getter
     result := Prop.GetValueText(Data);
