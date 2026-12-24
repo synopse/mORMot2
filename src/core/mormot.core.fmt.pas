@@ -1206,7 +1206,7 @@ function GetSectionContent(const Content, SectionName: RawUtf8): RawUtf8;
 // - if EraseSectionHeader is TRUE (default), then the [Section] line is also
 // deleted together with its content lines
 // - return TRUE if something was changed in Content
-// - return FALSE if [Section] doesn't exist or is already void
+// - return FALSE if [Section] doesn't exist, or is void with its header kept
 function DeleteSection(var Content: RawUtf8; const SectionName: RawUtf8;
   EraseSectionHeader: boolean = true): boolean; overload;
 
@@ -1214,7 +1214,7 @@ function DeleteSection(var Content: RawUtf8; const SectionName: RawUtf8;
 // - if EraseSectionHeader is TRUE (default), then the [Section] line is also
 // deleted together with its content lines
 // - return TRUE if something was changed in Content
-// - return FALSE if [Section] doesn't exist or is already void
+// - return FALSE if [Section] doesn't exist, or is void with its header kept
 // - SectionFirstLine may have been obtained by FindSectionFirstLine() function above
 function DeleteSection(SectionFirstLine: PUtf8Char; var Content: RawUtf8;
   EraseSectionHeader: boolean = true): boolean; overload;
@@ -1293,7 +1293,8 @@ type
   // (e.g. [mainprop.nested]) with ifClassSection feature, and/or as
   // mainprop.nested.field = value with ifClassValue
   // - nested arrays (with ifArraySection) are stored as inlined JSON or within
-  // prefixed sections like [nested-xxx] with any not azAZ_09 as xxx separator
+  // prefixed sections like [nested-xxx] with any not azAZ_09 as xxx separator -
+  // ObjectToIni() would write them as [nested#0] [nested#1] ...
   // - ifMultiLineJsonArray would parse multi-line field=[val1,... JSON arrays
   // - ifClearValues will let IniToObject() call TRttiCustomProp.ClearValue()
   // on each property
@@ -1401,6 +1402,8 @@ type
     // - will use the INI format if it was used at loading, or fsoWriteIni is
     // set; with a non-empty section name, only serialized sections are updated
     // - standalone comments and unknown keys are kept in simple INI sections
+    // - [nested-xxx] array sections are updated in their loading order, or
+    // replaced by [nested#0] [nested#1] ... if the number of items did change
     // - will use the YAML format if it was used at loading, or fsoWriteYaml is set
     // - will use TOML if it was used at loading, or if fsoWriteToml is set
     // - writing format options should be mutually exclusive; loading TOML
@@ -8786,15 +8789,18 @@ begin
   result := false;
   PEnd := SectionFirstLine;
   if EraseSectionHeader then // erase [Section] header line
-    while (PtrUInt(SectionFirstLine) > PtrUInt(Content)) and
-          (SectionFirstLine^ <> '[') do
-      dec(SectionFirstLine);
+    while PtrUInt(SectionFirstLine) > PtrUInt(Content) do
+    begin
+      dec(SectionFirstLine); // the next [Section] may be just after the header
+      if SectionFirstLine^ = '[' then
+        break;
+    end;
   while (PEnd <> nil) and
         (PEnd^ <> '[') do
     PEnd := GotoNextLine(PEnd);
-  IndexBegin := SectionFirstLine - pointer(Content);
-  if IndexBegin = 0 then
+  if PEnd = SectionFirstLine then
     exit; // no modification
+  IndexBegin := SectionFirstLine - pointer(Content);
   if PEnd = nil then
     SetLength(Content, IndexBegin)
   else
@@ -9044,12 +9050,73 @@ begin
     result := IdemPChar(GotoNextNotSpaceSameLine(p + 11), 'UPGRADE');
 end;
 
+// recognize e.g. [name#0.sub#1] as an item of the sub[] array of [name#0]
+function IsIniSubArray(P, PEnd: PUtf8Char; Item: TRttiCustom): boolean;
+var
+  sub: PRttiCustomProp;
+  len: PtrInt;
+begin
+  result := true;
+  repeat
+    P := PosChar(P, PEnd - P, '.');
+    if P = nil then
+      break;
+    inc(P);
+    len := 0;
+    while tcIdentifier in TEXT_CHARS[P[len]] do
+      inc(len);
+    sub := Item.Props.Find(P, len);
+    if (sub <> nil) and
+       (rcfObjArray in sub^.Value.Flags) then
+      exit;
+  until false;
+  result := false;
+end;
+
+// create the next array item from its [name-xxx] or [name xxx] section
+// - returns nil once P has reached the end of Ini
+function IniToNextItem(const Ini: RawUtf8; var P: PUtf8Char;
+  UpperName: PAnsiChar; Item: TRttiCustom; Options: PDocVariantOptions;
+  Level: integer; Features: TIniFeatures; out Section: RawUtf8): TObject;
+var
+  start, sep, stop: PUtf8Char;
+  len: PtrInt;
+begin
+  len := StrLen(UpperName);
+  while P <> nil do
+  begin
+    start := P + 1;
+    sep := start + len;
+    if (P^ = '[') and
+       IdemPChar2(@NormToUpperAnsi7, start, UpperName) and
+       not (tcIdentifier in TEXT_CHARS[sep^]) then // not azAZ_09
+    begin
+      stop := PosChar(sep, ']');
+      if (stop <> nil) and
+         not IsIniSubArray(sep, stop, Item) then
+      begin
+        FastSetString(Section, start, stop);
+        result := Item.ClassNewInstance;
+        if IniToObject(Ini, result, Section, Options, Level,
+             Features - [ifClassSection] + [ifClassValue]) then
+        begin
+          P := GotoNextLine(P);
+          exit;
+        end;
+        result.Free;
+      end;
+    end;
+    P := GotoNextLine(P);
+  end;
+  result := nil;
+end;
+
 function IniToObject(const Ini: RawUtf8; Instance: TObject;
   const SectionName: RawUtf8; DocVariantOptions: PDocVariantOptions;
   Level: integer; Features: TIniFeatures): boolean;
 var
   r: TRttiCustom;
-  i, uplen: PtrInt;
+  i: PtrInt;
   p: PRttiCustomProp;
   section, sectionend, nested, nestedend: PUtf8Char;
   obj: TObject;
@@ -9066,7 +9133,6 @@ var
       inc(result);
     end;
     result := UpperCopy255(result, p^.Name);
-    uplen := result - PAnsiChar(@up);
     nested := pointer(Ini);
   end;
 
@@ -9078,6 +9144,11 @@ var
   begin
     result := false;
     v := FindIniNameValue(section, @up, #0, sectionend);
+    if (v = #0) and
+       (obj <> Instance) and
+       (ifClassSection in Features) and
+       (r.Props.Find(p^.Name) <> nil) then
+      exit; // [p.Name] sections belong to the property of Instance itself
     if (ifMultiLineSections in Features) and
        (v = #0) and
        (rcfMultiLineStrings in p^.Value.Flags) then // strings or array of RawUtf8
@@ -9123,31 +9194,13 @@ var
     begin
       FillUp(p)^ := #0;
       repeat
-        if nested^ = '[' then
-        begin
-          inc(nested);
-          if IdemPChar2(@NormToUpperAnsi7, nested, @up) and
-             not (tcIdentifier in TEXT_CHARS[nested[uplen]]) then // not azAZ_09
-          begin
-            nestedend := PosChar(nested, ']');
-            if nestedend <> nil then
-            begin
-              FastSetString(n, nested, nestedend);
-              item := p^.Value.ArrayRtti.ClassNewInstance;
-              if item <> nil then
-                if IniToObject(Ini, item, n, DocVariantOptions, Level + 1,
-                     Features - [ifClassSection] + [ifClassValue]) then
-                begin
-                  PtrArrayAdd(PPointer(@PByteArray(obj)[p^.OffsetSet])^, item);
-                  result := true;
-                end
-                else
-                  item.Free;
-            end;
-          end;
-        end;
-        nested := GotoNextLine(nested);
-      until nested = nil;
+        item := IniToNextItem(Ini, nested, @up, p^.Value.ArrayRtti,
+          DocVariantOptions, Level + 1, Features, n);
+        if item = nil then
+          break;
+        PtrArrayAdd(PPointer(@PByteArray(obj)[p^.OffsetSet])^, item);
+        result := true;
+      until false;
     end;
   end;
 
@@ -9251,26 +9304,32 @@ begin
   U := TrimChar(U, [#13]); // normalize #13#10 into #10 as ObjectToIni()
 end;
 
+// Loaded is the INI content which filled Instance, or '' if none
+// - MergeSections/DeleteSections are the sections to be updated/removed from it
 function ObjectToIniInternal(const Instance: TObject; const SectionName: RawUtf8;
   Options: TTextWriterWriteObjectOptions; Level: integer; Features: TIniFeatures;
-  MergeSections: PRawUtf8DynArray): RawUtf8;
+  Loaded: RawUtf8; MergeSections, DeleteSections: PRawUtf8DynArray): RawUtf8;
 var
   W: TTextWriter;
   tmp: TTextWriterStackBuffer; // 8KB work buffer on stack
   nested: TRawUtf8DynArray;
   nestedcount, i: integer;
   merge: boolean;
+  old: PUtf8Char;
+  up: TByteToAnsiChar;
 
   procedure WriteClassInMainSection(obj: TObject; feat: TIniFeatures;
     const prefix: RawUtf8);
   var
-    i, a: PtrInt;
+    i, a, count: PtrInt;
     v64: Int64;
     arr: PPointer;
     o: TObject;
     r: TRttiCustom;
     p: PRttiCustomProp;
     s: RawUtf8;
+    names: TRawUtf8DynArray;
+    namescount: integer;
 
     function FullSectionName: RawUtf8;
     begin
@@ -9305,7 +9364,7 @@ var
                 begin
                   merge := false; // old inline fields may shadow the nested section
                   s := ObjectToIniInternal(o, FullSectionName, Options, Level + 1,
-                    feat, MergeSections);
+                    feat, Loaded, MergeSections, DeleteSections);
                   if s <> '' then
                     AddRawUtf8(nested, nestedcount, s);
                 end
@@ -9355,19 +9414,39 @@ var
             begin
               merge := false; // remove any old inline array value
               arr := PPointer(PAnsiChar(obj) + p^.OffsetGet)^;
+              count := 0;
               if arr <> nil then
-                for a := 0 to PDALen(PAnsiChar(arr) - _DALEN)^ + (_DAOFF - 1) do
-                begin
-                  s := SectionName;  // e.g. [section.propnam#0]
-                  if s <> '' then
-                    Append(s, '.');
-                  s := ObjectToIniInternal(arr^, Make([s, p.Name, '#', a]),
-                    Options - [woHumanReadableEnumSetAsComment],
-                    Level + 1, feat - [ifClassSection] + [ifClassValue], MergeSections);
-                  if s <> '' then
-                    AddRawUtf8(nested, nestedcount, s);
-                  inc(arr);
-                end;
+                count := PDALen(PAnsiChar(arr) - _DALEN)^ + _DAOFF;
+              // retrieve the sections used by IniToObject() for this array
+              namescount := 0;
+              old := pointer(Loaded);
+              UpperCopy255(@up, FullSectionName)^ := #0;
+              repeat
+                o := IniToNextItem(Loaded, old, @up, p^.Value.ArrayRtti,
+                  nil, Level + 1, feat, s);
+                if o = nil then
+                  break;
+                o.Free;
+                AddRawUtf8(names, namescount, s);
+              until false;
+              if namescount <> count then
+              begin
+                for a := 0 to namescount - 1 do
+                  AddRawUtf8(DeleteSections^, names[a]);
+                SetLength(names, count);
+                for a := 0 to count - 1 do
+                  Make([FullSectionName, '#', a], names[a]); // [propname#0]
+              end;
+              for a := 0 to count - 1 do
+              begin
+                s := ObjectToIniInternal(arr^, names[a],
+                  Options - [woHumanReadableEnumSetAsComment], Level + 1,
+                  feat - [ifClassSection] + [ifClassValue],
+                  Loaded, MergeSections, DeleteSections);
+                if s <> '' then
+                  AddRawUtf8(nested, nestedcount, s);
+                inc(arr);
+              end;
             end
             else
             begin
@@ -9386,6 +9465,14 @@ begin
   FastAssignNew(result);
   if Instance = nil then
     exit;
+  if (Loaded <> '') and
+     (SectionName <> '') then
+  begin
+    old := pointer(Loaded);
+    PWord(UpperCopy255(@up, SectionName))^ := ord(']');
+    if not FindSectionFirstLine(old, @up) then
+      Loaded := ''; // IniToObject() did not read anything from this section
+  end;
   nestedcount := 0;
   merge := true;
   W := DefaultJsonWriter.CreateOwnedStream(tmp);
@@ -9410,7 +9497,8 @@ end;
 function ObjectToIni(const Instance: TObject; const SectionName: RawUtf8;
   Options: TTextWriterWriteObjectOptions; Level: integer; Features: TIniFeatures): RawUtf8;
 begin
-  result := ObjectToIniInternal(Instance, SectionName, Options, Level, Features, nil);
+  result := ObjectToIniInternal(
+    Instance, SectionName, Options, Level, Features, '', nil, nil);
 end;
 
 
@@ -9438,9 +9526,20 @@ begin
 end;
 
 function TSynJsonFileSettings.LoadFromIniText(const aIni, aSectionName: RawUtf8): boolean;
+var
+  p, pend: PUtf8Char;
+  up: TByteToAnsiChar;
 begin
   fSectionName := aSectionName; // to be used when writing
   result := IniToObject(aIni, self, aSectionName, @JSON_[mFastFloat], 0, fIniOptions);
+  if not result then
+  begin
+    // a void section is also valid, e.g. as saved from arrays with no item
+    p := pointer(aIni);
+    PWord(UpperCopy255(@up, aSectionName))^ := ord(']');
+    result := FindSectionFirstLine(p, @up, @pend) and
+              (p = pend);
+  end;
   if not result then
     exit;
   include(fSettingsOptions, fsoWriteIni); // save back as INI
@@ -9612,9 +9711,11 @@ end;
 
 function TSynJsonFileSettings.SaveIfNeeded: boolean;
 var
-  saved, current, merged, line, section, values: RawUtf8;
-  mergeSections: TRawUtf8DynArray;
+  saved, current, merged, line, section, values, own: RawUtf8;
+  mergeSections, deleteSections: TRawUtf8DynArray;
+  i: PtrInt;
   p: PUtf8Char;
+  up: TByteToAnsiChar;
   opt: TTextWriterWriteObjectOptions;
 begin
   result := false;
@@ -9628,7 +9729,8 @@ begin
        [fsoNoEnumsComment, fsoWriteYaml, fsoWriteIni, fsoWriteToml] <> [] then
     exclude(opt, woHumanReadableEnumSetAsComment);
   if fsoWriteIni in fSettingsOptions then
-    saved := ObjectToIniInternal(self, fSectionName, opt, 0, fIniOptions, @mergeSections)
+    saved := ObjectToIniInternal(self, fSectionName, opt, 0, fIniOptions,
+      fCurrentContent, @mergeSections, @deleteSections)
   else
   begin
     saved := ObjectToJson(self, opt);
@@ -9639,6 +9741,7 @@ begin
     else if fsoWriteHjson in fSettingsOptions then
       saved := JsonReformat(saved, jsonH); // very human friendly
   end;
+  own := saved; // without the other INI sections of the file
   if (fsoWriteIni in fSettingsOptions) and
      (fSectionName <> '') then
   begin
@@ -9646,6 +9749,15 @@ begin
     if current <> '' then
     begin
       merged := current;
+      for i := 0 to high(deleteSections) do
+      begin
+        DeleteSection(merged, deleteSections[i]);
+        PWord(UpperCopy255(@up, deleteSections[i]))^ := ord('.');
+        repeat // delete also [name.sub] and [name.sub#0]
+          p := pointer(merged);
+        until not FindSectionFirstLine(p, @up) or
+              not DeleteSection(p, merged);
+      end;
       p := pointer(saved);
       while p <> nil do
       begin
@@ -9680,7 +9792,7 @@ begin
   result := FileFromString(saved, fFileName);
   if not result then
     exit;
-  fCurrentContent := saved;
+  fCurrentContent := own;
   fCurrentHash := DefaultHashTrim(saved);
 end;
 
