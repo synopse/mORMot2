@@ -260,6 +260,20 @@ var
   h: THash128;
   r: TSynTestFailed;
   lr: IList<TSynTestFailed>;
+
+  procedure CheckAddFrom(const dest: IList<integer>; const expected: RawUtf8);
+  begin
+    dest.AddFrom(li, 2);
+    dest.AddFrom(li, 5);
+    dest.AddFrom(li, 6);
+    dest.AddFrom(li, 0, 0);
+    CheckEqual(dest.ToJson, '[3,4,5]');
+    dest.AddFrom(li, 4, 10);
+    dest.AddFrom(li, 1, 2);
+    dest.AddFrom(li, li.Count - 6); // Offset < 0 = all items
+    CheckEqual(dest.ToJson, expected);
+  end;
+
 begin
   // manual IList<integer> validation
   li := Collections.NewList<integer>;
@@ -343,6 +357,15 @@ begin
   CheckEqual(li.Add(3), 0);
   CheckEqual(li.Add(3), 0);
   CheckEqual(li.Count, 1);
+  // append some items from another list
+  li := Collections.NewList<integer>;
+  li.Capacity := 20; // more than Count
+  for i := 1 to 5 do
+    li.Add(i);
+  CheckAddFrom(Collections.NewList<integer>,
+    '[3,4,5,5,2,3,1,2,3,4,5]');
+  CheckAddFrom(Collections.NewList<integer>([loCreateUniqueIndex]),
+    '[3,4,5,2,1]');
   // manual IList<double> validation
   ld := Collections.NewList<double>;
   for d in ld do

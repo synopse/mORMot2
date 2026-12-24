@@ -3072,6 +3072,21 @@ begin
     Check(AI[i] = i);
   for i := 0 to 1999 do
     Check(AI[i + 50001] = 49000 - i);
+  AI2P.Init(TypeInfo(TIntegerDynArray), AI2, @count);
+  for i := 1 to 5 do
+    Check(AI2P.Add(i) = i - 1);
+  Check(AI2P.Capacity = 2000); // external count is less than length(AI2)
+  AIP.Clear;
+  AIP.AddDynArray(@AI2P, 2);
+  AIP.AddDynArray(@AI2P, 5);
+  AIP.AddDynArray(@AI2P, 6);
+  AIP.AddDynArray(@AI2P, 0, 0);
+  CheckEqual(AIP.SaveToJson, '[3,4,5]');
+  AIP.AddDynArray(@AI2P, 3, 10);
+  AIP.AddDynArray(@AI2P, 1, 2);
+  AIP.AddDynArray(@AI2P, -1); // = all items
+  CheckEqual(AIP.SaveToJson, '[3,4,5,4,5,2,3,1,2,3,4,5]');
+  CheckEqual(AIP.AddArray(AI2, -1), length(AI2));
   // validate TSynValidates (an array of classes is an array of PtrInt)
   AVP.Init(TypeInfo(TSynValidates), AV);
   for i := 0 to 1000 do

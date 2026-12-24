@@ -8421,8 +8421,12 @@ begin
      (aSource^.fValue <> nil) and
      (fInfo.Cache.ItemInfoRaw = aSource^.Info.Cache.ItemInfoRaw) then
   begin
-    // check supplied aCount paramter with (external) Source.Count
-    n := aSource^.Count;
+    // check supplied range with (external) Source.Count
+    if aStartIndex < 0 then
+      aStartIndex := 0;
+    n := aSource^.Count - aStartIndex;
+    if n <= 0 then
+      exit; // nothing to add
     if (aCount < 0) or
        (aCount > n) then
       aCount := n;
@@ -8842,6 +8846,8 @@ begin
   c := PtrInt(DynArrayVar);
   if c <> 0 then
     c := PDALen(c - _DALEN)^ + _DAOFF;
+  if aStartIndex < 0 then
+    aStartIndex := 0;
   if aStartIndex >= c then
     exit; // nothing to copy
   if (aCount < 0) or

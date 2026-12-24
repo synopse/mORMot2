@@ -1176,7 +1176,8 @@ begin
     if Offset < 0 then
       Offset := 0;
     max := Another^.Count - Offset;
-    if max <= 0 then
+    if (max <= 0) or
+       (Limit = 0) then
       exit;
     if PtrUInt(Limit) > PtrUInt(max) then
       Limit := max; // Limit=-1 or out of range
