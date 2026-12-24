@@ -120,7 +120,8 @@ type
   TSqlDBProxyConnectionCommandExecuteForce = set of (
     fBlobAsNull,
     fDateWithMS,
-    fNoUpdateCount);
+    fNoUpdateCount,
+    fRowColumnType);
 
   /// structure to embedd all needed parameters to execute a SQL statement
   // - used for cExecute, cExecuteToBinary, cExecuteToJson and cExecuteToExpandedJson
@@ -139,6 +140,8 @@ type
     // ISqlDBStatement properties
     // - fNoUpdateCount avoids to call ISqlDBStatement.UpdateCount method, e.g.
     // for performance reasons
+    // - fRowColumnType is set by the clients which support one type per value
+    // for SQLite3 expressions, i.e. if GuessColumnType is not needed
     Force: TSqlDBProxyConnectionCommandExecuteForce;
   end;
 
@@ -305,10 +308,8 @@ type
     fDataRowCount: integer;
     fDataRowNullSize: cardinal;
     fDataCurrentRowNullLen: cardinal;
-    fDataCurrentRowValuesSize: cardinal;
     fDataCurrentRowNull: TByteDynArray;
     fDataCurrentRowValues: TPointerDynArray;
-    fDataCurrentRowValuesStart: pointer;
     // per-row column type (SQLite3 only) e.g. select coalesce(column,0) from ..
     fDataCurrentRowColTypes: array of TSqlDBFieldType;
     function InternalColumnType(Col: integer; out Data: PByte): TSqlDBFieldType;
@@ -346,12 +347,6 @@ type
     // - points to Double/Currency value, or variable-length Int64/UTF-8/Blob
     // - points to nil if the column value is NULL
     function ColumnData(Col: integer): pointer;
-    /// append current row content as binary stream
-    // - will save one data row in optimized binary format (if not in Null)
-    // - virtual method called by FetchAllToBinary()
-    // - follows the format expected by TSqlDBProxyStatement
-    procedure ColumnsToBinary(W: TBufferWriter; Null: pointer;
-      const ColTypes: TSqlDBFieldTypeDynArray); override;
 
     /// read-only access to the number of data rows stored
     property DataRowCount: integer
@@ -1032,6 +1027,7 @@ begin
             stmt.ForceBlobAsNull := true;
           if fDateWithMS in exec.Force then
             stmt.ForceDateWithMS := true;
+          stmt.Instance.GuessColumnType := not (fRowColumnType in exec.Force);
           for i := 1 to Length(exec.Params) do
             with exec.Params[i - 1] do
               if exec.ArrayCount = 0 then
@@ -1394,8 +1390,6 @@ var
   prop: PSqlDBColumnProperty;
   colname: RawUtf8;
 begin
-  fDataCurrentRowValuesStart := nil;
-  fDataCurrentRowValuesSize := 0;
   fDataCurrentRowNull := nil;
   fDataCurrentRowNullLen := 0;
   repeat
@@ -1414,6 +1408,7 @@ begin
       FromVarString(Data, colname);
       prop := AddColumn(colname);
       prop^.ColumnType := TSqlDBFieldType(Data^);
+      prop^.ColumnValueDBType := Data^;
       inc(Data);
       prop^.ColumnValueDBSize := FromVarUInt32(Data);
       fDataCurrentRowColTypes[F] := prop^.ColumnType;
@@ -1453,19 +1448,28 @@ begin
     MoveFast(Reader^, fDataCurrentRowNull[0], fDataCurrentRowNullLen);
     inc(Reader, fDataCurrentRowNullLen);
   end;
-  fDataCurrentRowValuesStart := Reader; // remember raw binary position
   for F := 0 to fColumnCount - 1 do
     if GetBitPtr(pointer(fDataCurrentRowNull), F) then
       fDataCurrentRowValues[F] := nil
     else
     begin
       // get column type and data
-      ft := fColumns[F].ColumnType;
-      if ft < ftInt64 then // ftUnknown or ftNull should not appear here
+      ft := TSqlDBFieldType(fColumns[F].ColumnValueDBType);
+      if ft < ftInt64 then // ftUnknown or ftNull
       begin
         // per-row column type (SQLite3 only)
         ft := TSqlDBFieldType(Reader^);
         inc(Reader);
+        with fColumns[F] do
+        begin
+          if (ColumnType > ftNull) and
+             ((ColumnType >= ftUtf8) <> (ft >= ftUtf8)) and
+             (ColumnDataSize < 24) and
+             not IgnoreColumnDataSize then
+            ColumnDataSize := 24; // some numbers will be converted into text
+          if ft > ColumnType then
+            ColumnType := ft; // able to store all values up to this row
+        end;
       end;
       fDataCurrentRowColTypes[F] := ft;
       fDataCurrentRowValues[F] := Reader; // per reference
@@ -1493,8 +1497,6 @@ begin
           [self, fColumns[F].ColumnName, ord(ft)]);
       end;
     end;
-  fDataCurrentRowValuesSize :=
-    PtrUInt(Reader) - PtrUInt(fDataCurrentRowValuesStart);
 end;
 
 procedure TSqlDBProxyStatementAbstract.ColumnToJson(Col: integer; W: TJsonWriter);
@@ -1539,13 +1541,6 @@ begin
       ESqlDBException.RaiseUtf8('%: Invalid ColumnType()=%',
         [self, ord(fDataCurrentRowColTypes[Col])]);
     end;
-end;
-
-procedure TSqlDBProxyStatementAbstract.ColumnsToBinary(W: TBufferWriter;
-  Null: pointer; const ColTypes: TSqlDBFieldTypeDynArray);
-begin
-  // just transmit the existing raw binary, which is in the expected format
-  W.Write(fDataCurrentRowValuesStart, fDataCurrentRowValuesSize);
 end;
 
 function TSqlDBProxyStatementAbstract.ColumnData(Col: integer): pointer;
@@ -1770,6 +1765,8 @@ begin
     include(Input.Force, fDateWithMS);
   if fForceNoUpdateCount then
     include(Input.Force, fNoUpdateCount);
+  if not (dsfGuessColumnType in fFlags) then
+    include(Input.Force, fRowColumnType);
 end;
 
 const
@@ -1810,7 +1807,6 @@ begin
   fDataRowCount := 0;
   fDataRowReaderOrigin := nil;
   fDataRowReader := nil;
-  fDataCurrentRowValuesStart := nil;
   fCurrentRow := 0;
   ClearColumns;
   fColumnCount := 0;
@@ -1839,18 +1835,37 @@ end;
 
 function TSqlDBProxyStatement.FetchAllToBinary(Dest: TStream;
   MaxRowCount: cardinal; DataRowPosition: PCardinalDynArray): cardinal;
+var
+  rows: PByte;
 begin
-  if (MaxRowCount > 0) and
-     (MaxRowCount < cardinal(fDataRowCount)) then
-  begin
-    result := inherited FetchAllToBinary(Dest, MaxRowCount, DataRowPosition);
-    exit;
-  end;
-  Dest.WriteBuffer(pointer(fDataInternalCopy)^, Length(fDataInternalCopy));
   if DataRowPosition <> nil then
     // TSqlDBProxyStatementRandomAccess.Create() will recompute it fast enough
     DataRowPosition^ := nil;
-  result := fDataRowCount;
+  // just transmit the existing raw binary, which is in the expected format
+  if (MaxRowCount = 0) or
+     (MaxRowCount >= cardinal(fDataRowCount)) then
+  begin
+    Dest.WriteBuffer(pointer(fDataInternalCopy)^, Length(fDataInternalCopy));
+    result := fDataRowCount;
+    exit;
+  end;
+  // write the same columns, then only the expected rows
+  Dest.WriteBuffer(pointer(fDataInternalCopy)^,
+    PtrUInt(fDataRowReaderOrigin) - PtrUInt(fDataInternalCopy));
+  if fCurrentRow <= 1 then
+    rows := fDataRowReaderOrigin
+  else
+    rows := fDataRowReader;
+  result := 0;
+  if (fCurrentRow = 1) or
+     Step then // Step may already be done (e.g. TQuery.Open)
+    repeat
+      inc(result);
+    until (result = MaxRowCount) or
+          not Step;
+  Dest.WriteBuffer(rows^, PtrUInt(fDataRowReader) - PtrUInt(rows));
+  Dest.WriteBuffer(result, 4); // 32-bit number of rows at the end
+  ReleaseRows;
 end;
 
 function TSqlDBProxyStatement.Step(SeekFirst: boolean): boolean;
@@ -1890,20 +1905,21 @@ begin
      (DataRowPosition^ <> nil) then
   begin
     fRowData := DataRowPosition^; // fast copy-on-write
-    if not IgnoreColumnDataSize then
-      for f := 0 to fColumnCount - 1 do
-        with fColumns[f] do
-          if ColumnType in [ftUtf8, ftBlob] then
-            if ColumnValueDBSize = 0 then
-            begin
-              // unknown size -> compute ColumnDataSize
-              for i := 0 to DataRowCount - 1 do
-                // parse and set ColumnDataSize
-                InternalFillDataCurrent(reader, false);
-              break;
-            end
-            else
-              ColumnDataSize := ColumnValueDBSize; // use declared maximum size
+    for f := 0 to fColumnCount - 1 do
+      with fColumns[f] do
+        if (ColumnType < ftInt64) or
+           (not IgnoreColumnDataSize and
+            (ColumnType in [ftUtf8, ftBlob])) then
+          if (ColumnType < ftInt64) or
+             (ColumnValueDBSize = 0) then
+          begin
+            // unknown type or size -> compute ColumnType and ColumnDataSize
+            for i := 0 to DataRowCount - 1 do
+              InternalFillDataCurrent(reader, IgnoreColumnDataSize);
+            break;
+          end
+          else
+            ColumnDataSize := ColumnValueDBSize; // use declared maximum size
   end
   else
   begin

@@ -55,6 +55,7 @@ type
     fKeepFieldDefs: boolean;
     fData: RawByteString;
     fDataAccess: TSqlDBProxyStatementRandomAccess;
+    fTempUtf8: RawUtf8;
     procedure InternalInitFieldDefs; override;
     function GetRecordCount: integer; override;
     function GetRowFieldData(Field: TField; RowIndex: integer;
@@ -87,7 +88,8 @@ type
       IgnoreColumnDataSize: boolean = false); overload; virtual;
     /// finalize the class instance
     destructor Destroy; override;
-    /// if the field sizes of the previous Open should be kept
+    /// if the field types and sizes of the previous Open should be kept
+    // - unless a type is not able to store the new values
     // - set by TDataSetProvider, because TClientDataSet.Refresh still uses the
     // FieldDefs retrieved by its own Open - longer texts would be truncated
     // - reset by TSqlDBClientDataSet each time it is opened: you could do the
@@ -245,19 +247,32 @@ var
   f, prev: PtrInt;
   grow: boolean; // size is computed from the data, and can only increase
   dbtype: TFieldType;
-  names: TRawUtf8DynArray;    // previous FieldDefs.Items[].Name
-  sizes: TIntegerDynArray;    // previous FieldDefs.Items[].Size
-  computed: TBooleanDynArray; // previous size was set below, from the data
+  names: TRawUtf8DynArray;        // previous FieldDefs.Items[].Name
+  types: TSqlDBFieldTypeDynArray; // previous FieldDefs.Items[].DataType
+  sizes: TIntegerDynArray;        // previous FieldDefs.Items[].Size
+  computed: TBooleanDynArray;     // previous size was set below, from the data
 begin
   if FieldDefs.Count > 0 then
   begin
     SetLength(names, FieldDefs.Count);
+    SetLength(types, FieldDefs.Count);
     SetLength(sizes, FieldDefs.Count);
     SetLength(computed, FieldDefs.Count);
     for f := 0 to FieldDefs.Count - 1 do
       with FieldDefs.Items[f] do
       begin
         names[f] := StringToUtf8(Name);
+        case DataType of
+          ftLargeint:
+            types[f] := mormot.db.core.ftInt64;
+          ftFloat:
+            types[f] := mormot.db.core.ftDouble;
+          ftWideString,
+          ftDefaultMemo:
+            types[f] := mormot.db.core.ftUtf8;
+          ftBlob:
+            types[f] := mormot.db.core.ftBlob;
+        end;
         sizes[f] := Size;
         computed[f] := Int64ScanExists(pointer(fComputedSizes),
           length(fComputedSizes), Int64(ID) shl 32 + Size);
@@ -271,12 +286,19 @@ begin
     with fDataAccess.Columns[f] do
     begin
       prev := FindRawUtf8(names, ColumnName);
+      if fKeepFieldDefs and
+         (prev >= 0) and
+         (types[prev] <> mormot.db.core.ftUnknown) and
+         ((ColumnType < types[prev]) or // also able to store the new values
+          (fDataAccess.DataRowCount = 0)) then // no value to get a type from
+        ColumnType := types[prev];
       if fIgnoreColumnDataSize then
         grow := false
       else if prev >= 0 then
         grow := computed[prev]
       else
-        grow := ColumnDataSize <> 0; // a memo field remains a memo
+        grow := (ColumnType < mormot.db.core.ftUtf8) or
+                (ColumnDataSize <> 0); // a memo field remains a memo
       if (prev >= 0) and
          (fKeepFieldDefs or
           ((ColumnType >= mormot.db.core.ftUtf8) and
@@ -296,6 +318,8 @@ begin
             dbtype := ftWideString; // means UnicodeString for Delphi 2009+
         mormot.db.core.ftBlob:
           dbtype := ftBlob;
+        mormot.db.core.ftUnknown,
+        mormot.db.core.ftNull, // e.g. SELECT max(price) with no matching row
         mormot.db.core.ftDouble,
         mormot.db.core.ftCurrency:
           dbtype := ftFloat;
@@ -337,15 +361,24 @@ begin
           fTemp64 := FromVarInt64(PByte(result));
           result := @fTemp64;
         end;
+      mormot.db.core.ftDouble,
       mormot.db.core.ftCurrency:
         begin
           // ftFloat expects a DOUBLE value
-          PDouble(@fTemp64)^ := PCurrency(result)^;
+          PDouble(@fTemp64)^ := fDataAccess.ColumnDouble(f);
           result := @fTemp64;
         end;
       mormot.db.core.ftUtf8,
       mormot.db.core.ftBlob:
-        ResultLen := FromVarUInt32(PByte(result));
+        if fDataAccess.ColumnType(f) >= mormot.db.core.ftUtf8 then
+          ResultLen := FromVarUInt32(PByte(result))
+        else
+        begin
+          // SQLite3 number within a column of texts
+          fTempUtf8 := fDataAccess.ColumnUtf8(f);
+          result := pointer(fTempUtf8);
+          ResultLen := length(fTempUtf8);
+        end;
     end; // other ColumnTypes are already in the expected format
 end;
 
