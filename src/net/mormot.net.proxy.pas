@@ -955,10 +955,10 @@ type
     /// optional event handler to customize outgoing HTTP proxy headers
     property OnDownstreamResponseHeaders: TOnHttpProxyHeaders
       read fOnDownstreamResponseHeaders write fOnDownstreamResponseHeaders;
-    /// segment mount used by the Pascal AddFolder/AddProxy/... helpers
-    // - not part of the JSON route syntax; use Path and StripPrefix there
   published
-      property Url: RawUtf8
+    /// segment mount used by the Pascal AddFolder/AddProxy/... helpers
+    // - legacy field - not part of the JSON route syntax; use Path and StripPrefix there
+    property Url: RawUtf8
       read fUrl write fUrl;
     /// frontend authentication object or nonempty array of alternative schemes
     property Authentication: variant
@@ -5666,6 +5666,9 @@ begin
   if not fields.InitJson(Json, JSON_FAST) or
      not fields.IsObject then
     EHttpProxyServer.RaiseU('Missing proxy route settings');
+  if fields.Exists('url') then
+    EHttpProxyServer.RaiseU(
+      'Legacy Url is not supported in JSON routes: use Path and StripPrefix');
   ValidateProxySet(fields, 'methods', TypeInfo(TUriRouterMethods));
   ValidateProxySet(fields, 'options', TypeInfo(THttpProxyUrlOptions));
   // preserve constructor defaults (e.g. WAPT client-certificate policies)
