@@ -50,6 +50,9 @@ type
   // by TSqlStatement.FetchAllToBinary method or directly a TSqlStatement
   TBinaryDataSet = class(TVirtualDataSet)
   protected
+    fComputedSizes: TInt64DynArray; // FieldDefs.Items[] ID shl 32 + Size
+    fIgnoreColumnDataSize: boolean;
+    fKeepFieldDefs: boolean;
     fData: RawByteString;
     fDataAccess: TSqlDBProxyStatementRandomAccess;
     procedure InternalInitFieldDefs; override;
@@ -58,6 +61,8 @@ type
       out ResultLen: integer; OnlyCheckNull: boolean): pointer; override;
     function SearchForField(const aLookupFieldName: RawUtf8;
       const aLookupValue: variant; aOptions: TLocateOptions): integer; override;
+    // IProvider implementation
+    procedure PSReset; override;
   public
     /// initialize the virtual TDataSet from a FetchAllToBinary() buffer
     // - by default, ColumnDataSize would be computed from the supplied data,
@@ -65,6 +70,8 @@ type
     // force e.g. SynDBVCL TBinaryDataSet.InternalInitFieldDefs define the
     // field as ftDefaultMemo) or you define some FieldDefs.Items[].Size values
     // for ftUtf8 column sizes before calling this From() method
+    // - when opened again, the computed sizes can only increase, unless
+    // KeepFieldDefs is set
     procedure From(const BinaryData: RawByteString;
       DataRowPosition: PCardinalDynArray = nil;
       IgnoreColumnDataSize: boolean = false); overload; virtual;
@@ -80,6 +87,13 @@ type
       IgnoreColumnDataSize: boolean = false); overload; virtual;
     /// finalize the class instance
     destructor Destroy; override;
+    /// if the field sizes of the previous Open should be kept
+    // - set by TDataSetProvider, because TClientDataSet.Refresh still uses the
+    // FieldDefs retrieved by its own Open - longer texts would be truncated
+    // - reset by TSqlDBClientDataSet each time it is opened: you could do the
+    // same before opening a TClientDataSet with your own TDataSetProvider
+    property KeepFieldDefs: boolean
+      read fKeepFieldDefs write fKeepFieldDefs;
     /// read-only access to the internal binary buffer
     property Data: RawByteString
       read fData;
@@ -192,6 +206,7 @@ procedure TBinaryDataSet.From(const BinaryData: RawByteString;
   DataRowPosition: PCardinalDynArray; IgnoreColumnDataSize: boolean);
 begin
   fData := BinaryData;
+  fIgnoreColumnDataSize := IgnoreColumnDataSize;
   fDataAccess := TSqlDBProxyStatementRandomAccess.Create(
     pointer(fData), length(fData), DataRowPosition, IgnoreColumnDataSize);
 end;
@@ -227,34 +242,48 @@ end;
 
 procedure TBinaryDataSet.InternalInitFieldDefs;
 var
-  f, custom: PtrInt;
+  f, prev: PtrInt;
+  grow: boolean; // size is computed from the data, and can only increase
   dbtype: TFieldType;
-  names: TRawUtf8DynArray; // FieldDefs.Items[].Name
-  sizes: TIntegerDynArray; // FieldDefs.Items[].Size
+  names: TRawUtf8DynArray;    // previous FieldDefs.Items[].Name
+  sizes: TIntegerDynArray;    // previous FieldDefs.Items[].Size
+  computed: TBooleanDynArray; // previous size was set below, from the data
 begin
   if FieldDefs.Count > 0 then
-  begin // custom column sizes
+  begin
     SetLength(names, FieldDefs.Count);
     SetLength(sizes, FieldDefs.Count);
+    SetLength(computed, FieldDefs.Count);
     for f := 0 to FieldDefs.Count - 1 do
       with FieldDefs.Items[f] do
       begin
         names[f] := StringToUtf8(Name);
         sizes[f] := Size;
+        computed[f] := Int64ScanExists(pointer(fComputedSizes),
+          length(fComputedSizes), Int64(ID) shl 32 + Size);
       end;
   end;
   FieldDefs.Clear;
+  fComputedSizes := nil;
   if fDataAccess = nil then
     exit;
   for f := 0 to fDataAccess.ColumnCount - 1 do
     with fDataAccess.Columns[f] do
     begin
-      if names <> nil then
-      begin
-        custom := FindRawUtf8(names, ColumnName);
-        if custom >= 0 then // retrieve custom max column length from FieldDefs
-          ColumnDataSize := sizes[custom];
-      end;
+      prev := FindRawUtf8(names, ColumnName);
+      if fIgnoreColumnDataSize then
+        grow := false
+      else if prev >= 0 then
+        grow := computed[prev]
+      else
+        grow := ColumnDataSize <> 0; // a memo field remains a memo
+      if (prev >= 0) and
+         (fKeepFieldDefs or
+          ((ColumnType >= mormot.db.core.ftUtf8) and
+           (not computed[prev] or // custom max column length from FieldDefs
+            (grow and
+             (ColumnDataSize < sizes[prev]))))) then
+        ColumnDataSize := sizes[prev];
       case ColumnType of
         mormot.db.core.ftInt64:
           dbtype := ftLargeint;
@@ -275,7 +304,19 @@ begin
           [self, TSqlDBFieldTypeToString(ColumnType)]);
       end;
       FieldDefs.Add(Utf8ToString(ColumnName), dbtype, ColumnDataSize);
+      with FieldDefs.Items[f] do
+      begin
+        Size := ColumnDataSize; // FieldDefs.Add() expects a Word on FPC
+        if grow then
+          AddInt64(fComputedSizes, Int64(ID) shl 32 + Size);
+      end;
     end;
+end;
+
+procedure TBinaryDataSet.PSReset;
+begin
+  inherited PSReset;
+  fKeepFieldDefs := true;
 end;
 
 function TBinaryDataSet.GetRowFieldData(Field: TField; RowIndex: integer;

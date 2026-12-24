@@ -53,6 +53,9 @@ uses
   mormot.rest.sqlite3,
   mormot.rest.http.server,
   mormot.rest.http.client,
+  {$ifdef FPC}
+  mormot.db.rad.ui.sql, // assume we have this unit on FPC
+  {$endif FPC}
   test.core.base,
   test.core.data,
   test.orm.sqlite3;
@@ -206,6 +209,9 @@ type
   // class hooks to access DMBS property for TTestExternalDatabase.AutoAdaptSQL
   TSqlDBConnectionPropertiesHook = class(TSqlDBConnectionProperties);
   TRestStorageExternalHook = class(TRestStorageExternal);
+  {$ifdef FPC}
+  TSqlDataSetHook = class(TSqlDataSet); // PSReset is called by a provider
+  {$endif FPC}
 
   // a connection whose NewStatement always fails - as TSqlDBZeosConnection
   // does when its implicit Connect raises (e.g. database server unreachable)
@@ -1206,6 +1212,76 @@ procedure TTestExternalDatabase._SynDBRemote;
 var
   Props: TSqlDBConnectionProperties;
 
+  {$ifdef FPC}
+  procedure DoDataSet(proxy: TSqlDBConnectionProperties);
+  var
+    ds: TSqlDataSet;
+    long: string;
+
+    procedure Reopen(const sql, expected: string; size: integer);
+    begin
+      ds.Close;
+      ds.CommandText := sql;
+      ds.Open;
+      Check(ds.Fields[0].AsString = expected);
+      CheckEqual(ds.Fields[0].Size, size);
+    end;
+
+  begin
+    ds := TSqlDataSet.Create(nil);
+    try
+      ds.Connection := proxy;
+      // the size of a text is computed from the rows, and never reduced
+      Reopen('select ''Ada'' as Name', 'Ada', 3);
+      Reopen('select ''Evariste'' as Name', 'Evariste', 8);
+      Reopen('select ''Ada'' as Name', 'Ada', 8);
+      Reopen('select FirstName as Name from People where ID<0', '', 8);
+      Reopen('select 7 as Name', '7', 0);
+      long := StringOfChar('a', 70000);
+      Reopen('select ''' + long + ''' as Name', long, length(long));
+      // a custom size is not modified
+      ds.Close;
+      ds.FieldDefs.Items[0].Size := 5;
+      Reopen('select ''Ada'' as Name', 'Ada', 5);
+      Reopen('select ''Evariste'' as Name', 'Evari', 5);
+      Reopen('select ''Paris'' as City', 'Paris', 5);
+      ds.Close;
+      ds.FieldDefs.Clear;
+      with ds.FieldDefs.AddFieldDef do
+      begin
+        Name := 'City';
+        Size := 5; // the size which was computed just above
+      end;
+      Reopen('select ''Lisbon'' as City', 'Lisbo', 5);
+      // a memo field remains a memo
+      Reopen('select FirstName as Name from People where ID<0', '', 0);
+      Reopen('select ''Ada'' as Name', 'Ada', 0);
+      // a text is also a memo if this column was a number at first
+      Reopen('select 7 as City', '7', 0);
+      Reopen('select ''Paris'' as City', 'Paris', 0);
+      // IgnoreColumnDataSize=true forces a memo
+      Reopen('select ''Ada'' as Name', 'Ada', 3);
+      ds.Close;
+      ds.CommandText := '';
+      ds.From(proxy.Execute('select ''Evariste'' as Name', []).Instance,
+        {maxrows=}0, {ignorecolumndatasize=}true);
+      ds.Open;
+      Check(ds.Fields[0].AsString = 'Evariste');
+      CheckEqual(ds.Fields[0].Size, 0);
+      Reopen('select ''Ada'' as Name', 'Ada', 0);
+      // TClientDataSet.Refresh expects the previous sizes
+      Reopen('select ''Paris'' as City', 'Paris', 5);
+      TSqlDataSetHook(ds).PSReset;
+      Reopen('select ''Lisbon'' as City', 'Lisbo', 5);
+      Reopen('select 7 as City', '7', 5);
+      ds.KeepFieldDefs := false;
+      Reopen('select ''Lisbon'' as City', 'Lisbon', 6);
+    finally
+      ds.Free;
+    end;
+  end;
+  {$endif FPC}
+
   procedure DoTest(proxy: TSqlDBConnectionProperties; msg: PUtf8Char);
 
     procedure DoTests;
@@ -1369,6 +1445,9 @@ var
   begin
     try
       DoTests;
+      {$ifdef FPC}
+      DoDataSet(proxy);
+      {$endif FPC}
     finally
       if proxy <> Props then
         proxy.Free;
