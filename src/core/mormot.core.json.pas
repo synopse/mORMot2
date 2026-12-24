@@ -8087,9 +8087,7 @@ var
 begin
   if not Valid then
     exit;
-  P := Json;
-  if P^ <> #0 then
-    P := mormot.core.json.ParseEndOfObject(P, Get.EndOfObject);
+  P := mormot.core.json.ParseEndOfObject(Json, Get.EndOfObject);
   Json := P;
   Valid := P <> nil;
 end;
@@ -8694,6 +8692,9 @@ any:      if not Ctxt.GetJsonFieldName then
         (jpoIgnoreUnknownProperty in Ctxt.Options)) then
       goto any;
     Ctxt.Info := root; // restore
+    if (Ctxt.EndOfObject = #0) and
+       (root.Props.Count <> 0) then
+      goto no; // truncated input with no closing }
   end
   else // {}
     Ctxt.Json := j + 1;
