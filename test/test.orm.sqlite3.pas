@@ -466,6 +466,18 @@ begin
     ' YearOfDeath INTEGER); ');
   // Inserting data 1x without transaction ');
   InsertData(1);
+  if sqlite3.VersionNumber >= 3035000000 then // RETURNING since 3.35
+  begin
+    // ExecuteDocVariant() should lock the database and flush its JSON cache
+    Demo.ExecuteAll('create temp table Stock(Qty integer);' +
+      'insert into Stock values (20)');
+    s := 'select Qty from Stock';
+    CheckEqual(TrimU(Demo.ExecuteJson(s, true)), '[{"Qty":20}]');
+    DV := Demo.ExecuteDocVariant('update Stock set Qty=Qty-4 returning Qty');
+    CheckEqual(VariantSaveJson(DV), '[{"Qty":16}]');
+    CheckEqual(TrimU(Demo.ExecuteJson(s, true)), '[{"Qty":16}]');
+    Demo.Execute('drop table Stock');
+  end;
   { Insert some sample data - now with transaction. Multiple records are
     inserted and not yet committed until the transaction is finally ended.
     This single transaction is very fast compared to multiple individual
