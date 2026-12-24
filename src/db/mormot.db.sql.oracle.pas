@@ -1420,8 +1420,21 @@ var
   {$ifdef FPC_64}
   wasStringHacked: TByteDynArray;
   {$endif FPC_64}
-label
-  txt;
+
+  procedure DoText(var VDBType: word; var VData: RawByteString);
+  begin
+    // sub-function to circumvent Darwin asm compilation issue wih goto
+    //   error: non-private labels cannot appear between
+    //   .cfi_startproc / .cfi_endproc pairs in _$MORMOT.DB.SQL.ORACLE$_Lj824:
+    VDBType := SQLT_STR; // use STR external data type (SQLT_LVC fails)
+    oLength := Length(VData) + 1; // include #0
+    if oLength = 1 then // '' will just map one #0
+      oData := @VData
+    else
+      oData := pointer(VData);
+    // for OUT param, input text shall be pre-allocated
+  end;
+
 begin
   if fStatement = nil then
     ESqlDBOracle.RaiseUtf8('%.ExecutePrepared without previous Prepare', [self]);
@@ -1680,7 +1693,8 @@ begin
                         else
                         begin
                           VData := Int64ToUtf8(VInt64);      // (SQLT_VNU did not work)
-                          goto txt; // IN huge integers will be managed as text
+                          DoText(VDBType, VData);
+                          // IN huge integers will be managed as text
                         end
                       else
                       begin
@@ -1693,7 +1707,8 @@ begin
                       if VInOut = paramIn then
                       begin
                         VData := Curr64ToStr(VInt64);
-                        goto txt; // input-only currency values will be managed as text
+                        DoText(VDBType, VData);
+                        // input-only currency values will be managed as text
                       end
                       else
                       begin
@@ -1715,15 +1730,8 @@ begin
                         POracleDate(@VInt64)^.From(PDateTime(@VInt64)^);
                       end;
                     ftUtf8:
-                      begin
-txt:                    VDBType := SQLT_STR; // use STR external data type (SQLT_LVC fails)
-                        oLength := Length(VData) + 1; // include #0
-                        if oLength = 1 then // '' will just map one #0
-                          oData := @VData
-                        else
-                          oData := pointer(VData);
-                        // for OUT param, input text shall be pre-allocated
-                      end;
+                      // circumvent Darwin asm compilation issue
+                      DoText(VDBType, VData);
                     ftBlob:
                       if VInOut <> paramIn then
                         ESqlDBOracle.RaiseUtf8(
