@@ -561,6 +561,8 @@ begin
   // Map TOrm to external database
   OrmMapExternal(Model, TOrmCustomer, Props);
   OrmMapExternal(Model, TOrmOrder, Props);
+
+  // Props is used by the server: free it after the server, at shutdown
 end;
 ```
 
