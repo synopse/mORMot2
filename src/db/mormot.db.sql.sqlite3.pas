@@ -695,7 +695,7 @@ begin
     exit; // execution done in Step()
   if fShouldLogSQL then
     SqlLogBegin(sllSQL);
-  fDB.Lock;
+  fDB.LockAndFlushCache; // the TSqlDataBase JSON cache may be shared
   try
     // INSERT/UPDATE/DELETE (i.e. not SELECT) -> try to execute directly now
     repeat // Execute all steps of the first statement
@@ -785,7 +785,10 @@ begin
     //fStatement.Reset;
   end;
   try
-    fDB.Lock;
+    if fCurrentRow = 0 then
+      fDB.Lock(fSql) // the first step does all writes, e.g. with RETURNING
+    else
+      fDB.Lock;
     try
       result := fStatement.Step = SQLITE_ROW;
     finally

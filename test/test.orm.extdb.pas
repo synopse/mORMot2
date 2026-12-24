@@ -1578,6 +1578,42 @@ procedure TTestExternalDatabase.SharedTransactionCommitFailure;
     end;
   end;
 
+  procedure CheckSharedCache;
+  const
+    SQL = 'select Qty from Stock';
+  var
+    db: TSqlDataBase;
+    other: TSqlDBSQLite3ConnectionProperties;
+    rows: ISqlDBRows;
+  begin
+    db := TSqlDataBase.Create(SQLITE_MEMORY_DATABASE_NAME);
+    try
+      db.UseCache := true;
+      db.ExecuteAll('create table Stock(Qty integer);' +
+        'insert into Stock values (12)');
+      other := TSqlDBSQLite3ConnectionProperties.Create(db);
+      try
+        CheckEqual(TrimU(db.ExecuteJson(SQL, true)), '[{"Qty":12}]');
+        CheckEqual(other.ExecuteNoResult('update Stock set Qty=Qty-?', [3]), 1);
+        CheckEqual(TrimU(db.ExecuteJson(SQL, true)), '[{"Qty":9}]', 'update');
+        if sqlite3.VersionNumber >= 3035000000 then // RETURNING since 3.35
+        begin
+          rows := other.Execute(
+            'update Stock set Qty=Qty+? returning Qty', [10]);
+          Check(rows.Step);
+          CheckEqual(rows.ColumnInt(0), 19);
+          rows := nil;
+          CheckEqual(TrimU(db.ExecuteJson(SQL, true)),
+            '[{"Qty":19}]', 'returning');
+        end;
+      finally
+        other.Free;
+      end;
+    finally
+      db.Free;
+    end;
+  end;
+
 var
   props: TSqlDBSQLite3ConnectionProperties;
   conn: TSqlDBConnection;
@@ -1742,6 +1778,8 @@ begin
     props.Free;
     DeleteFile('sharedtx.db3');
   end;
+  // SynDB writes should flush the JSON cache of a shared TSqlDataBase
+  CheckSharedCache;
   {$ifdef USEIBX}
   CheckIbx;
   {$endif USEIBX}
