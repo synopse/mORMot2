@@ -1220,6 +1220,8 @@ var
       fields, expected: TSqlDBColumnDefineDynArray;
       f, e: ^TSqlDBColumnDefine;
       json: RawUtf8;
+      csv: TRawByteStringStream;
+      tab: boolean;
       stmt: ISqlDBStatement;
 
       procedure DoInsert;
@@ -1300,6 +1302,22 @@ var
        'niqueConstraint":false},{"IndexName":"IndexADestsSource","TypeDesc":"BTRE' +
        'E","Filter":"","KeyColumns":"Source","IncludedColumns":"","IsUnique":fals' +
        'e,"IsPrimaryKey":false,"IsUniqueConstraint":false}]');
+      // CSV export should double the inner quotes, and escape nothing else
+      csv := TRawByteStringStream.Create;
+      try
+        for tab := false to true do
+        begin
+          res := proxy.Execute(
+            'select 1 as ID,? as "24"" screen"', ['c:\dir'#10'"']);
+          CheckEqual(res.Instance.FetchAllToCsvValues(
+            csv, tab, ',', {bom=}false), 1);
+        end;
+        CheckEqual(csv.DataString,
+          '"ID","24"" screen"'#13#10'1,"c:\dir'#10'"""'#13#10 +
+          'ID'#9'24" screen'#13#10'1'#9'c:\dir'#10'"'#13#10, 'csv');
+      finally
+        csv.Free;
+      end;
       // the same statement instance should be executable several times
       stmt := proxy.NewThreadSafeStatementPrepared(
         'select count(*) from People where YearOfDeath=?', true, true);
