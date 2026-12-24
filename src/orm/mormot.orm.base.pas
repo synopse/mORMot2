@@ -6822,8 +6822,8 @@ begin
           v^.VDate := Iso8601ToDateTimePUtf8Char(Value, ValueLen);
         end
         else
-          GetVariantFromJsonField(
-            tmp.buf, wasString, PVariant(v)^, nil, false, ValueLen)
+          GetVariantFromJsonField(tmp.buf, wasString, PVariant(v)^, nil,
+            {allowdouble=}fSqlDBFieldType = ftDouble, ValueLen)
       else
       begin
         if wasString and
