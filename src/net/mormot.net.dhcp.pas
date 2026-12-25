@@ -1557,8 +1557,7 @@ type
     function LoadFromFileInternal(const FileName: TFileName; locked: boolean): boolean;
     procedure SetMetricsFolder(const folder: TFileName);
     // run a DDNS command in the background - may be overridden e.g. for testing
-    function OnBackgroundExecute(
-      const ctx: TOnDhcpBackgroundExecute): boolean; virtual;
+    function OnBackgroundExecute(const ctx: TOnDhcpBackgroundExecute): boolean; virtual;
     function OnBackgroundScript(Sender: TSynBackgroundQueue; Event: pointer): boolean;
     // ComputeResponse() virtual sub-methods for proper logic customization
     procedure DoLog(Level: TSynLogLevel; const Context: ShortString;

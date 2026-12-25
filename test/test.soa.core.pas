@@ -2459,16 +2459,17 @@ var
     content: PDocVariantData;
     bak: boolean;
   begin
-    if CheckFailed(paths^.Exists(uri), uri) then
+    if not CheckUtf8(paths^.Exists(uri), uri) then
       exit;
     // validate the request against the description
     if body <> '' then
     begin
       content := paths^.O[uri]^.O['post']^.O['requestBody']^.O['content']^.
         O['application/json'];
-      Check(content^.Exists('schema'), uri);
-      Check(MatchSchema(schemas^, content^.O['schema']^,
-        CaseSensitiveJson(body)) = (status <> HTTP_NOTACCEPTABLE), uri + ' request');
+      CheckUtf8(content^.Exists('schema'), uri);
+      CheckUtf8(MatchSchema(schemas^, content^.O['schema']^,
+        CaseSensitiveJson(body)) = (status <> HTTP_NOTACCEPTABLE),
+        '% request', [uri]);
     end;
     // actual execution of the service
     // with a User-Agent as any REST client, otherwise may return extended JSON
@@ -2491,11 +2492,11 @@ var
     // validate the response against the description
     content := Output(uri, status);
     if content^.GetAsObject('application/json', content) then
-      Check(content^.Exists('schema') and
+      CheckUtf8(content^.Exists('schema') and
         MatchSchema(schemas^, content^.O['schema']^,
-          CaseSensitiveJson(call.OutBody)), uri + ' response')
+          CaseSensitiveJson(call.OutBody)), '% response', [uri])
     else
-      Check(Output(uri, status)^.Exists('*/*'), uri);
+      CheckUtf8(Output(uri, status)^.Exists('*/*'), uri);
   end;
 
   // unexpected responses should not match the description
@@ -2504,9 +2505,9 @@ var
     content: PDocVariantData;
   begin
     content := Output(uri, HTTP_SUCCESS);
-    if Check(content^.GetAsObject('application/json', content), uri) then
-      Check(not MatchSchema(schemas^, content^.O['schema']^,
-        CaseSensitiveJson(body)), uri + ' reject ' + body);
+    if CheckUtf8(content^.GetAsObject('application/json', content), uri) then
+      CheckUtf8(not MatchSchema(schemas^, content^.O['schema']^,
+        CaseSensitiveJson(body)), '% reject %', [uri, body]);
   end;
 
   procedure GetDescription(status: integer; const expected: RawUtf8);
