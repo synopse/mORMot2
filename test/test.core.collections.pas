@@ -40,8 +40,10 @@ type
     procedure TestOne<T>(const li: IList<T>);
     procedure RunBenchmark(Sender: TObject);
     procedure DoIListSlow(Sender: TObject);
+    procedure DoIListSorted;
     procedure DoIListBulkDelete;
     procedure DoIKeyValueBulkDelete;
+    function OnCompareInteger(const A, B): integer;
   published
     procedure _IList;
     procedure _IKeyValue;
@@ -519,7 +521,63 @@ begin
     Check(lr[i].TestName = 'n');
   for i := 0 to lr.Count - 1 do
     CheckEqual(StrToInt(lr[i].Error), i);
+  DoIListSorted;
   DoIListBulkDelete;
+end;
+
+function TTestCoreCollections.OnCompareInteger(const A, B): integer;
+begin
+  result := integer(A) - integer(B);
+end;
+
+procedure TTestCoreCollections.DoIListSorted;
+var
+  li, ref: IList<integer>;
+  i: integer;
+  added: boolean;
+
+  procedure CheckNotSorted;
+  var
+    i: integer;
+  begin
+    Check(not li.Sorted);
+    for i := 0 to li.Count - 1 do
+      CheckEqual(li.IndexOf(li[i]), i);
+    li.Sort; // for the next test
+    Check(li.Sorted);
+  end;
+
+begin
+  ref := Collections.NewList<integer>;
+  for i := 20 downto 1 do
+    ref.Add(i * 10);
+  Check(not ref.Sorted);
+  li := Collections.NewList<integer>;
+  li.AddFrom(ref);
+  li.Sort;
+  // the list is still sorted after AddSorted()
+  CheckEqual(li.AddSorted(15, @added), 1);
+  Check(added);
+  Check(li.Sorted);
+  CheckEqual(li.IndexOf(15), 1);
+  // it is not sorted any more after any other modification
+  CheckEqual(li.Add(7), 21);
+  CheckNotSorted;
+  CheckEqual(li.Add(8), 22);
+  Check(li.Remove(8));
+  CheckNotSorted;
+  li[0] := 500;
+  CheckNotSorted;
+  li.Reverse;
+  CheckNotSorted;
+  li.Sort(OnCompareInteger, {descending=}true);
+  CheckNotSorted;
+  Check(li.TryFromBinary(ref.ToBinary));
+  CheckNotSorted;
+  li.Clear;
+  li.Sort; // a void list is sorted
+  Check(li.TryFromJson(ref.ToJson));
+  CheckNotSorted;
 end;
 
 var

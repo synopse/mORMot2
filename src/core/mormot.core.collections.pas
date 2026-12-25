@@ -202,6 +202,7 @@ type
     // - won't check for the Sorted property flag, so will always compare all
     procedure EnsureSorted(customcompare: TDynArraySortCompare = nil);
     /// is true if Sort() has just been called, or AddSorted() used
+    // - will be reset by Add() or by setting Items[]
     function Sorted: boolean;
     /// search for a value inside this collection using Comparer function
     // - if the collection was created with loCreateUniqueIndex, will use
@@ -1149,6 +1150,7 @@ begin
   n := fCount;
   if n = length(TByteDynArray(fValue)) then // all dyn array share same length()
     fDynArray.Capacity := NextGrow(n);
+  fDynArray.Sorted := false; // as TDynArray.Add
   inc(fCount);
   result := n;
 end;
@@ -1442,6 +1444,7 @@ begin
      (PtrUInt(ndx) >= PtrUInt(fCount)) then
     RaiseSetItem(ndx);
   TArray<T>(fValue)[ndx] := value;
+  fDynArray.Sorted := false;
 end;
 
 function TIList<T>.GetEnumerator: TIListEnumerator<T>;
