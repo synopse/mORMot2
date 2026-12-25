@@ -95,6 +95,7 @@ type
     // SQL of server-side prepared statements - name is index as hexadecimal
     // - statements are already cached in TSqlDBConnection.NewStatementPrepared
     fPrepared: TRawUtf8List;
+    fPreparedOffset: integer; // added to the index, to never reuse a name
     fPGConn: pointer; // the associated low-level provider connection
     fAsync: TSqlDBPostgresAsync;
     // return statement index in fPrepared cache array
@@ -433,12 +434,12 @@ begin
     if result >= 0 then
     begin
       // never called in practice: already cached in TSqlDBConnection
-      aName := Int64ToHexLower(result); // statement name is index as hexa
+      aName := Int64ToHexLower(fPreparedOffset + result); // statement name
       exit; // already prepared -> we will just give the statement name to PQ
     end;
   end;
   result := fPrepared.Count;
-  aName := Int64ToHexLower(result); // 00,01,...,09,0a,0b,...
+  aName := Int64ToHexLower(fPreparedOffset + result); // 00,01,...,09,0a,0b,...
   PQ.Check(fPGConn, 'Prepare',
     PQ.Prepare(fPGConn, pointer(aName), pointer(aSql), aParamCount, nil));
   fPrepared.Add(aSql);
@@ -548,7 +549,10 @@ begin
   finally
     // any prepared statements will be released with this connection
     if fPrepared <> nil then
+    begin
+      inc(fPreparedOffset, fPrepared.Count);
       fPrepared.Clear;
+    end;
     // let PG driver finish the connection
     if fPGConn <> nil then
     begin

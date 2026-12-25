@@ -44,13 +44,14 @@ type
     procedure RunArrays;
     procedure RunTransactions;
     procedure RunPrepared;
+    procedure RunReconnection;
     procedure RunPipeline(conn: TSqlDBPostgresConnection);
   published
     /// column values of each type, as JSON or native types
     procedure Columns;
     /// values and arrays of each type, sent as text or binary parameters
     procedure Parameters;
-    /// transactions and prepared statements
+    /// transactions, prepared statements and reconnection
     procedure Statements;
     /// several statements sent at once, each one with its own Sync
     procedure Pipeline;
@@ -317,10 +318,33 @@ begin
     FormatUtf8('[{"n":%}]', [prepared + 1]));
 end;
 
+procedure TTestPostgres.RunReconnection;
+const
+  SQL = 'select cast(? as int4) as i';
+var
+  kept, terminate: ISqlDBStatement;
+  err: RawUtf8;
+begin
+  fProps.ClearConnectionPool; // so that kept is the first to be prepared
+  kept := fProps.NewThreadSafeStatementPrepared(
+    'select -cast(? as int4)', true, true);
+  CheckEqual(Json(SQL, [1]), '[{"i":1}]');
+  terminate := fProps.NewThreadSafeStatementPrepared(
+    'select pg_terminate_backend(pg_backend_pid())', true, true);
+  Check(ErrorFrom(terminate.Instance.ExecutePrepared) <> '', 'terminated');
+  // a new statement opens the connection again, and is prepared again
+  CheckEqual(Json(SQL, [2]), '[{"i":2}]');
+  // a previous statement should not execute this other SQL
+  kept.Bind(1, 3);
+  err := ErrorFrom(kept.Instance.ExecutePrepared);
+  CheckUtf8(PosEx(' 26000 ', err) > 0, err); // invalid_sql_statement_name
+end;
+
 procedure TTestPostgres.Statements;
 begin
   RunTransactions;
   RunPrepared;
+  RunReconnection;
 end;
 
 procedure TTestPostgres.RunPipeline(conn: TSqlDBPostgresConnection);
