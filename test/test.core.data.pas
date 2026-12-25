@@ -3222,6 +3222,9 @@ var
     check(IsValidJson(U, {strict=}true), 'strict1');
     J := RecordSaveJson(agg, TypeInfo(TAggregate));
     CheckEqual(J, U);
+    for i := 1 to length(U) - 1 do
+      Check(not RecordLoadJson(agg2, copy(U, 1, i), TypeInfo(TAggregate)),
+        'truncated');
     Finalize(agg2);
     Check(RecordLoadJsonInPlace(agg2, UniqueRawUtf8(U), TypeInfo(TAggregate)) <> nil);
     J := RecordSaveJson(agg2, TypeInfo(TAggregate));
@@ -3476,6 +3479,10 @@ var
     CheckEqual(GNest.SomeField, 'toto');
     CheckEqual(GNest.NestedObject2.FieldString, 'nested1');
     CheckEqual(GNest.NestedObject2.NestedObject.FieldString, 'nested2');
+    U := ObjectToJson(GNest);
+    Check(ObjectLoadJson(GNest, U));
+    for i := 1 to length(U) - 1 do
+      Check(not ObjectLoadJson(GNest, copy(U, 1, i)), 'truncated');
     GNest.Free;
     G3 := TDtoObject2.Create;
     U := ObjectToIni(G3);
