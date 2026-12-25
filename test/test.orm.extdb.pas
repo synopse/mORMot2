@@ -2567,11 +2567,14 @@ begin
           Check(RJoin.FillTable.FieldType(0) = oftInteger);
           Check(RJoin.FillTable.FieldType(3) = oftUTF8Text);
           CheckEqual(RJoin.ID, BatchIDJoined[i]);
-          Check(PtrUInt(RJoin.People) > 1000);
-          CheckEqual(GetInteger(pointer(RJoin.Name)), RJoin.People.ID);
-          CheckEqual(length(RJoin.People.Value), 2);
-          Check(RJoin.People.Value[0] = 'text');
-          Check(RJoin.People.Value[1] = RJoin.People.YearOfDeath);
+          if Check(Assigned(RJoin.People)) then
+          begin
+            Check(PtrUInt(RJoin.People) > 1000);
+            CheckEqual(GetInteger(pointer(RJoin.Name)), RJoin.People.ID);
+            CheckEqual(length(RJoin.People.Value), 2);
+            Check(RJoin.People.Value[0] = 'text');
+            Check(RJoin.People.Value[1] = RJoin.People.YearOfDeath);
+          end;
           RJoin.ClearProperties;
           CheckEqual(RJoin.ID, 0);
           CheckEqual(RJoin.People.ID, 0);

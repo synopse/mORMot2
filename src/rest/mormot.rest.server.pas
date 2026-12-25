@@ -3731,17 +3731,13 @@ begin
   begin
     if IdemPCharSep(SqlBegin(pointer(sql)), 'SELECT|WITH|') >= 0 then
     begin
-      if not IsSimpleSqlSelect(pointer(sql)) then
+      if not (reSql in fCall^.RestAccessRights^.AllowRemoteExecute) and
+         not IsSimpleSqlSelect(pointer(sql)) then
       begin
         fCall^.OutStatus := HTTP_NOTALLOWED;
         exit;
       end;
       tableindexes := Server.fModel.GetTableIndexesFromSqlSelect(sql);
-      if tableindexes = nil then
-      begin
-        fCall^.OutStatus := HTTP_NOTALLOWED;
-        exit;
-      end;
     end;
     if tableindexes = nil then // e.g. EXPLAIN, PRAGMA or VACUUM
     begin
@@ -3876,7 +3872,9 @@ var
   var
     ndx: TIntegerDynArray;
   begin
-    result := false;
+    result := reSql in fCall^.RestAccessRights^.AllowRemoteExecute;
+    if result then
+      exit;
     if IsSimpleSqlSelect(pointer(sql)) then
     begin
       ndx := Server.fModel.GetTableIndexesFromSqlSelect(sql);
