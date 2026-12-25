@@ -138,6 +138,7 @@ type
   protected
     procedure Setup; override;
     procedure TDocVariantDepth;
+    function CompareRow(const V1, V2: variant): PtrInt;
     procedure MustacheTranslate(var English: string);
     procedure MustacheHelper(const Value: variant; out Result: variant);
     procedure XmlWalk(var p: TXmlParser; kind: TXmlToken;
@@ -7989,6 +7990,11 @@ type
     df56, df57, df58, df59, df60, df61, df62, df63);
   TDocWideFlags = set of TDocWideFlag;
 
+function TTestCoreProcess.CompareRow(const V1, V2: variant): PtrInt;
+begin
+  result := VariantCompare(V1, V2);
+end;
+
 procedure TTestCoreProcess._TDocVariant;
 
   procedure CheckBulkDelete;
@@ -8093,6 +8099,94 @@ procedure TTestCoreProcess._TDocVariant;
       doc.Clear;
       copydoc.Clear;
     end;
+  end;
+
+  procedure CheckSharedNames;
+  var
+    doc: TDocVariantData;
+    v1, v2: variant;
+    i: PtrInt;
+
+    procedure CheckCopy(const Expected: RawUtf8);
+    begin
+      CheckEqual(_Safe(v2)^.ToJson, Expected);
+      CheckEqual(_Safe(v1)^.ToJson, '{"p.c":3,"p.a":1,"p.b":2}', 'source');
+      v2 := v1;
+    end;
+
+    procedure CheckInPlace(const Expected: RawUtf8);
+    begin
+      CheckEqual(_Safe(v1)^.ToJson, Expected);
+      CheckEqual(_Safe(v2)^.ToJson, Expected);
+      Check(pointer(_Safe(v1)^.Names) = pointer(_Safe(v2)^.Names), 'names');
+      Check(pointer(_Safe(v1)^.Values) = pointer(_Safe(v2)^.Values), 'values');
+    end;
+
+  begin
+    // a copy by value shares Names[] with its source, but not Values[]
+    v1 := _Json('{"p.c":3,"p.a":1,"p.b":2}');
+    v2 := v1;
+    _Safe(v2)^.SortByName;
+    CheckCopy('{"p.a":1,"p.b":2,"p.c":3}');
+    _Safe(v2)^.SortByValue(nil, {reversed=}true);
+    CheckCopy('{"p.c":3,"p.b":2,"p.a":1}');
+    _Safe(v2)^.SortByRow(CompareRow);
+    CheckCopy('{"p.a":1,"p.b":2,"p.c":3}');
+    _Safe(v2)^.Reverse;
+    CheckCopy('{"p.b":2,"p.a":1,"p.c":3}');
+    CheckEqual(_Safe(v2)^.Rename(TRawUtf8DynArrayFrom(['p.a']),
+      TRawUtf8DynArrayFrom(['p.d'])), 1);
+    CheckCopy('{"p.c":3,"p.d":1,"p.b":2}');
+    Check(_Safe(v2)^.FlattenAsNestedObject('p'));
+    CheckCopy('{"p":{"c":3,"a":1,"b":2}}');
+    // Values[] may also be shared, but not with the source
+    doc.InitArrayFromObjectValues(v2);
+    _Safe(v2)^.SortByName;
+    CheckCopy('{"p.a":1,"p.b":2,"p.c":3}');
+    doc.Clear;
+    // copies by reference share both, so are modified in-place
+    v1 := _JsonFast('{"p.c":3,"p.a":1,"p.b":2}');
+    v2 := v1;
+    _Safe(v2)^.SortByName;
+    CheckInPlace('{"p.a":1,"p.b":2,"p.c":3}');
+    _Safe(v2)^.SortByValue(nil, {reversed=}true);
+    CheckInPlace('{"p.c":3,"p.b":2,"p.a":1}');
+    _Safe(v2)^.Reverse;
+    CheckInPlace('{"p.a":1,"p.b":2,"p.c":3}');
+    CheckEqual(_Safe(v2)^.Rename(TRawUtf8DynArrayFrom(['p.a']),
+      TRawUtf8DynArrayFrom(['p.d'])), 1);
+    CheckInPlace('{"p.d":1,"p.b":2,"p.c":3}');
+    Check(_Safe(v2)^.FlattenAsNestedObject('p'));
+    CheckEqual(_Safe(v2)^.ToJson, '{"p":{"d":1,"b":2,"c":3}}');
+    CheckEqual(_Safe(v1)^.ToJson, '{"p.d":1,"p.b":2,"p.c":3}');
+    // Names[] are also shared between all rows of a resultset
+    Check(doc.InitArrayFromResults(
+      '[{"b":2,"a":1},{"b":4,"a":3},{"b":6,"a":5}]', JSON_FAST));
+    v2 := doc.Values[1]; // by reference
+    _Safe(v2)^.SortByName;
+    CheckEqual(_Safe(v2)^.ToJson, '{"a":3,"b":4}');
+    CheckEqual(doc.ToJson, '[{"b":2,"a":1},{"b":4,"a":3},{"b":6,"a":5}]');
+    for i := 0 to doc.Count - 1 do
+      _Safe(doc.Values[i])^.SortByName;
+    CheckEqual(doc.ToJson, '[{"a":1,"b":2},{"a":3,"b":4},{"a":5,"b":6}]');
+    // insert into a copy, with enough capacity in Names[]
+    doc.Clear;
+    doc.Init(JSON_[mDefault], dvObject);
+    for i := 1 to 5 do
+      doc.AddValue(SmallUInt32Utf8[i], i);
+    Check(doc.Delete('5'));
+    v1 := variant(doc);
+    v2 := v1;
+    CheckEqual(_Safe(v2)^.AddValue('0', 0, {owned=}false, {index=}0), 0);
+    CheckEqual(_Safe(v2)^.ToJson, '{"0":0,"1":1,"2":2,"3":3,"4":4}');
+    CheckEqual(_Safe(v1)^.ToJson, '{"1":1,"2":2,"3":3,"4":4}');
+    // GetNames from a copy should not truncate the Names[] of its source
+    v2 := variant(doc);
+    CheckEqual(RawUtf8ArrayToCsv(_Safe(v2)^.GetNames), '1,2,3,4');
+    if CheckEqual(length(doc.Names), doc.Capacity) then
+      doc.NewItem(pointer(SmallUInt32Utf8[6]), 1)^ := 6;
+    CheckEqual(doc.ToJson, '{"1":1,"2":2,"3":3,"4":4,"6":6}');
+    CheckEqual(_Safe(v2)^.ToJson, '{"1":1,"2":2,"3":3,"4":4}');
   end;
 
   procedure CheckSetFromBooleans;
@@ -8613,6 +8707,7 @@ var
 begin
   CheckSetFromBooleans;
   CheckBulkDelete;
+  CheckSharedNames;
   Check(GetBoolean('true'));
   Check(GetBoolean('TRue'));
   Check(GetBoolean('yes'));
@@ -9111,6 +9206,7 @@ begin
   check(not Doc.FlattenAsNestedObject('wrong'));
   CheckEqual(Doc.ToJson, '{"p.a1":5,"p.a2":"dfasdfa"}');
   check(Doc.FlattenAsNestedObject('p'));
+  check(Doc.Exists('p'));
   CheckEqual(Doc.ToJson, '{"p":{"a1":5,"a2":"dfasdfa"}}');
   check(not Doc.FlattenAsNestedObject('p'));
   Doc.Clear;

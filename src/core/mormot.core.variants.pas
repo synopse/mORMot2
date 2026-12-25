@@ -1086,6 +1086,7 @@ type
     function InternalAddValuePrepare(const aName: RawUtf8; DoUpdate: boolean;
       out v: PVariant; const Ctxt: ShortString; aIndex: integer = -1): integer;
     procedure InternalUniqueValueAt(aIndex: PtrInt);
+    procedure InternalUniqueNames;
     function InternalNextPath(aCsv: PUtf8Char; aPathDelim: AnsiChar;
       out aLen: PtrInt): PtrInt; {$ifdef FPC} inline; {$endif}
     procedure InternalNotFound(var Dest: variant; aName: PUtf8Char); overload;
@@ -2373,7 +2374,8 @@ type
     // - consider using FieldNames iterator or Names[0..Count-1] if you need
     // to iterate on the key names
     // - will internally force length(Names)=length(Values)=Capacity=Count and
-    // return the Names[] instance with no memory (re)allocation
+    // return the Names[] instance with no memory (re)allocation, unless it was
+    // shared with another document
     // - if the document is not a dvObject, will return nil
     function GetNames: TRawUtf8DynArray;
     /// map in-place {"obj.prop1"..,"obj.prop2":..} into {"obj":{"prop1":..,"prop2":...}}
@@ -6714,6 +6716,23 @@ begin
   DocVariantType.InternValues.UniqueVariant(VValue[aIndex]);
 end;
 
+procedure TDocVariantData.InternalUniqueNames;
+var
+  n: TDACnt;
+begin
+  if VName = nil then
+    exit;
+  // copies by reference share both arrays, so are modified in-place - but copies
+  // by value or the rows of a resultset only share VName[], not their VValue[]
+  n := PDACnt(PAnsiChar(pointer(VName)) - _DACNT)^;
+  if (n = PDACnt(PAnsiChar(pointer(VValue)) - _DACNT)^) and
+     ((n = 1) or
+      Has(dvoValueCopiedByReference)) then
+    exit;
+  EnsureUnique(VName);
+  EnsureUnique(VValue);
+end;
+
 procedure InternalUniqueValue(aValue: PVariant); // local to this unit
 begin
   DocVariantType.InternValues.UniqueVariant(aValue^);
@@ -8462,7 +8481,9 @@ begin
     if aName <> '' then
     begin
       if Length(VName) <> len then
-        SetLength(VName, len);
+        SetLength(VName, len)
+      else
+        EnsureUnique(VName); // as SetLength() does
       k := @VName[aIndex];
       MoveFast(k[0], k[1], result * SizeOf(pointer));
       PPointer(k)^ := nil; // avoid GPF
@@ -9206,6 +9227,7 @@ begin
     qs.nameCompare := SortCompare
   else
     qs.nameCompare := @StrIComp;
+  InternalUniqueNames;
   qs.names := pointer(VName);
   qs.values := pointer(VValue);
   if SortCompareReversed then
@@ -9239,6 +9261,7 @@ begin
     SortCompare := @VariantCompare;
   qs.valueCompare := SortCompare;
   qs.valueComparer := nil;
+  InternalUniqueNames;
   qs.names := pointer(VName);
   qs.values := pointer(VValue);
   if SortCompareReversed then
@@ -9259,6 +9282,7 @@ begin
   qs.nameCompare := nil;
   qs.valueCompare := nil;
   qs.valueComparer := SortComparer;
+  InternalUniqueNames;
   qs.names := pointer(VName);
   qs.values := pointer(VValue);
   if SortComparerReversed then
@@ -9578,6 +9602,7 @@ begin
     exit;
   if VName <> nil then
   begin
+    InternalUniqueNames;
     DynArrayFakeLength(VName, VCount);
     DynArray(TypeInfo(TRawUtf8DynArray), VName).Reverse;
   end;
@@ -9893,6 +9918,7 @@ begin
       ndx := GetValueIndex(aFromPropName[prop]);
       if ndx < 0 then
         continue;
+      InternalUniqueNames;
       VName[ndx] := aToPropName[prop];
       inc(result);
     end;
@@ -9904,6 +9930,8 @@ begin
      Has(dvoIsObject) and
      (VCount > 0) then
   begin
+    if length(VName) <> VCount then
+      InternalUniqueNames;
     DynArrayFakeLength(VName, VCount);
     DynArrayFakeLength(VValue, VCount);
     result := VName; // truncate with no memory (re)allocation
@@ -9936,10 +9964,9 @@ begin
   for ndx := 0 to VCount - 1 do
     if not IdemPChar(pointer(VName[ndx]), Up) then
       exit; // all fields should match "p.####"
-  if aSepChar <> #0 then
-    inc(aNameLen); // #0 would match {"pa1":5,"pa2":"dfasdfa"}
-  for ndx := 0 to VCount - 1 do
-    system.delete(VName[ndx], 1, aNameLen);
+  EnsureUnique(VName); // could be shared with other documents
+  for ndx := 0 to VCount - 1 do // #0 would match {"pa1":5,"pa2":"dfasdfa"}
+    system.delete(VName[ndx], 1, aNameLen + ord(aSepChar <> #0));
   nested := self;
   Void; // same options (and dvObject)
   AddValueNameLen(aName, aNameLen, PVariant(@nested)^);
