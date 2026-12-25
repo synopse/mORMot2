@@ -6511,9 +6511,8 @@ begin
   ServiceMethodRegisterPublishedMethods('', self);
   fPublishedMethodTimestampIndex := ServiceMethodRegister(
     'timestamp', Timestamp, true, [mGET]);
-  if not (rsoNoTableURI in fOptions) then
-    fPublishedMethodBatchIndex := ServiceMethodRegister(
-      'batch', Batch, false, [mPUT, mPOST]);
+  fPublishedMethodBatchIndex := ServiceMethodRegister(
+    'batch', Batch, false, [mPUT, mPOST]);
   ServiceMethodRegister(
     'cacheflush', CacheFlush, false, [mGET, mPOST]); // for ORM and callbacks
   fPublishedMethodStatIndex := ServiceMethodRegister(
@@ -7274,6 +7273,9 @@ begin
     // method-based services
     for j := 0 to high(fPublishedMethod) do
     begin
+      if (j = fPublishedMethodBatchIndex) and
+         (rsoNoTableURI in fOptions) then
+        continue; // no remote ORM access
       sm := @fPublishedMethod[j];
       n := sm^.Name;
       if n[1] = '_' then
@@ -8377,6 +8379,11 @@ var
   res: TInt64DynArray;
   i: PtrInt;
 begin
+  if rsoNoTableURI in fOptions then // paranoid check (done at routing level)
+  begin
+    Ctxt.Error('Remote ORM disabled', HTTP_NOTALLOWED);
+    exit;
+  end;
   if not (Ctxt.Method in [mPUT, mPOST]) then
   begin
     Ctxt.Error('PUT/POST only', HTTP_NOTALLOWED);
