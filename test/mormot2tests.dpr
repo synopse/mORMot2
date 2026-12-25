@@ -125,7 +125,7 @@ begin
     Param('oraclemb',     'an Oracle AL32UTF8 database #server for charset tests');
     Param('oracleusr',    'the Oracle #user for --oraclesb/--oraclemb');
     Param('oraclepwd',    'the Oracle #password for --oraclesb/--oraclemb');
-    Param('postgres',     'a PostgreSQL #conninfo string or URI for pipeline tests');
+    Param('postgres',     'a PostgreSQL #conninfo string or URI for db tests');
     Option('fullthreads', 'force extensive test.core.threads coverage');
     Option('wsheartbeatwire', 'run real-time WebSocket heartbeat integration tests');
     Param('ntp',          'a NTP/SNTP #server name/IP instead of time.google.com');
