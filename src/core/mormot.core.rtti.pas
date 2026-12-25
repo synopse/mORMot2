@@ -7121,10 +7121,16 @@ end;
 
 function DynArrayNew(Dest: PPointer; Count, ItemSize: PtrInt): pointer;
 begin
-  result := AllocMem(Count * ItemSize +  SizeOf(TDynArrayRec));
-  PDynArrayRec(result)^.refCnt := 1;
-  PDynArrayRec(result)^.length := Count;
-  inc(PDynArrayRec(result));
+  if (Count < 0) or
+     (ItemSize <= 0) then
+    result := nil // paranoid - prefer GPF to wrong allocation
+  else
+  begin
+    result := AllocMem(Count * ItemSize +  SizeOf(TDynArrayRec));
+    PDynArrayRec(result)^.refCnt := 1;
+    PDynArrayRec(result)^.length := Count;
+    inc(PDynArrayRec(result));
+  end;
   Dest^ := result;
 end;
 
