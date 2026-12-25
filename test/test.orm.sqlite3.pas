@@ -1480,7 +1480,7 @@ var
   begin // "User" has no reSql nor reSqlSelectWithoutTable right
     CheckSql('select ID from People limit 1', HTTP_SUCCESS);
     CheckSql('with t as (select ID from People) select count(*) from t',
-      HTTP_SUCCESS);
+      HTTP_NOTALLOWED);
     CheckSql('with t as ('#10'  select ID from People'#10')'#10 +
       'update People set YearOfBirth=0 where ID<0 returning ID',
       HTTP_BADREQUEST);

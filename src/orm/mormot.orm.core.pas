@@ -9916,15 +9916,16 @@ begin
     result[i] := Tables[t[i]];
 end;
 
-function TOrmModel.GetTableIndexesFromSqlSelect(const SQL: RawUtf8): TIntegerDynArray;
+function TOrmModel.GetTableIndexesFromSqlSelect(
+  const SQL: RawUtf8): TIntegerDynArray;
 var
   p, beg: PUtf8Char;
   n: PtrInt;
-begin // same logic than in GetTableNamesFromSqlSelect()
+begin
   p := PosSelectTable(pointer(Sql));
   if p <> nil then
     repeat
-      p := GotoNextNotSpace(p);
+      p := SqlBegin(p);
       beg := p;
       while tcIdentifier in TEXT_CHARS[p^] do
         inc(p);
@@ -9935,9 +9936,9 @@ begin // same logic than in GetTableNamesFromSqlSelect()
       if n < 0 then
         break; // unknown table
       AddInteger(result, n);
-      p := GotoNextNotSpace(p);
+      p := SqlBegin(p);
       if p^ <> ',' then
-        exit; // reached last table name
+        exit;  // reached last table name
       inc(p);
     until false;
   result := nil;

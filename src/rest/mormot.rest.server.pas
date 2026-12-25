@@ -3730,7 +3730,19 @@ begin
   if sqlisselect then
   begin
     if IdemPCharSep(SqlBegin(pointer(sql)), 'SELECT|WITH|') >= 0 then
+    begin
+      if not IsSimpleSqlSelect(pointer(sql)) then
+      begin
+        fCall^.OutStatus := HTTP_NOTALLOWED;
+        exit;
+      end;
       tableindexes := Server.fModel.GetTableIndexesFromSqlSelect(sql);
+      if tableindexes = nil then
+      begin
+        fCall^.OutStatus := HTTP_NOTALLOWED;
+        exit;
+      end;
+    end;
     if tableindexes = nil then // e.g. EXPLAIN, PRAGMA or VACUUM
     begin
       // check permission for SELECT without any known table
@@ -3859,6 +3871,22 @@ var
   opt: TOrmWriterOptions;
   P: PUtf8Char;
   i, j, L: PtrInt;
+
+  function CheckSql: boolean;
+  var
+    ndx: TIntegerDynArray;
+  begin
+    result := false;
+    if IsSimpleSqlSelect(pointer(sql)) then
+    begin
+      ndx := Server.fModel.GetTableIndexesFromSqlSelect(sql);
+      result := (length(ndx) = 1) and
+                (ndx[0] = TableIndex);
+    end;
+    if not result then
+      fCall^.OutStatus := HTTP_NOTALLOWED;
+  end;
+
 begin
   // GET ModelRoot/TableName with 'select=..&where=' or YUI paging
   totalrowcount := 0;
@@ -3915,6 +3943,8 @@ begin
         end;
         Server.fModel.TableProps[TableIndex].SqlFromSelectWhere(
           'Count(*)', wherecount, sql);
+        if not CheckSql then
+          exit;
         resultlist := TRestOrmServer(Server.fOrmInstance).
           ExecuteList([Table], sql);
         if resultlist <> nil then
@@ -3932,6 +3962,8 @@ begin
   // execute the select/where request on this table
   Server.fModel.TableProps[TableIndex].SqlFromSelectWhere(
     select, TrimU(where), sql);
+  if not CheckSql then
+    exit;
   fCall^.OutBody := TRestOrmServer(Server.fOrmInstance).
     InternalListRawUtf8(TableIndex, sql);
   if fCall^.OutBody = '' then

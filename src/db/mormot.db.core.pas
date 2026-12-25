@@ -899,6 +899,13 @@ function PosSelectTable(Sql: PUtf8Char): PUtf8Char;
 // contain the field names, from SELECT ...field names... FROM
 function IsSelect(Sql: PUtf8Char; SelectFields: PRawUtf8 = nil): boolean;
 
+/// returns true for a simple SELECT statement without nested queries,
+// compound SELECT, explicit JOIN or Common Table Expressions
+// - conservative hardening of remote ORM access
+// - not intended as a full SQL syntax or security validator, but to quickly
+// validate e.g. TRestServerUriContext.OrmGetTable/OrmGetNoTable inputs
+function IsSimpleSqlSelect(Sql: PUtf8Char): boolean;
+
 /// check if the SQL is a cacheable Data Manipulation Language (DML) statement
 // - i.e. is SELECT, INSERT, UPDATE, DELETE with ? parameter(s), or a
 // SELECT without any WHERE clause
@@ -2634,6 +2641,32 @@ begin
     end
   else
     result := true; // assume '' statement is SELECT command
+end;
+
+function IsSimpleSqlSelect(Sql: PUtf8Char): boolean;
+const
+  KEYWORD_LEN: array[0..4] of byte = (6, 5, 4, 9, 6);
+var
+  beg: PUtf8Char;
+  len, ndx: PtrInt;
+begin
+  result := false;
+  if Sql = nil then
+    exit;
+  beg := GotoNextSqlWord(Sql, len);
+  if (len <> 6) or
+     not IdemPChar(beg, 'SELECT') then
+    exit;
+  repeat
+    beg := GotoNextSqlWord(Sql, len);
+    if len = 0 then
+      break;
+    ndx := IdemPCharSep(beg, 'SELECT|UNION|JOIN|INTERSECT|EXCEPT|');
+    if (ndx >= 0) and
+       (len = KEYWORD_LEN[ndx]) then // exact keyword match
+      exit;
+  until false;
+  result := beg^ = #0;
 end;
 
 function IsCacheableDML(Sql: PUtf8Char): boolean;
