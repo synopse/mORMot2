@@ -9500,7 +9500,7 @@ begin
   else
   case Parser of
     ptCurrency:
-      PInt64(Data)^ := StrToCurr64(pointer(Text)); // no temp Double conversion
+      PInt64(Data)^ := StrToCurr64Exp(pointer(Text)); // no temp Double
     ptRawUtf8:
       PRawUtf8(Data)^ := Text; // very common case
     ptGuid:

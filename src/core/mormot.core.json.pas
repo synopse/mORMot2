@@ -8261,7 +8261,7 @@ end;
 procedure _JL_Currency(Data: PInt64; var Ctxt: TJsonParserContext);
 begin
   if Ctxt.ParseNext then
-    Data^ := StrToCurr64(Ctxt.Value);
+    Data^ := StrToCurr64Exp(Ctxt.Value);
 end;
 
 procedure _JL_Double(Data: PDouble; var Ctxt: TJsonParserContext);

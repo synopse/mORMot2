@@ -3631,7 +3631,7 @@ begin
   result.VAny := nil; // avoid GPF
   case fieldType of
     oftCurrency:
-      result.VInt64 := StrToCurr64(Value);
+      result.VInt64 := StrToCurr64Exp(Value);
     oftFloat:
       begin
         result.VDouble := GetExtended(Value, err);
@@ -3686,8 +3686,8 @@ var
   V1, V2: Int64;
 begin
   // faster than Utf8CompareDouble() for pure decimal (no exponent) values
-  V1 := StrToCurr64(P1);
-  V2 := StrToCurr64(P2);
+  V1 := StrToCurr64Exp(P1);
+  V2 := StrToCurr64Exp(P2);
   if V1 < V2 then
     result := -1
   else if V1 = V2 then
@@ -4173,7 +4173,7 @@ begin
     ftInt64:
       SetInt64(pointer(temp), aValue.VInt64);
     ftCurrency:
-      aValue.VInt64 := StrToCurr64(pointer(temp));
+      aValue.VInt64 := StrToCurr64Exp(pointer(temp));
     ftDouble:
       aValue.VDouble := GetExtended(pointer(temp));
     ftDate:
@@ -5253,7 +5253,7 @@ end;
 
 procedure TOrmPropInfoRttiCurrency.NormalizeValue(var Value: RawUtf8);
 begin
-  Value := Curr64ToStr(StrToCurr64(pointer(Value)));
+  Value := Curr64ToStr(StrToCurr64Exp(pointer(Value)));
 end;
 
 function TOrmPropInfoRttiCurrency.IsValueVoid(Instance: TObject): boolean;
@@ -5263,8 +5263,11 @@ end;
 
 procedure TOrmPropInfoRttiCurrency.SetValue(Instance: TObject; Value: PUtf8Char;
   ValueLen: PtrInt; wasString: boolean);
+var
+  curr: currency; // safer with an explicit local variable
 begin
-  SetValueCurrency(Instance, StrToCurrency(Value));
+  PInt64(@curr)^ := StrToCurr64Exp(Value);
+  SetValueCurrency(Instance, curr);
 end;
 
 function TOrmPropInfoRttiCurrency.CompareValue(Item1, Item2: TObject;
@@ -6820,6 +6823,12 @@ begin
         begin
           v^.VType := varDate;
           v^.VDate := Iso8601ToDateTimePUtf8Char(Value, ValueLen);
+        end
+        else if (fSqlDBFieldType = ftCurrency) and
+                (Value^ in ['-', '0' .. '9']) then // not 'null'
+        begin
+          v^.VType := varCurrency;
+          v^.VInt64 := StrToCurr64Exp(tmp.buf); // FLOAT may have an exponent
         end
         else
           GetVariantFromJsonField(
@@ -8777,7 +8786,7 @@ function TOrmTableAbstract.GetAsCurrency(Row, Field: PtrInt): currency;
 var
   curr: currency; // safer with an explicit local variable
 begin
-  PInt64(@curr)^ := StrToCurr64(Get(Row, Field), nil);
+  PInt64(@curr)^ := StrToCurr64Exp(Get(Row, Field));
   result := curr;
 end;
 

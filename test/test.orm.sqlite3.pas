@@ -2339,7 +2339,97 @@ begin
   end;
 end;
 
+type
+  TOrmAccount = class(TOrm)
+  private
+    fBalance: currency;
+    fCredit: TNullableCurrency;
+  published
+    property Balance: currency
+      read fBalance write fBalance;
+    property Credit: TNullableCurrency
+      read fCredit write fCredit;
+  end;
+
 procedure TTestSqliteMemory._TOrmTableWritable;
+
+  procedure CurrencyValues;
+  const
+    // SQLite3 stores a currency as FLOAT, and returns any value above 1E9 or
+    // below 1E-9 with an exponent - all those Int64 are currency * 10000
+    VAL: array[0..7] of Int64 = (
+      199900, -9999999999900, 12345678901200, 20000000000000, -15000000005000,
+      12345678901234, -987654321098765, 3000000000000300);
+  var
+    db: TRestServerDB;
+    rec: TOrmAccount;
+    t: TOrmTable;
+    c: currency;
+    last: Int64;
+    d: double;
+    v: RawUtf8;
+    credit: TOrmPropInfo;
+    sql: TSqlVar;
+    tmp: RawByteString;
+    i: integer;
+  begin
+    db := TRestServerDB.CreateWithOwnModel(
+      [TOrmAccount], SQLITE_MEMORY_DATABASE_NAME);
+    rec := TOrmAccount.Create;
+    try
+      db.Server.CreateMissingTables;
+      for i := 0 to high(VAL) do
+      begin
+        PInt64(@c)^ := VAL[i];
+        rec.Balance := c;
+        rec.Credit := NullableCurrency(c);
+        CheckEqual(db.Orm.Add(rec, {senddata=}true), i + 1);
+        rec.Balance := 0;
+        Check(db.Orm.Retrieve(i + 1, rec));
+        c := rec.Balance;
+        CheckEqual(PInt64(@c)^, VAL[i], 'Retrieve');
+        Check(NullableCurrencyToValue(rec.Credit, c));
+        CheckEqual(PInt64(@c)^, VAL[i], 'nullable');
+      end;
+      t := db.Orm.MultiFieldValues(TOrmAccount, 'Balance', '');
+      try
+        CheckEqual(t.RowCount, length(VAL));
+        t.SortFields(0);
+        last := MIN_INT64;
+        for i := 1 to t.RowCount do
+        begin
+          c := t.GetAsCurrency(i, 0);
+          Check(PInt64(@c)^ >= last, 'SortFields');
+          last := PInt64(@c)^;
+          Check(VariantToCurrency(t.GetVariant(i, 0), c));
+          CheckEqual(PInt64(@c)^, last, 'GetVariant');
+        end;
+        CheckEqual(last, 3000000000000300);
+      finally
+        t.Free;
+      end;
+      Check(db.Orm.Execute(
+        'update Account set Balance=0.3-0.1-0.2 where ID=1'));
+      Check(db.Orm.Retrieve(1, rec));
+      Check(rec.Balance = 0, '-2.7755575615628914E-17');
+      v := '{"Balance":1.23456789E7}';
+      rec.FillFrom(v);
+      Check(rec.Balance = 12345678.9, 'FillFrom');
+      credit := rec.Orm.Fields.ByRawUtf8Name('Credit');
+      credit.SetValueVar(rec, 'null', {wasString=}false);
+      Check(NullableCurrencyIsEmptyOrNull(rec.Credit), 'null');
+      d := 1234567890.12;
+      credit.SetVariant(rec, d);
+      credit.GetFieldSqlVar(rec, sql, tmp);
+      CheckEqual(sql.VInt64, 12345678901200, 'GetFieldSqlVar');
+      v := '1.2345678901199999E9';
+      rec.Orm.Fields.ByRawUtf8Name('Balance').NormalizeValue(v);
+      CheckEqual(v, '1234567890.12', 'NormalizeValue');
+    finally
+      rec.Free;
+      db.Free;
+    end;
+  end;
 
   procedure Test(intern: TRawUtf8Interning);
   var
@@ -2428,6 +2518,7 @@ procedure TTestSqliteMemory._TOrmTableWritable;
 begin
   Test(nil);
   Test(TRawUtf8Interning.Create);
+  CurrencyValues;
 end;
 
 type
