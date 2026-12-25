@@ -2155,19 +2155,23 @@ type
     // otherwise nothing is added
     // - for an object, dvoCheckForDuplicatedNames flag is used: use
     // AddOrUpdateFrom() to force objects merging
+    // - if this document is void, the values will be assigned by reference
     procedure AddFrom(const aDocVariant: Variant); overload;
     /// add one or several values from another document
     // - supplied document should be of the same kind than the current one,
     // otherwise nothing is added
     // - for an object, dvoCheckForDuplicatedNames flag is used: use
     // AddOrUpdateFrom() to force objects merging
+    // - if this document is void, the values will be assigned by reference
     procedure AddFrom(const Another: TDocVariantData); overload;
     /// merge (i.e. add or update) several values from another object
     // - current document should be an object
+    // - if this document is void, the values will be assigned by reference
     procedure AddOrUpdateFrom(const aDocVariant: Variant;
       aOnlyAddMissing: boolean = false); overload;
     /// merge (i.e. add or update) several values from another object
     // - current document should be an object
+    // - if this document is void, the values will be assigned by reference
     procedure AddOrUpdateFrom(const Another: TDocVariantData;
       aOnlyAddMissing: boolean = false); overload;
     /// add one or several properties, specified by path, from another object
@@ -8798,7 +8802,7 @@ end;
 procedure TDocVariantData.AddOrUpdateFrom(const aDocVariant: Variant;
   aOnlyAddMissing: boolean);
 begin
-  AddOrUpdateFrom(_Safe(aDocVariant, dvObject)^);
+  AddOrUpdateFrom(_Safe(aDocVariant, dvObject)^, aOnlyAddMissing);
 end;
 
 procedure TDocVariantData.AddOrUpdateFrom(const Another: TDocVariantData;
@@ -12579,6 +12583,7 @@ type
   protected
     fValue: PDocVariantData;
     fValueOwned: TVarData;
+    procedure CopyFrom(const dv: TDocVariantData);
   public
     constructor CreateOwned;
     constructor CreateCopy(const dv: TDocVariantData); reintroduce;
@@ -13239,16 +13244,21 @@ begin
     cardinal(PWord(opt)^ + 1 shl ord(added)) shl 16; // VType+VOptions
 end;
 
-constructor TDocAny.CreateCopy(const dv: TDocVariantData);
-begin
-  fValue := @fValueOwned; // new arrays, but byref values
-  TSynVarData(fValueOwned).VType := TSynVarData(dv).VType; // VType+VOptions
+procedure TDocAny.CopyFrom(const dv: TDocVariantData);
+begin // new arrays (as expected by the setters), but byref values
   if dv.Count = 0 then
     exit;
   if dv.VName <> nil then
     DynArrayCopy(@fValue^.VName, @dv.VName, TypeInfo(TRawUtf8DynArray), @dv.Count);
   DynArrayCopy(@fValue^.VValue, @dv.VValue, TypeInfo(TVariantDynArray), @dv.Count);
-  TDocVariantData(fValueOwned).VCount := dv.Count;
+  fValue^.VCount := dv.Count;
+end;
+
+constructor TDocAny.CreateCopy(const dv: TDocVariantData);
+begin
+  fValue := @fValueOwned;
+  TSynVarData(fValueOwned).VType := TSynVarData(dv).VType; // VType+VOptions
+  CopyFrom(dv);
 end;
 
 constructor TDocAny.CreateByRef(dv: PDocVariantData);
@@ -13372,7 +13382,7 @@ begin
   if ndx >= n then
     EDocList.RaiseUtf8('Index % out of range (len=%)', [position, n]);
   result := @fValue^.VValue[ndx];
-  // setters should not call EnsureUnique() because is done in constructor
+  // setters should not call EnsureUnique() because is done by CopyFrom()
 end;
 
 function TDocList.GetItem(position: integer): variant;
@@ -13578,7 +13588,10 @@ end;
 procedure TDocList.Extend(const value: IDocList);
 begin
   if value <> nil then
-    fValue^.AddFrom(value.Value^);
+    if fValue^.VCount = 0 then
+      CopyFrom(value.Value^) // AddFrom() would share the values
+    else
+      fValue^.AddFrom(value.Value^);
 end;
 
 procedure TDocList.Extend(const value: array of const);
@@ -14274,7 +14287,10 @@ end;
 procedure TDocDict.Update(const source: IDocDict; addonlymissing: boolean);
 begin
   if source <> nil then
-    fValue^.AddOrUpdateFrom(source.Value^, addonlymissing);
+    if fValue^.VCount = 0 then
+      CopyFrom(source.Value^) // AddOrUpdateFrom() would share the values
+    else
+      fValue^.AddOrUpdateFrom(source.Value^, addonlymissing);
 end;
 
 procedure TDocDict.Merge(const key: RawUtf8; const value: variant);

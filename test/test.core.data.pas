@@ -6125,7 +6125,7 @@ end;
 
 procedure TTestCoreProcess._IDocAny;
 var
-  l, l2, l3: IDocList;
+  l, l2, l3, l4: IDocList;
   i, n, num: integer;
   d, d2, d3: IDocDict;
   darr: IDocDicts;
@@ -6633,6 +6633,11 @@ begin
   l3.Extend(['tobeignored']);
   CheckEqual(l3.Json, '[{"b":20},{"b":22},"tobeignored"]');
   CheckEqual(l2.Json, '[{"a":0,"b":20},{"a":2,"b":22},{"b":20},{"b":22}]');
+  l4 := DocList;
+  l4.Extend(l3); // should not share its values, even if void
+  l4.Reverse;
+  CheckEqual(l4.Json, '["tobeignored",{"b":22},{"b":20}]');
+  CheckEqual(l3.Json, '[{"b":20},{"b":22},"tobeignored"]');
   CheckEqual(DocDict('{a:3,b:1,c:4}').Reduce(['b']).Json, '{"b":1}');
   CheckEqual(DocDict('{a:3,b:1,c:4}').Reduce(['c', 'b']).Json, '{"c":4,"b":1}');
   CheckEqual(DocDict('{a:3,b:1,c:4}').Reduce(['d', 'a']).Json, '{"a":3}');
@@ -6718,6 +6723,16 @@ begin
   d.Update(d2, {onlymissing=}true);
   CheckEqual(d.Json, '{"name":"Mustermann","address":{"city":"Musterstadt",' +
     '"street":"Lindenallee"},"surname":"Max"}');
+  d := d3.Copy;
+  d.Value^.AddOrUpdateFrom(d2.AsVariant, {onlymissing=}true);
+  CheckEqual(d.Json, '{"name":"Mustermann","address":{"city":"Musterstadt",' +
+    '"street":"Lindenallee"},"surname":"Max"}');
+  d := DocDict;
+  d.Update(d2); // should not share its values, even if void
+  d.U['surname'] := 'Tom';
+  d.Sort;
+  CheckEqual(d.Json, '{"address":{"postal_code":"12345"},"surname":"Tom"}');
+  CheckEqual(d2.Json, '{"surname":"Max","address":{"postal_code":"12345"}}');
   one := _Json('{postal_code:"12345"}');
   d := d3.Copy;
   d.Update('address', one);
