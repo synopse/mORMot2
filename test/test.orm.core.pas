@@ -642,6 +642,22 @@ begin
 end;
 
 procedure TTestOrmCore._TOrm;
+const
+  WITH_READ: array[0 .. 4] of RawUtf8 = (
+    'with t as (select 1) select "last update",[a insert b],updated_at from t',
+    'with t as (select id as replace from t2) select * from t',
+    'with t as (select 1) select replace (a,'' update '',''''''insert'')from t',
+    'with t as (select 1) /* delete from t */ select * from t ',
+    'with t as (select 1) select * from t -- insert into t'#10'limit 1');
+  WITH_WRITE: array[0 .. 7] of RawUtf8 = (
+    'with t as ('#10'  select id from t2'#10')'#10'update toto set a=1',
+    'with t as (select 1)insert into toto select * from t',
+    'with t as (select 1)/**/delete from toto',
+    'with t as (select 1) -- '''#10'update toto set a=1 -- ''',
+    'with t as (select 1) insert/**/into toto select * from t',
+    'with t as (select 1) update"toto"set a=1',
+    'with t as (select 1) replace into toto select * from t',
+    'with t as (select 1) select ''');
 var
   i: PtrInt;
   P: PRttiProp;
@@ -716,6 +732,10 @@ begin
     'select x+1 from cnt where x<1000000) select x from cnt'));
   Check(not IsSelect('with recursive cnt(x) as (values(1) union all ' +
     'select x+1 from cnt where x<1000000) insert into toto select x from cnt'));
+  for i := 0 to high(WITH_READ) do
+    CheckUtf8(IsSelect(pointer(WITH_READ[i])), WITH_READ[i]);
+  for i := 0 to high(WITH_WRITE) do
+    CheckUtf8(not IsSelect(pointer(WITH_WRITE[i])), WITH_WRITE[i]);
   Check(IsCacheableDML('select * from toto'));
   Check(IsCacheableDML(' select * from toto'));
   Check(IsCacheableDML('select'#13#10'* from toto'));
@@ -741,6 +761,9 @@ begin
     'select a,b  from  titi,tutu')), 'titi,tutu');
   CheckEqual(RawUtf8ArrayToCsv(GetTableNamesFromSqlSelect(
     'select a,b  from  titi, tutu ,  tata where a=2')), 'titi,tutu,tata');
+  CheckEqual(RawUtf8ArrayToCsv(GetTableNamesFromSqlSelect(
+    'select '' from tata '',[a from b] /* from tutu */ from/**/titi')), 'titi');
+  Check(PosSelectTable('select 1 -- from toto') = nil);
   T := TOrmTest.Create;
   J := TOrmJson.Create;
   M := TOrmModel.Create([TOrmTest, TOrmJson]);

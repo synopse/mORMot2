@@ -3729,8 +3729,9 @@ begin
   fStaticOrm := nil;
   if sqlisselect then
   begin
-    tableindexes := Server.fModel.GetTableIndexesFromSqlSelect(sql);
-    if tableindexes = nil then
+    if IdemPCharSep(SqlBegin(pointer(sql)), 'SELECT|WITH|') >= 0 then
+      tableindexes := Server.fModel.GetTableIndexesFromSqlSelect(sql);
+    if tableindexes = nil then // e.g. EXPLAIN, PRAGMA or VACUUM
     begin
       // check permission for SELECT without any known table
       if not (reSqlSelectWithoutTable in

@@ -1470,6 +1470,28 @@ var
     end;
   end;
 
+  procedure TestSqlRights(aClient: TRestClientUri);
+
+    procedure CheckSql(sql: RawUtf8; expected: integer);
+    begin
+      CheckEqual(aClient.Uri('root', 'GET', nil, nil, @sql), expected, sql);
+    end;
+
+  begin // "User" has no reSql nor reSqlSelectWithoutTable right
+    CheckSql('select ID from People limit 1', HTTP_SUCCESS);
+    CheckSql('with t as (select ID from People) select count(*) from t',
+      HTTP_SUCCESS);
+    CheckSql('with t as ('#10'  select ID from People'#10')'#10 +
+      'update People set YearOfBirth=0 where ID<0 returning ID',
+      HTTP_BADREQUEST);
+    CheckSql('with t as (select ID from People where ID<0) ' +
+      'replace into People(ID) select ID from t returning ID', HTTP_BADREQUEST);
+    CheckSql('select LogonName from AuthUser', HTTP_NOTALLOWED);
+    CheckSql('select /* from People */ ID from AuthUser', HTTP_NOTALLOWED);
+    CheckSql('explain select * from People', HTTP_NOTALLOWED);
+    CheckSql('pragma table_info(People);select * from People', HTTP_NOTALLOWED);
+  end;
+
   procedure TestClientDist(ClientDist: TRestClientUri);
   var
     i: integer;
@@ -1478,6 +1500,7 @@ var
   begin
     try
       check(ClientDist.SetUser('User', 'synopse'));
+      TestSqlRights(ClientDist);
       TestFTS3(ClientDist);
       TestDynArray(ClientDist);
       TestObject(ClientDist);
