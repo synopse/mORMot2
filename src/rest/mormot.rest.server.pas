@@ -8382,6 +8382,7 @@ begin
     Ctxt.Error('PUT/POST only', HTTP_NOTALLOWED);
     exit;
   end;
+  Ctxt.Command := execOrmWrite; // enforce per-table ORM access rights
   try
     TRestOrmServer(fOrmInstance).EngineBatchSend(
       Ctxt.Table, Ctxt.Call.InBody, TIDDynArray(res), 0);
