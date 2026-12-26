@@ -520,13 +520,21 @@ const
 
 var
   /// default value for TInterfaceFactory.JsonParserOptions - tolerant enough
+  // - any modification should be made BEFORE interface factory initialization
+  // - breaking change in mORMot 2.5: for security reasons, binary serialization
+  // with JSON_BASE64_MAGIC_C marker is disabled so old applications with no
+  // information for records or classes (e.g. prior to Delphi 2010 or FPC stable
+  // with no Rtti.RegisterFromText) may need to add an explicit:
+  // ! exclude(JSONPARSER_SERVICE, jpoRejectBinaryMagic);
+  // or - even better - properly call Rtti.RegisterFromText() with custom values
   JSONPARSER_SERVICE: TJsonParserOptions =
     [jpoHandleCustomVariants,
      jpoIgnoreUnknownEnum,
      jpoIgnoreUnknownProperty,
      jpoIgnoreStringType,
      jpoAllowInt64Hex,
-     jpoNullDontReleaseObjectInstance];
+     jpoNullDontReleaseObjectInstance,
+     jpoRejectBinaryMagic];
 
 type
   {$M+}

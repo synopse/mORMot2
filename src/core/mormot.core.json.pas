@@ -1624,6 +1624,8 @@ type
   // (as generated e.g. via the woInt64AsHex option)
   // - by default, double values won't be stored as variant values, unless
   // jpoAllowDouble is set - see also dvoAllowDoubleValue in TDocVariantOptions
+  // - jpoRejectBinaryMagic disables base-64 encoded arrays deserialization with
+  // a JSON_BASE64_MAGIC_QUOTE_C marker - could be unsafe from untrusted clients
   // - jpoObjectListClassNameGlobalFindClass would also search for "ClassName":
   // TObjectList serialized field with the global Classes.FindClass() function
   // - null will release any class instance, unless jpoNullDontReleaseObjectInstance
@@ -1642,6 +1644,7 @@ type
     jpoSetterNoCreate,
     jpoAllowInt64Hex,
     jpoAllowDouble,
+    jpoRejectBinaryMagic,
     jpoObjectListClassNameGlobalFindClass,
     jpoNullDontReleaseObjectInstance,
     jpoClearValues,
@@ -8800,12 +8803,13 @@ begin
     exit;
   if PCardinal(Ctxt.Json)^ = JSON_BASE64_MAGIC_QUOTE_C then
     // raw RTTI binary layout with a single Base64 encoded item
-    Ctxt.Valid := Ctxt.ParseNext and
-              (Ctxt.EndOfObject = ']') and
-              (Ctxt.Value <> nil) and
-              (PCardinal(Ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
-              BinaryLoadBase64(pointer(Ctxt.Value + 3), Ctxt.ValueLen - 3,
-                Data, Ctxt.Info.Info, {uri=}false, [rkArray], {withcrc=}false)
+    Ctxt.Valid := not (jpoRejectBinaryMagic in Ctxt.Options) and
+      Ctxt.ParseNext and
+      (Ctxt.EndOfObject = ']') and
+      (Ctxt.Value <> nil) and
+      (PCardinal(Ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
+      BinaryLoadBase64(pointer(Ctxt.Value + 3), Ctxt.ValueLen - 3,
+        Data, Ctxt.Info.Info, {uri=}false, [rkArray], {withcrc=}false)
   else
   begin
     // efficient load of all JSON items
@@ -8965,12 +8969,13 @@ begin
     exit
   else if PCardinal(Ctxt.Json)^ = JSON_BASE64_MAGIC_QUOTE_C then
     // raw RTTI binary layout with a single Base64 encoded item
-    Ctxt.Valid := Ctxt.ParseNext and
-              (Ctxt.EndOfObject = ']') and
-              (Ctxt.Value <> nil) and
-              (PCardinal(Ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
-              BinaryLoadBase64(pointer(Ctxt.Value + 3), Ctxt.ValueLen - 3,
-                Data, Ctxt.Info.Info, {uri=}false, [rkDynArray], {withcrc=}false)
+    Ctxt.Valid := not (jpoRejectBinaryMagic in Ctxt.Options) and
+      Ctxt.ParseNext and
+      (Ctxt.EndOfObject = ']') and
+      (Ctxt.Value <> nil) and
+      (PCardinal(Ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
+      BinaryLoadBase64(pointer(Ctxt.Value + 3), Ctxt.ValueLen - 3,
+        Data, Ctxt.Info.Info, {uri=}false, [rkDynArray], {withcrc=}false)
   else
   begin
     // efficient load of all JSON items
@@ -10845,11 +10850,12 @@ begin
       TRttiJsonLoad(fJsonLoad)(Data, ctxt)
     else
       // try if binary serialization was used
-      ctxt.Valid := ctxt.ParseNext and
-            (Ctxt.Value <> nil) and
-            (PCardinal(Ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
-            BinaryLoadBase64(pointer(Ctxt.Value + 3), Ctxt.ValueLen - 3,
-              Data, Ctxt.Info.Info, {uri=}false, rkAllTypes, {withcrc=}false);
+      ctxt.Valid := not (jpoRejectBinaryMagic in ctxt.Options) and
+        ctxt.ParseNext and
+        (ctxt.Value <> nil) and
+        (PCardinal(ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
+        BinaryLoadBase64(pointer(ctxt.Value + 3), ctxt.ValueLen - 3,
+          Data, ctxt.Info.Info, {uri=}false, rkAllTypes, {withcrc=}false);
     if ctxt.Valid then
       Json := ctxt.Json
     else
