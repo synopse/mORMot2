@@ -792,8 +792,31 @@ end;
 {$endif USELIBCURL}
 
 procedure TTestMultiThreadProcess._TRestClientDB;
+
+  procedure TwoTransactions;
+  var
+    server: TRestServerDB;
+    a, b: TRestClientDB;
+  begin
+    server := TRestServerDB.Create(fModel, SQLITE_MEMORY_DATABASE_NAME);
+    a := TRestClientDB.Create(server);
+    b := TRestClientDB.Create(server);
+    try
+      Check(a.Orm.TransactionBegin(TOrmPeople), 'a');
+      Check(not b.Orm.TransactionBegin(TOrmPeople), 'server is busy');
+      a.Orm.Commit;
+      Check(b.Orm.TransactionBegin(TOrmPeople), 'b');
+      b.Orm.Commit;
+    finally
+      b.Free;
+      a.Free;
+      server.Free;
+    end;
+  end;
+
 begin
   Test(TRestClientDB);
+  TwoTransactions;
 end;
 
 {$ifdef HAS_MESSAGES}

@@ -662,6 +662,7 @@ function TRestOrmClientUri.TransactionBegin(aTable: TOrmClass;
 begin
   result := inherited TransactionBegin(aTable, CONST_AUTHENTICATION_NOT_USED);
   if result then
+  begin
     // fTransactionActiveSession flag was not already set
     if aTable = nil then
       // BEGIN on 'root' URI
@@ -669,6 +670,10 @@ begin
     else
       // BEGIN on 'root/table' URI
       result := Uri(fModel.Uri[aTable], 'BEGIN') in [HTTP_SUCCESS, HTTP_NOCONTENT];
+    if not result then
+      // reset fTransactionActiveSession flag to allow another try
+      inherited RollBack(CONST_AUTHENTICATION_NOT_USED);
+  end;
 end;
 
 procedure TRestOrmClientUri.RollBack(SessionID: cardinal);
