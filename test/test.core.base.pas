@@ -2907,6 +2907,38 @@ const
     CheckHash(D.SaveTo, $55A23EC0, 'test64k');
   end;
 
+  procedure TestBinaryArrayBounds;
+  var
+    a: TRawUtf8DynArray;
+    b: TIntegerDynArray;
+
+    procedure CheckCount(var value; info: PRttiInfo; count: cardinal);
+    var
+      original, binary, tmp: RawByteString;
+      buf: array[0..4] of byte;
+    begin
+      original := DynArraySave(value, info); // one item, one-byte count
+      Check(BinaryLoad(@value, original, info, [rkDynArray]));
+      ToVarUInt32(count, @buf[0]);
+      FastSetRawByteString(tmp, @buf, ToVarUInt32Length(count));
+      binary := copy(original, 1, 2) + tmp + copy(original, 4, MaxInt);
+      try
+        BinaryLoad(@value, binary, info, [rkDynArray]);
+        Check(false, 'invalid binary array count');
+      except
+        on E: EFastReader do
+          Check(DynArraySave(value, info) = original, 'reject before allocation');
+      end;
+    end;
+
+  begin
+    SetLength(a, 1); // empty string occupies just one encoded byte
+    CheckCount(a, TypeInfo(TRawUtf8DynArray), 2);
+    CheckCount(a, TypeInfo(TRawUtf8DynArray), cardinal(MaxInt) + 1);
+    SetLength(b, 1);
+    CheckCount(b, TypeInfo(TIntegerDynArray), 2);
+  end;
+
   procedure TestCities;
   var
     i: PtrInt;
@@ -2949,6 +2981,7 @@ begin
   h := TypeInfoToHash(TypeInfo(TAmountIDynArray));
   Check(h=$4051BAC,'TypeInfoToHash(TAmountIDynArray)');
   }
+  TestBinaryArrayBounds;
   Check(not IsRawUtf8DynArray(nil), 'IsRawUtf8DynArray0');
   Check(IsRawUtf8DynArray(TypeInfo(TRawUtf8DynArray)), 'IsRawUtf8DynArray1');
   Check(IsRawUtf8DynArray(TypeInfo(TRawUtf8DynArray1)), 'IsRawUtf8DynArray11');
@@ -4575,7 +4608,8 @@ begin
   Check(IsEqualGuid(g2, Guid));
   Check(GuidToString(Guid) = '{C9A646D3-9C61-4CB7-BFCD-EE2522C8F633}');
   Check(IsEqualGuid(RawUtf8ToGuid(s), Guid));
-  rc := Rtti.RegisterType(TypeInfo(TGuid));
+  // oldest Delphi can't compile TypeInfo(TGuid) -> use PT_INFO[ptGuid]
+  rc := Rtti.RegisterType(PT_INFO[ptGuid]);
   Check(rc.ValueSetText(@g, s));
   Check(IsEqualGuid(g, Guid));
   Check(rc.ValueSetText(@g, ''), 'void');

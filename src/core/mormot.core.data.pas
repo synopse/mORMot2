@@ -5610,6 +5610,7 @@ function DynArrayLoadHeader(var Source: TFastReader;
   ArrayInfo, ItemInfo: PRttiInfo): integer;
 var
   typ1, typ2: integer;
+  count: cardinal;
 begin
   Source.VarNextInt; // ignore stored itemsize (0 stored now)
   typ1 := Source.NextByte;
@@ -5617,7 +5618,10 @@ begin
   if typ1 <> typ2 then
     Source.ErrorData('DynArrayLoadHeader(%) failed for %: got %, expected %',
       [ArrayInfo.RawName, ItemInfo.Name, DelphiText(typ1)^, DelphiText(typ2)^]);
-  result := Source.VarUInt32;
+  count := Source.VarUInt32;
+  if count > cardinal(MaxInt) then
+    Source.ErrorData('DynArrayLoadHeader: invalid count', []);
+  result := count;
   if result <> 0 then
     Source.Next4; // ignore deprecated Hash32 checksum (0 stored now)
 end;
@@ -5625,16 +5629,25 @@ end;
 function _BL_DynArray(Data: PAnsiChar; var Source: TFastReader; Info: PRttiInfo): PtrInt;
 var
   n, siz: PtrInt;
+  bytes: Int64;
+  remaining: PtrUInt;
   nfo: PRttiInfo;
 begin
   nfo := Info^.DynArrayItemType(siz); // nil for unmanaged items
   n := DynArrayLoadHeader(Source, Info, nfo);
+  bytes := Int64(n) * siz; // count and RTTI item size fit in an integer
+  remaining := Source.RemainingLength;
+  if (PtrUInt(n) > remaining) or
+     ((bytes + SizeOf(TDynArrayRec)) shr 30 <> 0) or // up to 1GB
+     (((nfo = nil) or not Assigned(RTTI_BINARYLOAD[nfo^.Kind])) and
+      (QWord(bytes) > QWord(remaining))) then
+    Source.ErrorData('DynArrayLoad: invalid count or size', []);
   if PPointer(Data)^ <> nil then
     FastDynArrayClear(pointer(Data), nfo);
   if n > 0 then
   begin
     DynArrayNew(pointer(Data), n, siz); // allocate zeroed  memory
-    BinaryLoadSeveral(PPointer(Data)^, Source, nfo, n, siz * n);
+    BinaryLoadSeveral(PPointer(Data)^, Source, nfo, n, PtrInt(bytes));
   end;
   result := SizeOf(pointer);
 end;
