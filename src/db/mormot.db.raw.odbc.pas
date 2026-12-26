@@ -906,7 +906,8 @@ const
   ODBC_LIB_BREWX64 = '/usr/local/lib/libodbc.2.dylib';
   ODBC_LIB_MACPORTS = '/opt/local/lib/libodbc.2.dylib';
   {$else}
-  ODBC_LIB = 'libodbc.so.1';
+  ODBC_LIB = 'libodbc.so.2'; // since unixODBC 2.3.1 (2011)
+  ODBC_LIB_OLD = 'libodbc.so.1';
   {$endif OSDARWIN}
   {$endif OSWINDOWS}
 
@@ -1051,8 +1052,14 @@ begin
   inherited Create;
   try
     TryLoadResolve([ODBC_LIB
-      {$ifdef OSDARWIN}, ODBC_LIB_BREWARM, ODBC_LIB_BREWX64, ODBC_LIB_MACPORTS{$endif}],
-      'SQL', @ODBC_ENTRIES, @@AllocEnv, EOdbcException);
+      {$ifdef OSDARWIN}
+      , ODBC_LIB_BREWARM, ODBC_LIB_BREWX64, ODBC_LIB_MACPORTS
+      {$else}
+      {$ifdef OSPOSIX}
+      , ODBC_LIB_OLD
+      {$endif OSPOSIX}
+      {$endif OSDARWIN}
+      ], 'SQL', @ODBC_ENTRIES, @@AllocEnv, EOdbcException);
   except
     on E: Exception do
     begin
