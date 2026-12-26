@@ -2128,7 +2128,11 @@ type
     procedure Nothing;
     function Add(n1, n2: integer): integer;
     procedure Swap(var a: Int64; var b: double; out sum: currency);
-    procedure Text(const u: RawUtf8; const s: string; var id: TGuid);
+    procedure Text(const u: RawUtf8; const s: string);
+    {$ifdef ISDELPHI2010_OR_FPC_NEWRTTI}
+    procedure Guid(var id: TGuid);
+    procedure Raw(const r: TOpenApiRaw; out s: TOpenApiRaw);
+    {$endif ISDELPHI2010_OR_FPC_NEWRTTI}
     function Date(const d: TDateTime): TDateTime;
     function Blob(const b: RawBlob): RawBlob;
     function Level(one: TOpenApiLevel; some: TOpenApiLevels;
@@ -2138,7 +2142,6 @@ type
       const f: TNullableFloat): TNullableFloat;
     function Json(const v: variant; const j: RawJson; const d: IDocDict): variant;
     function Price(const p: TOpenApiPrice): TOpenApiPrice;
-    procedure Raw(const r: TOpenApiRaw; out s: TOpenApiRaw);
     function Orders(const o: TOpenApiOrders): TOpenApiOrders;
     function Same(const p: test.core.base.TRecordPeople;
       const q: TRecordPeople): Error;
@@ -2157,7 +2160,11 @@ type
     procedure Nothing;
     function Add(n1, n2: integer): integer;
     procedure Swap(var a: Int64; var b: double; out sum: currency);
-    procedure Text(const u: RawUtf8; const s: string; var id: TGuid);
+    procedure Text(const u: RawUtf8; const s: string);
+    {$ifdef ISDELPHI2010_OR_FPC_NEWRTTI}
+    procedure Guid(var id: TGuid);
+    procedure Raw(const r: TOpenApiRaw; out s: TOpenApiRaw);
+    {$endif ISDELPHI2010_OR_FPC_NEWRTTI}
     function Date(const d: TDateTime): TDateTime;
     function Blob(const b: RawBlob): RawBlob;
     function Level(one: TOpenApiLevel; some: TOpenApiLevels;
@@ -2167,7 +2174,6 @@ type
       const f: TNullableFloat): TNullableFloat;
     function Json(const v: variant; const j: RawJson; const d: IDocDict): variant;
     function Price(const p: TOpenApiPrice): TOpenApiPrice;
-    procedure Raw(const r: TOpenApiRaw; out s: TOpenApiRaw);
     function Orders(const o: TOpenApiOrders): TOpenApiOrders;
     function Same(const p: test.core.base.TRecordPeople;
       const q: TRecordPeople): Error;
@@ -2216,9 +2222,21 @@ begin
   sum := a + b;
 end;
 
-procedure TOpenApiTest.Text(const u: RawUtf8; const s: string; var id: TGuid);
+procedure TOpenApiTest.Text(const u: RawUtf8; const s: string);
 begin
 end;
+
+{$ifdef ISDELPHI2010_OR_FPC_NEWRTTI}
+procedure TOpenApiTest.Guid(var id: TGuid);
+begin
+end;
+
+procedure TOpenApiTest.Raw(const r: TOpenApiRaw; out s: TOpenApiRaw);
+begin
+  s := r;
+  inc(s.a);
+end;
+{$endif ISDELPHI2010_OR_FPC_NEWRTTI}
 
 function TOpenApiTest.Date(const d: TDateTime): TDateTime;
 begin
@@ -2254,12 +2272,6 @@ function TOpenApiTest.Json(const v: variant; const j: RawJson;
   const d: IDocDict): variant;
 begin
   result := v;
-end;
-
-procedure TOpenApiTest.Raw(const r: TOpenApiRaw; out s: TOpenApiRaw);
-begin
-  s := r;
-  inc(s.a);
 end;
 
 function TOpenApiTest.Price(const p: TOpenApiPrice): TOpenApiPrice;
@@ -2614,12 +2626,17 @@ begin
     svc.SetOptions(['Add'], []);
     Load(srv);
     // simple types
-    Ask('/OpenApiTest/Text',
-      '{"u":"a","s":"b","id":"3F2504E0-4F89-11D3-9A0C-0305E82C3301"}',
+    Ask('/OpenApiTest/Text', '{"u":"a","s":"b"}', '{"result":[]}');
+    Ask('/OpenApiTest/Text', '{}', '{"result":[]}');
+    {$ifdef ISDELPHI2010_OR_FPC_NEWRTTI}
+    Ask('/OpenApiTest/Guid',
+      '{"id":"3F2504E0-4F89-11D3-9A0C-0305E82C3301"}',
       '{"result":["3F2504E0-4F89-11D3-9A0C-0305E82C3301"]}');
-    Ask('/OpenApiTest/Text', '{}',
+    Ask('/OpenApiTest/Guid', '{}',
       '{"result":["00000000-0000-0000-0000-000000000000"]}');
-    Reject('/OpenApiTest/Text', '{"result":["3F2504E0"]}');
+    Reject('/OpenApiTest/Guid', '{"result":["3F2504E0"]}');
+    Ask('/OpenApiTest/Raw', '{}', '');
+    {$endif ISDELPHI2010_OR_FPC_NEWRTTI}
     Ask('/OpenApiTest/Date', '{"d":"2026-12-22T10:20:30"}',
       '{"result":["2026-12-22T10:20:30"]}');
     Ask('/OpenApiTest/Date', '{"d":"2026-12-22"}', '{"result":["2026-12-22"]}');
@@ -2652,7 +2669,6 @@ begin
       '{"result":[{"a":[1,null]}]}');
     Ask('/OpenApiTest/Price', '{"p":{"Amount":1.5,"Code":"EUR"}}',
       '{"result":["1.50 EUR"]}');
-    Ask('/OpenApiTest/Raw', '{}', '');
     // nested record, with raw JSON, void date, blob, binary and class instance
     Ask('/OpenApiTest/Orders', '{"o":[{"Id":1,"Lines":[{"Sku":"a","Qty":2}],' +
       '"Level":1,"Extra":[3],"Key":"0102030405060708","Tags":["b","c"]},{}]}', '');
