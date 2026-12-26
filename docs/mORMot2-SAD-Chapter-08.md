@@ -76,9 +76,9 @@ begin
   Props := TSqlDBPostgresConnectionProperties.Create(
     'localhost:5432', 'mydb', 'user', 'password');
 
-  // Connection string alternative
+  // Connection string alternative, as database name
   Props := TSqlDBPostgresConnectionProperties.Create(
-    'host=localhost port=5432 dbname=mydb', '', 'user', 'password');
+    '', 'host=localhost port=5432 dbname=mydb', 'user', 'password');
 end;
 ```
 
@@ -102,14 +102,15 @@ Props := TSqlDBOracleConnectionProperties.Create(
 uses
   mormot.db.sql.odbc;
 
-Props := TSqlDBOdbcConnectionProperties.Create(
-  'Driver={SQL Server};Server=.\SQLEXPRESS;Database=mydb',
-  '', 'user', 'password');
+// Full connection string, as database name
+Props := TSqlDBOdbcConnectionProperties.Create('',
+  'Driver={SQL Server};Server=.\SQLEXPRESS;Database=mydb;UID=user;PWD=password',
+  '', '');
 
 // Windows authentication
-Props := TSqlDBOdbcConnectionProperties.Create(
+Props := TSqlDBOdbcConnectionProperties.Create('',
   'Driver={SQL Server};Server=.\SQLEXPRESS;Database=mydb;Trusted_Connection=Yes',
-  '', '', '');
+  '', '');
 ```
 
 **Zeos (recommended for cross-database):**
@@ -182,7 +183,7 @@ var
 begin
   Conn := Props.ThreadSafeConnection;  // Thread-safe connection
   Stmt := Conn.NewStatementPrepared(
-    'SELECT * FROM Customer WHERE Country = ?', True);  // True = cache
+    'SELECT * FROM Customer WHERE Country = ?', True);  // True = expect rows
 
   Stmt.BindTextU(1, 'USA');  // Use BindTextU for RawUtf8 strings
   Stmt.ExecutePrepared;
@@ -268,7 +269,7 @@ Value := Stmt['ColumnName'];     // By name (default Column[] property)
 ```pascal
 // Use ? for positional parameters
 Stmt := Conn.NewStatementPrepared(
-  'INSERT INTO Customer (Name, Email, Age) VALUES (?, ?, ?)', True);
+  'INSERT INTO Customer (Name, Email, Age) VALUES (?, ?, ?)', False);  // no rows
 Stmt.BindTextU(1, 'John Doe');       // Use BindTextU for RawUtf8 strings
 Stmt.BindTextU(2, 'john@example.com');
 Stmt.Bind(3, Int64(30));             // Use Bind with Int64 for integers
@@ -280,13 +281,17 @@ Stmt.ExecutePrepared;
 High-performance bulk operations:
 
 ```pascal
-// PostgreSQL, Oracle, and MSSQL support array binding
-Stmt := Conn.NewStatementPrepared(
-  'INSERT INTO Log (Timestamp, Message) VALUES (?, ?)', True);
+// Oracle and PostgreSQL support array binding
+if Props.Dbms = dOracle then
+  Stmt := Conn.NewStatementPrepared(
+    'INSERT INTO Log (Timestamp, Message) VALUES (?, ?)', False)
+else
+  Stmt := Conn.NewStatementPrepared('INSERT INTO Log (Timestamp, Message) ' +
+    'SELECT unnest(?::timestamp[]), unnest(?::text[])', False);
 
-Stmt.BindArray(1, DateTimes);   // TDateTimeDynArray
-Stmt.BindArray(2, Messages);    // TRawUtf8DynArray
-Stmt.ExecutePrepared;           // Single network roundtrip!
+Stmt.BindArrayDateTime(1, DateTimes);  // TDateTimeDynArray
+Stmt.BindArray(2, Messages);           // TRawUtf8DynArray
+Stmt.ExecutePrepared;                  // Execute the whole arrays in one call
 ```
 
 ### 8.5.3. BLOB Parameters
@@ -296,7 +301,7 @@ var
   Data: RawByteString;
 begin
   Data := StringFromFile('image.png');
-  Stmt.Bind(1, ftBlob, Data);  // Explicit type
+  Stmt.BindBlob(1, Data);
   Stmt.ExecutePrepared;
 end;
 ```
@@ -312,10 +317,15 @@ var
   Conn: TSqlDBConnection;
 begin
   Conn := Props.ThreadSafeConnection;
+  if not Conn.Connected then
+    Conn.Connect;  // StartTransaction does not connect by itself
   Conn.StartTransaction;
   try
-    Conn.Execute('UPDATE Account SET Balance = Balance - 100 WHERE ID = 1');
-    Conn.Execute('UPDATE Account SET Balance = Balance + 100 WHERE ID = 2');
+    // Props uses the same connection within the same thread
+    Props.ExecuteNoResult(
+      'UPDATE Account SET Balance = Balance - 100 WHERE ID = ?', [1]);
+    Props.ExecuteNoResult(
+      'UPDATE Account SET Balance = Balance + 100 WHERE ID = ?', [2]);
     Conn.Commit;
   except
     Conn.Rollback;
@@ -326,22 +336,25 @@ end;
 
 ### 8.6.2. Nested Transactions
 
+This example uses the open connection of section 8.6.1:
+
 ```pascal
-// Most databases don't support true nested transactions
-// mORMot uses SAVEPOINTs where available
-Conn.StartTransaction;      // Begin
+// Most providers raise an exception if StartTransaction is called twice
+// -> use SAVEPOINT statements, if the database supports them
+Conn.StartTransaction;
 try
-  Conn.StartTransaction;    // SAVEPOINT (if supported)
+  // Operations
+  Props.ExecuteNoResult('SAVEPOINT Step2', []);
   try
-    // Operations
-    Conn.Commit;            // RELEASE SAVEPOINT
+    // Operations which may fail
+    Props.ExecuteNoResult('RELEASE SAVEPOINT Step2', []);
   except
-    Conn.Rollback;          // ROLLBACK TO SAVEPOINT
-    raise;
+    Props.ExecuteNoResult('ROLLBACK TO SAVEPOINT Step2', []);
   end;
-  Conn.Commit;              // COMMIT
+  Conn.Commit;
 except
-  Conn.Rollback;            // ROLLBACK
+  Conn.Rollback;
+  raise;
 end;
 ```
 
@@ -456,9 +469,9 @@ Props := TSqlDBPostgresConnectionProperties.Create(
   'localhost:5432', 'dbname', 'user', 'pass');
 
 // Connection string options
-Props := TSqlDBPostgresConnectionProperties.Create(
+Props := TSqlDBPostgresConnectionProperties.Create('',
   'host=localhost port=5432 dbname=mydb sslmode=require',
-  '', 'user', 'pass');
+  'user', 'pass');
 ```
 
 **Tips:**
@@ -476,9 +489,10 @@ Props := TSqlDBOracleConnectionProperties.Create(
   'server/service', '', 'user', 'pass');
 
 // Array binding for bulk operations (use BindArray method)
+Conn := Props.ThreadSafeConnection;
 Stmt := Conn.NewStatementPrepared('INSERT INTO items VALUES (?,?)', false);
-Stmt.BindArray(1, IDs);      // Bind array of IDs
-Stmt.BindArray(2, Names);    // Bind array of names
+Stmt.BindArrayInt(1, IDs);   // IDs: TInt64DynArray
+Stmt.BindArray(2, Names);    // Names: TRawUtf8DynArray
 Stmt.ExecutePrepared;
 ```
 
@@ -493,16 +507,15 @@ Stmt.ExecutePrepared;
 // ODBC (recommended)
 uses mormot.db.sql.odbc;
 
-Props := TSqlDBOdbcConnectionProperties.Create(
-  'Driver={ODBC Driver 17 for SQL Server};Server=.\SQLEXPRESS;Database=mydb',
-  '', 'user', 'pass');
+Props := TSqlDBOdbcConnectionProperties.Create('',
+  'Driver={ODBC Driver 17 for SQL Server};Server=.\SQLEXPRESS;Database=mydb;' +
+  'UID=user;PWD=pass', '', '');
 
 // OleDB alternative
 uses mormot.db.sql.oledb;
 
-Props := TSqlDBOleDBConnectionProperties.Create(
-  'Provider=SQLNCLI11;Server=.\SQLEXPRESS;Database=mydb',
-  '', 'user', 'pass');
+Props := TSqlDBOleDBMSSQL2012ConnectionProperties.Create(  // SQLNCLI11 provider
+  '.\SQLEXPRESS', 'mydb', 'user', 'pass');
 ```
 
 **Tips:**
@@ -520,9 +533,9 @@ Props := TSqlDBZeosConnectionProperties.Create(
   'zdbc:mysql://localhost:3306/mydb', '', 'user', 'pass');
 
 // ODBC alternative
-Props := TSqlDBOdbcConnectionProperties.Create(
-  'Driver={MySQL ODBC 8.0 Driver};Server=localhost;Database=mydb',
-  '', 'user', 'pass');
+Props := TSqlDBOdbcConnectionProperties.Create('',
+  'Driver={MySQL ODBC 8.0 Driver};Server=localhost;Database=mydb;' +
+  'UID=user;PWD=pass', '', '');
 ```
 
 **Tips:**
@@ -545,24 +558,27 @@ Props := TSqlDBPostgresConnectionProperties.Create(...);
 WriteLn('Active connections: ', Props.ConnectionPoolCount);
 ```
 
-> **Note**: Connection pooling is automatic. The pool grows dynamically based on usage and is internally managed. There are no configurable max count or timeout properties.
+> **Note**: Connection pooling is automatic. The pool grows dynamically based on usage and is internally managed. There is no configurable max count. Set `ConnectionTimeOutMinutes` to recreate the connections which have been idle for too long.
 
 ### 8.10.2. Statement Caching
 
 ```pascal
-// Enable statement caching (True = cache)
-Stmt := Conn.NewStatementPrepared(SQL, True);
+// SQL with ? parameters is cached by most providers, for each connection
+Stmt := Conn.NewStatementPrepared(SQL, True);  // True = expect rows
 
 // Clear cache if needed
 Conn.ClearStatementCache;
+
+// Disable statement caching
+Props.UseCache := False;
 ```
 
 ### 8.10.3. Batch Operations
 
 ```pascal
 // Use ExecuteNoResult for multiple statements
-Conn.ExecuteNoResult('DELETE FROM TempTable');
-Conn.ExecuteNoResult('INSERT INTO TempTable SELECT * FROM Source');
+Props.ExecuteNoResult('DELETE FROM TempTable', []);
+Props.ExecuteNoResult('INSERT INTO TempTable SELECT * FROM Source', []);
 
 // Or use batch interface
 Batch := TRestBatch.Create(Server.Orm, TOrmCustomer);
@@ -592,7 +608,7 @@ var
 begin
   DataSet := TSqlDataSet.Create(Self);
   DataSet.Connection := Props;
-  DataSet.SQL.Text := 'SELECT * FROM Customer';
+  DataSet.CommandText := 'SELECT * FROM Customer';
   DataSet.Open;
 
   DBGrid1.DataSource.DataSet := DataSet;

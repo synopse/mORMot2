@@ -501,21 +501,17 @@ uses
 var
   Props: TSqlDBPostgresConnectionProperties;
   Conn: TSqlDBConnection;
-  Stmt: TSqlDBStatement;
+  Stmt: ISqlDBStatement;  // Interface - auto-released
 begin
   Props := TSqlDBPostgresConnectionProperties.Create(
     'localhost:5432', 'mydb', 'user', 'pass');
   Conn := Props.ThreadSafeConnection;
 
   Stmt := Conn.NewStatementPrepared('SELECT * FROM users WHERE id=?', true);
-  try
-    Stmt.Bind(1, 42);
-    Stmt.ExecutePrepared;
-    while Stmt.Step do
-      WriteLn(Stmt.ColumnUtf8(0));
-  finally
-    Stmt.Free;
-  end;
+  Stmt.Bind(1, 42);
+  Stmt.ExecutePrepared;
+  while Stmt.Step do
+    WriteLn(Stmt.ColumnUtf8(0));
 end;
 ```
 
