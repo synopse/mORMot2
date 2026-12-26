@@ -9506,7 +9506,7 @@ begin
       PRawUtf8(Data)^ := Text; // very common case
     ptGuid:
       if Text = '' then
-        FillZero(PHash128(@result)^)
+        FillZero(PHash128(Data)^)
       else
         result := RawUtf8ToGuid(Text, PGuid(Data)^);
     else if Cache.Kind = rkFloat then

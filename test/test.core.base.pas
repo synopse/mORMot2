@@ -4557,6 +4557,7 @@ var
   g, g2: TGuid;
   h, h2: THash512Rec;
   pt: TRttiParserType;
+  rc: TRttiCustom;
 const
   Guid: TGuid = '{c9a646d3-9c61-4cb7-bfcd-ee2522c8f633}';
 begin
@@ -4574,6 +4575,11 @@ begin
   Check(IsEqualGuid(g2, Guid));
   Check(GuidToString(Guid) = '{C9A646D3-9C61-4CB7-BFCD-EE2522C8F633}');
   Check(IsEqualGuid(RawUtf8ToGuid(s), Guid));
+  rc := Rtti.RegisterType(TypeInfo(TGuid));
+  Check(rc.ValueSetText(@g, s));
+  Check(IsEqualGuid(g, Guid));
+  Check(rc.ValueSetText(@g, ''), 'void');
+  Check(IsNullGuid(g));
   Check(TrimGuid(s));
   CheckEqual(s, 'c9a646d39c614cb7bfcdee2522c8f633');
   FillZero(g);
