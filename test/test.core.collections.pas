@@ -530,11 +530,18 @@ begin
   result := integer(A) - integer(B);
 end;
 
+function SortIntegerDescending(const A, B): integer;
+begin
+  result := integer(B) - integer(A);
+end;
+
 procedure TTestCoreCollections.DoIListSorted;
 var
   li, ref: IList<integer>;
   i: integer;
   added: boolean;
+  a: TIntegerDynArray;
+  da: TDynArray;
 
   procedure CheckNotSorted;
   var
@@ -572,12 +579,35 @@ begin
   CheckNotSorted;
   li.Sort(OnCompareInteger, {descending=}true);
   CheckNotSorted;
+  li.Sort(@SortIntegerDescending);
+  CheckNotSorted;
   Check(li.TryFromBinary(ref.ToBinary));
   CheckNotSorted;
   li.Clear;
   li.Sort; // a void list is sorted
   Check(li.TryFromJson(ref.ToJson));
   CheckNotSorted;
+  // direct TDynArray process
+  da.InitSpecific(TypeInfo(TIntegerDynArray), a, ptInteger);
+  for i := 1 to 20 do
+    da.Add(i);
+  da.EnsureSorted;
+  Check(da.Sorted, 'ordered');
+  da.EnsureSorted(@SortIntegerDescending);
+  Check(not da.Sorted, 'descending');
+  da.EnsureSorted(@SortIntegerDescending);
+  Check(not da.Sorted, 'already descending');
+  da.EnsureSorted(@SortDynArrayInteger);
+  Check(da.Sorted, 'same compare');
+  da.SortRange(5, 15, @SortIntegerDescending);
+  Check(not da.Sorted, 'range');
+  da.Sort;
+  Check(da.Sorted, 'default');
+  da.SortRange(5, 15);
+  Check(da.Sorted, 'default range');
+  da.Compare := nil; // Sorted is about the supplied function
+  da.Sort(@SortIntegerDescending);
+  Check(da.Sorted, 'no compare');
 end;
 
 var

@@ -991,6 +991,9 @@ type
     procedure SetCompare(const aCompare: TDynArraySortCompare);
       {$ifdef HASINLINE}inline;{$endif}
     procedure SetNoFinalize(aValue: boolean);
+    /// fSorted is about the fCompare order - if any, otherwise about aCompare
+    function IsSortedCompare(const aCompare: TDynArraySortCompare): boolean;
+      {$ifdef HASINLINE}inline;{$endif}
     function FindIndex(const Item; aIndex: PIntegerDynArray;
       aCompare: TDynArraySortCompare): PtrInt;
       {$ifdef HASINLINE}inline;{$endif}
@@ -1270,6 +1273,7 @@ type
     /// sort the dynamic array items, using the Compare property function
     // - it will change the dynamic array content, and exchange all items
     // in order to be sorted in increasing order according to Compare function
+    // - it won't mark the array as Sorted if aCompare is not Compare
     procedure Sort(aCompare: TDynArraySortCompare = nil); overload;
     /// sort some dynamic array items, using the Compare property function
     // - this method allows to sort only some part of the items
@@ -1623,7 +1627,8 @@ type
     /// must be TRUE if the array is currently in sorted order according to
     // the compare function
     // - Add/Insert/Load*/Reverse methods will reset this property to false
-    // - Sort method will set this property to true
+    // - Sort method will set this property to true, unless it was called with
+    // another comparison function
     // - you MUST set this property to false if you modify the dynamic array
     // content in your code, so that Find() won't try to wrongly use binary
     // search in an unsorted array, and miss its purpose
@@ -8172,10 +8177,18 @@ begin
     until L >= R;
 end;
 
+function TDynArray.IsSortedCompare(
+  const aCompare: TDynArraySortCompare): boolean;
+begin
+  result := (not Assigned(aCompare)) or
+            (not Assigned(fCompare)) or
+            (@aCompare = @fCompare);
+end;
+
 procedure TDynArray.Sort(aCompare: TDynArraySortCompare);
 begin
   SortRange(0, Count - 1, aCompare);
-  fSorted := true;
+  fSorted := IsSortedCompare(aCompare);
 end;
 
 procedure QuickSortPtr(L, R: PtrInt; Compare: TDynArraySortCompare; V: PPointerArray);
@@ -8236,6 +8249,8 @@ begin
      (fValue <> nil) and
      (fValue^ <> nil) then
   begin
+    if not IsSortedCompare(aCompare) then
+      fSorted := false; // aCompare order is not fCompare order
     if fInfo.ArrayRtti <> nil then
       case fInfo.ArrayRtti.Parser of
         // call optimized sorting functions for most simple types
@@ -8314,10 +8329,10 @@ end;
 
 procedure TDynArray.EnsureSorted(aCompare: TDynArraySortCompare);
 begin
-  if IsSorted(aCompare) then
-    fSorted := true
-  else
-    Sort(aCompare);
+  if not IsSorted(aCompare) then
+    Sort(aCompare)
+  else if IsSortedCompare(aCompare) then
+    fSorted := true;
 end;
 
 procedure TDynArray.Sort(const aCompare: TOnDynArraySortCompare; aReverse: boolean);
