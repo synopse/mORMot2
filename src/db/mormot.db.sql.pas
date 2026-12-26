@@ -6499,7 +6499,8 @@ begin
   W.Add('{');
   for col := 0 to fColumnCount - 1 do
   begin
-    W.AddFieldName(ColumnName(col)); // add '"ColumnName":'
+    W.AddJsonString(ColumnName(col)); // add '"ColumnName":'
+    W.AddDirect(':');
     ColumnToJson(col, W);
     W.AddComma;
   end;
@@ -8605,7 +8606,8 @@ begin
   W.Add('{');
   for col := 0 to fColumnCount - 1 do
   begin
-    W.AddFieldName(fColumns[col].ColumnName); // add '"ColumnName":'
+    W.AddJsonString(fColumns[col].ColumnName); // add '"ColumnName":'
+    W.AddDirect(':');
     ColumnToJson(col, W);
     W.AddComma;
   end;

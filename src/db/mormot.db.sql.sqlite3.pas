@@ -819,7 +819,9 @@ begin
   W.Add('{');
   for col := 0 to fColumnCount - 1 do
   begin
-    W.AddProp(sqlite3.column_name(fStatement.Request, col)); // '"ColumnName":'
+    W.AddDirect('"');
+    W.AddJsonEscape(sqlite3.column_name(fStatement.Request, col));
+    W.AddDirect('"', ':'); // add '"ColumnName":'
     fStatement.FieldToJson(W,
       sqlite3.column_value(fStatement.Request, col), dsfForceBlobAsNull in fFlags);
     W.AddComma;
