@@ -2845,7 +2845,23 @@ const
 var
   server: TRestServerFullMemory;
   rec: RawUtf8;
+
+  procedure CheckArg(const Method: RawUtf8; Arg: PtrInt; const Typ: RawUtf8);
+  var
+    ctx: variant;
+  begin
+    ctx := ContextFromMethod(
+      TInterfaceFactory.Get(TypeInfo(IComplexCalculator)).FindMethod(Method)^);
+    CheckEqual(_Safe(ctx)^.A['args']^._[Arg]^.U['typeWrapper'], Typ, Method);
+  end;
+
 begin
+  // some records are known from their type name
+  CheckArg('TestBlob', 2, 'wCustomAnswer');
+  {$ifndef HASNOSTATICRTTI}
+  CheckArg('RecordCall', 0, 'wGuid');
+  CheckArg('RecordCall', 1, 'wRecord');
+  {$endif HASNOSTATICRTTI}
   // the nested array of a record registered from text has no TRttiCustom.Info
   Rtti.RegisterFromText(TypeInfo(TNestedOrder),
     'Id:Int64 Lines:[Sku:RawUtf8 Qty:integer] Extra:RawJson');
