@@ -2850,11 +2850,12 @@ begin
   ctxt.Info := ArgRtti;
   if ArgRtti.JsonLoad = nil then
     // fallback to raw record RTTI binary unserialization with Base64 encoding
-    ctxt.Valid := ctxt.ParseNext and
-              (ctxt.Value <> nil) and
-              (PCardinal(ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
-              BinaryLoadBase64(pointer(ctxt.Value + 3), ctxt.ValueLen - 3,
-                V, ctxt.Info.Info, {uri=}false, rkRecordTypes, {withcrc=}false)
+    ctxt.Valid := not (jpoRejectBinaryMagic in ctxt.Options) and
+      ctxt.ParseNext and
+      (ctxt.Value <> nil) and
+      (PCardinal(ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
+      BinaryLoadBase64(pointer(ctxt.Value + 3), ctxt.ValueLen - 3,
+        V, ctxt.Info.Info, {uri=}false, rkRecordTypes, {withcrc=}false)
   else
     // use direct TRttiJson unserialization
     TRttiJsonLoad(ArgRtti.JsonLoad)(V, ctxt);
