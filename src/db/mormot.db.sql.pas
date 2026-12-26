@@ -235,6 +235,7 @@ type
     // - for TSqlDBFirebirdStatement: used to store XSQLVAR.sqltype
     // - for TSqlDBDatasetStatement: indicates the TField class type, i.e.
     // 0=TField, 1=TLargeIntField, 2=TWideStringField
+    // - for TSqlDBProxyStatement: used to store the transmitted column type
     ColumnValueDBType: smallint;
     /// driver-specific encoding information
     // - for mormot.db.sql.oracle: used to store the ftUtf8 column encoding, i.e.
@@ -2190,7 +2191,8 @@ type
     dsfExpectResults,
     dsfForceBlobAsNull,
     dsfForceDateWithMS,
-    dsfShouldLogSQL);
+    dsfShouldLogSQL,
+    dsfGuessColumnType);
   /// store TSqlDBStatement internal flags
   // - exposed as boolean properties for mORMot 1 and existing code compatibility
   TSqlDBStatementFlags = set of TSqlDBStatementFlag;
@@ -2760,6 +2762,12 @@ type
     // - used internally by the implementation units, e.g. for errors logging
     property SqlCurrent: RawUtf8
       read GetSqlCurrent;
+    /// how FetchAllToBinary() handles SQLite3 expressions, with no column type
+    // - by default, each value is stored with its own type
+    // - set to TRUE to use the type of the first row for all of them, as
+    // mormot.db.proxy does for its older clients
+    property GuessColumnType: boolean
+      index dsfGuessColumnType read GetFlag write SetFlag;
   published
     /// the prepared SQL statement, as supplied to Prepare() method
     property Sql: RawUtf8
@@ -6775,6 +6783,10 @@ begin
            (currentRow = 0) and
            Step then
           ft := ColumnType(f, @fieldsize); // e.g. SQLite3 -> fetch and guess
+        if (currentRow > 0) and
+           (fDbms = dSQLite) and
+           not (dsfGuessColumnType in fFlags) then
+          ft := ftUnknown; // this was only the type of the current row
         coltypes[f] := ft;
         W.Write1(ord(ft));
         W.WriteVarUInt32(fieldsize);
@@ -7772,6 +7784,7 @@ begin
   if result <> nil then
   begin
     stmt.Reset; // process outside the lock
+    stmt.GuessColumnType := false; // may have been set by its previous owner
     exit;       // return the cached statement
   end;
   // not in cache (or not cacheable) -> prepare now
