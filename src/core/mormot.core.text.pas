@@ -1519,18 +1519,15 @@ var
 
 /// convert a string into its INTEGER Curr64 (value*10000) representation
 // - this type is compatible with currency memory mapping with PInt64(@Curr)^
-// - fast conversion, using only integer operations
+// - using only integer ops: use StrToCurr64Exp() for the scientific notation
 // - if NoDecimal is defined, will be set to TRUE if there is no decimal, AND
 // the returned value will be an Int64 (not a PInt64(@Curr)^)
-// - any exponent is ignored: use StrToCurr64Exp() for the scientific notation
 function StrToCurr64(P: PUtf8Char; NoDecimal: PBoolean = nil): Int64;
 
 /// convert a string with an optional exponent into its INTEGER Curr64 value
 // - e.g. '1.23456789E7', as written from a double, returns 123456789000 whereas
-// StrToCurr64() ignores the exponent and returns 12345
-// - returns the same value as StrToCurr64() if there is no exponent
-// - otherwise, its decimal digits are used with no temporary double, then the
-// result is rounded to 4 decimals, or set to the closest limit if out of range
+// StrToCurr64() ignores the exponent and returns 12345 (i.e. 1.2345 as currency)
+// - result is rounded to 4 decimals, or set to the closest limit if out of range
 function StrToCurr64Exp(P: PUtf8Char): Int64;
 
 /// convert a string into its currency representation

@@ -418,7 +418,7 @@ type
   TUserDto = packed record      // its DTO — some field names differ on purpose
     Id: Int64;                  // <- ID, i.e. the primary key: also paired by AutoMap
     Email: RawUtf8;             // <- LogonName
-    Name: RawUtf8;             // <- DisplayName
+    Name: RawUtf8;              // <- DisplayName
     YearOfBirth: integer;       // <- same name: AutoMap pairs it for free
   end;
 

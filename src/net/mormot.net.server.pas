@@ -931,6 +931,7 @@ const
     [],
     [hsrHttp10]);
 
+  /// a convenient constant of '0'#13#10#13#10 to end HTTP chunking
   LAST_CHUNK: array[0..4] of byte = (ord('0'), 13, 10, 13, 10);
 
 /// some pre-computed CryptCertOpenSsl[caaRS256].New key for Windows

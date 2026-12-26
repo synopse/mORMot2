@@ -6722,17 +6722,15 @@ end;
 
 procedure TDocVariantData.InternalUniqueNames;
 var
-  n: TDACnt;
+  cnt: TDACnt;
 begin
   if VName = nil then
     exit;
-  // copies by reference share both arrays, so are modified in-place - but copies
-  // by value or the rows of a resultset only share VName[], not their VValue[]
-  n := PDACnt(PAnsiChar(pointer(VName)) - _DACNT)^;
-  if (n = PDACnt(PAnsiChar(pointer(VValue)) - _DACNT)^) and
-     ((n = 1) or
+  cnt := PDACnt(PAnsiChar(pointer(VName)) - _DACNT)^;
+  if (cnt = PDACnt(PAnsiChar(pointer(VValue)) - _DACNT)^) and
+     ((cnt = 1) or
       Has(dvoValueCopiedByReference)) then
-    exit;
+    exit; // no need to make private dynamic arrays copy
   EnsureUnique(VName);
   EnsureUnique(VValue);
 end;
