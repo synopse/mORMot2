@@ -1375,6 +1375,35 @@ var
     end;
   end;
 
+  procedure TestCopyRows;
+  var
+    source, dest: TSqlDBSQLite3ConnectionProperties;
+    rows: ISqlDBRows;
+  begin
+    source := TSqlDBSQLite3ConnectionProperties.Create(
+      SQLITE_MEMORY_DATABASE_NAME, '', '', '');
+    dest := TSqlDBSQLite3ConnectionProperties.Create(
+      SQLITE_MEMORY_DATABASE_NAME, '', '', '');
+    try
+      // SQLite3 stores 80 as INTEGER and 19.95 as REAL in a DECIMAL column
+      source.ExecuteNoResult(
+        'create table Invoice(Amount decimal(12,2),Note text)', []);
+      source.ExecuteNoResult(
+        'insert into Invoice values (80,null),(19.95,''paid'')', []);
+      dest.MainConnection.Connect;
+      rows := source.Execute('select Amount,Note from Invoice', []);
+      CheckEqual(dest.MainConnection.NewTableFromRows(
+        'Copy', rows.Instance, {withintransaction=}true), 2);
+      rows := dest.Execute('select Amount,Note from Copy', []);
+      CheckEqual(TrimU(rows.FetchAllAsJson({expand=}true)),
+        '[{"Amount":80,"Note":null},{"Amount":19.95,"Note":"paid"}]');
+      rows := nil;
+    finally
+      dest.Free;
+      source.Free;
+    end;
+  end;
+
 var
   Server: TSqlDBServerAbstract;
 const
@@ -1382,6 +1411,7 @@ const
 begin
   Run(BatchFromOtherThread, self, 'BatchFromOtherThread', true, false);
   Run(ExternalDuckDB, self, 'External DuckDB', true, false);
+  TestCopyRows;
   Props := TSqlDBSQLite3ConnectionProperties.Create('test.db3', '', '', '');
   try
     DoTest(Props, 'raw Props');
