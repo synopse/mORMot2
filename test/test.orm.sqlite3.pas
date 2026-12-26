@@ -1580,6 +1580,7 @@ var
   ClientDist: TRestClientUri;
   json: RawUtf8;
 begin
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // requires remote ORM
   V := TOrmPeople.Create;
   VA := TOrmPeopleArray.Create;
   VO := TOrmPeopleObject.Create;

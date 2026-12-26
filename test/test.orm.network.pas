@@ -317,6 +317,7 @@ procedure TTestClientServerAccess._TRestHttpServer;
 var
   bak: boolean;
 begin
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // requires remote ORM
   Model := TOrmModel.Create([TOrmPeople], 'root');
   Check(Model <> nil);
   Check(Model.GetTableIndex('people') >= 0);
@@ -355,6 +356,7 @@ procedure TTestClientServerAccess._TRestHttpClient;
 var
   Resp: TOrmTable;
 begin
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // requires remote ORM
   Client := TRestHttpClient.Create('127.0.0.1', HTTP_DEFAULTPORT, Model, fHttps);
   AddConsole('using %', [Client]);
   (Client as TRestHttpClientGeneric).Compression := [];

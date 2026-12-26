@@ -351,6 +351,7 @@ var
   List: IList<TOrmTest>;
   {$endif ORMGENERICS}
 begin
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // tests expects remote access
   Model := TOrmModel.Create([TOrmTest]);
   try
     DeleteFile(WorkDir + 'fullmem.data');

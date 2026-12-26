@@ -2100,6 +2100,7 @@ const
 {$endif NOSQLITE3STATIC}
 
 begin
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // tests expects remote access
   DeleteFile('testpass.db3');
   Model := TOrmModel.Create([TOrmPeople]);
   try

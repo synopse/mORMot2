@@ -491,6 +491,7 @@ procedure TTestMultiThreadProcess.CreateThreadPool;
 var
   i: integer;
 begin
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // requires remote ORM
   fModel := TOrmModel.Create([TOrmPeople]);
   fThreads := TSynObjectList.Create;
   for i := 1 to fMaxThreads do

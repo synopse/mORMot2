@@ -2596,6 +2596,14 @@ const
   SERVERDEFAULTMONITORLEVELS: TRestServerMonitorLevels =
     [mlUri, mlTables, mlMethods, mlInterfaces, mlSQLite3];
 
+var
+  /// the default TRestServer.Options set by TRestServer.Create
+  // - breaking change: since mORMot 2.5, weak remote ORM access is disabled,
+  // so to re-enable the previous unsafe behavior, set before TRestServer.Create:
+  // ! exclude(RestServerOptionsDefault, rsoNoTableURI);
+  RestServerOptionsDefault: TRestServerOptions = [
+    rsoNoTableURI];
+
 
 function ToText(res: TOnAuthenticationFailedReason): PShortString; overload;
 function ToText(n: TRestNode): PShortString; overload;
@@ -6513,8 +6521,9 @@ begin
   fPublishedMethodAuthIndex := -1;
   fPublishedMethodBatchIndex := -1;
   // setup default mORMot authentication schemes (if specified)
+  fOptions := RestServerOptionsDefault; // roNoTableURI (no remote ORM) by default
   if fModel.TablesMax < 0 then // before AuthenticationRegister() User+Group add
-    fOptions := [rsoNoTableURI, rsoNoInternalState]; // no table/state to send
+    fOptions := fOptions + [rsoNoTableURI, rsoNoInternalState];
   if aHandleUserAuthentication then
   begin
     AuthenticationRegister(TRestServerAuthenticationDefault);
