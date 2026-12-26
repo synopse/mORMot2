@@ -1652,6 +1652,27 @@ begin
       end;
       NotifyTestSpeed('%', [OpenApiName[i]], 0, length(dto) + length(client), @timer);
     end;
+  // deduplicate only inlined types with the very same simple fields
+  oa := TOpenApiParser.Create('Report', [opoDtoNoReduceNested]);
+  try
+    oa.ParseJson('{"openapi":"3.0.0","info":{"title":"Report","version":"1"},' +
+      '"paths":{},"components":{"schemas":{"Report":{"type":"object",' +
+      '"properties":{"done":{"type":"object","properties":{' +
+      '"description":{"type":"string"}}},"target":{"type":"object",' +
+      '"properties":{"address":{"type":"string"}}},' +
+      '"next":{"type":"object","properties":{' +
+      '"description":{"type":"string"}}},' +
+      '"owner":{"type":"object","properties":{' +
+      '"user_id":{"type":"string"}}},' +
+      '"author":{"type":"object","properties":{' +
+      '"userId":{"type":"string"}}}}}}}}');
+    dto := oa.GenerateDtoUnit;
+    CheckEqual(CountOccurrences('Description: RawUtf8;', dto), 1, 'same');
+    CheckEqual(CountOccurrences('Address: RawUtf8;', dto), 1, 'other');
+    CheckEqual(CountOccurrences('UserId: RawUtf8;', dto), 2, 'JSON names');
+  finally
+    oa.Free;
+  end;
   // YAML dispatch smoke test: TOpenApiParser must produce identical output
   // for a YAML spec and its JSON counterpart when consumed via ParseYaml/
   // ParseFile. Covers the spec-approved invariant behind mopenapi's .yaml
