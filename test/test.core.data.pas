@@ -6616,6 +6616,17 @@ begin
   d.Sort; // sort by key names
   CheckEqual(d.Json, '{"one":1,"three":[5,6,7,"huit"],"two":2}');
   CheckEqual(d.I['two'], 2); // faster O(log(n)) lookup after Sort
+  d.Update(DocDict(['four', 4]));
+  Check(d.Exists('four'), 'update dict');
+  d.Sort;
+  d.Update(['five', 5]);
+  Check(d.Exists('five'), 'update array');
+  d.Sort;
+  d.Merge(DocDict(['six', 6]));
+  Check(d.Exists('six'), 'merge');
+  d.Sort;
+  d.Json := '{"z":1,"a":2}';
+  Check(d.Exists('a'), 'json');
   CheckEqual(l2.Json, '[{"a":0,"b":20},{},{"a":2,"b":22}]', 'd copy');
   l3 := l2.Reduce(['a', 'b']);
   CheckEqual(l3.Json, '[{"a":0,"b":20},{"a":2,"b":22}]');

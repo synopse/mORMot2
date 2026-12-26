@@ -13890,6 +13890,7 @@ end;
 
 procedure TDocDict.FromJson(var context: TJsonParserContext);
 begin
+  fSorted := nil;
   JL_IDocAny(context, fValue, jtObjectStart);
 end;
 
@@ -14281,11 +14282,13 @@ end;
 
 procedure TDocDict.Update(const keyvalues: array of const);
 begin
+  fSorted := nil;
   fValue^.Update(keyvalues);
 end;
 
 procedure TDocDict.Update(const source: IDocDict; addonlymissing: boolean);
 begin
+  fSorted := nil;
   if source <> nil then
     if fValue^.VCount = 0 then
       CopyFrom(source.Value^) // AddOrUpdateFrom() would share the values
@@ -14301,6 +14304,7 @@ end;
 
 procedure TDocDict.Merge(const source: IDocDict);
 begin // MergeObject() work with fPathDelim=#0
+  fSorted := nil;
   if source <> nil then
     fValue^.MergeObject(PVariant(source.Value)^, fPathDelim);
 end;
