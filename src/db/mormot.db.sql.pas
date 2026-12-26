@@ -3415,19 +3415,18 @@ begin
   begin
     if not p.ParseNextAny then
       exit; // input parsing error
-    case ParamType of
-      ftUtf8: // SQL single-quoted string
-        QuotedStr(p.Value, p.ValueLen, '''', Values[i]);
-      ftDate: // normalize
-        DateTimeToIso8601Var(Iso8601ToDateTimePUtf8Char(p.Value, p.ValueLen),
-          {expanded=}true, DateMS, TimeSeparator, '''', Values[i]);
+    if p.Value = nil then
+      Values[i] := NULL_STR_VAR // null for any ParamType
     else
-      if (p.Value = '') and
-         not p.WasString then
-        Values[i] := NULL_STR_VAR
+      case ParamType of
+        ftUtf8: // SQL single-quoted string
+          QuotedStr(p.Value, p.ValueLen, '''', Values[i]);
+        ftDate: // normalize
+          DateTimeToIso8601Var(Iso8601ToDateTimePUtf8Char(p.Value, p.ValueLen),
+            {expanded=}true, DateMS, TimeSeparator, '''', Values[i]);
       else
         FastSetString(Values[i], p.Value, p.ValueLen);
-    end;
+      end;
   end;
   result := true;
 end;
