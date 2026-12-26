@@ -887,6 +887,7 @@ end;
 
 procedure TTestBidirectionalRemoteConnection._TRecordVersion;
 begin
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // requires remote ORM
   TestMasterSlaveRecordVersion(Self, 'ws.db3');
 end;
 

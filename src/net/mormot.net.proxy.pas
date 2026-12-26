@@ -7551,7 +7551,8 @@ begin
         started := p.Start([interpreter, arg], block, ExtractFilePath(script), opt);
       if not started then
       begin
-        fLog.Add.Log(sllWarning, 'OnCgi: could not start %', [script], self);
+        fLog.Add.Log(sllLastError, 'OnCgi: could not start % using %',
+          [script, interpreter], self);
         exit;
       end;
       inc(one.fCgiCount);

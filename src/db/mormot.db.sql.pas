@@ -904,7 +904,7 @@ type
     /// create a TDocVariant custom variant containing all columns values
     // - will create a "fast" TDocVariant object instance with all fields
     // - see also FetchAllToDocVariantArray() method
-    procedure RowDocVariant(out aDocument: variant;
+    procedure RowDocVariant(var aDocument: variant;
       aOptions: TDocVariantOptions = JSON_FAST);
     /// return the associated statement instance
     function Instance: TSqlDBStatement;
@@ -2657,7 +2657,7 @@ type
     /// create a TDocVariant custom variant containing all columns values
     // - will create a "fast" TDocVariant object instance with all fields
     // - see also FetchAllToDocVariantArray() method
-    procedure RowDocVariant(out aDocument: variant;
+    procedure RowDocVariant(var aDocument: variant;
       aOptions: TDocVariantOptions = JSON_FAST); virtual;
     /// return a special CURSOR Column content as a mormot.db.sql result set
     // - Cursors are not handled internally by mORMot, but some databases (e.g.
@@ -7239,7 +7239,7 @@ begin
   TSynVarData(result).VAny  := self;
 end;
 
-procedure TSqlDBStatement.RowDocVariant(out aDocument: variant;
+procedure TSqlDBStatement.RowDocVariant(var aDocument: variant;
   aOptions: TDocVariantOptions);
 var
   n, F: PtrInt;
@@ -7254,6 +7254,7 @@ begin
     names[F] := ColumnName(F);
     ColumnToVariant(F, values[F], {forceutf8=}true);
   end;
+  VarClear(aDocument); // "out variant" may be buffy on some compilers
   TDocVariantData(aDocument).InitObjectFromVariants(names, values, aOptions);
 end;
 

@@ -20876,17 +20876,20 @@ var
 begin
   {$ifdef OSWINDOWS}
   python := FileSearch('python.exe', GetSystemEnvString('PATH'));
-  if FileSize(python) = 0 then
-    python := ''; // e.g. the Microsoft Store alias stub in WindowsApps
+  if FileSize(python) <= 0 then
+    python := ''; // ignore Microsoft Store alias stubs
   {$else}
   python := POSIX_PYTHON;
   {$endif OSWINDOWS}
-  if not FileIsExecutable(python) then
+  if not FileIsExecutable(python) or
+     (TrimU(RunRedirect(MakeString(['"', python, '" -I -S -c "print(1234567)"']),
+       @exitcode, nil, 3000)) <> '1234567') or
+     (exitcode <> 0) then
   begin
-    AddConsole('HttpCgi skipped: Python 3 interpreter not found');
+    AddConsole('HttpCgi skipped: no working Python 3 interpreter');
     exit;
   end;
-  dir := EnsureDirectoryExists(TempDir + 'cgi scripts');
+  dir := EnsureDirectoryExists(TempDir + 'cgi-scripts');
   scriptfile := dir + 'test.py';
   FileFromString(SCRIPT, scriptfile);
   Check(FileFromString(SCRIPT, scriptfile));

@@ -229,7 +229,7 @@ type
 
   /// a test value object, used by IUserRepository/ISmsSender interfaces
   // - to test stubing/mocking implementation pattern
-  TUser = record
+  TUser = packed record
     Name: RawUtf8;
     Password: RawUtf8;
     MobilePhoneNumber: RawUtf8;
@@ -351,6 +351,7 @@ type
   protected
     fMain: TRestClientDBNamed;
     procedure Setup; override;
+    procedure CleanUp; override;
     procedure Test(const Inst: TTestServiceInstances; Iterations: Cardinal = 700);
     procedure TestHttp(aClient: TRestClientDBNamed; const port: RawUtf8);
     procedure ClientTest(aClient: TRestClientDBNamed; aRouting: TRestServerUriContextClass;
@@ -432,11 +433,20 @@ var
 
 procedure TTestServiceOrientedArchitecture.Setup;
 begin
+  exclude(JSONPARSER_SERVICE, jpoRejectBinaryMagic);
+  Rtti.RegisterFromText(TypeInfo(TUser), 'name,pwd,phone:RawUtf8 id: Integer');
   inherited Setup;
   {$ifdef OSANDROID}
   AndroidTestThreadID := PtrUInt(GetCurrentThreadID);
   {$endif OSANDROID}
 end;
+
+procedure TTestServiceOrientedArchitecture.CleanUp;
+begin
+  inherited Cleanup;
+  include(JSONPARSER_SERVICE, jpoRejectBinaryMagic);
+end;
+
 
 { TServiceCalculator }
 
@@ -2681,7 +2691,7 @@ begin
     Reject('/OpenApiTest/Add', '{}');
     // "result" is always there if the instance has some "id"
     Ask('/OpenApiThread/Next', '{"n":1}', FormatUtf8(
-      '{"result":{"Result":2},"id":%}', [PtrUInt(GetCurrentThreadId)]));
+      '{"result":{"Result":2},"id":%}', [TID(PtrUInt(GetCurrentThreadId))]));
     Reject('/OpenApiThread/Next', '{"Result":2}');
     Reject('/OpenApiThread/Next', '{"result":{"Result":2}}');
     Reject('/OpenApiThread/Next', '{"result":{"Result":2},"id":"1"}');
