@@ -1471,6 +1471,9 @@ var
   end;
 
   procedure TestSqlRights(aClient: TRestClientUri);
+  var
+    batch: RawUtf8;
+    options: TRestServerOptions;
 
     procedure CheckSql(sql: RawUtf8; expected: integer);
     begin
@@ -1487,6 +1490,26 @@ var
     CheckSql('with t as (select ID from People where ID<0) ' +
       'replace into People(ID) select ID from t returning ID', HTTP_BADREQUEST);
     CheckSql('select LogonName from AuthUser', HTTP_NOTALLOWED);
+    CheckSql('select ID from People union select ID from AuthUser',
+      HTTP_NOTALLOWED);
+    CheckSql('select (select ID from AuthUser limit 1) from People',
+      HTTP_NOTALLOWED);
+    CheckEqual(aClient.Uri('root?sql=select%20ID%20from%20People%20union%20' +
+      'select%20ID%20from%20AuthUser', 'GET'), HTTP_NOTALLOWED);
+    CheckEqual(aClient.Uri('root/People?where=0%20union%20select%20ID%20from%20AuthUser',
+      'GET'), HTTP_NOTALLOWED);
+    batch := '["PUT@AuthUser",{"ID":1,"LogonName":"Admin"}]';
+    UniqueRawUtf8(batch);
+    CheckEqual(aClient.Uri('root/batch', 'POST', nil, nil, @batch),
+      HTTP_SERVERERROR, 'multi-table batch must respect PUT rights');
+    options := Client.Server.Options;
+    Client.Server.Options := options + [rsoNoTableURI];
+    try
+      CheckEqual(aClient.Uri('root/batch', 'POST'), HTTP_BADREQUEST);
+      CheckEqual(aClient.Uri('root/People', 'GET'), HTTP_BADREQUEST);
+    finally
+      Client.Server.Options := options;
+    end;
     CheckSql('select /* from People */ ID from AuthUser', HTTP_NOTALLOWED);
     CheckSql('explain select * from People', HTTP_NOTALLOWED);
     CheckSql('pragma table_info(People);select * from People', HTTP_NOTALLOWED);

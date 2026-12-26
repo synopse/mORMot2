@@ -9292,6 +9292,37 @@ var
   req: THttpServerRequest;
   bak: boolean;
 
+  procedure CheckGzipLimit;
+  var
+    enc: THttpSocketCompressRec;
+    http: THttpRequestContext;
+  begin
+    CheckEqual(MaximumAllowedContentLengthDefault, 64 shl 20, 'maxContent');
+    FillCharFast(http, SizeOf(http), 0);
+    http.ResetZero;
+    enc.Func := CompressGZip;
+    enc.Name := 'gzip';
+    http.ContentEncoding := @enc;
+    http.Content := RawUtf8OfChar('x', 64);
+    CompressGZip(http.Content, true);
+    Check(length(http.Content) < 63, 'gzip<63');
+    http.ContentMaxSize := 63; // small test, no costly allocation
+    try
+      try
+        http.UncompressData;
+        Check(false, 'gzip must respect the inflated size limit');
+      except
+        on E: ESizeOverflow do
+          Check(true);
+      end;
+      http.ContentMaxSize := 64;
+      http.UncompressData;
+      CheckEqual(http.ContentLength, 64);
+    finally
+      http.Reset;
+    end;
+  end;
+
   procedure CheckFileStatus(const Headers: RawUtf8; Status: integer);
   var
     outheaders: RawUtf8;
@@ -9466,6 +9497,7 @@ var
   end;
 
 begin
+  CheckGzipLimit;
   // validate method names and HTTP status codes or schemes
   Check(ToMethod('') = mNone);
   Check(ToMethod('toto') = mNone);

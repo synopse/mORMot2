@@ -188,11 +188,26 @@ var
   IDs: TIDDynArray;
   i: integer;
   bak: boolean;
+  call: TRestUriParams;
 begin
   Model := TOrmModel.Create([TOrmBatchDelete]);
   try
     Server := TRestServerFullMemory.Create(Model);
     try
+      Check(rsoNoTableURI in Server.Options, 'remote ORM disabled by default');
+      call.Init('root/BatchDelete', 'GET', '', '');
+      Server.Uri(call);
+      CheckEqual(call.OutStatus, HTTP_BADREQUEST);
+      call.Init('root', 'GET', '', 'select ID from BatchDelete');
+      Server.Uri(call);
+      CheckEqual(call.OutStatus, HTTP_BADREQUEST);
+      call.Init('root/batch', 'POST', '', '[]');
+      Server.Uri(call);
+      CheckEqual(call.OutStatus, HTTP_BADREQUEST);
+      call.Init('root/timestamp', 'GET', '', '');
+      Server.Uri(call);
+      CheckEqual(call.OutStatus, HTTP_SUCCESS);
+      CheckEqual(call.OutInternalState, 0);
       Rec := TOrmBatchDelete.Create;
       try
         for i := 1 to 128 do
@@ -347,12 +362,14 @@ var
   T: TOrmTable;
   c: PtrInt;
   json: RawUtf8;
+  options: TRestServerOptions;
   {$ifdef ORMGENERICS}
   List: IList<TOrmTest>;
   {$endif ORMGENERICS}
 begin
-  exclude(RestServerOptionsDefault, rsoNoTableURI); // tests expects remote access
   Model := TOrmModel.Create([TOrmTest]);
+  options := RestServerOptionsDefault;
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // tests expects remote access
   try
     DeleteFile(WorkDir + 'fullmem.data');
     Check(not FileExists(WorkDir + 'fullmem.data'));
@@ -638,6 +655,7 @@ begin
       Server.Free;
     end;
   finally
+    RestServerOptionsDefault := options;
     Model.Free;
   end;
 end;

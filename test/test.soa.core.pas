@@ -432,7 +432,21 @@ var
 {$endif OSANDROID}
 
 procedure TTestServiceOrientedArchitecture.Setup;
+var
+  a: TRawUtf8DynArray;
+  json: RawUtf8;
 begin
+  Check(jpoRejectBinaryMagic in JSONPARSER_SERVICE);
+  SetLength(a, 1);
+  a[0] := 'one';
+  json := '["' + BinToBase64WithMagic(
+    DynArraySave(a, TypeInfo(TRawUtf8DynArray))) + '"]';
+  Check(LoadJson(a, json, TypeInfo(TRawUtf8DynArray),
+    JSONPARSER_SERVICE - [jpoRejectBinaryMagic]), 'trusted binary JSON');
+  Check(not LoadJson(a, json, TypeInfo(TRawUtf8DynArray),
+    JSONPARSER_SERVICE), 'reject binary JSON in services');
+  Check(LoadJson(a, '["one"]', TypeInfo(TRawUtf8DynArray),
+    JSONPARSER_SERVICE), 'plain JSON still allowed');
   exclude(JSONPARSER_SERVICE, jpoRejectBinaryMagic);
   Rtti.RegisterFromText(TypeInfo(TUser), 'name,pwd,phone:RawUtf8 id: Integer');
   inherited Setup;
