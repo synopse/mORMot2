@@ -2492,6 +2492,12 @@ begin
           exit;
         end;
       end;
+  // update all hash tables once checked, just before aRec values are used
+  for f := 0 to length(fUnique) - 1 do
+    with fUnique[f] do
+      if (aFields = nil) or
+         FieldBitGet(aFields^, PropInfo.PropertyIndex) then
+        Hasher.HashUpdate(aUpdateIndex, @aRec, fLastFindHashCode);
   result := true;
 end;
 

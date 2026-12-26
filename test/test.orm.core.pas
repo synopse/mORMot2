@@ -110,6 +110,8 @@ type
   /// this test case will test some generic classes
   // defined and implemented in the mormot.orm.core.pas unit
   TTestOrmCore = class(TSynTestCase)
+  protected
+    procedure DoUniqueUpdate;
   published
     /// test the TOrm class
     // - especially SQL auto generation, or JSON export/import
@@ -134,6 +136,17 @@ type
     fName: RawUtf8;
   published
     property Name: RawUtf8 read fName write fName stored AS_UNIQUE;
+  end;
+
+  TOrmUniqueUpdate = class(TOrm)
+  protected
+    fCode: integer;
+    fName: RawUtf8;
+  published
+    property Code: integer
+      read fCode write fCode stored AS_UNIQUE;
+    property Name: RawUtf8
+      read fName write fName stored AS_UNIQUE;
   end;
 
   TOrmJson = class(TOrm)
@@ -303,6 +316,113 @@ begin
     end;
   finally
     Model.Free;
+  end;
+end;
+
+procedure TTestOrmCore.DoUniqueUpdate;
+const
+  MAX = 1000; // enough for some hash collisions
+var
+  server: TRestServerFullMemory;
+  rec: TOrmUniqueUpdate;
+  batch: TRestBatch;
+  ids: TIDDynArray;
+  i: integer;
+
+  procedure CheckRow(id, code: integer; const name: RawUtf8);
+  begin
+    Check(server.Orm.Retrieve('Code=?', [], [code], rec), 'code');
+    CheckEqual(rec.IDValue, id);
+    Check(server.Orm.Retrieve('Name=?', [], [name], rec), 'name');
+    CheckEqual(rec.IDValue, id);
+    CheckEqual(rec.Code, code);
+    CheckEqual(rec.Name, name);
+  end;
+
+begin
+  server := TRestServerFullMemory.CreateWithOwnModel([TOrmUniqueUpdate]);
+  try
+    rec := TOrmUniqueUpdate.Create;
+    try
+      for i := 1 to MAX do
+      begin
+        rec.Code := i;
+        rec.Name := Make(['old', i]);
+        CheckEqual(server.Orm.Add(rec, true), i);
+      end;
+      // update one or both UNIQUE fields
+      for i := 1 to MAX do
+      begin
+        Check(server.Orm.Retrieve(i, rec));
+        rec.Name := Make(['new', i]);
+        if i and 1 = 0 then
+          Check(server.Orm.Update(rec, 'Name'))
+        else
+        begin
+          rec.Code := i + MAX;
+          Check(server.Orm.Update(rec));
+        end;
+      end;
+      batch := TRestBatch.Create(server.Orm, TOrmUniqueUpdate, 100);
+      try
+        for i := 1 to 100 do
+        begin
+          rec.IDValue := i;
+          rec.Code := i + MAX * 2;
+          Check(batch.Update(rec, 'Code') >= 0);
+        end;
+        CheckEqual(server.Orm.BatchSend(batch, ids), HTTP_SUCCESS);
+      finally
+        batch.Free;
+      end;
+      for i := 1 to MAX do
+      begin
+        if i <= 100 then
+          CheckRow(i, i + MAX * 2, Make(['new', i]))
+        else
+          CheckRow(i, i + (i and 1) * MAX, Make(['new', i]));
+        Check(not server.Orm.Retrieve('Name=?', [], [Make(['old', i])], rec));
+      end;
+      // a rejected update should leave both fields untouched
+      Check(server.Orm.Retrieve(7, rec));
+      rec.Code := 0;
+      rec.Name := 'new8';
+      Check(not server.Orm.Update(rec), 'duplicate');
+      CheckRow(7, 7 + MAX * 2, 'new7');
+      CheckRow(8, 8 + MAX * 2, 'new8');
+      Check(not server.Orm.Retrieve('Code=?', [], [0], rec));
+      // only the previous values could be added
+      rec.Code := 0;
+      rec.Name := 'new7';
+      Check(server.Orm.Add(rec, true) <= 0, 'new7');
+      rec.Name := 'old7';
+      CheckEqual(server.Orm.Add(rec, true), MAX + 1);
+      CheckRow(MAX + 1, 0, 'old7');
+      // the updated rows could be deleted
+      for i := 1 to MAX do
+        Check(server.Orm.Delete(TOrmUniqueUpdate, i));
+      CheckEqual(server.Orm.TableRowCount(TOrmUniqueUpdate), 1);
+      CheckRow(MAX + 1, 0, 'old7');
+      // more than 65535 rows, i.e. with 32-bit indexes in the hash tables
+      for i := 1 to 66000 do
+      begin
+        rec.Code := i;
+        rec.Name := Make(['old', i + MAX]);
+        CheckEqual(server.Orm.Add(rec, true), MAX + 1 + i);
+      end;
+      for i := 65901 to 66000 do
+      begin
+        rec.IDValue := MAX + 1 + i;
+        rec.Name := Make(['new', i]);
+        Check(server.Orm.Update(rec, 'Name'));
+      end;
+      for i := 65901 to 66000 do
+        CheckRow(MAX + 1 + i, i, Make(['new', i]));
+    finally
+      rec.Free;
+    end;
+  finally
+    server.Free;
   end;
 end;
 
@@ -639,6 +759,7 @@ begin
   finally
     Model.Free;
   end;
+  DoUniqueUpdate;
 end;
 
 procedure TTestOrmCore._TOrm;
