@@ -6030,6 +6030,14 @@ begin
   fd := -1;
 end;
 
+procedure CloseValids(const fd: array of pcint);
+var
+  i: PtrInt;
+begin
+  for i := 0 to high(fd) do
+    CloseValid(fd[i]^);
+end;
+
 // set close-on-exec, and move a descriptor above stdin/stdout/stderr, so that
 // the dup2() calls in the child process won't overlap: the parent may have
 // closed its own standard descriptors, e.g. as a daemon
@@ -6076,10 +6084,10 @@ begin
             (fd[1] >= 0);
 end;
 
-function OpenNull: cint;
+function OpenNull(mode: cint = O_RDONLY): cint;
 begin
   result := EnsureCloseOnExec(FpOpen('/dev/null',
-              O_RDONLY {$ifdef OSLINUX} or O_CLOEXEC {$endif}));
+              mode {$ifdef OSLINUX} or O_CLOEXEC {$endif}));
 end;
 
 // close all descriptors >= lowfd, in the child process
@@ -6185,6 +6193,7 @@ var
   envpp: PPUtf8Char;
   nomask: TSigSet;
   dfl: SigactionRec;
+  nullin, nullerr: boolean;
 
   function ChildRedirect: boolean;
   begin
@@ -6194,7 +6203,7 @@ var
       if fpdup2(inp[0], 0) < 0 then
         exit;
     end
-    else if (nul >= 0) and
+    else if nullin and
             (fpdup2(nul, 0) < 0) then
       exit;
     if fpdup2(outp[1], 1) < 0 then
@@ -6204,25 +6213,21 @@ var
       if fpdup2(errp[1], 2) < 0 then
         exit;
     end
-    else if (roStderrMerge in options) and
-            (fpdup2(1, 2) < 0) then
+    else if roStderrMerge in options then
+    begin
+      if fpdup2(1, 2) < 0 then
+        exit;
+    end
+    else if nullerr and
+            (fpdup2(nul, 2) < 0) then
       exit;
     result := true;
   end;
 
   procedure CloseAll;
   begin
-    CloseValid(inp[0]);
-    CloseValid(inp[1]);
-    CloseValid(outp[0]);
-    CloseValid(outp[1]);
-    CloseValid(errp[0]);
-    CloseValid(errp[1]);
-    CloseValid(rep[0]);
-    CloseValid(rep[1]);
-    CloseValid(wake[0]);
-    CloseValid(wake[1]);
-    CloseValid(nul);
+    CloseValids([@inp[0], @inp[1], @outp[0], @outp[1], @errp[0], @errp[1],
+                 @rep[0], @rep[1], @wake[0], @wake[1], @nul]);
   end;
 
 begin
@@ -6290,14 +6295,21 @@ begin
   wake[1] := -1;
   outp[0] := -1;
   outp[1] := -1;
-  if (roStdinNull in options) and
-     not (roStdinPipe in options) then
+  nullin := (roStdinNull in options) and
+            not (roStdinPipe in options);
+  nullerr := (roStderrNull in options) and
+             (options * [roStderrPipe, roStderrMerge] = []);
+  if nullerr then
+    if nullin then
+      nul := OpenNull(O_RDWR)
+    else
+      nul := OpenNull(O_WRONLY)
+  else if nullin then
     nul := OpenNull;
   if not NewPipe(outp) or
      ((roStdinPipe in options) and
       not NewPipe(inp)) or
-     ((roStdinNull in options) and
-      not (roStdinPipe in options) and
+     ((nullin or nullerr) and
       (nul < 0)) or
      ((roStderrPipe in options) and
       not NewPipe(errp)) or
@@ -6346,11 +6358,7 @@ begin
     FpExit(127);
   end;
   // in the parent process: close the descriptors of the child
-  CloseValid(inp[0]);
-  CloseValid(outp[1]);
-  CloseValid(errp[1]);
-  CloseValid(rep[1]);
-  CloseValid(nul);
+  CloseValids([@inp[0], @outp[1], @errp[1], @rep[1], @nul]);
   if pid < 0 then
   begin
     CloseAll; // fork failed
@@ -6621,11 +6629,7 @@ begin
     until (fpWaitPid(fPid, nil, 0) >= 0) or // eventually reap the process
           (fpgeterrno <> ESysEINTR);
   end;
-  CloseValid(fStdin);
-  CloseValid(fStdout);
-  CloseValid(fStderr);
-  CloseValid(fWakeUpRead);
-  CloseValid(fWakeUpWrite);
+  CloseValids([@fStdin, @fStdout, @fStderr, @fWakeUpRead, @fWakeUpWrite]);
 end;
 
 procedure TExternalProcess.DoWakeUp;

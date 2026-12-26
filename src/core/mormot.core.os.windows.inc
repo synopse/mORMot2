@@ -5285,6 +5285,9 @@ begin
     CreatePipe(errr, errw, nil, 0)
   else if roStderrMerge in options then
     errw := outw
+  else if roStderrNull in options then
+      errw := CreateFileW('NUL', GENERIC_WRITE, FILE_SHARE_READ or FILE_SHARE_WRITE,
+        nil, OPEN_EXISTING, 0, 0)
   else
     errw := DuplicateStdHandle(STD_ERROR_HANDLE);
   flags := PIPE_NOWAIT;
@@ -5293,9 +5296,14 @@ begin
        not SetNamedPipeHandleState(inw, flags, nil, nil))) or
      ((roStdinPipe in options) and
       (inw = 0)) or
+     ((roStdinNull in options) and
+      (inr = 0)) or
      ((roStderrPipe in options) and
-      (errr = 0)) then
+      (errr = 0)) or
+     (errw = INVALID_HANDLE_VALUE) then
   begin
+    if errw = INVALID_HANDLE_VALUE then
+      errw := 0;
     CloseChildHandles;
     CloseValid(inw);
     CloseValid(outr);
