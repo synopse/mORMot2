@@ -350,6 +350,7 @@ type
   TTestServiceOrientedArchitecture = class(TSynTestCase)
   protected
     fMain: TRestClientDBNamed;
+    fIntercepted: array[TInterfaceMethodExecuteEventStep] of integer;
     procedure Setup; override;
     procedure Test(const Inst: TTestServiceInstances; Iterations: Cardinal = 700);
     procedure TestHttp(aClient: TRestClientDBNamed; const port: RawUtf8);
@@ -368,6 +369,8 @@ type
     procedure StackParamsJson(Ctxt: TOnInterfaceStubExecuteParamsJson);
     procedure StackParamsCheck(const I: IStackParams; const Context: RawUtf8);
     procedure FactoryGet(const Params: array of const);
+    procedure OnIntercept(Sender: TInterfaceMethodExecuteRaw;
+      Step: TInterfaceMethodExecuteEventStep);
     procedure InstanceGarbageCollection;
     /// validate OpenApiFromModel() against the actual requests and responses
     procedure OpenApi;
@@ -2762,9 +2765,16 @@ begin
   svc.ByPassAuthentication := false;
 end;
 
+procedure TTestServiceOrientedArchitecture.OnIntercept(
+  Sender: TInterfaceMethodExecuteRaw; Step: TInterfaceMethodExecuteEventStep);
+begin
+  inc(fIntercepted[Step]);
+end;
+
 procedure TTestServiceOrientedArchitecture.ServerSide;
 var
   Inst: TTestServiceInstances;
+  i: integer;
 begin
   fMain := NewClient(csServer);
   if fMain <> nil then
@@ -2806,6 +2816,13 @@ begin
     exit;
   Test(Inst);
   Test(Inst);
+  // the hooks are called once per request, even if the instance is reused
+  (fMain.Server.Services['Calculator'] as TServiceFactoryServer).
+    AddInterceptor(OnIntercept);
+  for i := 1 to 3 do
+    CheckEqual(fMain.URI('root/Calculator.Add?n1=1&n2=2', 'GET'), HTTP_SUCCESS);
+  CheckEqual(fIntercepted[smsBefore], 3, 'smsBefore');
+  CheckEqual(fIntercepted[smsAfter], 3, 'smsAfter');
   CodeGeneration;
 end;
 

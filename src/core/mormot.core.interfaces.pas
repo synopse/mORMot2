@@ -7527,8 +7527,11 @@ end;
 
 procedure TInterfaceMethodExecuteRaw.AddInterceptors(
   const Hook: TInterfaceMethodExecuteEventDynArray);
+var
+  i: PtrInt;
 begin
-  MultiEventMerge(fOnExecute, Hook);
+  for i := 0 to length(Hook) - 1 do
+    AddInterceptor(Hook[i]); // ignore duplicates, e.g. on a reused instance
 end;
 
 procedure TInterfaceMethodExecuteRaw.BeforeExecute;
