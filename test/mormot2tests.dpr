@@ -18,7 +18,9 @@ program mormot2tests;
 uses
   {$I ..\src\mormot.uses.inc} // follow FPC_X64MM or FPC_LIBCMM conditionals
   {$ifdef UNIX}
+  {$ifndef OSFREEBSD} // FPC RTL uses iconv_open but should be __bsd_iconv_open
   cwstring, // needed as fallback if ICU is not available
+  {$endif OSFREEBSD}
   {$endif UNIX}
   classes,
   sysutils,

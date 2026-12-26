@@ -7507,7 +7507,7 @@ begin
   finally
     env.Store.Done;
   end;
-  opt := [roWinNoProcessDetach, roCloseChildren, roStdinNull];
+  opt := [roWinNoProcessDetach, roCloseChildren, roStdinNull, roStderrNull];
   if Ctxt.InContent <> '' then
     opt := opt - [roStdinNull] + [roStdinPipe];
   // snapshot the route limit for both the reservation and the output pump
