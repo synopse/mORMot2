@@ -2120,7 +2120,7 @@ function ObjectToJsonFile(Value: TObject; const JsonFile: TFileName;
 // - complex values (e.g. dynamic array properties) will be returned as
 // TDocVariant after JSON conversion
 function GetValueObject(Instance: TObject; const Path: RawUtf8;
-  out Value: variant): boolean;
+  var Value: variant): boolean;
 
 /// unserialize most kind of content as JSON, using its RTTI, as saved by
 // TJsonWriter.AddRecordJson / RecordSaveJson
@@ -11642,10 +11642,11 @@ begin // we keep woHumanReadable in Options for proper comment and set generatio
 end;
 
 function GetValueObject(Instance: TObject; const Path: RawUtf8;
-  out Value: variant): boolean;
+  var Value: variant): boolean;
 var
   p: PRttiCustomProp;
 begin
+  VarClear(Value);
   result := GetInstanceByPath(Instance, Path, p);
   if result then
     p^.GetValueVariant(Instance, TVarData(Value), @JSON_[mFastFloat]);
