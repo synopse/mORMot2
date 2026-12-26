@@ -1482,6 +1482,19 @@ var
 
   begin // "User" has no reSql nor reSqlSelectWithoutTable right
     CheckSql('select ID from People limit 1', HTTP_SUCCESS);
+    CheckSql('select ID from People where(ID>0) limit 1', HTTP_SUCCESS);
+    CheckSql('select ID from People where/*comment*/ ID>0 limit 1', HTTP_SUCCESS);
+    CheckSql('select p.ID from People p, People as q where p.ID=q.ID limit 1',
+      HTTP_SUCCESS);
+    CheckSql('select AuthUser.ID from People p, AuthUser limit 1', HTTP_NOTALLOWED);
+    CheckSql('select AuthUser.ID from People as p, AuthUser limit 1',
+      HTTP_NOTALLOWED);
+    CheckSql('select AuthUser.ID from People WHEREfoo, AuthUser limit 1',
+      HTTP_NOTALLOWED);
+    CheckSql('select AuthUser.ID from People OFFSET, AuthUser limit 1',
+      HTTP_NOTALLOWED);
+    CheckEqual(aClient.Uri('root/People?select=AuthUser.ID%20from%20People%20p' +
+      '%2C%20AuthUser--', 'GET'), HTTP_NOTALLOWED);
     CheckSql('with t as (select ID from People) select count(*) from t',
       HTTP_NOTALLOWED);
     CheckSql('with t as ('#10'  select ID from People'#10')'#10 +
@@ -1513,6 +1526,16 @@ var
     CheckSql('select /* from People */ ID from AuthUser', HTTP_NOTALLOWED);
     CheckSql('explain select * from People', HTTP_NOTALLOWED);
     CheckSql('pragma table_info(People);select * from People', HTTP_NOTALLOWED);
+    try
+      if Check(aClient.SetUser('Supervisor', 'synopse')) then
+      begin
+        CheckSql('select 1', HTTP_SUCCESS); // reSqlSelectWithoutTable
+        CheckSql('select p.ID from People p limit 1', HTTP_SUCCESS);
+        CheckSql('select ID from UnknownTable limit 1', HTTP_NOTALLOWED);
+      end;
+    finally
+      Check(aClient.SetUser('User', 'synopse'));
+    end;
   end;
 
   procedure TestClientDist(ClientDist: TRestClientUri);

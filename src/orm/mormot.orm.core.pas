@@ -4159,7 +4159,10 @@ type
     function GetTablesFromSqlSelect(const SQL: RawUtf8): TOrmClassDynArray;
     /// try to retrieve one or several table index from a SQL statement
     // - naive search of '... FROM Table1,Table2' pattern in the supplied SQL
-    function GetTableIndexesFromSqlSelect(const SQL: RawUtf8): TIntegerDynArray;
+    // - Strict accepts bare table names with optional simple aliases, and
+    // rejects ambiguous table references for restricted remote SELECT requests
+    function GetTableIndexesFromSqlSelect(const SQL: RawUtf8;
+      Strict: boolean = false): TIntegerDynArray;
     /// check if the supplied URI matches the model's Root property
     // - allows sub-domains, e.g. if Root='root/sub1', then '/root/sub1/toto' and
     // '/root/sub1?n=1' will match, whereas '/root/sub1nope/toto' won't
@@ -9916,8 +9919,25 @@ begin
     result[i] := Tables[t[i]];
 end;
 
+function EndOfFrom(q: PUtf8Char): boolean;
+begin
+  result := true;
+  if q^ in [#0, ';'] then
+    exit;
+  if IdemPCharSep(q, 'WHERE|GROUP|ORDER|LIMIT|') >= 0 then
+    inc(q, 5)
+  else if IdemPChar(q, 'HAVING') then
+    inc(q, 6)
+  else
+  begin
+    result := false;
+    exit;
+  end;
+  result := (q^ in [#0, '(']) or (SqlBegin(q) <> q);
+end;
+
 function TOrmModel.GetTableIndexesFromSqlSelect(
-  const SQL: RawUtf8): TIntegerDynArray;
+  const SQL: RawUtf8; Strict: boolean): TIntegerDynArray;
 var
   p, beg: PUtf8Char;
   n: PtrInt;
@@ -9938,7 +9958,24 @@ begin
       AddInteger(result, n);
       p := SqlBegin(p);
       if p^ <> ',' then
-        exit;  // reached last table name
+      begin
+        if not Strict or EndOfFrom(p) then
+          exit;
+        if (PWord(p)^ and $dfdf = ord('A') + ord('S') shl 8) and
+           (SqlBegin(p + 2) <> p + 2) then // skip one alias (EnginePrepareMany)
+          p := SqlBegin(p + 2);
+        beg := p;
+        while tcIdentifier in TEXT_CHARS[p^] do
+          inc(p);
+        if p = beg then
+          break;
+        p := SqlBegin(p);
+        if p^ <> ',' then
+          if EndOfFrom(p) then
+            exit
+          else
+            break;
+      end;
       inc(p);
     until false;
   result := nil;

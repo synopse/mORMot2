@@ -3706,7 +3706,7 @@ end;
 procedure TRestServerUriContext.OrmGetNoTable(params: PUtf8Char);
 var
   sqlfields, sql: RawUtf8;
-  sqlisselect: boolean;
+  sqlisselect, strict: boolean;
   tableindexes: TIntegerDynArray;
   opt: TOrmWriterOptions;
   i: PtrInt;
@@ -3739,13 +3739,22 @@ begin
   begin
     if IdemPCharSep(SqlBegin(pointer(sql)), 'SELECT|WITH|') >= 0 then
     begin
-      if not (reSql in fCall^.RestAccessRights^.AllowRemoteExecute) and
+      strict := not (reSql in fCall^.RestAccessRights^.AllowRemoteExecute);
+      if strict and
          not IsSimpleSqlSelect(pointer(sql)) then
       begin
         fCall^.OutStatus := HTTP_NOTALLOWED;
         exit;
       end;
-      tableindexes := Server.fModel.GetTableIndexesFromSqlSelect(sql);
+      tableindexes := Server.fModel.GetTableIndexesFromSqlSelect(sql, strict);
+      if strict and
+         (tableindexes = nil) and
+         (PosSelectTable(pointer(sql)) <> nil) then
+      begin
+        // An unknown/ambiguous FROM is not a SELECT without a table.
+        fCall^.OutStatus := HTTP_NOTALLOWED;
+        exit;
+      end;
     end;
     if tableindexes = nil then // e.g. EXPLAIN, PRAGMA or VACUUM
     begin
@@ -3885,7 +3894,7 @@ var
       exit;
     if IsSimpleSqlSelect(pointer(sql)) then
     begin
-      ndx := Server.fModel.GetTableIndexesFromSqlSelect(sql);
+      ndx := Server.fModel.GetTableIndexesFromSqlSelect(sql, {strict=}true);
       result := (length(ndx) = 1) and
                 (ndx[0] = TableIndex);
     end;
