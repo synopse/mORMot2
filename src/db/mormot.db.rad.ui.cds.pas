@@ -488,6 +488,7 @@ begin
     SetProvider(fProvider);
   if fProvider.DataSet = self then
     ESqlDBException.RaiseUtf8('Circular %.OpenCursor', [self]);
+  fDataSet.KeepFieldDefs := false; // will retrieve the new field sizes
   inherited OpenCursor(InfoQuery);
 end;
 
