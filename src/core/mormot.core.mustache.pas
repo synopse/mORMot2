@@ -830,20 +830,23 @@ begin
     end;
   end;
   // call helper
-  if OwnValue <> nil then
-  begin
-    // result Value is owned by fTempProcessHelper[]
-    n := fContextCount + 4;
-    if length(fTempProcessHelper) < n then
-      SetLength(fTempProcessHelper, n);
-    OwnValue^ := @fTempProcessHelper[fContextCount - 1];
-    Helpers[helper].Event(variant(val), variant(OwnValue^^));
-    Value := OwnValue^^;
-  end
-  else
-    Helpers[helper].Event(variant(val), variant(Value));
-  if valFree then
-    VarClearProc(val);
+  try
+    if OwnValue <> nil then
+    begin
+      // result Value is owned by fTempProcessHelper[]
+      n := fContextCount + 4;
+      if length(fTempProcessHelper) < n then
+        SetLength(fTempProcessHelper, n);
+      OwnValue^ := @fTempProcessHelper[fContextCount - 1];
+      Helpers[helper].Event(variant(val), variant(OwnValue^^));
+      Value := OwnValue^^;
+    end
+    else
+      Helpers[helper].Event(variant(val), variant(Value));
+  finally
+    if valFree then
+      VarClearProc(val);
+  end;
   result := msSinglePseudo;
 end;
 

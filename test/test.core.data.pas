@@ -1172,6 +1172,15 @@ begin
   html := mustache.RenderJson('{}', nil, TSynMustache.HelpersGetStandardList);
   check((html <> '') and
         (TextToGuid(@html[2], @Guid) <> nil));
+  CheckEqual(TSynMustache.Parse('{{Upper name}} {{Lower name}}').
+    Render(_ObjFast(['name', 'Test']), nil, TSynMustache.HelpersGetStandardList),
+    'TEST test');
+  CheckEqual(TSynMustache.Parse('{{Upper Lower name}}').
+    Render(_ObjFast(['name', 'Test']), nil, TSynMustache.HelpersGetStandardList),
+    'TEST');
+  CheckEqual(TSynMustache.Parse('{{Upper name}} {{Lower name}} {{Upper name}}').
+    Render(_ObjFast(['name', 'Test']), nil, TSynMustache.HelpersGetStandardList),
+    'TEST test TEST');
   Rtti.RegisterFromText([
     TypeInfo(TMustacheColors), __TMustacheColors,
     TypeInfo(TMustacheLOR), __TMustacheLOR]);

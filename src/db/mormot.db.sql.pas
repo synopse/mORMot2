@@ -7254,7 +7254,7 @@ begin
     names[F] := ColumnName(F);
     ColumnToVariant(F, values[F], {forceutf8=}true);
   end;
-  VarClear(aDocument); // "out variant" may be buffy on some compilers
+  VarClear(aDocument); // "out variant" may be buggy on some compilers
   TDocVariantData(aDocument).InitObjectFromVariants(names, values, aOptions);
 end;
 
