@@ -144,6 +144,14 @@ type
       read fJson write fJson;
   end;
 
+  TOrmNullable = class(TOrm)
+  protected
+    fRate: TNullableFloat;
+  published
+    property Rate: TNullableFloat
+      read fRate write fRate;
+  end;
+
 { TTestOrmCore }
 
 procedure TTestOrmCore._TOrmModel;
@@ -658,6 +666,39 @@ const
     'with t as (select 1) update"toto"set a=1',
     'with t as (select 1) replace into toto select * from t',
     'with t as (select 1) select ''');
+
+  procedure NullableFloats;
+  var
+    rec: TOrmNullable;
+    d: double;
+
+    procedure Load(const rate: RawUtf8);
+    var
+      json: RawUtf8;
+    begin
+      json := Join(['{"Rate":', rate, '}']);
+      rec.FillFrom(json);
+      CheckUtf8(NullableFloatToValue(rec.Rate, d) = (rate <> 'null'), rate);
+    end;
+
+  begin
+    rec := TOrmNullable.Create;
+    try
+      Load('0.5');
+      Check(d = 0.5);
+      Load('-3');
+      Check(d = -3);
+      Load('3.1415926535'); // more than the 4 decimals of a currency
+      CheckSame(d, 3.1415926535);
+      Load('1.5E-12');
+      CheckSame(d * 1E12, 1.5);
+      Load('null');
+      Check(NullableFloatIsEmptyOrNull(rec.Rate));
+    finally
+      rec.Free;
+    end;
+  end;
+
 var
   i: PtrInt;
   P: PRttiProp;
@@ -961,6 +1002,7 @@ begin
     T.Free;
     J.Free;
   end;
+  NullableFloats;
 end;
 
 
