@@ -3249,12 +3249,15 @@ procedure TInterfaceMethod.ArgsValuesAsDocVariant(
   const Values: TVariantDynArray; Input: boolean; Options: TDocVariantOptions);
 begin
   case Kind of
-    pdvObject,
+    pdvObject:
+      if Input then
+        Dest.InitObjectFromVariants(ArgsInputName, Values, Options)
+      else
+        Dest.InitObjectFromVariants(ArgsOutputName, Values, Options);
     pdvObjectFixed:
       begin
-        Dest.InitObjectFromVariants(ArgsInputName, Values, Options);
-        if Kind = pdvObjectFixed then
-          ArgsAsDocVariantFix(Dest, Input);
+        Dest.InitArrayFromVariants(Values, Options); // by reference
+        ArgsAsDocVariantFix(Dest, Input); // into a new object: keep Values[]
       end;
     pdvArray:
       Dest.InitArrayFromVariants(Values, Options);

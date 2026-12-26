@@ -362,6 +362,7 @@ type
     procedure IntSubtractJson(Ctxt: TOnInterfaceStubExecuteParamsJson);
     procedure IntSubtractVariant(Ctxt: TOnInterfaceStubExecuteParamsVariant);
     procedure IntSubtractVariantVoid(Ctxt: TOnInterfaceStubExecuteParamsVariant);
+    procedure LevelVariantFixed(Ctxt: TOnInterfaceStubExecuteParamsVariant);
     procedure MustacheViewsTranslate(var English: string);
     procedure RestErrorMethod(Ctxt: TRestServerUriContext);
     function RestErrorOverride(Ctxt: TRestServerUriContext; E: Exception): boolean;
@@ -3764,7 +3765,39 @@ end;
 
 procedure TTestServiceOrientedArchitecture.IntSubtractVariantVoid(
   Ctxt: TOnInterfaceStubExecuteParamsVariant);
+var
+  v: variant;
 begin
+  v := Ctxt.InputAsDocVariant(pdvObject);
+  CheckEqual(_Safe(v)^.ToJson, '{"n1":10,"n2":20}', 'input');
+  v := Ctxt.OutputAsDocVariant(pdvObject);
+  CheckEqual(_Safe(v)^.Count, 1, 'output');
+  Check(_Safe(v)^.Exists('result'), 'output name');
+end;
+
+procedure TTestServiceOrientedArchitecture.LevelVariantFixed(
+  Ctxt: TOnInterfaceStubExecuteParamsVariant);
+
+  procedure CheckFixed;
+  var
+    v: variant;
+    input: RawUtf8;
+  begin
+    input := VariantSaveJson(Ctxt.InputAsDocVariant(pdvArray));
+    v := Ctxt.InputAsDocVariant(pdvObjectFixed);
+    CheckEqual(_Safe(v)^.Count, 4, 'input');
+    CheckEqual(_Safe(v)^.U['one'], 'olMedium');
+    v := Ctxt.OutputAsDocVariant(pdvObjectFixed);
+    CheckEqual(_Safe(v)^.Count, 1, 'output');
+    CheckEqual(_Safe(v)^.U['result'], '["olLow","olHigh"]');
+    // the actual values should not have been converted
+    CheckEqual(VariantSaveJson(Ctxt.InputAsDocVariant(pdvArray)), input);
+    CheckEqual(VariantSaveJson(Ctxt.OutputAsDocVariant(pdvArray)), '[5]');
+  end;
+
+begin
+  Ctxt['result'] := 5; // [olLow, olHigh]
+  CheckFixed;
 end;
 
 procedure TTestServiceOrientedArchitecture.MocksAndStubs;
@@ -3778,6 +3811,7 @@ var
   HashGetUserByNameToto: cardinal;
   Stub: TInterfaceStub;
   Mock: TInterfaceMockSpy;
+  Api: IOpenApiTest;
 begin
   Stub := TInterfaceStub.Create(TypeInfo(ICalculator), I).
     SetOptions([imoLogMethodCallsAndResults]);
@@ -3862,6 +3896,9 @@ begin
   TInterfaceStub.Create(IID_ICalculator, I).
     Executes('Subtract', IntSubtractVariantVoid, 'titi');
   check(I.Subtract(10, 20) = 0);
+  TInterfaceStub.Create(TypeInfo(IOpenApiTest), Api).
+    Executes('Level', LevelVariantFixed);
+  Check(Api.Level(olMedium, [olLow], [olHigh], []) = [olLow, olHigh], 'fixed');
   TInterfaceStub.Create(IID_ICalculator, I).
     Returns('Subtract', [10, 20], [3]).
     Executes('Subtract', IntSubtractVariant, 'toto').
