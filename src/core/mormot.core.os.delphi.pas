@@ -146,6 +146,8 @@ const
   RTLD_LAZY         = Posix.Dlfcn.RTLD_LAZY;
   RTLD_NOW          = Posix.Dlfcn.RTLD_NOW;
   O_RDONLY          = O_RDONLY;
+  O_WRONLY          = O_WRONLY;
+  O_RDWR            = O_RDWR;
   O_NONBLOCK        = O_NONBLOCK;
   SEEK_CUR          = SEEK_CUR;
   FIONREAD          = FIONREAD;
