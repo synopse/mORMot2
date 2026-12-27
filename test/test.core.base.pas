@@ -1407,11 +1407,12 @@ end;
 
 procedure TTestCoreBase.Files;
 var
-  src, dst, bak: TFileName;
+  src, dst, bak, lnk: TFileName;
 begin
   src := TemporaryFileName(WorkDir, 'replace-file-test');
   dst := src + '.dst';
   bak := dst + '.bak';
+  lnk := src + '.lnk';
   try
     Check(FileFromString('old', dst));
     Check(FileFromString('new', src));
@@ -1430,7 +1431,26 @@ begin
       Check(not AppendToFile('lost', dst, 1));
       Check(StringFromFile(dst) = 'next'); // failed rotation must not truncate
     end;
+    Check(not FileIsSymLink(''));
+    Check(not FileIsSymLink(lnk), 'missing');
+    Check(not FileIsSymLink(dst), 'regular file');
+    Check(not FileIsSymLink(WorkDir), 'folder');
+    if FileSymLink(lnk, dst) then // may need specific priviledges on Windows
+    begin
+      Check(FileIsSymLink(lnk), 'link');
+      Check(not FileIsSymLink(dst), 'target');
+      Check(StringFromFile(lnk) = 'next');
+      Check(DeleteFile(dst));
+      Check(FileIsSymLink(lnk), 'dangling link');
+    end
+    else
+      {$ifdef OSPOSIX}
+      Check(false, 'FileSymLink');
+      {$else}
+      AddConsole('FileSymLink not allowed');
+      {$endif OSPOSIX}
   finally
+    DeleteFile(lnk);
     RemoveDir(bak);
     DeleteFile(bak);
     DeleteFile(dst);

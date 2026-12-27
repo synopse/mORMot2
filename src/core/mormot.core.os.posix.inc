@@ -2146,9 +2146,8 @@ var
   st: TStat;
 begin
   result := (FileName <> '') and
-            (PosixStat(FileName, st) = 0) and
-            fpS_ISLNK(st.st_mode) and
-            not FpS_ISDIR(st.st_mode);
+            (PosixStat(FileName, st, {followlink=}false) = 0) and
+            fpS_ISLNK(st.st_mode);
 end;
 
 var
