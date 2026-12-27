@@ -2372,7 +2372,10 @@ begin
     DB.TransactionBegin; // will call DB.Lock
   except
     on ESqlite3Exception do
+    begin
+      inherited RollBack(SessionID);
       result := false;
+    end;
   end;
 end;
 

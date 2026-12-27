@@ -51,10 +51,10 @@ type
   TBinaryDataSet = class(TVirtualDataSet)
   protected
     fComputedSizes: TInt64DynArray; // FieldDefs.Items[] ID shl 32 + Size
-    fIgnoreColumnDataSize: boolean;
-    fKeepFieldDefs: boolean;
     fData: RawByteString;
     fDataAccess: TSqlDBProxyStatementRandomAccess;
+    fIgnoreColumnDataSize: boolean;
+    fKeepFieldDefs: boolean;
     procedure InternalInitFieldDefs; override;
     function GetRecordCount: integer; override;
     function GetRowFieldData(Field: TField; RowIndex: integer;
