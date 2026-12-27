@@ -406,6 +406,18 @@ var
           not AdaptShouldWork, SQLExpected + #13#10 + SQL);
   end;
 
+  procedure TestByteVariant;
+  var
+    rows: ISqlDBRows;
+    v: variant;
+  begin
+    v := 123456;
+    v := byte(12); // only the first byte of the previous integer is overwritten
+    rows := Props.Execute('select ?', [v]);
+    Check(rows.Step);
+    CheckEqual(rows.ColumnInt(0), 12, 'varByte');
+  end;
+
   procedure Test2(const Orig, Expected: RawUtf8);
   var
     db: TSqlDBDefinition;
@@ -599,6 +611,7 @@ begin
     Props := TSqlDBSQLite3ConnectionProperties.Create(
       SQLITE_MEMORY_DATABASE_NAME, '', '', '');
     try
+      TestByteVariant;
       OrmMapExternal(fExternalModel, TOrmPeopleExt, Props,
         'SampleRecord').MapField('LastChange', 'Changed');
       Ext := TRestStorageExternalHook.Create(
