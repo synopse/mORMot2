@@ -7102,7 +7102,12 @@ function TSqlDataBase.ExecuteDocVariant(const aSql: RawUtf8;
 var
   R: TSqlRequest;
 begin
-  R.ExecuteDocVariant(DB, aSql, result, aModel, aMaxRows);
+  Lock(aSql);
+  try
+    R.ExecuteDocVariant(DB, aSql, result, aModel, aMaxRows);
+  finally
+    UnLock;
+  end;
 end;
 
 function DirectExplainQueryPlan(DB: TSqlite3DB; const aSql: RawUtf8): RawUtf8;
