@@ -9518,7 +9518,7 @@ n:    if vfNullAsVoid in Flags then
       PtrIntToTempUtf8(vd^.VInteger, Res);
     varLongWord,
     varOleUInt:
-      QWordToTempUtf8(vd^.VInt64, Res);  // seldom called
+      QWordToTempUtf8(cardinal(vd^.VInteger), Res);  // seldom called
     varInt64:
       {$ifdef CPU64}
       PtrIntToTempUtf8(vd^.VInt64, Res);

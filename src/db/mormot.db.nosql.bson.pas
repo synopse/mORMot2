@@ -3171,7 +3171,8 @@ begin
           betInt64:
             if not VariantToInt64(aValue, PInt64(Element)^) then
               EBsonException.RaiseU('TBsonElement.FromVariant(betInt64)')
-            else if PInt64Rec(Element)^.Hi = 0 then
+            else if (PInt64(Element)^ >= Low(integer)) and
+                    (PInt64(Element)^ <= High(integer)) then
               Kind := betInt32; // 32-bit is enough
         end;
         ElementBytes := BSON_ELEMENTSIZE[Kind];
