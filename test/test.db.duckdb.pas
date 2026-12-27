@@ -369,6 +369,13 @@ begin
   CheckEqual(rows.ColumnUtf8(3), 'sad', 'enum');
   CheckEqual(rows.ColumnUtf8(4), '3 days', 'interval');
   CheckEqual(rows.ColumnUtf8(5), '[[1,2],[3]]', 'list of list');
+  // any text could be used as STRUCT name or MAP key
+  rows := fProps.Execute('select {''length (")'': 12} as s, ' +
+    'MAP {''24" screen'': 1, ''D:\reports'': 2, '''': 3} as m', []);
+  Check(rows.Step, 'names step');
+  CheckEqual(rows.ColumnUtf8(0), '{"length (\")":12}', 'struct name');
+  CheckEqual(rows.ColumnUtf8(1),
+    '{"24\" screen":1,"D:\\reports":2,"":3}', 'map keys');
 end;
 
 procedure TTestDuckDB.Json;
@@ -738,7 +745,7 @@ end;
 type
   TMockQuackType = (
     mqtInteger, mqtVarchar, mqtBigint, mqtDecimal, mqtDate,
-    mqtBoolean, mqtUuid, mqtEnum, mqtListInt, mqtStructAB,
+    mqtBoolean, mqtUuid, mqtEnum, mqtListInt, mqtStructAB, mqtMapAB,
     mqtDouble, mqtVariant, mqtTimestamp, mqtBlob);
 
   TMockQuackWriter = class(TBufferWriter)
@@ -843,12 +850,21 @@ begin
         EndObject;
         exit;
       end;
-    mqtListInt:
+    mqtListInt,
+    mqtMapAB:
       begin
-        Field(100); UInt(QTYPE_LIST);
+        Field(100);
+        if Typ = mqtMapAB then
+          UInt(QTYPE_MAP)
+        else
+          UInt(QTYPE_LIST);
         Field(101); Write1(1);
         Field(100); UInt(4); // LogicalTypeInfoType: LIST
-        Field(200); WriteType(mqtInteger);
+        Field(200);
+        if Typ = mqtMapAB then
+          WriteType(mqtStructAB) // MAP = LIST(STRUCT(key, value))
+        else
+          WriteType(mqtInteger);
         EndObject;
         EndObject;
         exit;
@@ -859,8 +875,8 @@ begin
         Field(101); Write1(1);
         Field(100); UInt(5); // LogicalTypeInfoType: STRUCT
         Field(200); UInt(2);
-        Field(0); Text('a'); Field(1); WriteType(mqtInteger); EndObject;
-        Field(0); Text('b'); Field(1); WriteType(mqtVarchar); EndObject;
+        Field(0); Text('a"'); Field(1); WriteType(mqtVarchar); EndObject;
+        Field(0); Text('b'); Field(1); WriteType(mqtInteger); EndObject;
         EndObject;
         EndObject;
         exit;
@@ -1653,11 +1669,12 @@ begin
   finally
     resp.Free;
   end;
-  // nested LIST and STRUCT vectors
+  // nested LIST, STRUCT and MAP vectors
   writer := TMockQuackWriter.Create;
   try
-    writer.BeginPrepare([mqtListInt, mqtStructAB], ['l', 's'], false, 1);
-    writer.BeginChunk(3, [mqtListInt, mqtStructAB], true);
+    writer.BeginPrepare([mqtListInt, mqtStructAB, mqtMapAB],
+      ['l', 's', 'm'], false, 1);
+    writer.BeginChunk(3, [mqtListInt, mqtStructAB, mqtMapAB], true);
     writer.BeginVector([true, true, false]);
     writer.Field(104); writer.UInt(3);
     writer.Field(105); writer.UInt(3);
@@ -1672,9 +1689,24 @@ begin
     writer.EndObject; // list vector
     writer.BeginVector([]);
     writer.Field(103); writer.UInt(2);
-    writer.VectorInt32([1, 0, 3], [true, false, true]); writer.EndObject;
     writer.VectorText(['x', 'y', 'z'], []); writer.EndObject;
+    writer.VectorInt32([1, 0, 3], [true, false, true]); writer.EndObject;
     writer.EndObject; // struct vector
+    writer.BeginVector([]);
+    writer.Field(104); writer.UInt(3);
+    writer.Field(105); writer.UInt(3);
+    for i := 0 to 2 do
+    begin
+      writer.Field(100); writer.UInt(i); writer.Field(101); writer.UInt(1);
+      writer.EndObject;
+    end;
+    writer.Field(106);
+    writer.BeginVector([]);
+    writer.Field(103); writer.UInt(2);
+    writer.VectorText(['24"', 'D:\reports', ''], []); writer.EndObject;
+    writer.VectorInt32([1, 2, 3], []); writer.EndObject;
+    writer.EndObject; // key/value struct vector
+    writer.EndObject; // map vector
     writer.EndChunk(true);
     writer.EndPrepare;
     message := writer.FlushTo;
@@ -1687,8 +1719,11 @@ begin
     CheckEqual(VectorText(c.Vectors[0], 0), '[10,20]', 'list0');
     CheckEqual(VectorText(c.Vectors[0], 1), '[30]', 'list1');
     CheckEqual(VectorText(c.Vectors[0], 2), '', 'null list');
-    CheckEqual(VectorText(c.Vectors[1], 0), '{"a":1,"b":"x"}', 'struct0');
-    CheckEqual(VectorText(c.Vectors[1], 1), '{"a":null,"b":"y"}', 'struct1');
+    CheckEqual(VectorText(c.Vectors[1], 0), '{"a\"":"x","b":1}', 'struct0');
+    CheckEqual(VectorText(c.Vectors[1], 1), '{"a\"":"y","b":null}', 'struct1');
+    CheckEqual(VectorText(c.Vectors[2], 0), '{"24\"":1}', 'map quote');
+    CheckEqual(VectorText(c.Vectors[2], 1), '{"D:\\reports":2}', 'map slash');
+    CheckEqual(VectorText(c.Vectors[2], 2), '{"":3}', 'map void');
     w := TJsonWriter.CreateOwnedStream(tmp);
     try
       for i := 0 to 2 do
