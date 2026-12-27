@@ -95,9 +95,9 @@ type
     // SQL of server-side prepared statements - name is index as hexadecimal
     // - statements are already cached in TSqlDBConnection.NewStatementPrepared
     fPrepared: TRawUtf8List;
-    fPreparedOffset: integer; // added to the index, to never reuse a name
     fPGConn: pointer; // the associated low-level provider connection
     fAsync: TSqlDBPostgresAsync;
+    fPreparedOffset: integer; // added to the index, to never reuse a name
     // return statement index in fPrepared cache array
     function PrepareCached(const aSql: RawUtf8; aParamCount: integer;
       out aName: RawUtf8): integer;
@@ -364,9 +364,7 @@ type
     fName: RawUtf8;
     fOnThreadStart: TOnNotifyThread;
     fProcessing: boolean;
-    /// return the executed statement, or nil if it did fail on its own
-    function GetTaskResult(
-      const Task: TSqlDBPostgresAsyncTask): TSqlDBPostgresAsyncStatement;
+    function GetTaskResult(const Task: TSqlDBPostgresAsyncTask): TSqlDBPostgresAsyncStatement;
     procedure Execute; override;
   public
     /// initialize the thread
@@ -683,14 +681,14 @@ end;
 
 function TSqlDBPostgresConnection.Socket: TNetSocket;
 var
-  sock: integer;
+  sock: integer; // libpq uses cint even on Win64 :(
 begin
   result := nil;
   if (self = nil) or
      not Assigned(PQ.socket) then
     exit;
   sock := PQ.socket(fPGConn);
-  if sock >= 0 then // -1 once disconnected, on which poll() waits forever
+  if sock <> -1 then // libpq's invalid socket sentinel
     result := pointer(PtrUInt(sock)); // transtype to our wrapper
 end;
 
