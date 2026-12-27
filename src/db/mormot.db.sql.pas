@@ -2710,6 +2710,7 @@ type
     // variable (from SysUtils) to reflect the current system definition (some
     // country use ',' as decimal separator, for instance our "douce France")
     // - AddBOM will add a UTF-8 Byte Order Mark at the beginning of the content
+    // - if Tab=FALSE, texts will be "quoted" with "" as inner quote (RFC 4180)
     // - BLOB fields will be appended as "blob" with no data
     // - returns the number of row data returned
     function FetchAllToCsvValues(Dest: TStream; Tab: boolean;
@@ -6604,13 +6605,12 @@ begin
     // add CSV header
     for F := 0 to FMax do
     begin
+      tmp := ColumnName(F);
       if not Tab then
-        W.AddDirect('"');
-      W.AddString(ColumnName(F));
-      if Tab then
-        W.AddDirect(#9)
+        W.AddQuotedStr(pointer(tmp), length(tmp), '"')
       else
-        W.AddDirect('"', CommaSep);
+        W.AddNoJsonEscape(pointer(tmp), length(tmp));
+      W.AddDirect(CommaSep);
     end;
     W.CancelLastChar;
     W.AddCR;
@@ -6642,11 +6642,7 @@ begin
             end;
           ftUtf8:
             if not Tab then
-            begin
-              W.Add('"');
-              W.AddJsonEscape(V.VText);
-              W.AddDirect('"');
-            end
+              W.AddQuotedStr(V.VText, StrLen(V.VText), '"')
             else
               W.AddNoJsonEscape(V.VText, StrLen(V.VText));
           ftBlob:
