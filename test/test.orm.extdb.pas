@@ -1340,9 +1340,9 @@ var
       // a memo field remains a memo
       Reopen('select FirstName as Name from People where ID<0', '', 0);
       Reopen('select ''Ada'' as Name', 'Ada', 0);
-      // a text is also a memo if this column was a number at first
+      // the size of a number is not a custom size
       Reopen('select 7 as City', '7', 0);
-      Reopen('select ''Paris'' as City', 'Paris', 0);
+      Reopen('select ''Paris'' as City', 'Paris', 5);
       // IgnoreColumnDataSize=true forces a memo
       Reopen('select ''Ada'' as Name', 'Ada', 3);
       ds.Close;
@@ -1393,6 +1393,128 @@ var
             'INSERT INTO People (ID,FirstName,LastName,YearOfBirth,YearOfDeath) ' +
             'VALUES (?,?,?,?,?)', [IDs[i], Make(['FirstName New ', i]),
             'New Last', i + 1400, 1519]) = 1);
+      end;
+
+      procedure CheckBinary(const expected: double);
+      var
+        bin: TRawByteStringStream;
+        rows: TSqlDBProxyStatementRandomAccess;
+      begin
+        bin := TRawByteStringStream.Create;
+        try
+          proxy.Execute('select 7 as Price union all select ?', [19.95]).
+            FetchAllToBinary(bin);
+          rows := TSqlDBProxyStatementRandomAccess.Create(
+            pointer(bin.DataString), length(bin.DataString));
+          try
+            Check(rows.GotoRow(1));
+            CheckSame(rows.ColumnDouble(0), expected);
+          finally
+            rows.Free;
+          end;
+        finally
+          bin.Free;
+        end;
+      end;
+
+      procedure DoExpressions;
+      const
+        SQL = 'select 7 as Price,null as Total,1.25 as Note,''a'' as Name,' +
+          'null as Void union all select 19.95,12.5,''-'',''bcd'',null ' +
+          'union all select 1,2,3,''ef'',null';
+      var
+        res: ISqlDBRows;
+        {$ifdef FPC}
+        ds: TBinaryDataSet;
+        query: TSqlDataSet;
+        max: integer;
+
+        procedure Reopen(keep: boolean; const sql, field, value: string);
+        begin
+          query.Close;
+          query.KeepFieldDefs := keep; // true for TClientDataSet.Refresh
+          query.CommandText := sql;
+          query.Open;
+          Check(query.FieldByName('Note').ClassNameIs(field));
+          Check(query.FieldByName('Note').AsString = value);
+        end;
+        {$endif FPC}
+
+      begin
+        // by default, all values of an expression have the type of the first row
+        CheckBinary(19);
+        // the option of the server does not change the content sent to a client
+        Props.PreserveRowColumnTypes := true;
+        if proxy <> Props then
+          CheckBinary(19);
+        Props.PreserveRowColumnTypes := false;
+        // PreserveRowColumnTypes=true keeps the type of each value
+        proxy.PreserveRowColumnTypes := true;
+        CheckBinary(19.95);
+        res := proxy.Execute(SQL, []);
+        CheckEqual(TrimU(res.FetchAllAsJson({expand=}true)),
+          '[{"Price":7,"Total":null,"Note":1.25,"Name":"a","Void":null},' +
+          '{"Price":19.95,"Total":12.5,"Note":"-","Name":"bcd","Void":null},' +
+          '{"Price":1,"Total":2,"Note":3,"Name":"ef","Void":null}]');
+        // same for the columns after an expression
+        proxy.ThreadSafeConnection.StartTransaction;
+        proxy.ExecuteNoResult(
+          'create table Rate (Value decimal(12,6),Day date)', []);
+        proxy.ExecuteNoResult(
+          'insert into Rate values (1,null),(1.234567,null)', []);
+        res := proxy.Execute('select ''a'' as Name,Value from Rate', []);
+        Check(res.Step and
+              res.Step);
+        CheckSame(res.ColumnDouble(1), 1.234567);
+        res := nil;
+        {$ifdef FPC}
+        for max := 2 to 3 do
+        begin
+          res := proxy.Execute(SQL, []);
+          Check(res.Step); // the first row is also part of the dataset
+          ds := ToDataSet(nil, res, max);
+          try
+            CheckEqual(ds.RecordCount, max);
+            CheckSame(ds.Fields[0].AsFloat, 7);
+            Check(ds.Fields[1].IsNull);
+            Check(ds.Fields[2].AsString = '1.25');
+            CheckEqual(ds.Fields[3].Size, 3);
+            Check(ds.Fields[4].IsNull);
+            ds.Next;
+            CheckSame(ds.Fields[0].AsFloat, 19.95);
+            CheckSame(ds.Fields[1].AsFloat, 12.5);
+            Check(ds.Fields[2].AsString = '-');
+          finally
+            ds.Free;
+          end;
+        end;
+        // the type of a column depends on the current rows
+        query := TSqlDataSet.Create(nil);
+        try
+          query.Connection := proxy;
+          Reopen(false, SQL, 'TWideStringField', '1.25');
+          Reopen(true, 'select 8 as Note', 'TWideStringField', '8');
+          Reopen(false, 'select 8 as Note', 'TLargeintField', '8');
+          Reopen(true, 'select null as Note', 'TLargeintField', '');
+          Reopen(true, 'select 2.0 as Note', 'TFloatField', '2');
+          Reopen(true, 'select 8 as Note', 'TFloatField', '8');
+          Reopen(false, 'select x''61'' as Note', 'TBlobField', 'a');
+          Reopen(true, 'select null as Note', 'TBlobField', '');
+          // there may be no row
+          Reopen(false, 'select ''a'' as Name,Value as Note from Rate ' +
+            'where Value=1', 'TLargeintField', '1');
+          Reopen(true, 'select ''a'' as Name,Value as Note from Rate ' +
+            'where Value=0', 'TLargeintField', '');
+          Reopen(false, 'select Day as Note from Rate', 'TDateTimeField', '');
+          Reopen(true, 'select Day as Note from Rate where Value=0',
+            'TDateTimeField', '');
+        finally
+          query.Free;
+        end;
+        {$endif FPC}
+        proxy.ThreadSafeConnection.Rollback;
+        proxy.PreserveRowColumnTypes := false;
+        CheckBinary(19); // the cached statements do not keep this option
       end;
 
       function DoCount: integer;
@@ -1492,6 +1614,7 @@ var
         stmt.Instance.Reset;
       end;
       stmt := nil;
+      DoExpressions; // have no column type with SQLite3
       proxy.ExecuteNoResult('delete from people where ID>=?', [50000]);
       res := proxy.Execute('select * from People where YearOfDeath=?', [1519]);
       Check(res <> nil);
