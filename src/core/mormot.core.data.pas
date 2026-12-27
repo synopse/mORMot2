@@ -991,7 +991,6 @@ type
     procedure SetCompare(const aCompare: TDynArraySortCompare);
       {$ifdef HASINLINE}inline;{$endif}
     procedure SetNoFinalize(aValue: boolean);
-    /// fSorted is about the fCompare order - if any, otherwise about aCompare
     function IsSortedCompare(const aCompare: TDynArraySortCompare): boolean;
       {$ifdef HASINLINE}inline;{$endif}
     function FindIndex(const Item; aIndex: PIntegerDynArray;

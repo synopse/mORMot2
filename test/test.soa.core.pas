@@ -4099,6 +4099,7 @@ begin
   end;
   Mock.Verify('Save');
   Mock.Verify('GetUserByName', ioEqualTo, 1);
+  Mock.Verify('GetUserByName', ['toto'], ioEqualTo, 1);
   Mock.Verify('GetUserByName', '"toto"', ioNotEqualTo, 2);
   Mock.Verify('GetUserByName', ['toto'], '[' + UJson + ']');
   UserRepository := nil; // will release TInterfaceMock and check Excepts*()
