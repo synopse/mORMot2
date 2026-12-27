@@ -2331,13 +2331,13 @@ begin
   result := fNestedHash;
   if (result <> 0) or
      ((opoDtoNoReduceNested in fParser.Options) and
-      not (obtRecord in fRecordTypes)) then
+      (obtRecord in fRecordTypes)) then
     exit;
   h.V := 0; // h.L = name h.H = type
   for i := 0 to fProperties.Count - 1 do
   begin
     p := fProperties.ObjectPtr[i];
-    h.L := crc32c(h.L, pointer(p.PascalName), length(p.PascalName) + 1);
+    h.L := crc32c(h.L, pointer(p.Name), length(p.Name) + 1);
     t := p.PropType;
     h.H := crc32cBy4(h.H, ord(t.BuiltInType));
     c := t.CustomType;
