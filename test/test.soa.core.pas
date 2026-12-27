@@ -375,6 +375,7 @@ type
     procedure IntSubtractJson(Ctxt: TOnInterfaceStubExecuteParamsJson);
     procedure IntSubtractVariant(Ctxt: TOnInterfaceStubExecuteParamsVariant);
     procedure IntSubtractVariantVoid(Ctxt: TOnInterfaceStubExecuteParamsVariant);
+    procedure IntToTextVariant(Ctxt: TOnInterfaceStubExecuteParamsVariant);
     procedure MustacheViewsTranslate(var English: string);
     procedure RestErrorMethod(Ctxt: TRestServerUriContext);
     function RestErrorOverride(Ctxt: TRestServerUriContext; E: Exception): boolean;
@@ -3809,19 +3810,74 @@ procedure TTestServiceOrientedArchitecture.IntSubtractVariant(
   Ctxt: TOnInterfaceStubExecuteParamsVariant);
 var
   v: variant;
+  expected: double;
+  d: PDocVariantData;
+  kind: TInterfaceMethodParamsDocVariantKind;
 begin
   if Ctxt.Sender is TInterfaceMock then
     TInterfaceMock(Ctxt.Sender).TestCase.Check(Ctxt.EventParams = 'toto');
-  v := Ctxt['n1']; // the previous value should be overwritten
+  {
+   real code would rather use one of those lines:
+    Ctxt['result'] := Ctxt['n1'] - Ctxt['n2'];
+    with Ctxt do Output[0] := Input[0]-Input[1];
+  }
+  // PR #1040: overwrite a numeric variant
+  v := Ctxt['n1'];
   v := Ctxt.InputAsDocVariant(pdvObject);
   Check(_Safe(v)^.Count = 2);
-  Ctxt['result'] := Ctxt['n1'] - Ctxt['n2'];
-  // with Ctxt do Output[0] := Input[0]-Input[1];
+  expected := Ctxt['n1'] - Ctxt['n2'];
+  Ctxt['result'] := expected;
+  // Check both object representations
+  for kind := pdvObject to pdvObjectFixed do
+  begin
+    v := Ctxt['n1'];
+    v := Ctxt.OutputAsDocVariant(kind);
+    if Check(_Safe(v, d)) then
+    begin
+      Check(d^.IsObject);
+      Check(d^.Count = 1);
+      Check(d^.Exists('result'));
+      Check(not d^.Exists('n1'));
+      Check(not d^.Exists('n2'));
+      CheckSame(d^.D['result'], expected, 1E-9);
+    end;
+  end;
+  // Also cover PR #1040's output-side memory safety
+  v := Ctxt['n1'];
+  v := Ctxt.OutputAsDocVariant(pdvArray);
+  if Check(_Safe(v, d)) then
+  begin
+    Check(d^.IsArray);
+    if Check(d^.Count = 1) then
+      CheckSame(d^.Values[0], expected, 1E-9);
+  end;
 end;
 
 procedure TTestServiceOrientedArchitecture.IntSubtractVariantVoid(
   Ctxt: TOnInterfaceStubExecuteParamsVariant);
 begin
+end;
+
+procedure TTestServiceOrientedArchitecture.IntToTextVariant(
+  Ctxt: TOnInterfaceStubExecuteParamsVariant);
+var
+  v: variant;
+  d: PDocVariantData;
+  kind: TInterfaceMethodParamsDocVariantKind;
+begin
+  Ctxt['result'] := 'hello';
+  for kind := pdvObject to pdvObjectFixed do
+  begin
+    v := Ctxt.OutputAsDocVariant(kind);
+    if Check(_Safe(v, d)) then
+    begin
+      Check(d^.IsObject);
+      Check(d^.Count = 1);
+      Check(d^.Exists('result'));
+      Check(not d^.Exists('Value'));
+      CheckEqual(d^.U['result'], 'hello');
+    end;
+  end;
 end;
 
 function TServicePriceList.Price(Count: integer; Marker: double): currency;
@@ -3951,6 +4007,9 @@ begin
   I := nil; // release TInterfaceMock -> will check all expectations
   n := Assertions - n;
   Check(n = 2, 'Add count<>3');
+  TInterfaceStub.Create(IID_ICalculator, I).
+    Executes('ToTextFunc', IntToTextVariant);
+  Check(I.ToTextFunc(123) = 'hello');
   TInterfaceStub.Create(TypeInfo(ISmsSender), SmsSender).
     Returns('Send', [true]);
   U.Name := 'toto';
@@ -3985,16 +4044,10 @@ begin
     Returns('Subtract', [10, 20], [3]).
     Executes('Subtract', IntSubtractVariant, 'toto').
     Fails('Add', 'expected exception').
-    Raises('Add', [1, 2], ESynException, 'expected exception');
+    Raises('Add', [1, 2], ESynLogSilent, 'expected exception');
   for n := 1 to 10000 do
     CheckSame(I.Subtract(n * 10.5, n * 0.5), n * 10, 1E-9);
   Check(I.Subtract(10, 20) = 3, 'Explicit result');
-  {$WARN SYMBOL_PLATFORM OFF}
-  {$ifndef FPC}
-  if DebugHook <> 0 then
-  {$endif FPC}
-    exit; // avoid exceptions in IDE
-  {$WARN SYMBOL_PLATFORM ON}
   TSynLog.Family.ExceptionIgnore.Add(EInterfaceFactory);
   try
     I.Add(0, 0);
@@ -4005,7 +4058,6 @@ begin
         E.Message) > 0, E.Message);
   end;
   Check(TSynLog.Family.ExceptionIgnore.Remove(EInterfaceFactory) >= 0);
-  TSynLog.Family.ExceptionIgnore.Add(ESynException);
   try
     I.Add(1, 2);
     Check(false, 'dead code ESynException');
@@ -4013,7 +4065,6 @@ begin
     on E: ESynException do
       Check(E.Message = 'expected exception', E.Message);
   end;
-  Check(TSynLog.Family.ExceptionIgnore.Remove(ESynException) >= 0);
 end;
 
 type
