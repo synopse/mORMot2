@@ -1177,7 +1177,7 @@ var
   fa: WIN32_FILE_ATTRIBUTE_DATA;
 begin
   result := (FileName <> '') and
-            GetFileAttributesInternal(FileName, fa) and
+            GetFileAttributesInternal(FileName, fa, {followlink=}false) and
             (fa.dwFileAttributes and FILE_ATTRIBUTE_REPARSE_POINT <> 0);
 end;
 
