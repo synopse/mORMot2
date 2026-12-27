@@ -251,6 +251,13 @@ type
     function Send(const Text, Number: RawUtf8): boolean;
   end;
 
+  /// a test interface, used by TTestServiceOrientedArchitecture
+  // - a currency result may not use the same register as a double
+  IPriceList = interface(IInvokable)
+    ['{6E1B6C0B-3E0D-4B0E-9C57-2A4D8F1C7A35}']
+    function Price(Count: integer): currency;
+  end;
+
 const
   IID_ICalculator: TGuid = '{9A60C8ED-CEB2-4E09-87D4-4A16F496E5FE}';
 
@@ -3813,6 +3820,7 @@ var
   n: integer;
   UserRepository: IUserRepository;
   SmsSender: ISmsSender;
+  Prices: IPriceList;
   U: TUser;
   log, UJson: RawUtf8;
   HashGetUserByNameToto: cardinal;
@@ -3899,6 +3907,10 @@ begin
   Mock.Verify('GetUserByName', ['toto'], '[' + UJson + ']');
   UserRepository := nil; // will release TInterfaceMock and check Excepts*()
   SmsSender := nil;
+  TInterfaceStub.Create(TypeInfo(IPriceList), Prices).
+    Returns('Price', [2.5]);
+  for n := 1 to 20 do // more than the 8 registers of the x87 stack
+    Check(Prices.Price(n) = 2.5, 'currency');
   TInterfaceStub.Create(IID_ICalculator, I).
     Executes('Subtract', IntSubtractVariantVoid, 'titi');
   check(I.Subtract(10, 20) = 0);
