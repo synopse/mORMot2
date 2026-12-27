@@ -2796,7 +2796,7 @@ begin
       betDoc:
         begin
           k := dvObject;
-          if dvoInternNames in Doc.Options then
+          if dvoInternNames in _OPT_[Option] then
             intnames := DocVariantType.InternNames;
         end;
       betArray:
@@ -4286,7 +4286,7 @@ end;
 function BsonDocumentToDoc(const BSON: TBsonDocument;
   Option: TBsonDocArrayConversion): variant;
 begin
-  BsonToDoc(pointer(BSON), result, length(BSON));
+  BsonToDoc(pointer(BSON), result, length(BSON), Option);
 end;
 
 function BsonListToJson(BsonList: PByte; Kind: TBsonElementType; W: TJsonWriter;
