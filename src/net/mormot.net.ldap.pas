@@ -7691,7 +7691,7 @@ function TLdapClient.SearchAllRaw(const BaseDN: RawUtf8;
   Options: TLdapResultOptions; const ObjectAttributeField: RawUtf8;
   MaxCount: integer): variant;
 begin
-  VarClear(result);
+  ZeroClear(@result); // avoid GPF
   SearchAllDocRaw(TDocVariantData(result), DefaultDN(BaseDN), Filter,
     Attributes, Options, ObjectAttributeField, MaxCount);
 end;
@@ -7733,7 +7733,7 @@ function TLdapClient.SearchAll(const Attributes: TLdapAttributeTypes;
   const ObjectAttributeField, BaseDN: RawUtf8;
   MaxCount: integer): variant;
 begin
-  VarClear(result);
+  ZeroClear(@result); // avoid GPF
   SearchAllDoc(TDocVariantData(result), Attributes, Filter, Options,
     ObjectAttributeField, BaseDN, MaxCount);
 end;

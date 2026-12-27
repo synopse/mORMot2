@@ -3807,9 +3807,14 @@ end;
 
 procedure TTestServiceOrientedArchitecture.IntSubtractVariant(
   Ctxt: TOnInterfaceStubExecuteParamsVariant);
+var
+  v: variant;
 begin
   if Ctxt.Sender is TInterfaceMock then
     TInterfaceMock(Ctxt.Sender).TestCase.Check(Ctxt.EventParams = 'toto');
+  v := Ctxt['n1']; // the previous value should be overwritten
+  v := Ctxt.InputAsDocVariant(pdvObject);
+  Check(_Safe(v)^.Count = 2);
   Ctxt['result'] := Ctxt['n1'] - Ctxt['n2'];
   // with Ctxt do Output[0] := Input[0]-Input[1];
 end;
