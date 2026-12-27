@@ -1792,6 +1792,11 @@ type
     // actually move the data in the associated TDynArray and adjust hash indexes
     // - caller should eventuall call TDynArray.Delete() with the returned result
     function FindBeforeDelete(Item: pointer): PtrInt;
+    /// update the internal hash table before an item is replaced
+    // - to be called when the array still contains the previous item at Index,
+    // after Find(NewItem, aHashCode) ensured that no other item has this value
+    // - caller should then replace the item, with no other lookup in between
+    procedure HashUpdate(Index: PtrInt; NewItem: pointer; aHashCode: cardinal);
     /// remove a contiguous range of original indexes and adjust hash slots once
     // - same fully indexed unique keys and sequencing requirements as
     // HashDeleteSeveral(); caller ensures a valid range
@@ -9801,6 +9806,27 @@ begin
       RaiseFatalCollision('HashDeleteIndex', hc);
   until false;
   HashDelete(Index, slot, hc, Adjust);
+end;
+
+procedure TDynArrayHasher.HashUpdate(Index: PtrInt; NewItem: pointer;
+  aHashCode: cardinal);
+var
+  ndx: PtrInt;
+begin
+  if not (hasHasher in fState) or
+     Equals(NewItem, Index) then
+    exit; // same slot
+  HashDeleteIndex(Index, {Adjust=}false);
+  ndx := FindOrNew(aHashCode, NewItem);
+  if ndx >= 0 then
+    RaiseFatalCollision('HashUpdate', aHashCode);
+  ndx := -(ndx + 1); // compute the new slot position
+  {$ifdef DYNARRAYHASH_16BIT}
+  if hash16bit in fState then
+    PWordArray(fHashTableStore)[ndx] := Index + 1
+  else
+  {$endif DYNARRAYHASH_16BIT}
+    fHashTableStore[ndx] := Index + 1;
 end;
 
 procedure TDynArrayHasher.HashDeleteRange(Index, DeleteCount: PtrInt);
