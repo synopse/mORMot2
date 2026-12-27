@@ -1661,6 +1661,8 @@ begin
                 try
                   DoColor(ccLightRed);
                   AddFailed(E.ClassName + ': ' + E.Message);
+                  inc(c.fAssertions);
+                  inc(c.fAssertionsFailed);
                   if nfo <> nil then
                     DoTextLn(['! ', nfo^.IdentTestName]);
                   DoTextLn(['! Raised ', E.ClassName, ': ', E.Message]);
