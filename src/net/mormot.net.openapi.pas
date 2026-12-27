@@ -1339,7 +1339,17 @@ begin
   fRequired := aParam.Required;
   fDefault := aParam.Default;
   fSchema := aParam.Schema(fParser);
-  fType := fParser.NewPascalTypeFromSchema(aParam.Schema(fParser));
+  fType := fParser.NewPascalTypeFromSchema(fSchema);
+  if (fDefault = nil) and
+     not fRequired and
+     (fType.BuiltInType = obtBoolean) and
+     not fType.IsArray then
+  begin
+    // OpenAPI 3 schema default, since both false and true are always sent
+    fDefault := fSchema^.Data.GetPVariantByPath('default');
+    if fDefault = nil then // from the "$ref" schema
+      fDefault := fType.Schema^.Data.GetPVariantByPath('default');
+  end;
 end;
 
 destructor TPascalParameter.Destroy;
