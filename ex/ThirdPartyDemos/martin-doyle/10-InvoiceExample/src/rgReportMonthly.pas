@@ -70,6 +70,7 @@ implementation
 uses
   mdGrids, DateUtils,
   mormot.core.base,
+  mormot.core.datetime,
   mormot.core.text,
   mormot.core.unicode,
   mdNumbers;

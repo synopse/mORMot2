@@ -9,7 +9,7 @@
   Module : rgDtoTypes.pas
 
   Last modified
-    Date : 09.02.2026
+    Date : 27.12.2026
     Author : Martin Doyle
     Email : martin-doyle@online.de
 
@@ -130,7 +130,7 @@ type
 
   TDtoPaymentReceipt = packed record
     OrderID: longint;
-    SaleDate: TDateTime;
+    PaymentDate: TDateTime;
     Company: RawUtf8;
     OrderNo: RawUtf8;
     AmountPaid: currency;
@@ -222,7 +222,37 @@ type
     PaidCount: integer;
   end;
 
+{ RoundMoney: round to cents commercially, i.e. half away from zero
+  (SimpleRoundTo2Digits() of mormot.core.base rounds half towards zero) }
+function RoundMoney(const AValue: currency): currency;
+
+{ CalcItemAmount: amount of an invoice item less discount, rounded to cents }
+function CalcItemAmount(const AListPrice: currency; AQuantity: double;
+  ADiscount: integer): currency;
+
 implementation
+
+function RoundMoney(const AValue: currency): currency;
+var
+  Value: currency;
+  V: Int64 absolute Value; // currency is an Int64 scaled by 10000
+begin
+  Value := AValue;
+  if V >= 0 then
+    V := ((V + 50) div 100) * 100
+  else
+    V := ((V - 50) div 100) * 100;
+  Result := Value;
+end;
+
+function CalcItemAmount(const AListPrice: currency; AQuantity: double;
+  ADiscount: integer): currency;
+begin
+  Result := AListPrice * AQuantity;
+  if ADiscount > 0 then
+    Result := Result * (100 - ADiscount) / 100;
+  Result := RoundMoney(Result);
+end;
 
 initialization
   {$ifndef HASEXTRECORDRTTI}
@@ -246,7 +276,7 @@ initialization
     'OrderID: longint; Company: RawUtf8; OrderNo: RawUtf8; ' +
     'SaleDate: TDateTime; ItemsTotal: currency; OpenAmount: currency; DaysOverdue: integer');
   Rtti.RegisterFromText(TypeInfo(TDtoPaymentReceipt),
-    'OrderID: longint; SaleDate: TDateTime; Company: RawUtf8; ' +
+    'OrderID: longint; PaymentDate: TDateTime; Company: RawUtf8; ' +
     'OrderNo: RawUtf8; AmountPaid: currency');
   Rtti.RegisterFromText(TypeInfo(TDtoCustomerRevenue),
     'CustomerID: longint; Company: RawUtf8; InvoiceCount: integer; ' +

@@ -8,6 +8,7 @@ object CustomerEditForm: TCustomerEditForm
   ClientHeight = 487
   ClientWidth = 160
   Position = poDesktopCenter
+  OnCloseQuery = FormCloseQuery
   OnCreate = FormCreate
   OnDestroy = FormDestroy
   OnShow = FormShow

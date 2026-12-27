@@ -76,6 +76,7 @@ implementation
 uses
   mdGrids,
   mormot.core.base,
+  mormot.core.datetime,
   mormot.core.text,
   mormot.core.unicode,
   mdDates,

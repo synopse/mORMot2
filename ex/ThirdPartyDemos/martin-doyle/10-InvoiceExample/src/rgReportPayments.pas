@@ -9,7 +9,7 @@
   Module : rgReportPayments.pas
 
   Last modified
-    Date : 09.02.2026
+    Date : 27.12.2026
     Author : Martin Doyle
     Email : martin-doyle@online.de
 
@@ -201,8 +201,8 @@ begin
   for i := 0 to High(Items) do
   begin
     ListItem := FResultGrid.Items.Add;
-    if Items[i].SaleDate > 0 then
-      ListItem.Caption := AppDateToStr(Items[i].SaleDate)
+    if Items[i].PaymentDate > 0 then
+      ListItem.Caption := AppDateToStr(Items[i].PaymentDate)
     else
       ListItem.Caption := '';
     ListItem.SubItems.Add(Utf8ToString(Items[i].Company));

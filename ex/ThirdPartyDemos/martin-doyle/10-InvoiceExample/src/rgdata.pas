@@ -9,7 +9,7 @@
   Module : rgData.pas
 
   Last modified
-    Date : 15.09.2024
+    Date : 27.12.2026
     Author : Martin Doyle
     Email : martin-doyle@online.de
 
@@ -47,7 +47,8 @@ uses
   mormot.core.rtti,
   mormot.db.core,
   mormot.orm.base,
-  mormot.orm.core;
+  mormot.orm.core,
+  rgDtoTypes;
 
 type
   TAddressItem = class(TCollectionItem)
@@ -195,6 +196,7 @@ type
     FShipAddress: TAddressItem;
     FShipContact: TPersonItem;
     FAmountPaid: currency;
+    FPaymentDate: TTimeLog;
   protected
     class procedure InternalDefineModel(Props: TOrmProperties); override;
     procedure InternalCreate; override;
@@ -212,6 +214,8 @@ type
     property ShipAddress: TAddressItem read FShipAddress write FShipAddress;
     property ShipContact: TPersonItem read FShipContact write FShipContact;
     property AmountPaid: currency read FAmountPaid write FAmountPaid;
+    // date of the last payment, 0 if unpaid or paid before this field existed
+    property PaymentDate: TTimeLog read FPaymentDate write FPaymentDate;
   end;
 
 
@@ -379,16 +383,12 @@ end;
 function TOrmCustomerOrder.CalculateTotal: currency;
 var
   i: integer;
-  ItemTotal: currency;
 begin
   Result := 0;
   if Assigned(FItems) then
     for i := 0 to FItems.Count - 1 do
-    begin
-      ItemTotal := FItems[i].ListPrice * FItems[i].Quantity;
-      ItemTotal := ItemTotal * (100 - FItems[i].Discount) / 100;
-      Result := Result + ItemTotal;
-    end;
+      Result := Result + CalcItemAmount(FItems[i].ListPrice,
+        FItems[i].Quantity, FItems[i].Discount);
 end;
 
 

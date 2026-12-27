@@ -9,7 +9,7 @@
   Module : rgServiceImplementation.pas
 
   Last modified
-    Date : 09.02.2026
+    Date : 27.12.2026
     Author : Martin Doyle
     Email : martin-doyle@online.de
 
@@ -304,8 +304,7 @@ end;
 
 function TRgCustomerService.DeleteCustomer(ACustomerID: longint): TCustomerEditResult;
 var
-  CountValue: RawUtf8;
-  OrderCount: integer;
+  OrderCount: Int64;
 begin
   Result := cerDatabaseError;
 
@@ -321,9 +320,10 @@ begin
     Exit;
   end;
 
-  CountValue := Self.Server.Orm.OneFieldValue(TOrmCustomerOrder,
-    'COUNT(*)', 'Customer=?', [ACustomerID]);
-  OrderCount := Utf8ToInteger(CountValue, 0);
+  // a failed query is not "no invoices": keep the customer
+  if not Self.Server.Orm.OneFieldValue(TOrmCustomerOrder,
+      'COUNT(*)', 'Customer=?', [], [ACustomerID], OrderCount) then
+    Exit;
   if OrderCount > 0 then
   begin
     Result := cerHasReferences;
@@ -408,7 +408,6 @@ var
   ShipDateTime: TDateTime;
   OpenAmount: currency;
   Item: TItem;
-  ItemAmount: currency;
   i: integer;
 begin
   Result := ierDatabaseError;
@@ -457,10 +456,8 @@ begin
       AInvoice.Items[i].Quantity := Item.Quantity;
       AInvoice.Items[i].ListPrice := Item.ListPrice;
       AInvoice.Items[i].Discount := Item.Discount;
-      ItemAmount := Item.ListPrice * Item.Quantity;
-      if Item.Discount > 0 then
-        ItemAmount := ItemAmount * (100 - Item.Discount) / 100;
-      AInvoice.Items[i].Amount := ItemAmount;
+      AInvoice.Items[i].Amount :=
+        CalcItemAmount(Item.ListPrice, Item.Quantity, Item.Discount);
     end;
 
     Result := ierSuccess;
@@ -475,8 +472,6 @@ var
   Order: TOrmCustomerOrder;
   Customer: TOrmCustomer;
   Item: TItem;
-  ItemTotal: currency;
-  Total: currency;
   i: integer;
 begin
   ANewID := 0;
@@ -506,7 +501,6 @@ begin
       Order.AmountPaid := 0;
 
       // Build TItemCollection from DTO items and calculate total
-      Total := 0;
       for i := 0 to Length(AInvoice.Items) - 1 do
       begin
         Item := TItem(Order.Items.Add);
@@ -516,12 +510,8 @@ begin
         Item.Quantity := AInvoice.Items[i].Quantity;
         Item.ListPrice := AInvoice.Items[i].ListPrice;
         Item.Discount := AInvoice.Items[i].Discount;
-        ItemTotal := Item.ListPrice * Item.Quantity;
-        if Item.Discount > 0 then
-          ItemTotal := ItemTotal * (100 - Item.Discount) / 100;
-        Total := Total + ItemTotal;
       end;
-      Order.ItemsTotal := Total;
+      Order.ItemsTotal := Order.CalculateTotal;
 
       ANewID := Self.Server.Orm.Add(Order, True);
       if ANewID > 0 then
@@ -539,8 +529,6 @@ function TRgInvoiceService.UpdateInvoice(AInvoiceID: longint;
 var
   Order: TOrmCustomerOrder;
   Item: TItem;
-  ItemTotal: currency;
-  Total: currency;
   i: integer;
 begin
   Result := ierDatabaseError;
@@ -565,7 +553,6 @@ begin
 
     // Rebuild TItemCollection from DTO items and recalculate total
     Order.Items.Clear;
-    Total := 0;
     for i := 0 to Length(AInvoice.Items) - 1 do
     begin
       Item := TItem(Order.Items.Add);
@@ -575,12 +562,8 @@ begin
       Item.Quantity := AInvoice.Items[i].Quantity;
       Item.ListPrice := AInvoice.Items[i].ListPrice;
       Item.Discount := AInvoice.Items[i].Discount;
-      ItemTotal := Item.ListPrice * Item.Quantity;
-      if Item.Discount > 0 then
-        ItemTotal := ItemTotal * (100 - Item.Discount) / 100;
-      Total := Total + ItemTotal;
     end;
-    Order.ItemsTotal := Total;
+    Order.ItemsTotal := Order.CalculateTotal;
 
     if Self.Server.Orm.Update(Order) then
       Result := ierSuccess;
@@ -629,10 +612,10 @@ function TRgPaymentService.AddPayment(AInvoiceID: longint; AAmount: currency;
   ADate: TDateTime): TPaymentResult;
 var
   Order: TOrmCustomerOrder;
-  NewAmountPaid: currency;
 begin
   Result := prDatabaseError;
 
+  AAmount := RoundMoney(AAmount);
   if AAmount <= 0 then
   begin
     Result := prInvalidAmount;
@@ -647,10 +630,10 @@ begin
       Exit;
     end;
 
-    NewAmountPaid := Order.AmountPaid + AAmount;
-    Order.AmountPaid := NewAmountPaid;
+    Order.AmountPaid := Order.AmountPaid + AAmount;
+    Order.PaymentDate := TimeLogFromDateTime(ADate);
 
-    if Self.Server.Orm.Update(Order, 'AmountPaid') then
+    if Self.Server.Orm.Update(Order, 'AmountPaid,PaymentDate') then
       Result := prSuccess;
   finally
     Order.Free;
@@ -848,21 +831,23 @@ var
   Table: TOrmTable;
   FromDate, ToDate: Int64;
   i: integer;
-  SaleDateValue: Int64;
+  PaymentDateValue: Int64;
 begin
   SetLength(AItems, 0);
 
   FromDate := TimeLogFromDateTime(AFromDate);
   ToDate := TimeLogFromDateTime(AToDate);
 
+  // payments stored before PaymentDate existed are listed by invoice date
   SQL := FormatUtf8(
-    'SELECT o.ID, o.SaleDate, c.Company, o.OrderNo, o.AmountPaid ' +
+    'SELECT o.ID, COALESCE(NULLIF(o.PaymentDate, 0), o.SaleDate) as PaidOn, ' +
+    'c.Company, o.OrderNo, o.AmountPaid ' +
     'FROM CustomerOrder o ' +
     'INNER JOIN Customer c ON o.Customer = c.ID ' +
     'WHERE COALESCE(o.AmountPaid, 0) > 0 ' +
-    'AND o.SaleDate >= % ' +
-    'AND o.SaleDate <= % ' +
-    'ORDER BY o.SaleDate DESC',
+    'AND PaidOn >= % ' +
+    'AND PaidOn <= % ' +
+    'ORDER BY PaidOn DESC',
     [FromDate, ToDate]);
 
   Table := Self.Server.Orm.ExecuteList([TOrmCustomerOrder, TOrmCustomer], SQL);
@@ -872,11 +857,11 @@ begin
     for i := 1 to Table.RowCount do
     begin
       AItems[i - 1].OrderID := Table.GetAsInteger(i, 0);
-      SaleDateValue := Table.GetAsInt64(i, 1);
-      if SaleDateValue > 0 then
-        AItems[i - 1].SaleDate := TimeLogToDateTime(SaleDateValue)
+      PaymentDateValue := Table.GetAsInt64(i, 1);
+      if PaymentDateValue > 0 then
+        AItems[i - 1].PaymentDate := TimeLogToDateTime(PaymentDateValue)
       else
-        AItems[i - 1].SaleDate := 0;
+        AItems[i - 1].PaymentDate := 0;
       AItems[i - 1].Company := Table.GetU(i, 2);
       AItems[i - 1].OrderNo := Table.GetU(i, 3);
       AItems[i - 1].AmountPaid := Table.GetAsCurrency(i, 4);

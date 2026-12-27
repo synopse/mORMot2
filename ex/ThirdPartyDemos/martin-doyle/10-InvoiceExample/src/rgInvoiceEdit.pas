@@ -9,7 +9,7 @@
   Module : rgInvoiceEdit.pas
 
   Last modified
-    Date : 13.02.2026
+    Date : 27.12.2026
     Author : Martin Doyle
     Email : martin-doyle@online.de
 
@@ -69,12 +69,14 @@ type
     procedure SaveButtonClick(Sender: TObject);
     procedure CancelButtonClick(Sender: TObject);
     procedure FormShow(Sender: TObject);
+    procedure FormCloseQuery(Sender: TObject; var CanClose: Boolean);
   private
     FItems: TDtoInvoiceItemArray;
     FInvoiceID: longint;
     FCustomerID: longint;
     FIsNew: Boolean;
     FSaveSuccessful: Boolean;
+    FOriginalState: string;
     FItemsListGrid: TMDListGrid;
     procedure SetupLayout;
     procedure SetListGridColumns;
@@ -82,6 +84,7 @@ type
     procedure UpdateButtons;
     procedure UpdateTotal;
     function ValidateInput: Boolean;
+    function CurrentState: string;
     procedure ItemsListGridSelectItem(Sender: TObject; Item: TMDListItem;
       Selected: Boolean);
     procedure ItemsListGridDblClick(Sender: TObject);
@@ -98,11 +101,14 @@ implementation
 
 uses
   mormot.core.base,
+  mormot.core.datetime,
+  mormot.core.json,
   mormot.core.text,
   mormot.core.unicode,
   mdDates,
   mdNumbers,
-  rgClient;
+  rgClient,
+  rgConst;
 
 {$R *.dfm}
 
@@ -313,9 +319,8 @@ begin
       Len := Length(FItems);
       SetLength(FItems, Len + 1);
       NewItem.Position := Len + 1;
-      NewItem.Amount := NewItem.ListPrice * NewItem.Quantity;
-      if NewItem.Discount > 0 then
-        NewItem.Amount := NewItem.Amount * (100 - NewItem.Discount) / 100;
+      NewItem.Amount := CalcItemAmount(NewItem.ListPrice, NewItem.Quantity,
+        NewItem.Discount);
       FItems[Len] := NewItem;
       LoadItemsToListGrid;
     end;
@@ -344,9 +349,8 @@ begin
     if ItemEditForm.ShowItemEdit(Item, False) then
     begin
       Item.Position := Index + 1;
-      Item.Amount := Item.ListPrice * Item.Quantity;
-      if Item.Discount > 0 then
-        Item.Amount := Item.Amount * (100 - Item.Discount) / 100;
+      Item.Amount := CalcItemAmount(Item.ListPrice, Item.Quantity,
+        Item.Discount);
       FItems[Index] := Item;
       LoadItemsToListGrid;
     end;
@@ -455,6 +459,23 @@ begin
   end;
 end;
 
+function TInvoiceEditForm.CurrentState: string;
+begin
+  Result := EditOrderNo.Text + #10 + EditSaleDate.Text + #10 +
+    EditShipDate.Text + #10 +
+    Utf8ToString(DynArraySaveJson(FItems, TypeInfo(TDtoInvoiceItemArray)));
+end;
+
+procedure TInvoiceEditForm.FormCloseQuery(Sender: TObject;
+  var CanClose: Boolean);
+begin
+  // called on every close: Cancel button, Esc and window close button
+  if (ModalResult = mrOk) or Application.Terminated then
+    Exit;
+  CanClose := (CurrentState = FOriginalState) or
+    (MessageDlg(mConfirmCancelChanges, mtConfirmation, [mbYes, mbNo], 0) = mrYes);
+end;
+
 procedure TInvoiceEditForm.CancelButtonClick(Sender: TObject);
 begin
   ModalResult := mrCancel;
@@ -498,6 +519,7 @@ begin
   EditShipDate.Text := AppDateToStr(Date + 14);
 
   LoadItemsToListGrid;
+  FOriginalState := CurrentState;
 
   Result := (ShowModal = mrOk) and FSaveSuccessful;
 end;
@@ -529,6 +551,7 @@ begin
   EditShipDate.Text := AppDateToStr(Detail.ShipDate);
 
   LoadItemsToListGrid;
+  FOriginalState := CurrentState;
 
   Result := (ShowModal = mrOk) and FSaveSuccessful;
 end;

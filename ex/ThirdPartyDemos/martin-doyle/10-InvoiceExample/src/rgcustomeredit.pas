@@ -9,7 +9,7 @@
   Module : rgCustomerEdit.pas
 
   Last modified
-    Date : 09.02.2026
+    Date : 27.12.2026
     Author : Martin Doyle
     Email : martin-doyle@online.de
 
@@ -66,6 +66,7 @@ type
     procedure FormCreate(Sender: TObject);
     procedure FormDestroy(Sender: TObject);
     procedure FormShow(Sender: TObject);
+    procedure FormCloseQuery(Sender: TObject; var CanClose: Boolean);
     procedure SaveButtonClick(Sender: TObject);
     procedure CancelButtonClick(Sender: TObject);
   private
@@ -99,7 +100,8 @@ implementation
 
 uses
   mormot.core.base,
-  mormot.core.unicode;
+  mormot.core.unicode,
+  rgConst;
 
 {$R *.dfm}
 
@@ -337,16 +339,19 @@ begin
   end;
 end;
 
+procedure TCustomerEditForm.FormCloseQuery(Sender: TObject;
+  var CanClose: Boolean);
+begin
+  // called on every close: Cancel button, Esc and window close button
+  if (ModalResult = mrOk) or Application.Terminated then
+    Exit;
+  CanClose := not (FormMode in [fmInsert, fmEdit]) or not HasChanges or
+    (MessageDlg(mConfirmCancelChanges, mtConfirmation, [mbYes, mbNo], 0) = mrYes);
+end;
+
 procedure TCustomerEditForm.CancelButtonClick(Sender: TObject);
 begin
-  if (FormMode in [fmInsert, fmEdit]) and HasChanges then
-  begin
-    if MessageDlg('Are you sure you want to cancel your changes?',
-                  mtConfirmation, [mbYes, mbNo], 0) = mrYes then
-      ModalResult := mrCancel;
-  end
-  else
-    ModalResult := mrCancel;
+  ModalResult := mrCancel;
 end;
 
 function TCustomerEditForm.GetFormMenu: TMainMenu;

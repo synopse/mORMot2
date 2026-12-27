@@ -10,6 +10,7 @@ object InvoiceEditForm: TInvoiceEditForm
   Font.Style = []
   OldCreateOrder = True
   Position = poDesktopCenter
+  OnCloseQuery = FormCloseQuery
   OnCreate = FormCreate
   OnDestroy = FormDestroy
   OnShow = FormShow

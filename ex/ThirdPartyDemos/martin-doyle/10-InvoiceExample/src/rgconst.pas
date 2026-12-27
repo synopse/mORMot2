@@ -9,7 +9,7 @@
   Module : rgConst.pas
 
   Last modified
-    Date : 07.02.2026
+    Date : 27.12.2026
     Author : Martin Doyle
     Email : martin-doyle@online.de
 
@@ -58,6 +58,7 @@ resourcestring
   mErrorStartDateFormat = 'Please enter a valid start date';
   mErrorEmptyEndDate = 'The end date field must be filled in.';
   mErrorEndDateFormat = 'Please enter a valid end date.';
+  mConfirmCancelChanges = 'Are you sure you want to cancel your changes?';
 
 var
   DataPath: string;
