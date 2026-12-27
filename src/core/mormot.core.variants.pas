@@ -674,14 +674,15 @@ type
     // !begin
     // !  TDocVariant.NewFast(v);
     // !  ...
-    class procedure NewFast(out aValue: variant;
+    class procedure NewFast(var aValue: variant;
       aKind: TDocVariantKind = dvUndefined); overload;
-      {$ifndef VER370inlinebug}{$ifdef HASINLINE}inline;{$endif}{$endif} // Delphi 13 bug
     /// ensure a variant is a TDocVariant instance
     // - if aValue is not a TDocVariant, will create a new JSON_FAST
     class procedure IsOfTypeOrNewFast(var aValue: variant);
     /// initialize several variant instances to store document-based content
     // - replace several calls to TDocVariantData.InitFast
+    // - all supplied pointers must reference true blank TDocVariantData records,
+    // not arbitrary TVarData/variant instances
     // - to be used e.g. as
     // !var
     // !  v1, v2, v3: TDocVariantData;
@@ -1915,7 +1916,7 @@ type
     // - returns TRUE and set the found value in aValue
     // - you can set e.g. aPathDelim = '/' to search e.g. for 'parent/child'
     // - see also the P[] property if the default aPathDelim = '.' is enough
-    function GetValueByPath(const aPath: RawUtf8; out aValue: variant;
+    function GetValueByPath(const aPath: RawUtf8; var aValue: variant;
       aPathDelim: AnsiChar = '.'): boolean; overload;
     /// retrieve a value, given its path
     // - path is defined as a list of names, e.g. ['doc','glossary','title']
@@ -2857,7 +2858,7 @@ function _JsonFmt(const Format: RawUtf8; const Args, Params: array of const;
 // - this overload function will set directly a local variant variable,
 // and would be used by inlined _JsonFmt/_JsonFastFmt functions
 procedure _JsonFmt(const Format: RawUtf8; const Args, Params: array of const;
-  Options: TDocVariantOptions; out Result: variant); overload;
+  Options: TDocVariantOptions; var Result: variant); overload;
 
 /// initialize a variant instance to store some document-based content
 // from a supplied (extended) JSON content
@@ -2996,7 +2997,7 @@ function _ByRef(const DocVariant: variant;
 // - note that the content (items or properties) is copied by reference,
 // so consider using _Copy() instead if you expect to safely modify its content
 // - will return null if the supplied variant is not a TDocVariant
-procedure _ByRef(const DocVariant: variant; out Dest: variant;
+procedure _ByRef(const DocVariant: variant; var Dest: variant;
   Options: TDocVariantOptions); overload;
 
 /// convert a TDocVariantData array or a string value into a CSV
@@ -3152,12 +3153,12 @@ function GetNumericVariantFromJson(Json: PUtf8Char;
 /// convert some UTF-8 into a variant, detecting JSON numbers or constants
 // - first try GetVariantFromNotStringJson() then fallback to RawUtf8ToVariant()
 procedure TextToVariant(const aValue: RawUtf8; AllowVarDouble: boolean;
-  out aDest: variant);
+  var aDest: variant);
 
 /// convert some UTF-8 buffer into a variant, detecting JSON numbers or constants
 // - first try GetVariantFromNotStringJson() then fallback to RawUtf8ToVariant()
 procedure TextBufferToVariant(aValue: PUtf8Char; AllowVarDouble: boolean;
-  out aDest: variant);
+  var aDest: variant);
 
 /// convert some UTF-8 text buffer into a variant, with string interning
 // - similar to TextToVariant(), but with string interning (if Interning<>nil)
@@ -3169,7 +3170,7 @@ procedure UniqueVariant(Interning: TRawUtf8Interning;
 /// convert the next CSV item into a variant number or RawUtf8 varString
 // - just a wrapper around GetNextItem() + TextToVariant()
 function GetNextItemToVariant(var P: PUtf8Char;
-  out Value: Variant; Sep: AnsiChar = ','; AllowDouble: boolean = true): boolean;
+  var Value: Variant; Sep: AnsiChar = ','; AllowDouble: boolean = true): boolean;
 
 /// retrieve a variant value from a JSON number or string
 // - follows TJsonWriter.AddVariant() format (calls JsonToAnyVariant)
@@ -3562,7 +3563,7 @@ type
     /// removes the last inserted element into a value-owned IDocDict
     // - returns false if there is no value at this position (raise no EDocList)
     // - you may change the extraction position (negatives from Len)
-    function PopItem(out value: variant; position: integer = -1): boolean; overload;
+    function PopItem(var value: variant; position: integer = -1): boolean; overload;
     /// removes the last inserted IDocDict, with no out-of-range error raised
     // - you may change the extraction position (negatives from Len)
     // - returns false if there is no value at this position, or it is no IDocDict
@@ -3773,7 +3774,7 @@ type
     /// removes the last inserted key-value pair into the dictionary
     // - returns false if the dictionary is empty
     // - you may change the extraction position (negatives from Len)
-    function PopItem(out key: RawUtf8; out value: variant;
+    function PopItem(var key: RawUtf8; var value: variant;
       position: integer = -1): boolean;
     /// extract into a new IDocDict which contains only specified keys
     // - could be used to filter unneeded fields in an object
@@ -5990,9 +5991,10 @@ begin
   TDocVariantData(aValue).Init(aOptions);
 end;
 
-class procedure TDocVariant.NewFast(out aValue: variant;
-  aKind: TDocVariantKind);
+class procedure TDocVariant.NewFast(var aValue: variant; aKind: TDocVariantKind);
 begin
+  if (TSynVarData(aValue).VType and VTYPE_STATIC) <> 0 then // inlined VarClear()
+    VarClearProc(TVarData(aValue));
   TVarData(aValue) := DV_FAST[aKind];
 end;
 
@@ -6000,7 +6002,8 @@ class procedure TDocVariant.IsOfTypeOrNewFast(var aValue: variant);
 begin
   if DocVariantType.IsOfType(aValue) then
     exit;
-  VarClear(aValue);
+  if (TSynVarData(aValue).VType and VTYPE_STATIC) <> 0 then // inlined VarClear()
+    VarClearProc(TVarData(aValue));
   TVarData(aValue) := DV_FAST[dvUndefined];
 end;
 
@@ -6722,17 +6725,15 @@ end;
 
 procedure TDocVariantData.InternalUniqueNames;
 var
-  n: TDACnt;
+  cnt: TDACnt;
 begin
   if VName = nil then
     exit;
-  // copies by reference share both arrays, so are modified in-place - but copies
-  // by value or the rows of a resultset only share VName[], not their VValue[]
-  n := PDACnt(PAnsiChar(pointer(VName)) - _DACNT)^;
-  if (n = PDACnt(PAnsiChar(pointer(VValue)) - _DACNT)^) and
-     ((n = 1) or
+  cnt := PDACnt(PAnsiChar(pointer(VName)) - _DACNT)^;
+  if (cnt = PDACnt(PAnsiChar(pointer(VValue)) - _DACNT)^) and
+     ((cnt = 1) or
       Has(dvoValueCopiedByReference)) then
-    exit;
+    exit; // no need to make private dynamic arrays copy
   EnsureUnique(VName);
   EnsureUnique(VValue);
 end;
@@ -10692,10 +10693,11 @@ begin
 end;
 
 function TDocVariantData.GetValueByPath(const aPath: RawUtf8;
-  out aValue: variant; aPathDelim: AnsiChar): boolean;
+  var aValue: variant; aPathDelim: AnsiChar): boolean;
 var
   Dest: TVarData;
 begin
+  VarClear(aValue); // "out aValue" may be buggy on some compilers
   result := false;
   if (@self = nil) or
      (cardinal(VType) <> DocVariantVType) or
@@ -11736,11 +11738,12 @@ begin
 end;
 
 procedure _JsonFmt(const Format: RawUtf8; const Args, Params: array of const;
-  Options: TDocVariantOptions; out Result: variant);
+  Options: TDocVariantOptions; var Result: variant);
 var
   temp: RawUtf8;
 begin
   FormatParams(Format, @Args[0], @Params[0], high(Args), high(Params), {json=}true, temp);
+  VarClear(result); // "out Result" may be buggy on some compilers
   if TDocVariantData(Result).InitJsonInPlace(pointer(temp), Options) = nil then
     TDocVariantData(Result).ClearFast;
 end;
@@ -11789,13 +11792,16 @@ end;
 function _ByRef(const DocVariant: variant; Options: TDocVariantOptions): variant;
 begin
   VarClear(result{%H-});
+  TDocVariantData(result).InitFast; // force VName=VValue=nil
   TDocVariantData(result) := _Safe(DocVariant)^; // fast byref copy
   TDocVariantData(result).SetOptions(Options);
 end;
 
-procedure _ByRef(const DocVariant: variant; out Dest: variant;
+procedure _ByRef(const DocVariant: variant; var Dest: variant;
   Options: TDocVariantOptions);
 begin
+  VarClear(Dest); // "out Dest" may be buggy on some compilers
+  TDocVariantData(Dest).InitFast; // force VName=VValue=nil
   TDocVariantData(Dest) := _Safe(DocVariant)^; // fast byref copy
   TDocVariantData(Dest).SetOptions(Options);
 end;
@@ -12317,8 +12323,9 @@ begin
 end;
 
 procedure TextToVariant(const aValue: RawUtf8; AllowVarDouble: boolean;
-  out aDest: variant);
+  var aDest: variant);
 begin
+  VarClear(aDest); // "out variant" may be buggy on some compilers
   try
     if GetVariantFromNotStringJson(pointer(aValue), TVarData(aDest), AllowVarDouble) then
       exit;
@@ -12328,8 +12335,9 @@ begin
 end;
 
 procedure TextBufferToVariant(aValue: PUtf8Char; AllowVarDouble: boolean;
-  out aDest: variant);
+  var aDest: variant);
 begin
+  VarClear(aDest); // "out variant" may be buggy on some compilers
   try
     if GetVariantFromNotStringJson(aValue, TVarData(aDest), AllowVarDouble) then
       exit;
@@ -12338,7 +12346,7 @@ begin
   RawUtf8ToVariant(aValue, StrLen(aValue), aDest);
 end;
 
-function GetNextItemToVariant(var P: PUtf8Char; out Value: Variant;
+function GetNextItemToVariant(var P: PUtf8Char; var Value: Variant;
   Sep: AnsiChar; AllowDouble: boolean): boolean;
 var
   temp: RawUtf8;
@@ -12372,7 +12380,6 @@ begin
     end
     else if dvoAllowDoubleValue in TryCustomVariants^ then
       AllowDouble := true;
-  // handle simple text or numerical values
   VarClear(Value);
   // try any numerical or true/false/null value
   if wasString or
@@ -12651,7 +12658,7 @@ type
     function Insert(position: integer; const value: RawUtf8): integer; overload;
     function ObjectsDicts: IDocDicts;
     function Pop(position: integer): variant;
-    function PopItem(out value: variant; position: integer): boolean; overload;
+    function PopItem(var value: variant; position: integer): boolean; overload;
     function PopItem(out value: IDocDict; position: integer): boolean; overload;
     function Del(position: integer): boolean;
     function DeleteRange(position, count: PtrInt): PtrInt;
@@ -12735,7 +12742,7 @@ type
     function Exists(const key: RawUtf8): boolean;
     function Pop(const key: RawUtf8): variant; overload;
     function Pop(const key: RawUtf8; const default: variant): variant; overload;
-    function PopItem(out key: RawUtf8; out value: variant; position: integer): boolean;
+    function PopItem(var key: RawUtf8; var value: variant; position: integer): boolean;
     function Reduce(const keys: array of RawUtf8): IDocDict;
     function SetDefault(const key: RawUtf8): variant; overload;
     function SetDefault(const key: RawUtf8; const default: variant): variant; overload;
@@ -13666,7 +13673,7 @@ begin
     EDocList.RaiseUtf8('Pop index % out of range', [position]);
 end;
 
-function TDocList.PopItem(out value: variant; position: integer): boolean;
+function TDocList.PopItem(var value: variant; position: integer): boolean;
 begin
   result := fValue^.Extract(position, value);
 end;
@@ -14238,7 +14245,7 @@ begin
     result := default;
 end;
 
-function TDocDict.PopItem(out key: RawUtf8; out value: variant;
+function TDocDict.PopItem(var key: RawUtf8; var value: variant;
   position: integer): boolean;
 begin
   result := fValue^.Extract(position, value, @key);

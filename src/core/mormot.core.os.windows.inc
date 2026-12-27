@@ -1177,7 +1177,7 @@ var
   fa: WIN32_FILE_ATTRIBUTE_DATA;
 begin
   result := (FileName <> '') and
-            GetFileAttributesInternal(FileName, fa) and
+            GetFileAttributesInternal(FileName, fa, {followlink=}false) and
             (fa.dwFileAttributes and FILE_ATTRIBUTE_REPARSE_POINT <> 0);
 end;
 
@@ -1443,7 +1443,7 @@ const
   SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE = 2; // devmode
 var
   CreateSymbolicLinkW: function(lpSymlinkFileName, lpTargetFileName: PWideChar;
-    dwFlags: DWord): BOOL; stdcall;
+    dwFlags: DWord): byte; stdcall; // BYTEBOOL, not BOOL
   CreateSymbolicLinkFlags: DWord = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
 
 function FileSymLink(const SymLink, Target: TFileName): boolean;
@@ -1458,13 +1458,13 @@ begin
     exit;
   sw := W32(SymLink, s);
   tw := W32(Target, t);
-  result := CreateSymbolicLinkW(sw, tw, CreateSymbolicLinkFlags);
+  result := CreateSymbolicLinkW(sw, tw, CreateSymbolicLinkFlags) <> 0;
   if result or
      (CreateSymbolicLinkFlags = 0) or
      (GetLastError <> ERROR_INVALID_PARAMETER) then
     exit;
   CreateSymbolicLinkFlags := 0; // unsupported before Windows version 1703
-  result := CreateSymbolicLinkW(sw, tw, 0);
+  result := CreateSymbolicLinkW(sw, tw, 0) <> 0;
 end;
 
 function ValidHandle(Handle: THandle): boolean;
@@ -5285,6 +5285,9 @@ begin
     CreatePipe(errr, errw, nil, 0)
   else if roStderrMerge in options then
     errw := outw
+  else if roStderrNull in options then
+      errw := CreateFileW('NUL', GENERIC_WRITE, FILE_SHARE_READ or FILE_SHARE_WRITE,
+        nil, OPEN_EXISTING, 0, 0)
   else
     errw := DuplicateStdHandle(STD_ERROR_HANDLE);
   flags := PIPE_NOWAIT;
@@ -5293,9 +5296,14 @@ begin
        not SetNamedPipeHandleState(inw, flags, nil, nil))) or
      ((roStdinPipe in options) and
       (inw = 0)) or
+     ((roStdinNull in options) and
+      (inr = 0)) or
      ((roStderrPipe in options) and
-      (errr = 0)) then
+      (errr = 0)) or
+     (errw = INVALID_HANDLE_VALUE) then
   begin
+    if errw = INVALID_HANDLE_VALUE then
+      errw := 0;
     CloseChildHandles;
     CloseValid(inw);
     CloseValid(outr);

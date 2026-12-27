@@ -7878,7 +7878,7 @@ var
   engine: TPkcs11KemMock;
   list: CK_FUNCTION_LIST;
   cipher, secret, wrapped, nonce, tag, ct: RawByteString;
-  ok: boolean;
+  ok, bak: boolean;
   fail: integer;
 begin
   CheckEqual(1 shl ord(CKF_ERROR_STATE), $01000000);
@@ -7987,14 +7987,20 @@ begin
       OpaqueStep := 0;
       OpaqueDestroyed := 0;
       Check(engine.SupportsKemDecrypt);
-      ok := false;
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
       try
-        ok := engine.KemDecrypt(cipher, 'i', wrapped, 2, 16, 32,
-          pointer(nonce), pointer(ct), pointer(tag), length(ct), length(tag),
-          secret);
-      except
-        on E: EPkcs11 do
-          Check(OpaqueFail in [1..4], 'unexpected PKCS#11 exception');
+        ok := false;
+        try
+          ok := engine.KemDecrypt(cipher, 'i', wrapped, 2, 16, 32,
+            pointer(nonce), pointer(ct), pointer(tag), length(ct), length(tag),
+            secret);
+        except
+          on E: EPkcs11 do
+            Check(OpaqueFail in [1..4], 'unexpected PKCS#11 exception');
+        end;
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
       end;
       Check(ok = (OpaqueFail = 0));
       if ok then

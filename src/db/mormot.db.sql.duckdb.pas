@@ -70,10 +70,10 @@ type
     fConfig: RawUtf8;
     fReadOnly: boolean;
     procedure GetForeignKeys; override;
-    /// return the 'select * from read_xxx(?, ReadOptions)' SQL of a data file
+    /// return the 'select * from read_xxx($1, ReadOptions)' SQL of a data file
     procedure FileReader(const FileName: TFileName; const ReadOptions: RawUtf8;
       var Sql: RawUtf8);
-    /// COPY (Select) TO Dest - Source is bound as first ? parameter if not ''
+    /// COPY (Select) TO Dest - Source is bound as first parameter $1 if not ''
     function DoCopy(const Select: RawUtf8; const Source, Dest: TFileName;
       const CopyOptions: RawUtf8): integer;
     /// OnBatchInsert implementation using TSqlDBDuckDBAppender
@@ -675,7 +675,8 @@ begin
       else
       begin
         DuckDBVectorValueToText(kvec, pointer(T^.Child), i, txt);
-        W.AddProp(pointer(txt), length(txt));
+        W.AddJsonString(txt);
+        W.AddDirect(':');
       end;
       DuckDBVectorValueToJson(vvec, @T^.Child[1], i, W);
       W.AddComma;
@@ -736,7 +737,8 @@ begin
         W.AddDirect('{');
         for i := 0 to T^.ChildCount - 1 do
         begin
-          W.AddProp(pointer(T^.Names[i]), length(T^.Names[i]));
+          W.AddJsonString(T^.Names[i]);
+          W.AddDirect(':');
           DuckDBVectorValueToJson(DuckDB.struct_vector_get_child(vec, i),
             @T^.Child[i], row, W);
           W.AddComma;
@@ -989,6 +991,10 @@ const
     'FORMAT parquet',
     'FORMAT xlsx, HEADER true');
   DUCKDB_FILE_XLSX = 6;
+  // explicit numbers, because DuckDB 1.x did bind "to ?" before "read_csv(?)"
+  DUCKDB_FILE_DEST: array[{withsource=}boolean] of RawUtf8 = (
+    ') to $1 (',
+    ') to $2 (');
 
 function DuckDBFileFormat(const FileName: TFileName): PtrInt;
 begin
@@ -1005,9 +1011,10 @@ var
 begin
   f := DuckDBFileFormat(FileName); // read_xlsx() autoloads the excel extension
   if ReadOptions = '' then
-    Join(['select * from ', DUCKDB_FILE_READER[f], '(?)'], Sql)
+    Join(['select * from ', DUCKDB_FILE_READER[f], '($1)'], Sql)
   else
-    Join(['select * from ', DUCKDB_FILE_READER[f], '(?, ', ReadOptions, ')'], Sql);
+    Join(['select * from ', DUCKDB_FILE_READER[f], '($1, ',
+      ReadOptions, ')'], Sql);
 end;
 
 function TSqlDBDuckDBConnectionProperties.DoCopy(const Select: RawUtf8;
@@ -1020,14 +1027,15 @@ begin
   f := DuckDBFileFormat(Dest);
   if f = DUCKDB_FILE_XLSX then
     ExecuteNoResult('LOAD excel', []); // COPY TO does not autoload extensions
-  Join(['copy (', Select, ') to ? (', DUCKDB_FILE_COPY[f]], sql);
+  Join(['copy (', Select, DUCKDB_FILE_DEST[Source <> ''],
+    DUCKDB_FILE_COPY[f]], sql);
   if CopyOptions <> '' then
     Append(sql, ', ', CopyOptions);
   Append(sql, ')');
   if Source = '' then
     rows := Execute(sql, [Dest])
   else
-    rows := Execute(sql, [Dest, Source]);
+    rows := Execute(sql, [Source, Dest]);
   result := 0;
   if rows.Step then
     result := rows.ColumnInt(0);
@@ -2023,7 +2031,8 @@ dotxt:    W.Add('"');
         W.Add('{');
         for n := 0 to high(V.Children) do
         begin
-          W.AddProp(pointer(t.ChildNames[n]), length(t.ChildNames[n]));
+          W.AddJsonString(t.ChildNames[n]);
+          W.AddDirect(':');
           QuackValueToJson(V.Children[n], i, W);
           W.AddComma;
         end;
@@ -2042,7 +2051,8 @@ dotxt:    W.Add('"');
             n := sv.Stored(k);
             txt := nil;
             QuackValueToText(sv.Children[0], n, RawUtf8(txt));
-            W.AddProp(txt, length(RawUtf8(txt)));
+            W.AddJsonString(RawUtf8(txt));
+            W.AddDirect(':');
             FastAssignNew(txt);
             QuackValueToJson(sv.Children[1], n, W);
             W.AddComma;

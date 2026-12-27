@@ -491,6 +491,7 @@ procedure TTestMultiThreadProcess.CreateThreadPool;
 var
   i: integer;
 begin
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // requires remote ORM
   fModel := TOrmModel.Create([TOrmPeople]);
   fThreads := TSynObjectList.Create;
   for i := 1 to fMaxThreads do
@@ -708,8 +709,34 @@ begin
 end;
 
 procedure TTestMultiThreadProcess.Locked;
+
+  procedure TransactionTimeOut;
+  var
+    server: TRestServerDB;
+    client: TRestClientDB;
+    people: TOrmPeople;
+  begin
+    server := TRestServerDB.Create(fModel, SQLITE_MEMORY_DATABASE_NAME);
+    client := TRestClientDB.Create(server);
+    people := TOrmPeople.Create;
+    try
+      server.Server.CreateMissingTables;
+      server.AcquireWriteTimeOut := 10;
+      Check(server.Orm.TransactionBegin(TOrmPeople, {session=}10));
+      CheckEqual(client.Orm.Add(people, true), 0, 'other session');
+      CheckEqual(client.LastErrorCode, HTTP_TIMEOUT);
+      server.Orm.Commit(10);
+      Check(client.Orm.Add(people, true) <> 0, 'after commit');
+    finally
+      people.Free;
+      client.Free;
+      server.Free;
+    end;
+  end;
+
 begin
   Test(TRestClientDB, HTTP_DEFAULT_MODE, amLocked);
+  TransactionTimeOut;
 end;
 
 procedure TTestMultiThreadProcess.Unlocked;
@@ -792,8 +819,31 @@ end;
 {$endif USELIBCURL}
 
 procedure TTestMultiThreadProcess._TRestClientDB;
+
+  procedure TwoTransactions;
+  var
+    server: TRestServerDB;
+    a, b: TRestClientDB;
+  begin
+    server := TRestServerDB.Create(fModel, SQLITE_MEMORY_DATABASE_NAME);
+    a := TRestClientDB.Create(server);
+    b := TRestClientDB.Create(server);
+    try
+      Check(a.Orm.TransactionBegin(TOrmPeople), 'a');
+      Check(not b.Orm.TransactionBegin(TOrmPeople), 'server is busy');
+      a.Orm.Commit;
+      Check(b.Orm.TransactionBegin(TOrmPeople), 'b');
+      b.Orm.Commit;
+    finally
+      b.Free;
+      a.Free;
+      server.Free;
+    end;
+  end;
+
 begin
   Test(TRestClientDB);
+  TwoTransactions;
 end;
 
 {$ifdef HAS_MESSAGES}

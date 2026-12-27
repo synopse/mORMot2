@@ -7507,7 +7507,7 @@ begin
   finally
     env.Store.Done;
   end;
-  opt := [roWinNoProcessDetach, roCloseChildren, roStdinNull];
+  opt := [roWinNoProcessDetach, roCloseChildren, roStdinNull, roStderrNull];
   if Ctxt.InContent <> '' then
     opt := opt - [roStdinNull] + [roStdinPipe];
   // snapshot the route limit for both the reservation and the output pump
@@ -7551,7 +7551,8 @@ begin
         started := p.Start([interpreter, arg], block, ExtractFilePath(script), opt);
       if not started then
       begin
-        fLog.Add.Log(sllWarning, 'OnCgi: could not start %', [script], self);
+        fLog.Add.Log(sllLastError, 'OnCgi: could not start % using %',
+          [script, interpreter], self);
         exit;
       end;
       inc(one.fCgiCount);

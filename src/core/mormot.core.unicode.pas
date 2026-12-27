@@ -171,12 +171,12 @@ function IsoUcsToUtf8(c: cardinal; Dest: PUtf8Char): PtrInt;
 
 /// UTF-8 encode one full range UCS-4 CodePoint into Dest
 // - support the whole original UTF-8 range even over the maximum UTF-16/Unicode
-// encoding or RFC 3629 range, i.e. up to U+7FFFFFFF > UNICODE_MAX = U+10FFFF
+// encoding of RFC 3629, i.e. up to U+7FFFFFFF > UNICODE_MAX = U+10FFFF
 // - return the number of bytes written into Dest (i.e. from 1 up to 6)
 function Ucs4ToUtf8(ucs4: Ucs4CodePoint; Dest: PUtf8Char): PtrInt;
 
 /// convert an open array of UCS-4 code points into a UTF-8 string
-// - supports the original UTF-8 range, as Ucs4ToUtf8()
+// - supports the original UTF-8 range up to U+7FFFFFFF, as Ucs4ToUtf8()
 function Ucs4sToUtf8(const ucs4: array of Ucs4CodePoint): RawUtf8;
 
 type

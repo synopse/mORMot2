@@ -782,7 +782,10 @@ begin
       jfToml:
         begin
           if opt.InputFormat = jfToml then
-            TomlToVariant(Source, TDocVariantData(doc)) // void TOML is {}
+          begin
+            ZeroClear(@doc);
+            TomlToVariant(Source, TDocVariantData(doc)); // void TOML is {}
+          end
           else
           begin
             result := jeInvalidXml;

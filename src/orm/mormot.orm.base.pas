@@ -6831,8 +6831,8 @@ begin
           v^.VInt64 := StrToCurr64Exp(tmp.buf); // FLOAT may have an exponent
         end
         else
-          GetVariantFromJsonField(
-            tmp.buf, wasString, PVariant(v)^, nil, false, ValueLen)
+          GetVariantFromJsonField(tmp.buf, wasString, PVariant(v)^, nil,
+            {allowdouble=}fSqlDBFieldType = ftDouble, ValueLen)
       else
       begin
         if wasString and

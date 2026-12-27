@@ -160,7 +160,7 @@ type
     /// convert this Decimal128 value to its TBsonVariant custom variant value
     function ToVariant: variant; overload;
     /// convert this Decimal128 value to its TBsonVariant custom variant value
-    procedure ToVariant(out Result: variant); overload;
+    procedure ToVariant(var Result: variant); overload;
     /// convert this Decimal128 value to its TBsonVariant custom variant value
     procedure ToVarData(Typed: cardinal; out Result: TVarData);
     /// converts this Decimal128 value to a floating-point value
@@ -496,7 +496,7 @@ type
     // the supplied name, and return true and the found item as variant
     // - otherwise, return false
     function GetItem(const V: variant; const Name: RawUtf8;
-      out Value: variant; ValueAs: TBsonDocArrayConversion = asBsonVariant): boolean;
+      var Value: variant; ValueAs: TBsonDocArrayConversion = asBsonVariant): boolean;
     /// overriden method allowing direct TBsonVariant comparison
     function IntCompare(const Instance, Another: TVarData;
       CaseInsensitive: boolean): integer; override;
@@ -1664,10 +1664,11 @@ begin
   ToVariant(result);
 end;
 
-procedure TDecimal128.ToVariant(out Result: variant);
+procedure TDecimal128.ToVariant(var Result: variant);
 var
   res: TBsonVariantData absolute Result;
 begin
+  VarClear(Result); // "out variant" may be buggy on some compilers
   res.VType := BsonVariantVType;
   res.VKind := betDecimal128;
   res.VBlob := nil;
@@ -2286,7 +2287,7 @@ begin
 end;
 
 function TBsonVariant.GetItem(const V: variant; const Name: RawUtf8;
-  out Value: variant; ValueAs: TBsonDocArrayConversion): boolean;
+  var Value: variant; ValueAs: TBsonDocArrayConversion): boolean;
 var
   item: TBsonElement;
   b: PBsonVariantData;
@@ -2795,7 +2796,7 @@ begin
       betDoc:
         begin
           k := dvObject;
-          if dvoInternNames in Doc.Options then
+          if dvoInternNames in _OPT_[Option] then
             intnames := DocVariantType.InternNames;
         end;
       betArray:
@@ -3170,7 +3171,8 @@ begin
           betInt64:
             if not VariantToInt64(aValue, PInt64(Element)^) then
               EBsonException.RaiseU('TBsonElement.FromVariant(betInt64)')
-            else if PInt64Rec(Element)^.Hi = 0 then
+            else if (PInt64(Element)^ >= Low(integer)) and
+                    (PInt64(Element)^ <= High(integer)) then
               Kind := betInt32; // 32-bit is enough
         end;
         ElementBytes := BSON_ELEMENTSIZE[Kind];
@@ -4284,7 +4286,7 @@ end;
 function BsonDocumentToDoc(const BSON: TBsonDocument;
   Option: TBsonDocArrayConversion): variant;
 begin
-  BsonToDoc(pointer(BSON), result, length(BSON));
+  BsonToDoc(pointer(BSON), result, length(BSON), Option);
 end;
 
 function BsonListToJson(BsonList: PByte; Kind: TBsonElementType; W: TJsonWriter;

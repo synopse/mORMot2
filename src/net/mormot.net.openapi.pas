@@ -1339,7 +1339,17 @@ begin
   fRequired := aParam.Required;
   fDefault := aParam.Default;
   fSchema := aParam.Schema(fParser);
-  fType := fParser.NewPascalTypeFromSchema(aParam.Schema(fParser));
+  fType := fParser.NewPascalTypeFromSchema(fSchema);
+  if (fDefault = nil) and
+     not fRequired and
+     (fType.BuiltInType = obtBoolean) and
+     not fType.IsArray then
+  begin
+    // OpenAPI 3 schema default, since both false and true are always sent
+    fDefault := fSchema^.Data.GetPVariantByPath('default');
+    if fDefault = nil then // from the "$ref" schema
+      fDefault := fType.Schema^.Data.GetPVariantByPath('default');
+  end;
 end;
 
 destructor TPascalParameter.Destroy;
@@ -2331,13 +2341,13 @@ begin
   result := fNestedHash;
   if (result <> 0) or
      ((opoDtoNoReduceNested in fParser.Options) and
-      not (obtRecord in fRecordTypes)) then
+      (obtRecord in fRecordTypes)) then
     exit;
   h.V := 0; // h.L = name h.H = type
   for i := 0 to fProperties.Count - 1 do
   begin
     p := fProperties.ObjectPtr[i];
-    h.L := crc32c(h.L, pointer(p.PascalName), length(p.PascalName) + 1);
+    h.L := crc32c(h.L, pointer(p.Name), length(p.Name) + 1);
     t := p.PropType;
     h.H := crc32cBy4(h.H, ord(t.BuiltInType));
     c := t.CustomType;

@@ -695,7 +695,7 @@ begin
     exit; // execution done in Step()
   if fShouldLogSQL then
     SqlLogBegin(sllSQL);
-  fDB.Lock;
+  fDB.LockAndFlushCache; // the TSqlDataBase JSON cache may be shared
   try
     // INSERT/UPDATE/DELETE (i.e. not SELECT) -> try to execute directly now
     repeat // Execute all steps of the first statement
@@ -785,7 +785,10 @@ begin
     //fStatement.Reset;
   end;
   try
-    fDB.Lock;
+    if fCurrentRow = 0 then
+      fDB.Lock(fSql) // the first step does all writes, e.g. with RETURNING
+    else
+      fDB.Lock;
     try
       result := fStatement.Step = SQLITE_ROW;
     finally
@@ -819,7 +822,9 @@ begin
   W.Add('{');
   for col := 0 to fColumnCount - 1 do
   begin
-    W.AddProp(sqlite3.column_name(fStatement.Request, col)); // '"ColumnName":'
+    W.AddDirect('"');
+    W.AddJsonEscape(sqlite3.column_name(fStatement.Request, col));
+    W.AddDirect('"', ':'); // add '"ColumnName":'
     fStatement.FieldToJson(W,
       sqlite3.column_value(fStatement.Request, col), dsfForceBlobAsNull in fFlags);
     W.AddComma;

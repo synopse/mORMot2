@@ -7102,7 +7102,12 @@ function TSqlDataBase.ExecuteDocVariant(const aSql: RawUtf8;
 var
   R: TSqlRequest;
 begin
-  R.ExecuteDocVariant(DB, aSql, result, aModel, aMaxRows);
+  Lock(aSql);
+  try
+    R.ExecuteDocVariant(DB, aSql, result, aModel, aMaxRows);
+  finally
+    UnLock;
+  end;
 end;
 
 function DirectExplainQueryPlan(DB: TSqlite3DB; const aSql: RawUtf8): RawUtf8;
@@ -8484,7 +8489,7 @@ begin
   for f := 0 to FieldCount - 1 do
   begin
     W.AddDirect('"');
-    W.AddNoJsonEscape(sqlite3.column_name(fRequest, f));
+    W.AddJsonEscape(sqlite3.column_name(fRequest, f));
     W.AddDirect('"', ':');
     FieldToJson(W, sqlite3.column_value(Request, f), {noblob=}false);
     W.AddComma;

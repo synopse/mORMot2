@@ -520,13 +520,21 @@ const
 
 var
   /// default value for TInterfaceFactory.JsonParserOptions - tolerant enough
+  // - any modification should be made BEFORE interface factory initialization
+  // - breaking change in mORMot 2.5: for security reasons, binary serialization
+  // with JSON_BASE64_MAGIC_C marker is disabled so old applications with no
+  // information for records or classes (e.g. prior to Delphi 2010 or FPC stable
+  // with no Rtti.RegisterFromText) may need to add an explicit:
+  // ! exclude(JSONPARSER_SERVICE, jpoRejectBinaryMagic);
+  // or - even better - properly call Rtti.RegisterFromText() with custom values
   JSONPARSER_SERVICE: TJsonParserOptions =
     [jpoHandleCustomVariants,
      jpoIgnoreUnknownEnum,
      jpoIgnoreUnknownProperty,
      jpoIgnoreStringType,
      jpoAllowInt64Hex,
-     jpoNullDontReleaseObjectInstance];
+     jpoNullDontReleaseObjectInstance,
+     jpoRejectBinaryMagic];
 
 type
   {$M+}
@@ -2842,11 +2850,12 @@ begin
   ctxt.Info := ArgRtti;
   if ArgRtti.JsonLoad = nil then
     // fallback to raw record RTTI binary unserialization with Base64 encoding
-    ctxt.Valid := ctxt.ParseNext and
-              (ctxt.Value <> nil) and
-              (PCardinal(ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
-              BinaryLoadBase64(pointer(ctxt.Value + 3), ctxt.ValueLen - 3,
-                V, ctxt.Info.Info, {uri=}false, rkRecordTypes, {withcrc=}false)
+    ctxt.Valid := not (jpoRejectBinaryMagic in ctxt.Options) and
+      ctxt.ParseNext and
+      (ctxt.Value <> nil) and
+      (PCardinal(ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
+      BinaryLoadBase64(pointer(ctxt.Value + 3), ctxt.ValueLen - 3,
+        V, ctxt.Info.Info, {uri=}false, rkRecordTypes, {withcrc=}false)
   else
     // use direct TRttiJson unserialization
     TRttiJsonLoad(ArgRtti.JsonLoad)(V, ctxt);
@@ -3256,8 +3265,12 @@ begin
         Dest.InitObjectFromVariants(ArgsOutputName, Values, Options);
     pdvObjectFixed:
       begin
-        Dest.InitArrayFromVariants(Values, Options); // by reference
-        ArgsAsDocVariantFix(Dest, Input); // into a new object: keep Values[]
+        if Input then
+          Dest.InitObjectFromVariants(ArgsInputName, Values, Options)
+        else
+          Dest.InitObjectFromVariants(ArgsOutputName, Values, Options);
+        if Kind = pdvObjectFixed then
+          ArgsAsDocVariantFix(Dest, Input);
       end;
     pdvArray:
       Dest.InitArrayFromVariants(Values, Options);
@@ -3574,6 +3587,14 @@ begin
   {$ifdef HAS_FPREG} // result float is returned in FP first register
   if ctxt.ResultType in [imvDouble, imvDateTime] then
     PInt64(@stack.FPRegs[FPREG_FIRST])^ := result;
+  {$ifdef FPCPOSIX}
+  {$ifdef CPUX64} // FPC x86-64 SysV expects currency to be in x87 st(0)
+  if ctxt.ResultType = imvCurrency then
+    asm
+      fild    qword ptr [result]
+    end;
+  {$endif CPUX64}
+  {$endif FPCPOSIX}
   {$else}
   {$ifdef ABIINTEL} // x87 ABI expects floats to be in st(0) FPU stack
   case ctxt.ResultType of
@@ -6370,14 +6391,14 @@ end;
 function TOnInterfaceStubExecuteParamsVariant.InputAsDocVariant(
   Kind: TInterfaceMethodParamsDocVariantKind; Options: TDocVariantOptions): variant;
 begin
-  VarClear(result{%H-});
+  ZeroClear(@result); // avoid GPF
   fMethod^.ArgsValuesAsDocVariant(Kind, TDocVariantData(result), fInput, true, Options);
 end;
 
 function TOnInterfaceStubExecuteParamsVariant.OutputAsDocVariant(
   Kind: TInterfaceMethodParamsDocVariantKind; Options: TDocVariantOptions): variant;
 begin
-  VarClear(result{%H-});
+  ZeroClear(@result); // avoid GPF
   fMethod^.ArgsValuesAsDocVariant(Kind, TDocVariantData(result), fOutput, false, Options);
 end;
 
@@ -7530,8 +7551,11 @@ end;
 
 procedure TInterfaceMethodExecuteRaw.AddInterceptors(
   const Hook: TInterfaceMethodExecuteEventDynArray);
+var
+  i: PtrInt;
 begin
-  MultiEventMerge(fOnExecute, Hook);
+  for i := 0 to length(Hook) - 1 do
+    AddInterceptor(Hook[i]); // ignore duplicates, e.g. on a reused instance
 end;
 
 procedure TInterfaceMethodExecuteRaw.BeforeExecute;
@@ -8429,6 +8453,15 @@ begin
         end;
     end;
   end;
+  // set typName
+  if typName = '' then
+    if rtti <> nil then
+      if rcfWithoutRtti in rtti.Flags then // undefined nested fields
+        Make(['T', parentName, InterlockedIncrement(fNestedId)], typName)
+      else
+        typName := rtti.Name
+    else
+      typName := TYPES_LANG[lngDelphi, typ];
   // recognize some specific types
   case typ of
     wRecord:
@@ -8446,15 +8479,6 @@ begin
          (rtti.Kind = rkClass) then
         typ := ClassToWrapperType(rtti.ValueClass); // recognize e.g. wOrm
   end;
-  // set typName/typAsName
-  if typName = '' then
-    if rtti <> nil then
-      if rcfWithoutRtti in rtti.Flags then // undefined nested fields
-        Make(['T', parentName, InterlockedIncrement(fNestedId)], typName)
-      else
-        typName := rtti.Name
-    else
-      typName := TYPES_LANG[lngDelphi, typ];
   typAsName := GetEnumName(TypeInfo(TWrapperType), ord(typ));
   // generate basic context as TDocVariant fields
   result := _ObjFast([

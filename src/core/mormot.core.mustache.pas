@@ -763,7 +763,7 @@ function TSynMustacheContext.ProcessHelper(const ValueName: RawUtf8;
 var
   valnam: RawUtf8;
   p: PUtf8Char;
-  val: TVarData;
+  val, prev: TVarData;
   valArr: TDocVariantData absolute val;
   valFree, valFound: boolean;
   names: TRawUtf8DynArray;
@@ -771,6 +771,7 @@ var
 begin
   valnam := Copy(ValueName, space + 1, maxInt);
   TSynVarData(val).VType := varEmpty;
+  TSynVarData(prev).VType := varEmpty;
   valFree := fGetVarDataFromContextNeedsFree;
   if valnam <> '' then
   begin
@@ -830,20 +831,26 @@ begin
     end;
   end;
   // call helper
-  if OwnValue <> nil then
-  begin
-    // result Value is owned by fTempProcessHelper[]
-    n := fContextCount + 4;
-    if length(fTempProcessHelper) < n then
-      SetLength(fTempProcessHelper, n);
-    OwnValue^ := @fTempProcessHelper[fContextCount - 1];
-    Helpers[helper].Event(variant(val), variant(OwnValue^^));
-    Value := OwnValue^^;
-  end
-  else
-    Helpers[helper].Event(variant(val), variant(Value));
-  if valFree then
-    VarClearProc(val);
+  try
+    if OwnValue <> nil then
+    begin
+      // result Value is owned by fTempProcessHelper[]
+      n := fContextCount + 4;
+      if length(fTempProcessHelper) < n then
+        SetLength(fTempProcessHelper, n);
+      OwnValue^ := @fTempProcessHelper[fContextCount - 1];
+      prev := OwnValue^^; // may be val content after {{helper1 helper2 value}}
+      TSynVarData(OwnValue^^).VType := varEmpty;
+      Helpers[helper].Event(variant(val), variant(OwnValue^^));
+      Value := OwnValue^^;
+    end
+    else
+      Helpers[helper].Event(variant(val), variant(Value));
+  finally
+    if valFree then
+      VarClearProc(val);
+    VarClearProc(prev);
+  end;
   result := msSinglePseudo;
 end;
 

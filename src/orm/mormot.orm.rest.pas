@@ -96,6 +96,7 @@ type
   protected
     fTempJsonWriterLock: TLightLock; // topmost to ensure proper aarch64 align
     fTransactionActiveSession: cardinal;
+    fTransactionWaitSession: cardinal; // futex - 0 if no registered contention
     fRest: TRest;
     fModel: TOrmModel; // owned by the TRest associated instance
     fCache: TOrmCache;
@@ -463,6 +464,8 @@ type
     function RetrieveBlobFields(Value: TOrm): boolean; virtual;
     function TransactionBegin(aTable: TOrmClass; SessionID: cardinal): boolean; virtual;
     function TransactionActiveSession: cardinal;
+    function TransactionCanWrite(SessionID: cardinal; out Current: cardinal): boolean;
+    procedure WaitForTransactionChange(Current, TimeoutMS: cardinal);
     procedure Commit(SessionID: cardinal; RaiseException: boolean = false); virtual;
     procedure RollBack(SessionID: cardinal); virtual;
     procedure WriteLock;
@@ -2405,6 +2408,45 @@ begin
   end;
 end;
 
+function TRestOrm.TransactionCanWrite(SessionID: cardinal;
+  out Current: cardinal): boolean;
+begin
+  if self = nil then
+  begin
+    Current := 0;
+    result := true;
+    exit;
+  end;
+  WriteLock;
+  try
+    Current := fTransactionActiveSession;
+    result := (Current = 0) or
+              (Current = SessionID);
+    if not result and
+       Assigned(OsWaitOnValue) and
+       Assigned(OsWakeAllOnValue) then
+      fTransactionWaitSession := Current; // set futex value
+  finally
+    WriteUnLock;
+  end;
+end;
+
+procedure TRestOrm.WaitForTransactionChange(Current, TimeoutMS: cardinal);
+begin
+  if (Current = 0) or
+     (TimeoutMS = 0) then
+    exit;
+  if not Assigned(OsWaitOnValue) or
+     not Assigned(OsWakeAllOnValue) then
+  begin
+    SleepHiRes(1); // spinning fallback on platforms with no futex support
+    exit;
+  end;
+  if TimeoutMS > 100 then
+    TimeoutMS := 100; // periodically check for server shutdown
+  OsWaitOnValue(@fTransactionWaitSession, Current, TimeoutMS); // OS futex
+end;
+
 procedure TRestOrm.Commit(SessionID: cardinal; RaiseException: boolean);
 begin
   if self <> nil then
@@ -2416,6 +2458,11 @@ begin
       begin
         fTransactionActiveSession := 0; // by default, just release flag
         fTransactionTable := nil;
+        if fTransactionWaitSession <> 0 then
+        begin
+          LockedExc32(fTransactionWaitSession, 0, fTransactionWaitSession);
+          OsWakeAllOnValue(@fTransactionWaitSession);
+        end;
       end;
     finally
       WriteUnLock;
@@ -2434,6 +2481,11 @@ begin
       begin
         fTransactionActiveSession := 0; // by default, just release flag
         fTransactionTable := nil;
+        if fTransactionWaitSession <> 0 then
+        begin
+          LockedExc32(fTransactionWaitSession, 0, fTransactionWaitSession);
+          OsWakeAllOnValue(@fTransactionWaitSession);
+        end;
       end;
     finally
       WriteUnLock;

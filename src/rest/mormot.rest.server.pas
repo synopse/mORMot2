@@ -2596,6 +2596,14 @@ const
   SERVERDEFAULTMONITORLEVELS: TRestServerMonitorLevels =
     [mlUri, mlTables, mlMethods, mlInterfaces, mlSQLite3];
 
+var
+  /// the default TRestServer.Options set by TRestServer.Create
+  // - breaking change: since mORMot 2.5, weak remote ORM access is disabled,
+  // so to re-enable the previous unsafe behavior, set before TRestServer.Create:
+  // ! exclude(RestServerOptionsDefault, rsoNoTableURI);
+  RestServerOptionsDefault: TRestServerOptions = [
+    rsoNoTableURI];
+
 
 function ToText(res: TOnAuthenticationFailedReason): PShortString; overload;
 function ToText(n: TRestNode): PShortString; overload;
@@ -3212,11 +3220,15 @@ begin
         // special behavior to handle transactions at writing
         endtix := TickCount64 + ms;
         while true do
-          if exec.Safe^.TryLockMS(ms, @fServer.fShutdownRequested, fTix64) then
+        begin
+          if not exec.Safe^.TryLockMS(ms,
+              @fServer.fShutdownRequested, fTix64) then
+          begin
+            TimeOut;
+            exit;
+          end;
           try
-            current := TRestOrm(fServer.fOrmInstance).TransactionActiveSession;
-            if (current = 0) or
-               (current = Session) then
+            if TRestOrm(fServer.fOrmInstance).TransactionCanWrite(Session, current) then
             begin
               // avoiding transaction mixups
               if exec.Mode = amLocked then
@@ -3228,20 +3240,19 @@ begin
             end;
             // if we reached here, there is a transaction on another session
             fTix64 := GetTickCount64; // update TickCount64 cache
-            ms := endtix - fTix64;
-            if ms <= 0 then
+            if (fTix64 >= endtix) or
+               fServer.fShutdownRequested then
             begin
               TimeOut; // we were not able to acquire the transaction
               exit;
             end;
+            ms := endtix - fTix64;
           finally
             exec.Safe^.UnLock;
-          end
-        else
-          begin
-            TimeOut;
-            exit;
           end;
+          // wait outside the write mutex, so the owner can commit/rollback
+          TRestOrm(fServer.fOrmInstance).WaitForTransactionChange(current, ms);
+        end;
         method := ExecuteOrmWrite;
       end;
   else
@@ -3698,7 +3709,7 @@ end;
 procedure TRestServerUriContext.OrmGetNoTable(params: PUtf8Char);
 var
   sqlfields, sql: RawUtf8;
-  sqlisselect: boolean;
+  sqlisselect, strict: boolean;
   tableindexes: TIntegerDynArray;
   opt: TOrmWriterOptions;
   i: PtrInt;
@@ -3731,13 +3742,22 @@ begin
   begin
     if IdemPCharSep(SqlBegin(pointer(sql)), 'SELECT|WITH|') >= 0 then
     begin
-      if not (reSql in fCall^.RestAccessRights^.AllowRemoteExecute) and
+      strict := not (reSql in fCall^.RestAccessRights^.AllowRemoteExecute);
+      if strict and
          not IsSimpleSqlSelect(pointer(sql)) then
       begin
         fCall^.OutStatus := HTTP_NOTALLOWED;
         exit;
       end;
-      tableindexes := Server.fModel.GetTableIndexesFromSqlSelect(sql);
+      tableindexes := Server.fModel.GetTableIndexesFromSqlSelect(sql, strict);
+      if strict and
+         (tableindexes = nil) and
+         (PosSelectTable(pointer(sql)) <> nil) then
+      begin
+        // An unknown/ambiguous FROM is not a SELECT without a table.
+        fCall^.OutStatus := HTTP_NOTALLOWED;
+        exit;
+      end;
     end;
     if tableindexes = nil then // e.g. EXPLAIN, PRAGMA or VACUUM
     begin
@@ -3877,7 +3897,7 @@ var
       exit;
     if IsSimpleSqlSelect(pointer(sql)) then
     begin
-      ndx := Server.fModel.GetTableIndexesFromSqlSelect(sql);
+      ndx := Server.fModel.GetTableIndexesFromSqlSelect(sql, {strict=}true);
       result := (length(ndx) = 1) and
                 (ndx[0] = TableIndex);
     end;
@@ -6513,8 +6533,9 @@ begin
   fPublishedMethodAuthIndex := -1;
   fPublishedMethodBatchIndex := -1;
   // setup default mORMot authentication schemes (if specified)
+  fOptions := RestServerOptionsDefault; // roNoTableURI (no remote ORM) by default
   if fModel.TablesMax < 0 then // before AuthenticationRegister() User+Group add
-    fOptions := [rsoNoTableURI, rsoNoInternalState]; // no table/state to send
+    fOptions := fOptions + [rsoNoTableURI, rsoNoInternalState];
   if aHandleUserAuthentication then
   begin
     AuthenticationRegister(TRestServerAuthenticationDefault);

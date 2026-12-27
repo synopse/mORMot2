@@ -917,11 +917,9 @@ const
 
   /// the last day of year 9999 as TDateTime, i.e. 9999-12-31 with no time
   DATETIME_MAXIMAL = 2958465;
-  /// the last second of year 9999 as TUnixTime
-  // - corresponds to 9999-12-31T23:59:59
+  /// the last second of year 9999 as TUnixTime, i.e. 9999-12-31T23:59:59
   UNIXTIME_MAXIMAL = QWord(253402300799);
-  /// the last millisecond of year 9999 as TUnixMSTime
-  // - corresponds to 9999-12-31T23:59:59.999
+  /// the last millisecond of year 9999 as TUnixMSTime, i.e. 9999-12-31T23:59:59
   UNIXTIMEMS_MAXIMAL = UNIXTIME_MAXIMAL * MilliSecsPerSec + 999;
 
 /// returns UnixTimeUtc - UNIXTIME_MINIMAL so has no "Year 2038" overflow issue

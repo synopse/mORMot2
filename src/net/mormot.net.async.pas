@@ -10110,9 +10110,7 @@ begin
          not fAsync.fSockets.WriteNoClose(pc, output^.Buffer, output^.Len, 0) then
         result := acrClosed
       else
-        // a silent stream has no write to notice a closed peer: arm one read,
-        // so that AsyncResponsePending() could return -1 to its producer
-        c.ArmHttpRead;
+        c.ArmHttpRead; // a silent stream requires explicit socket check
     except
       fAsync.fSockets.CloseConnection(pc, 'AsyncResponseStart raised');
       raise;

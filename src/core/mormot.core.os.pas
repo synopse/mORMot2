@@ -6525,8 +6525,8 @@ type
   // - roWinCheckSynchronize will call CheckSynchronize() from the main thread
   // - by default, the child stdin and stderr are inherited from the current
   // process: roStdinNull reads stdin from the null device, and roStdinPipe from
-  // TExternalProcess.Write; roStderrMerge redirects stderr to stdout, and
-  // roStderrPipe to TExternalProcess.OnError/ReadErrorAvailable
+  // TExternalProcess.Write; roStderrMerge redirects stderr to stdout, roStderrNull
+  // to the null device, and roStderrPipe to TExternalProcess.OnError/ReadErrorAvailable
   // - RunRedirect() ignores roStdinPipe and roStderrPipe
   TRunOptions = set of (
     roEnvAddExisting,
@@ -6538,6 +6538,7 @@ type
     roStdinNull,
     roStdinPipe,
     roStderrMerge,
+    roStderrNull,
     roStderrPipe);
 
 const

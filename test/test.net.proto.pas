@@ -1599,6 +1599,34 @@ begin
     Check(not IsReservedKeyWord(key));
     Check(not IsReservedKeyWord(UInt32ToUtf8(i)));
   end;
+  // the default value of a boolean parameter
+  oa := TOpenApiParser.Create('Lookup', OPENAPI_CONCISE);
+  try
+    oa.ParseJson('{"openapi":"3.0.1","info":{"title":"Herd","version":"1"},' +
+      '"paths":{"/lookup":{"get":{"parameters":[' +
+      '{"name":"alive","in":"query","schema":{"type":"boolean",' +
+      '"default":true}},' +
+      '{"name":"all","in":"query","schema":{' +
+      '"$ref":"#/components/schemas/Flag"}},' +
+      '{"name":"any","in":"query","schema":{"default":false,' +
+      '"allOf":[{"$ref":"#/components/schemas/Flag"}]}},' +
+      '{"name":"both","in":"query","schema":{' +
+      '"allOf":[{"$ref":"#/components/schemas/Flag"}]}},' +
+      '{"name":"full","in":"query","schema":{"type":"boolean"}},' +
+      '{"name":"brief","in":"query","required":true,' +
+      '"schema":{"type":"boolean","default":true}}],' +
+      '"responses":{"204":{"description":"Done"}}}}},' +
+      '"components":{"schemas":{"Flag":{"type":"boolean","default":true}}}}');
+    client := oa.GenerateClientUnit;
+    Check(PosEx('Alive: boolean = true', client) <> 0, 'schema');
+    Check(PosEx('All: boolean = true', client) <> 0, '$ref');
+    Check(PosEx('Any: boolean = false', client) <> 0, 'allOf');
+    Check(PosEx('Both: boolean = true', client) <> 0, 'allOf $ref');
+    Check(PosEx('Full: boolean = false', client) <> 0, 'no default');
+    Check(PosEx('Brief: boolean;', client) <> 0, 'required');
+  finally
+    oa.Free;
+  end;
   SetLength(api, length(OpenApiName));
   for i := 0 to high(OpenApiName) do
     if OpenApiName[i] <> '' then
@@ -1652,6 +1680,27 @@ begin
       end;
       NotifyTestSpeed('%', [OpenApiName[i]], 0, length(dto) + length(client), @timer);
     end;
+  // deduplicate only inlined types with the very same simple fields
+  oa := TOpenApiParser.Create('Report', [opoDtoNoReduceNested]);
+  try
+    oa.ParseJson('{"openapi":"3.0.0","info":{"title":"Report","version":"1"},' +
+      '"paths":{},"components":{"schemas":{"Report":{"type":"object",' +
+      '"properties":{"done":{"type":"object","properties":{' +
+      '"description":{"type":"string"}}},"target":{"type":"object",' +
+      '"properties":{"address":{"type":"string"}}},' +
+      '"next":{"type":"object","properties":{' +
+      '"description":{"type":"string"}}},' +
+      '"owner":{"type":"object","properties":{' +
+      '"user_id":{"type":"string"}}},' +
+      '"author":{"type":"object","properties":{' +
+      '"userId":{"type":"string"}}}}}}}}');
+    dto := oa.GenerateDtoUnit;
+    CheckEqual(CountOccurrences('Description: RawUtf8;', dto), 1, 'same');
+    CheckEqual(CountOccurrences('Address: RawUtf8;', dto), 1, 'other');
+    CheckEqual(CountOccurrences('UserId: RawUtf8;', dto), 2, 'JSON names');
+  finally
+    oa.Free;
+  end;
   // YAML dispatch smoke test: TOpenApiParser must produce identical output
   // for a YAML spec and its JSON counterpart when consumed via ParseYaml/
   // ParseFile. Covers the spec-approved invariant behind mopenapi's .yaml
@@ -9292,6 +9341,37 @@ var
   req: THttpServerRequest;
   bak: boolean;
 
+  procedure CheckGzipLimit;
+  var
+    enc: THttpSocketCompressRec;
+    http: THttpRequestContext;
+  begin
+    CheckEqual(MaximumAllowedContentLengthDefault, 64 shl 20, 'maxContent');
+    FillCharFast(http, SizeOf(http), 0);
+    http.ResetZero;
+    enc.Func := CompressGZip;
+    enc.Name := 'gzip';
+    http.ContentEncoding := @enc;
+    http.Content := RawUtf8OfChar('x', 64);
+    CompressGZip(http.Content, true);
+    Check(length(http.Content) < 63, 'gzip<63');
+    http.ContentMaxSize := 63; // small test, no costly allocation
+    try
+      try
+        http.UncompressData;
+        Check(false, 'gzip must respect the inflated size limit');
+      except
+        on E: ESizeOverflow do
+          Check(true);
+      end;
+      http.ContentMaxSize := 64;
+      http.UncompressData;
+      CheckEqual(http.ContentLength, 64);
+    finally
+      http.Reset;
+    end;
+  end;
+
   procedure CheckFileStatus(const Headers: RawUtf8; Status: integer);
   var
     outheaders: RawUtf8;
@@ -9466,6 +9546,7 @@ var
   end;
 
 begin
+  CheckGzipLimit;
   // validate method names and HTTP status codes or schemes
   Check(ToMethod('') = mNone);
   Check(ToMethod('toto') = mNone);
@@ -20876,17 +20957,20 @@ var
 begin
   {$ifdef OSWINDOWS}
   python := FileSearch('python.exe', GetSystemEnvString('PATH'));
-  if FileSize(python) = 0 then
-    python := ''; // e.g. the Microsoft Store alias stub in WindowsApps
+  if FileSize(python) <= 0 then
+    python := ''; // ignore Microsoft Store alias stubs
   {$else}
   python := POSIX_PYTHON;
   {$endif OSWINDOWS}
-  if not FileIsExecutable(python) then
+  if not FileIsExecutable(python) or
+     (TrimU(RunRedirect(MakeString(['"', python, '" -I -S -c "print(1234567)"']),
+       @exitcode, nil, 3000)) <> '1234567') or
+     (exitcode <> 0) then
   begin
-    AddConsole('HttpCgi skipped: Python 3 interpreter not found');
+    AddConsole('HttpCgi skipped: no working Python 3 interpreter');
     exit;
   end;
-  dir := EnsureDirectoryExists(TempDir + 'cgi scripts');
+  dir := EnsureDirectoryExists(TempDir + 'cgi-scripts');
   scriptfile := dir + 'test.py';
   FileFromString(SCRIPT, scriptfile);
   Check(FileFromString(SCRIPT, scriptfile));

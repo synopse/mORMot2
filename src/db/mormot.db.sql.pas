@@ -904,7 +904,7 @@ type
     /// create a TDocVariant custom variant containing all columns values
     // - will create a "fast" TDocVariant object instance with all fields
     // - see also FetchAllToDocVariantArray() method
-    procedure RowDocVariant(out aDocument: variant;
+    procedure RowDocVariant(var aDocument: variant;
       aOptions: TDocVariantOptions = JSON_FAST);
     /// return the associated statement instance
     function Instance: TSqlDBStatement;
@@ -1039,6 +1039,7 @@ type
     /// bind an array of fields from an existing SQL statement
     // - can be used e.g. after ColumnsToSqlInsert() method call for fast data
     // conversion between tables
+    // - Fields[]=ftUnknown will use the type of the current Rows value
     procedure BindFromRows(const Fields: TSqlDBFieldTypeDynArray; Rows: TSqlDBStatement);
     /// bind a special CURSOR parameter to be returned as a mormot.db.sql result set
     // - Cursors are not handled internally by mORMot, but some databases (e.g.
@@ -2104,7 +2105,7 @@ type
     // - the corresponding table will be created within the current connection,
     // if it does not exist
     // - if the column types are not set, they will be identified from the
-    // first row of data
+    // first row of data - but SQLite3 will bind each value with its own type
     // - INSERTs will be nested within a transaction if WithinTransaction is TRUE
     // - will raise an Exception in case of error
     function NewTableFromRows(const TableName: RawUtf8; Rows: TSqlDBStatement;
@@ -2340,6 +2341,7 @@ type
     /// bind an array of fields from an existing SQL statement
     // - can be used e.g. after ColumnsToSqlInsert() method call for fast data
     // conversion between tables
+    // - Fields[]=ftUnknown will use the type of the current Rows value
     procedure BindFromRows(
       const Fields: TSqlDBFieldTypeDynArray; Rows: TSqlDBStatement);
     /// bind a special CURSOR parameter to be returned as a mormot.db.sql result set
@@ -2657,7 +2659,7 @@ type
     /// create a TDocVariant custom variant containing all columns values
     // - will create a "fast" TDocVariant object instance with all fields
     // - see also FetchAllToDocVariantArray() method
-    procedure RowDocVariant(out aDocument: variant;
+    procedure RowDocVariant(var aDocument: variant;
       aOptions: TDocVariantOptions = JSON_FAST); virtual;
     /// return a special CURSOR Column content as a mormot.db.sql result set
     // - Cursors are not handled internally by mORMot, but some databases (e.g.
@@ -2678,8 +2680,7 @@ type
     procedure ColumnsToJson(WR: TResultsWriter); virtual;
     /// compute the SQL INSERT statement corresponding to this columns row
     // - and populate the Fields[] array with columns information (type and name)
-    // - if the current column value is NULL, will return ftNull: it is up to the
-    // caller to set the proper field type
+    // - if the current column value is NULL, its type will be set to ftBlob
     // - the SQL statement is prepared with bound parameters, e.g.
     // $ insert into TableName (Col1,Col2) values (?,N)
     // - used e.g. to convert some data on the fly from one database to another,
@@ -2710,6 +2711,7 @@ type
     // variable (from SysUtils) to reflect the current system definition (some
     // country use ',' as decimal separator, for instance our "douce France")
     // - AddBOM will add a UTF-8 Byte Order Mark at the beginning of the content
+    // - if Tab=FALSE, texts will be "quoted" with "" as inner quote (RFC 4180)
     // - BLOB fields will be appended as "blob" with no data
     // - returns the number of row data returned
     function FetchAllToCsvValues(Dest: TStream; Tab: boolean;
@@ -3415,19 +3417,18 @@ begin
   begin
     if not p.ParseNextAny then
       exit; // input parsing error
-    case ParamType of
-      ftUtf8: // SQL single-quoted string
-        QuotedStr(p.Value, p.ValueLen, '''', Values[i]);
-      ftDate: // normalize
-        DateTimeToIso8601Var(Iso8601ToDateTimePUtf8Char(p.Value, p.ValueLen),
-          {expanded=}true, DateMS, TimeSeparator, '''', Values[i]);
+    if p.Value = nil then
+      Values[i] := NULL_STR_VAR // null for any ParamType
     else
-      if (p.Value = '') and
-         not p.WasString then
-        Values[i] := NULL_STR_VAR
+      case ParamType of
+        ftUtf8: // SQL single-quoted string
+          QuotedStr(p.Value, p.ValueLen, '''', Values[i]);
+        ftDate: // normalize
+          DateTimeToIso8601Var(Iso8601ToDateTimePUtf8Char(p.Value, p.ValueLen),
+            {expanded=}true, DateMS, TimeSeparator, '''', Values[i]);
       else
         FastSetString(Values[i], p.Value, p.ValueLen);
-    end;
+      end;
   end;
   result := true;
 end;
@@ -6048,7 +6049,7 @@ begin
       else
         Bind(Param, 0, IO);
     varByte:
-      Bind(Param, vd.VInteger, IO);
+      Bind(Param, vd.VByte, IO);
     varSmallint:
       Bind(Param, vd.VSmallInt, IO);
     varShortInt:
@@ -6499,7 +6500,8 @@ begin
   W.Add('{');
   for col := 0 to fColumnCount - 1 do
   begin
-    W.AddFieldName(ColumnName(col)); // add '"ColumnName":'
+    W.AddJsonString(ColumnName(col)); // add '"ColumnName":'
+    W.AddDirect(':');
     ColumnToJson(col, W);
     W.AddComma;
   end;
@@ -6604,13 +6606,12 @@ begin
     // add CSV header
     for F := 0 to FMax do
     begin
+      tmp := ColumnName(F);
       if not Tab then
-        W.AddDirect('"');
-      W.AddString(ColumnName(F));
-      if Tab then
-        W.AddDirect(#9)
+        W.AddQuotedStr(pointer(tmp), length(tmp), '"')
       else
-        W.AddDirect('"', CommaSep);
+        W.AddNoJsonEscape(pointer(tmp), length(tmp));
+      W.AddDirect(CommaSep);
     end;
     W.CancelLastChar;
     W.AddCR;
@@ -6642,11 +6643,7 @@ begin
             end;
           ftUtf8:
             if not Tab then
-            begin
-              W.Add('"');
-              W.AddJsonEscape(V.VText);
-              W.AddDirect('"');
-            end
+              W.AddQuotedStr(V.VText, StrLen(V.VText), '"')
             else
               W.AddNoJsonEscape(V.VText, StrLen(V.VText));
           ftBlob:
@@ -7239,7 +7236,7 @@ begin
   TSynVarData(result).VAny  := self;
 end;
 
-procedure TSqlDBStatement.RowDocVariant(out aDocument: variant;
+procedure TSqlDBStatement.RowDocVariant(var aDocument: variant;
   aOptions: TDocVariantOptions);
 var
   n, F: PtrInt;
@@ -7254,6 +7251,7 @@ begin
     names[F] := ColumnName(F);
     ColumnToVariant(F, values[F], {forceutf8=}true);
   end;
+  VarClear(aDocument); // "out variant" may be buggy on some compilers
   TDocVariantData(aDocument).InitObjectFromVariants(names, values, aOptions);
 end;
 
@@ -7344,15 +7342,20 @@ procedure TSqlDBStatement.BindFromRows(const Fields: TSqlDBFieldTypeDynArray;
   Rows: TSqlDBStatement);
 var
   F: integer;
+  ft: TSqlDBFieldType;
 begin
   if (self <> nil) and
      (Fields <> nil) and
      (Rows <> nil) then
     for F := 0 to high(Fields) do
+    begin
+      ft := Fields[F];
+      if ft = ftUnknown then
+        ft := Rows.ColumnType(F); // per-row column type (SQLite3 only)
       if Rows.ColumnNull(F) then
         BindNull(F + 1)
       else
-        case Fields[F] of
+        case ft of
           ftNull:
             BindNull(F + 1);
           ftInt64:
@@ -7368,6 +7371,7 @@ begin
           ftBlob:
             BindBlob(F + 1, Rows.ColumnBlob(F));
         end;
+    end;
 end;
 
 procedure TSqlDBStatement.BindCursor(Param: integer);
@@ -7853,14 +7857,10 @@ function TSqlDBConnection.NewTableFromRows(const TableName: RawUtf8;
     begin
       SetLength(ColumnForcedTypes, n);
       for i := 0 to n - 1 do
-        case fields[i].DBType of
-          ftUnknown:
-            ColumnForcedTypes[i] := ftInt64;
-          ftNull:
-            ColumnForcedTypes[i] := ftBlob; // assume NULL is a BLOB
+        if Properties.Dbms = dSQLite then
+          ColumnForcedTypes[i] := ftUnknown // each value has its own type
         else
           ColumnForcedTypes[i] := fields[i].DBType;
-        end;
     end;
     if not Properties.TableExists(TableName) then
       Properties.ExecuteNoResult(
@@ -8605,7 +8605,8 @@ begin
   W.Add('{');
   for col := 0 to fColumnCount - 1 do
   begin
-    W.AddFieldName(fColumns[col].ColumnName); // add '"ColumnName":'
+    W.AddJsonString(fColumns[col].ColumnName); // add '"ColumnName":'
+    W.AddDirect(':');
     ColumnToJson(col, W);
     W.AddComma;
   end;
@@ -8631,7 +8632,10 @@ begin
   else
   begin
     result := PDynArray(@fColumn)^.NewPtr;
-    result^.ColumnName := ColName;
+    if ColName <> '' then
+      result^.ColumnName := ColName
+    else // e.g. SELECT count(*) FROM T on MSSQL via ODBC
+      Make(['col_', fColumnCount], result^.ColumnName);
   end;
 end;
 

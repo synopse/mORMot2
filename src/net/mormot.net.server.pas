@@ -808,7 +808,8 @@ type
     property OnHttpThreadTerminate: TOnNotifyThread
       read fOnThreadTerminate write SetOnTerminate;
     /// reject any incoming request with a body size bigger than this value
-    // - default to 0, meaning any input size is allowed
+    // - default to MaximumAllowedContentLengthDefault global variable, i.e.
+    // 64 MB for security reasons
     // - returns HTTP_PAYLOADTOOLARGE = 413 error if "Content-Length" incoming
     // header overflow the supplied number of bytes
     property MaximumAllowedContentLength: Int64
@@ -912,6 +913,14 @@ type
   end;
 
 
+var
+  /// default maximum HTTP request body size for THttpServerGeneric, in bytes
+  // - since mORMot 2.5, defaults to 64 MB for security reasons
+  // - set to 0 to disable this limit, as in previous versions
+  // - individual servers may override MaximumAllowedContentLength
+  // - also applies to the uncompressed size of encoded HTTP bodies
+  MaximumAllowedContentLengthDefault: Int64 = 64 shl 20;
+
 const
   /// deprecated name of hsoWriteDirect, which is now cross-platform
   hsoIocpWriteDirect = hsoWriteDirect;
@@ -931,6 +940,7 @@ const
     [],
     [hsrHttp10]);
 
+  /// a convenient constant of '0'#13#10#13#10 to end HTTP chunking
   LAST_CHUNK: array[0..4] of byte = (ord('0'), 13, 10, 13, 10);
 
 /// some pre-computed CryptCertOpenSsl[caaRS256].New key for Windows
@@ -2837,6 +2847,7 @@ constructor THttpServerGeneric.Create(const OnStart, OnStop: TOnNotifyThread;
   const ProcessName: RawUtf8; ProcessOptions: THttpServerOptions;
   aLog: TSynLogClass);
 begin
+  fMaximumAllowedContentLength := MaximumAllowedContentLengthDefault;
   fOptions := ProcessOptions; // should be set before SetServerName
   SetServerName('mORMot2 (' + OS_TEXT + ')');
   if hsoEnableLogging in fOptions then

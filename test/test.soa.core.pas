@@ -229,7 +229,7 @@ type
 
   /// a test value object, used by IUserRepository/ISmsSender interfaces
   // - to test stubing/mocking implementation pattern
-  TUser = record
+  TUser = packed record
     Name: RawUtf8;
     Password: RawUtf8;
     MobilePhoneNumber: RawUtf8;
@@ -249,6 +249,18 @@ type
   ISmsSender = interface(IInvokable)
     ['{8F87CB56-5E2F-437E-B2E6-B3020835DC61}']
     function Send(const Text, Number: RawUtf8): boolean;
+  end;
+
+  /// a test interface, used by TTestServiceOrientedArchitecture
+  // - a currency result may not use the same register as a double
+  IPriceList = interface(IInvokable)
+    ['{6E1B6C0B-3E0D-4B0E-9C57-2A4D8F1C7A35}']
+    function Price(Count: integer; Marker: double): currency;
+  end;
+
+  TServicePriceList = class(TInterfacedObject, IPriceList)
+  public
+    function Price(Count: integer; Marker: double): currency;
   end;
 
 const
@@ -350,7 +362,9 @@ type
   TTestServiceOrientedArchitecture = class(TSynTestCase)
   protected
     fMain: TRestClientDBNamed;
+    fIntercepted: array[TInterfaceMethodExecuteEventStep] of integer;
     procedure Setup; override;
+    procedure CleanUp; override;
     procedure Test(const Inst: TTestServiceInstances; Iterations: Cardinal = 700);
     procedure TestHttp(aClient: TRestClientDBNamed; const port: RawUtf8);
     procedure ClientTest(aClient: TRestClientDBNamed; aRouting: TRestServerUriContextClass;
@@ -363,12 +377,15 @@ type
     procedure IntSubtractVariant(Ctxt: TOnInterfaceStubExecuteParamsVariant);
     procedure IntSubtractVariantVoid(Ctxt: TOnInterfaceStubExecuteParamsVariant);
     procedure LevelVariantFixed(Ctxt: TOnInterfaceStubExecuteParamsVariant);
+    procedure IntToTextVariant(Ctxt: TOnInterfaceStubExecuteParamsVariant);
     procedure MustacheViewsTranslate(var English: string);
     procedure RestErrorMethod(Ctxt: TRestServerUriContext);
     function RestErrorOverride(Ctxt: TRestServerUriContext; E: Exception): boolean;
     procedure StackParamsJson(Ctxt: TOnInterfaceStubExecuteParamsJson);
     procedure StackParamsCheck(const I: IStackParams; const Context: RawUtf8);
     procedure FactoryGet(const Params: array of const);
+    procedure OnIntercept(Sender: TInterfaceMethodExecuteRaw;
+      Step: TInterfaceMethodExecuteEventStep);
     procedure InstanceGarbageCollection;
     /// validate OpenApiFromModel() against the actual requests and responses
     procedure OpenApi;
@@ -432,12 +449,35 @@ var
 {$endif OSANDROID}
 
 procedure TTestServiceOrientedArchitecture.Setup;
+var
+  a: TRawUtf8DynArray;
+  json: RawUtf8;
 begin
+  Check(jpoRejectBinaryMagic in JSONPARSER_SERVICE);
+  SetLength(a, 1);
+  a[0] := 'one';
+  json := '["' + BinToBase64WithMagic(
+    DynArraySave(a, TypeInfo(TRawUtf8DynArray))) + '"]';
+  Check(LoadJson(a, json, TypeInfo(TRawUtf8DynArray),
+    JSONPARSER_SERVICE - [jpoRejectBinaryMagic]), 'trusted binary JSON');
+  Check(not LoadJson(a, json, TypeInfo(TRawUtf8DynArray),
+    JSONPARSER_SERVICE), 'reject binary JSON in services');
+  Check(LoadJson(a, '["one"]', TypeInfo(TRawUtf8DynArray),
+    JSONPARSER_SERVICE), 'plain JSON still allowed');
+  exclude(JSONPARSER_SERVICE, jpoRejectBinaryMagic);
+  Rtti.RegisterFromText(TypeInfo(TUser), 'name,pwd,phone:RawUtf8 id: Integer');
   inherited Setup;
   {$ifdef OSANDROID}
   AndroidTestThreadID := PtrUInt(GetCurrentThreadID);
   {$endif OSANDROID}
 end;
+
+procedure TTestServiceOrientedArchitecture.CleanUp;
+begin
+  inherited Cleanup;
+  include(JSONPARSER_SERVICE, jpoRejectBinaryMagic);
+end;
+
 
 { TServiceCalculator }
 
@@ -2105,7 +2145,11 @@ type
     procedure Nothing;
     function Add(n1, n2: integer): integer;
     procedure Swap(var a: Int64; var b: double; out sum: currency);
-    procedure Text(const u: RawUtf8; const s: string; var id: TGuid);
+    procedure Text(const u: RawUtf8; const s: string);
+    {$ifdef ISDELPHI2010_OR_FPC_NEWRTTI}
+    procedure Guid(var id: TGuid);
+    procedure Raw(const r: TOpenApiRaw; out s: TOpenApiRaw);
+    {$endif ISDELPHI2010_OR_FPC_NEWRTTI}
     function Date(const d: TDateTime): TDateTime;
     function Blob(const b: RawBlob): RawBlob;
     function Level(one: TOpenApiLevel; some: TOpenApiLevels;
@@ -2115,7 +2159,6 @@ type
       const f: TNullableFloat): TNullableFloat;
     function Json(const v: variant; const j: RawJson; const d: IDocDict): variant;
     function Price(const p: TOpenApiPrice): TOpenApiPrice;
-    procedure Raw(const r: TOpenApiRaw; out s: TOpenApiRaw);
     function Orders(const o: TOpenApiOrders): TOpenApiOrders;
     function Same(const p: test.core.base.TRecordPeople;
       const q: TRecordPeople): Error;
@@ -2134,7 +2177,11 @@ type
     procedure Nothing;
     function Add(n1, n2: integer): integer;
     procedure Swap(var a: Int64; var b: double; out sum: currency);
-    procedure Text(const u: RawUtf8; const s: string; var id: TGuid);
+    procedure Text(const u: RawUtf8; const s: string);
+    {$ifdef ISDELPHI2010_OR_FPC_NEWRTTI}
+    procedure Guid(var id: TGuid);
+    procedure Raw(const r: TOpenApiRaw; out s: TOpenApiRaw);
+    {$endif ISDELPHI2010_OR_FPC_NEWRTTI}
     function Date(const d: TDateTime): TDateTime;
     function Blob(const b: RawBlob): RawBlob;
     function Level(one: TOpenApiLevel; some: TOpenApiLevels;
@@ -2144,7 +2191,6 @@ type
       const f: TNullableFloat): TNullableFloat;
     function Json(const v: variant; const j: RawJson; const d: IDocDict): variant;
     function Price(const p: TOpenApiPrice): TOpenApiPrice;
-    procedure Raw(const r: TOpenApiRaw; out s: TOpenApiRaw);
     function Orders(const o: TOpenApiOrders): TOpenApiOrders;
     function Same(const p: test.core.base.TRecordPeople;
       const q: TRecordPeople): Error;
@@ -2193,9 +2239,21 @@ begin
   sum := a + b;
 end;
 
-procedure TOpenApiTest.Text(const u: RawUtf8; const s: string; var id: TGuid);
+procedure TOpenApiTest.Text(const u: RawUtf8; const s: string);
 begin
 end;
+
+{$ifdef ISDELPHI2010_OR_FPC_NEWRTTI}
+procedure TOpenApiTest.Guid(var id: TGuid);
+begin
+end;
+
+procedure TOpenApiTest.Raw(const r: TOpenApiRaw; out s: TOpenApiRaw);
+begin
+  s := r;
+  inc(s.a);
+end;
+{$endif ISDELPHI2010_OR_FPC_NEWRTTI}
 
 function TOpenApiTest.Date(const d: TDateTime): TDateTime;
 begin
@@ -2231,12 +2289,6 @@ function TOpenApiTest.Json(const v: variant; const j: RawJson;
   const d: IDocDict): variant;
 begin
   result := v;
-end;
-
-procedure TOpenApiTest.Raw(const r: TOpenApiRaw; out s: TOpenApiRaw);
-begin
-  s := r;
-  inc(s.a);
 end;
 
 function TOpenApiTest.Price(const p: TOpenApiPrice): TOpenApiPrice;
@@ -2591,12 +2643,17 @@ begin
     svc.SetOptions(['Add'], []);
     Load(srv);
     // simple types
-    Ask('/OpenApiTest/Text',
-      '{"u":"a","s":"b","id":"3F2504E0-4F89-11D3-9A0C-0305E82C3301"}',
+    Ask('/OpenApiTest/Text', '{"u":"a","s":"b"}', '{"result":[]}');
+    Ask('/OpenApiTest/Text', '{}', '{"result":[]}');
+    {$ifdef ISDELPHI2010_OR_FPC_NEWRTTI}
+    Ask('/OpenApiTest/Guid',
+      '{"id":"3F2504E0-4F89-11D3-9A0C-0305E82C3301"}',
       '{"result":["3F2504E0-4F89-11D3-9A0C-0305E82C3301"]}');
-    Ask('/OpenApiTest/Text', '{}',
+    Ask('/OpenApiTest/Guid', '{}',
       '{"result":["00000000-0000-0000-0000-000000000000"]}');
-    Reject('/OpenApiTest/Text', '{"result":["3F2504E0"]}');
+    Reject('/OpenApiTest/Guid', '{"result":["3F2504E0"]}');
+    Ask('/OpenApiTest/Raw', '{}', '');
+    {$endif ISDELPHI2010_OR_FPC_NEWRTTI}
     Ask('/OpenApiTest/Date', '{"d":"2026-12-22T10:20:30"}',
       '{"result":["2026-12-22T10:20:30"]}');
     Ask('/OpenApiTest/Date', '{"d":"2026-12-22"}', '{"result":["2026-12-22"]}');
@@ -2629,7 +2686,6 @@ begin
       '{"result":[{"a":[1,null]}]}');
     Ask('/OpenApiTest/Price', '{"p":{"Amount":1.5,"Code":"EUR"}}',
       '{"result":["1.50 EUR"]}');
-    Ask('/OpenApiTest/Raw', '{}', '');
     // nested record, with raw JSON, void date, blob, binary and class instance
     Ask('/OpenApiTest/Orders', '{"o":[{"Id":1,"Lines":[{"Sku":"a","Qty":2}],' +
       '"Level":1,"Extra":[3],"Key":"0102030405060708","Tags":["b","c"]},{}]}', '');
@@ -2682,7 +2738,7 @@ begin
     Reject('/OpenApiTest/Add', '{}');
     // "result" is always there if the instance has some "id"
     Ask('/OpenApiThread/Next', '{"n":1}', FormatUtf8(
-      '{"result":{"Result":2},"id":%}', [PtrUInt(GetCurrentThreadId)]));
+      '{"result":{"Result":2},"id":%}', [TID(PtrUInt(GetCurrentThreadId))]));
     Reject('/OpenApiThread/Next', '{"Result":2}');
     Reject('/OpenApiThread/Next', '{"result":{"Result":2}}');
     Reject('/OpenApiThread/Next', '{"result":{"Result":2},"id":"1"}');
@@ -2763,9 +2819,16 @@ begin
   svc.ByPassAuthentication := false;
 end;
 
+procedure TTestServiceOrientedArchitecture.OnIntercept(
+  Sender: TInterfaceMethodExecuteRaw; Step: TInterfaceMethodExecuteEventStep);
+begin
+  inc(fIntercepted[Step]);
+end;
+
 procedure TTestServiceOrientedArchitecture.ServerSide;
 var
   Inst: TTestServiceInstances;
+  i: integer;
 begin
   fMain := NewClient(csServer);
   if fMain <> nil then
@@ -2807,6 +2870,13 @@ begin
     exit;
   Test(Inst);
   Test(Inst);
+  // the hooks are called once per request, even if the instance is reused
+  (fMain.Server.Services['Calculator'] as TServiceFactoryServer).
+    AddInterceptor(OnIntercept);
+  for i := 1 to 3 do
+    CheckEqual(fMain.URI('root/Calculator.Add?n1=1&n2=2', 'GET'), HTTP_SUCCESS);
+  CheckEqual(fIntercepted[smsBefore], 3, 'smsBefore');
+  CheckEqual(fIntercepted[smsAfter], 3, 'smsAfter');
   CodeGeneration;
 end;
 
@@ -2846,7 +2916,23 @@ const
 var
   server: TRestServerFullMemory;
   rec: RawUtf8;
+
+  procedure CheckArg(const Method: RawUtf8; Arg: PtrInt; const Typ: RawUtf8);
+  var
+    ctx: variant;
+  begin
+    ctx := ContextFromMethod(
+      TInterfaceFactory.Get(TypeInfo(IComplexCalculator)).FindMethod(Method)^);
+    CheckEqual(_Safe(ctx)^.A['args']^._[Arg]^.U['typeWrapper'], Typ, Method);
+  end;
+
 begin
+  // some records are known from their type name
+  CheckArg('TestBlob', 2, 'wCustomAnswer');
+  {$ifndef HASNOSTATICRTTI}
+  CheckArg('RecordCall', 0, 'wGuid');
+  CheckArg('RecordCall', 1, 'wRecord');
+  {$endif HASNOSTATICRTTI}
   // the nested array of a record registered from text has no TRttiCustom.Info
   Rtti.RegisterFromText(TypeInfo(TNestedOrder),
     'Id:Int64 Lines:[Sku:RawUtf8 Qty:integer] Extra:RawJson');
@@ -3756,11 +3842,49 @@ end;
 
 procedure TTestServiceOrientedArchitecture.IntSubtractVariant(
   Ctxt: TOnInterfaceStubExecuteParamsVariant);
+var
+  v: variant;
+  expected: double;
+  d: PDocVariantData;
+  kind: TInterfaceMethodParamsDocVariantKind;
 begin
   if Ctxt.Sender is TInterfaceMock then
     TInterfaceMock(Ctxt.Sender).TestCase.Check(Ctxt.EventParams = 'toto');
-  Ctxt['result'] := Ctxt['n1'] - Ctxt['n2'];
-  // with Ctxt do Output[0] := Input[0]-Input[1];
+  {
+   real code would rather use one of those lines:
+    Ctxt['result'] := Ctxt['n1'] - Ctxt['n2'];
+    with Ctxt do Output[0] := Input[0]-Input[1];
+  }
+  // PR #1040: overwrite a numeric variant
+  v := Ctxt['n1'];
+  v := Ctxt.InputAsDocVariant(pdvObject);
+  Check(_Safe(v)^.Count = 2);
+  expected := Ctxt['n1'] - Ctxt['n2'];
+  Ctxt['result'] := expected;
+  // Check both object representations
+  for kind := pdvObject to pdvObjectFixed do
+  begin
+    v := Ctxt['n1'];
+    v := Ctxt.OutputAsDocVariant(kind);
+    if Check(_Safe(v, d)) then
+    begin
+      Check(d^.IsObject);
+      Check(d^.Count = 1);
+      Check(d^.Exists('result'));
+      Check(not d^.Exists('n1'));
+      Check(not d^.Exists('n2'));
+      CheckSame(d^.D['result'], expected, 1E-9);
+    end;
+  end;
+  // Also cover PR #1040's output-side memory safety
+  v := Ctxt['n1'];
+  v := Ctxt.OutputAsDocVariant(pdvArray);
+  if Check(_Safe(v, d)) then
+  begin
+    Check(d^.IsArray);
+    if Check(d^.Count = 1) then
+      CheckSame(d^.Values[0], expected, 1E-9);
+  end;
 end;
 
 procedure TTestServiceOrientedArchitecture.IntSubtractVariantVoid(
@@ -3800,6 +3924,34 @@ begin
   CheckFixed;
 end;
 
+procedure TTestServiceOrientedArchitecture.IntToTextVariant(
+  Ctxt: TOnInterfaceStubExecuteParamsVariant);
+var
+  v: variant;
+  d: PDocVariantData;
+  kind: TInterfaceMethodParamsDocVariantKind;
+begin
+  Ctxt['result'] := 'hello';
+  for kind := pdvObject to pdvObjectFixed do
+  begin
+    v := Ctxt.OutputAsDocVariant(kind);
+    if Check(_Safe(v, d)) then
+    begin
+      Check(d^.IsObject);
+      Check(d^.Count = 1);
+      Check(d^.Exists('result'));
+      Check(not d^.Exists('Value'));
+      CheckEqual(d^.U['result'], 'hello');
+    end;
+  end;
+end;
+
+function TServicePriceList.Price(Count: integer; Marker: double): currency;
+begin
+  // use the scaled integer directly, leaving Marker unrelated to the result
+  PInt64(@result)^ := Int64(Count) * 12345;
+end;
+
 procedure TTestServiceOrientedArchitecture.MocksAndStubs;
 var
   I: ICalculator;
@@ -3812,6 +3964,61 @@ var
   Stub: TInterfaceStub;
   Mock: TInterfaceMockSpy;
   Api: IOpenApiTest;
+
+  procedure CurrencyResults;
+  const
+    // on x64, make sure an unchanged XMM0 can't masquerade as the result
+    MARKER: double = 123.5;
+  var
+    impl, prices: IPriceList;
+    stub: TInterfaceStub;
+    factory: TInterfaceFactory;
+    exec: TInterfaceMethodExecute;
+    W: TJsonWriter;
+    expected, actual: currency;
+    json: RawUtf8;
+    n: integer;
+  begin
+    impl := TServicePriceList.Create;
+    stub := TInterfaceStub.Create(TypeInfo(IPriceList), prices);
+    for n := -10 to 10 do
+    begin
+      expected := impl.Price(n, MARKER);
+      Check(PInt64(@expected)^ = Int64(n) * 12345, 'currency native ABI');
+      stub.Returns('Price', [n, MARKER], [expected]);
+    end;
+    // consecutive calls also detect leakage of the eight x87 registers
+    for n := -10 to 10 do
+    begin
+      actual := prices.Price(n, MARKER);
+      Check(PInt64(@actual)^ = Int64(n) * 12345, 'currency client ABI');
+    end;
+    // independently check the reverse ABI, i.e. CallMethod/x64callmethod
+    factory := TInterfaceFactory.Get(TypeInfo(IPriceList));
+    exec := TInterfaceMethodExecute.Create(factory, @factory.Methods[0], []);
+    try
+      for n := -10 to 10 do
+      begin
+        W := TJsonWriter.CreateOwnedStream;
+        try
+          json := FormatUtf8('[%,123.5]', [n]);
+          if Check(exec.ExecuteJson([pointer(impl)], pointer(json), W),
+              'currency server execute') then
+          begin
+            json := W.Text;
+            Check(json <> '', 'currency server result');
+            CheckEqual(StrToCurr64(pointer(json)), Int64(n) * 12345,
+              'currency server ABI');
+          end;
+        finally
+          W.Free;
+        end;
+      end;
+    finally
+      exec.Free;
+    end;
+  end;
+
 begin
   Stub := TInterfaceStub.Create(TypeInfo(ICalculator), I).
     SetOptions([imoLogMethodCallsAndResults]);
@@ -3867,6 +4074,9 @@ begin
   I := nil; // release TInterfaceMock -> will check all expectations
   n := Assertions - n;
   Check(n = 2, 'Add count<>3');
+  TInterfaceStub.Create(IID_ICalculator, I).
+    Executes('ToTextFunc', IntToTextVariant);
+  Check(I.ToTextFunc(123) = 'hello');
   TInterfaceStub.Create(TypeInfo(ISmsSender), SmsSender).
     Returns('Send', [true]);
   U.Name := 'toto';
@@ -3888,11 +4098,12 @@ begin
     Free;
   end;
   Mock.Verify('Save');
-  Mock.Verify('GetUserByName', ['toto'], ioEqualTo, 1);
+  Mock.Verify('GetUserByName', ioEqualTo, 1);
   Mock.Verify('GetUserByName', '"toto"', ioNotEqualTo, 2);
   Mock.Verify('GetUserByName', ['toto'], '[' + UJson + ']');
   UserRepository := nil; // will release TInterfaceMock and check Excepts*()
   SmsSender := nil;
+  CurrencyResults;
   TInterfaceStub.Create(IID_ICalculator, I).
     Executes('Subtract', IntSubtractVariantVoid, 'titi');
   check(I.Subtract(10, 20) = 0);
@@ -3903,16 +4114,10 @@ begin
     Returns('Subtract', [10, 20], [3]).
     Executes('Subtract', IntSubtractVariant, 'toto').
     Fails('Add', 'expected exception').
-    Raises('Add', [1, 2], ESynException, 'expected exception');
+    Raises('Add', [1, 2], ESynLogSilent, 'expected exception');
   for n := 1 to 10000 do
     CheckSame(I.Subtract(n * 10.5, n * 0.5), n * 10, 1E-9);
   Check(I.Subtract(10, 20) = 3, 'Explicit result');
-  {$WARN SYMBOL_PLATFORM OFF}
-  {$ifndef FPC}
-  if DebugHook <> 0 then
-  {$endif FPC}
-    exit; // avoid exceptions in IDE
-  {$WARN SYMBOL_PLATFORM ON}
   TSynLog.Family.ExceptionIgnore.Add(EInterfaceFactory);
   try
     I.Add(0, 0);
@@ -3923,7 +4128,6 @@ begin
         E.Message) > 0, E.Message);
   end;
   Check(TSynLog.Family.ExceptionIgnore.Remove(EInterfaceFactory) >= 0);
-  TSynLog.Family.ExceptionIgnore.Add(ESynException);
   try
     I.Add(1, 2);
     Check(false, 'dead code ESynException');
@@ -3931,7 +4135,6 @@ begin
     on E: ESynException do
       Check(E.Message = 'expected exception', E.Message);
   end;
-  Check(TSynLog.Family.ExceptionIgnore.Remove(ESynException) >= 0);
 end;
 
 type

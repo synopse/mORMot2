@@ -358,6 +358,7 @@ var
   id: TID;
   password, s, s2: RawUtf8;
   R: TSqlRequest;
+  W: TResultsWriter;
 begin
   check(JsonGetID('{"id":123}', id) and
         (id = 123));
@@ -419,6 +420,27 @@ begin
   check(R.Step = SQLITE_ROW);
   check(R.FieldInt(0) = 12037 mod 239);
   R.Close;
+  // column names may need some JSON escape, e.g. SELECT max("Unit Price")
+  s := 'select 1 as a,2 as "b c",12 as "24"" screen"';
+  CheckEqual(TrimU(R.ExecuteJson(Demo.DB, s, {expand=}true)),
+    '[{"a":1,"b c":2,"24\" screen":12}]');
+  CheckEqual(TrimU(R.ExecuteJson(Demo.DB, s, {expand=}false)),
+    '{"fieldCount":3,"values":["a","b c","24\" screen",1,2,12],"rowCount":1}');
+  CheckEqual(TrimU(R.ExecuteJson(Demo.DB, s, {expand=}true, nil, MaxInt,
+    [twoForceJsonExtended])), '[{a:1,"b c":2,"24\" screen":12}]');
+  W := TResultsWriter.Create(nil, {expand=}true, {withid=}false);
+  try
+    R.Prepare(Demo.DB, s);
+    check(R.ExecuteStepJson(Demo.DB, W));
+    CheckEqual(W.Text, '{"a":1,"b c":2,"24\" screen":12}');
+    W.CustomOptions := [twoForceJsonExtended];
+    W.ColNames := TRawUtf8DynArrayFrom(['a', 'b c', '24" screen']);
+    W.AddColumns;
+    CheckEqual(RawUtf8ArrayToCsv(W.ColNames), 'a:,"b c":,"24\" screen":');
+  finally
+    R.Close;
+    W.Free;
+  end;
   SoundexValues[0] := 'bonjour';
   SoundexValues[1] := 'bonchour';
   SoundexValues[2] := 'Bnjr';
@@ -466,6 +488,18 @@ begin
     ' YearOfDeath INTEGER); ');
   // Inserting data 1x without transaction ');
   InsertData(1);
+  if sqlite3.VersionNumber >= 3035000000 then // RETURNING since 3.35
+  begin
+    // ExecuteDocVariant() should lock the database and flush its JSON cache
+    Demo.ExecuteAll('create temp table Stock(Qty integer);' +
+      'insert into Stock values (20)');
+    s := 'select Qty from Stock';
+    CheckEqual(TrimU(Demo.ExecuteJson(s, true)), '[{"Qty":20}]');
+    DV := Demo.ExecuteDocVariant('update Stock set Qty=Qty-4 returning Qty');
+    CheckEqual(VariantSaveJson(DV), '[{"Qty":16}]');
+    CheckEqual(TrimU(Demo.ExecuteJson(s, true)), '[{"Qty":16}]');
+    Demo.Execute('drop table Stock');
+  end;
   { Insert some sample data - now with transaction. Multiple records are
     inserted and not yet committed until the transaction is finally ended.
     This single transaction is very fast compared to multiple individual
@@ -1471,6 +1505,9 @@ var
   end;
 
   procedure TestSqlRights(aClient: TRestClientUri);
+  var
+    batch: RawUtf8;
+    options: TRestServerOptions;
 
     procedure CheckSql(sql: RawUtf8; expected: integer);
     begin
@@ -1479,6 +1516,19 @@ var
 
   begin // "User" has no reSql nor reSqlSelectWithoutTable right
     CheckSql('select ID from People limit 1', HTTP_SUCCESS);
+    CheckSql('select ID from People where(ID>0) limit 1', HTTP_SUCCESS);
+    CheckSql('select ID from People where/*comment*/ ID>0 limit 1', HTTP_SUCCESS);
+    CheckSql('select p.ID from People p, People as q where p.ID=q.ID limit 1',
+      HTTP_SUCCESS);
+    CheckSql('select AuthUser.ID from People p, AuthUser limit 1', HTTP_NOTALLOWED);
+    CheckSql('select AuthUser.ID from People as p, AuthUser limit 1',
+      HTTP_NOTALLOWED);
+    CheckSql('select AuthUser.ID from People WHEREfoo, AuthUser limit 1',
+      HTTP_NOTALLOWED);
+    CheckSql('select AuthUser.ID from People OFFSET, AuthUser limit 1',
+      HTTP_NOTALLOWED);
+    CheckEqual(aClient.Uri('root/People?select=AuthUser.ID%20from%20People%20p' +
+      '%2C%20AuthUser--', 'GET'), HTTP_NOTALLOWED);
     CheckSql('with t as (select ID from People) select count(*) from t',
       HTTP_NOTALLOWED);
     CheckSql('with t as ('#10'  select ID from People'#10')'#10 +
@@ -1487,9 +1537,39 @@ var
     CheckSql('with t as (select ID from People where ID<0) ' +
       'replace into People(ID) select ID from t returning ID', HTTP_BADREQUEST);
     CheckSql('select LogonName from AuthUser', HTTP_NOTALLOWED);
+    CheckSql('select ID from People union select ID from AuthUser',
+      HTTP_NOTALLOWED);
+    CheckSql('select (select ID from AuthUser limit 1) from People',
+      HTTP_NOTALLOWED);
+    CheckEqual(aClient.Uri('root?sql=select%20ID%20from%20People%20union%20' +
+      'select%20ID%20from%20AuthUser', 'GET'), HTTP_NOTALLOWED);
+    CheckEqual(aClient.Uri('root/People?where=0%20union%20select%20ID%20from%20AuthUser',
+      'GET'), HTTP_NOTALLOWED);
+    batch := '["PUT@AuthUser",{"ID":1,"LogonName":"Admin"}]';
+    UniqueRawUtf8(batch);
+    CheckEqual(aClient.Uri('root/batch', 'POST', nil, nil, @batch),
+      HTTP_SERVERERROR, 'multi-table batch must respect PUT rights');
+    options := Client.Server.Options;
+    Client.Server.Options := options + [rsoNoTableURI];
+    try
+      CheckEqual(aClient.Uri('root/batch', 'POST'), HTTP_BADREQUEST);
+      CheckEqual(aClient.Uri('root/People', 'GET'), HTTP_BADREQUEST);
+    finally
+      Client.Server.Options := options;
+    end;
     CheckSql('select /* from People */ ID from AuthUser', HTTP_NOTALLOWED);
     CheckSql('explain select * from People', HTTP_NOTALLOWED);
     CheckSql('pragma table_info(People);select * from People', HTTP_NOTALLOWED);
+    try
+      if Check(aClient.SetUser('Supervisor', 'synopse')) then
+      begin
+        CheckSql('select 1', HTTP_SUCCESS); // reSqlSelectWithoutTable
+        CheckSql('select p.ID from People p limit 1', HTTP_SUCCESS);
+        CheckSql('select ID from UnknownTable limit 1', HTTP_NOTALLOWED);
+      end;
+    finally
+      Check(aClient.SetUser('User', 'synopse'));
+    end;
   end;
 
   procedure TestClientDist(ClientDist: TRestClientUri);
@@ -1580,6 +1660,7 @@ var
   ClientDist: TRestClientUri;
   json: RawUtf8;
 begin
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // requires remote ORM
   V := TOrmPeople.Create;
   VA := TOrmPeopleArray.Create;
   VO := TOrmPeopleObject.Create;
