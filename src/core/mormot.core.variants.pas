@@ -681,6 +681,8 @@ type
     class procedure IsOfTypeOrNewFast(var aValue: variant);
     /// initialize several variant instances to store document-based content
     // - replace several calls to TDocVariantData.InitFast
+    // - all supplied pointers must reference true blank TDocVariantData records,
+    // not arbitrary TVarData/variant instances
     // - to be used e.g. as
     // !var
     // !  v1, v2, v3: TDocVariantData;

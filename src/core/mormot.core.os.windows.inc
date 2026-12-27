@@ -1443,7 +1443,7 @@ const
   SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE = 2; // devmode
 var
   CreateSymbolicLinkW: function(lpSymlinkFileName, lpTargetFileName: PWideChar;
-    dwFlags: DWord): boolean; stdcall; // BOOLEAN, not BOOL
+    dwFlags: DWord): byte; stdcall; // BYTEBOOL, not BOOL
   CreateSymbolicLinkFlags: DWord = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
 
 function FileSymLink(const SymLink, Target: TFileName): boolean;
@@ -1458,13 +1458,13 @@ begin
     exit;
   sw := W32(SymLink, s);
   tw := W32(Target, t);
-  result := CreateSymbolicLinkW(sw, tw, CreateSymbolicLinkFlags);
+  result := CreateSymbolicLinkW(sw, tw, CreateSymbolicLinkFlags) <> 0;
   if result or
      (CreateSymbolicLinkFlags = 0) or
      (GetLastError <> ERROR_INVALID_PARAMETER) then
     exit;
   CreateSymbolicLinkFlags := 0; // unsupported before Windows version 1703
-  result := CreateSymbolicLinkW(sw, tw, 0);
+  result := CreateSymbolicLinkW(sw, tw, 0) <> 0;
 end;
 
 function ValidHandle(Handle: THandle): boolean;

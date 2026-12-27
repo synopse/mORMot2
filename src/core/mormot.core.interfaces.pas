@@ -3261,7 +3261,10 @@ begin
     pdvObject,
     pdvObjectFixed:
       begin
-        Dest.InitObjectFromVariants(ArgsInputName, Values, Options);
+        if Input then
+          Dest.InitObjectFromVariants(ArgsInputName, Values, Options)
+        else
+          Dest.InitObjectFromVariants(ArgsOutputName, Values, Options);
         if Kind = pdvObjectFixed then
           ArgsAsDocVariantFix(Dest, Input);
       end;
