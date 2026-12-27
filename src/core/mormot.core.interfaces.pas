@@ -8449,6 +8449,15 @@ begin
         end;
     end;
   end;
+  // set typName
+  if typName = '' then
+    if rtti <> nil then
+      if rcfWithoutRtti in rtti.Flags then // undefined nested fields
+        Make(['T', parentName, InterlockedIncrement(fNestedId)], typName)
+      else
+        typName := rtti.Name
+    else
+      typName := TYPES_LANG[lngDelphi, typ];
   // recognize some specific types
   case typ of
     wRecord:
@@ -8466,15 +8475,6 @@ begin
          (rtti.Kind = rkClass) then
         typ := ClassToWrapperType(rtti.ValueClass); // recognize e.g. wOrm
   end;
-  // set typName/typAsName
-  if typName = '' then
-    if rtti <> nil then
-      if rcfWithoutRtti in rtti.Flags then // undefined nested fields
-        Make(['T', parentName, InterlockedIncrement(fNestedId)], typName)
-      else
-        typName := rtti.Name
-    else
-      typName := TYPES_LANG[lngDelphi, typ];
   typAsName := GetEnumName(TypeInfo(TWrapperType), ord(typ));
   // generate basic context as TDocVariant fields
   result := _ObjFast([
