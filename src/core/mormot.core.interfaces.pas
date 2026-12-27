@@ -3258,7 +3258,11 @@ procedure TInterfaceMethod.ArgsValuesAsDocVariant(
   const Values: TVariantDynArray; Input: boolean; Options: TDocVariantOptions);
 begin
   case Kind of
-    pdvObject,
+    pdvObject:
+      if Input then
+        Dest.InitObjectFromVariants(ArgsInputName, Values, Options)
+      else
+        Dest.InitObjectFromVariants(ArgsOutputName, Values, Options);
     pdvObjectFixed:
       begin
         if Input then
