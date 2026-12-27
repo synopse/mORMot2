@@ -713,22 +713,17 @@ var
   SQL: RawUtf8;
   Table: TOrmTable;
 begin
+  Result := -1;
   FillCharFast(ASummary, SizeOf(ASummary), 0);
 
   if ACustomerID <= 0 then
-  begin
-    Result := -1;
     Exit;
-  end;
 
   // Load customer name
   Customer := TOrmCustomer.Create(Self.Server.Orm, ACustomerID);
   try
     if Customer.ID = 0 then
-    begin
-      Result := -1;
       Exit;
-    end;
     ASummary.CustomerID := Customer.ID;
     ASummary.CustomerName := Customer.Company;
   finally
