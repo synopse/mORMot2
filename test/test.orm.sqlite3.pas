@@ -358,6 +358,7 @@ var
   id: TID;
   password, s, s2: RawUtf8;
   R: TSqlRequest;
+  W: TResultsWriter;
 begin
   check(JsonGetID('{"id":123}', id) and
         (id = 123));
@@ -419,6 +420,27 @@ begin
   check(R.Step = SQLITE_ROW);
   check(R.FieldInt(0) = 12037 mod 239);
   R.Close;
+  // column names may need some JSON escape, e.g. SELECT max("Unit Price")
+  s := 'select 1 as a,2 as "b c",12 as "24"" screen"';
+  CheckEqual(TrimU(R.ExecuteJson(Demo.DB, s, {expand=}true)),
+    '[{"a":1,"b c":2,"24\" screen":12}]');
+  CheckEqual(TrimU(R.ExecuteJson(Demo.DB, s, {expand=}false)),
+    '{"fieldCount":3,"values":["a","b c","24\" screen",1,2,12],"rowCount":1}');
+  CheckEqual(TrimU(R.ExecuteJson(Demo.DB, s, {expand=}true, nil, MaxInt,
+    [twoForceJsonExtended])), '[{a:1,"b c":2,"24\" screen":12}]');
+  W := TResultsWriter.Create(nil, {expand=}true, {withid=}false);
+  try
+    R.Prepare(Demo.DB, s);
+    check(R.ExecuteStepJson(Demo.DB, W));
+    CheckEqual(W.Text, '{"a":1,"b c":2,"24\" screen":12}');
+    W.CustomOptions := [twoForceJsonExtended];
+    W.ColNames := TRawUtf8DynArrayFrom(['a', 'b c', '24" screen']);
+    W.AddColumns;
+    CheckEqual(RawUtf8ArrayToCsv(W.ColNames), 'a:,"b c":,"24\" screen":');
+  finally
+    R.Close;
+    W.Free;
+  end;
   SoundexValues[0] := 'bonjour';
   SoundexValues[1] := 'bonchour';
   SoundexValues[2] := 'Bnjr';
