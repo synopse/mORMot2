@@ -851,6 +851,8 @@
     {$endif CPU64}
     {$ifdef CPUARM64}
       {$define WINARMDELPHI}
+      {$define NOPATCHVMT}          // as with other Delphi LLVM targets
+      {$define DISPINVOKE_APPLEA64} // TVarArgList is also a plain pointer here
     {$endif CPUARM64}
   {$else}
     {$define POSIXDELPHI}
@@ -947,6 +949,8 @@
       {$endif OSWINDOWS}
       {$define ASMSSE2} // x86_64 has SSE2
     {$endif CPUX64}
+  {$else}
+    {$undef ASMAESNI}   // set from the Delphi version, but Intel only
   {$endif CPUINTEL}
   {$ifdef CPUARM3264}
     {$ifdef CPUARM}
