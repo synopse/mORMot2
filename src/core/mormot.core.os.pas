@@ -2115,6 +2115,10 @@ type
     function ReadSize(const entry: TWideConst; kind: PWinRegistryKind = nil): integer;
     /// enumeration of all sub-entries names of a Windows Registry key
     function ReadEnumEntries: TRawUtf8DynArray;
+    /// enumeration of all value names of a Windows Registry key
+    // - unlike ReadEnumEntries(), which enumerates subkeys
+    // - returns nil if the key has no values or enumeration failed
+    function ReadEnumValueNames: TRawUtf8DynArray;
   end;
 
 /// rough detection of 'c:\windows' and 'c:\program files' folders

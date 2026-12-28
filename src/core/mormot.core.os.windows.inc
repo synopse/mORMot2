@@ -3535,6 +3535,37 @@ begin
   tmp.Done;
 end;
 
+function TWinRegistry.ReadEnumValueNames: TRawUtf8DynArray;
+var
+  count, maxlen, i, len: DWord;
+  tmp: TSynTempBuffer;
+begin
+  result := nil;
+  count := 0;
+  if (RegQueryInfoKeyW(key, nil, nil, nil, nil, nil, nil,
+       @count, @maxlen, nil, nil, nil) <> NO_ERROR) or
+     (count = 0) then
+    exit;
+  SetLength(result, count);
+  inc(maxlen);
+  tmp.Init(maxlen * SizeOf(WideChar));
+  try
+    for i := 0 to count - 1 do
+    begin
+      len := maxlen;
+      if RegEnumValueW(key, i, tmp.buf, len, nil, nil, nil, nil) <> NO_ERROR then
+      begin
+        result := nil;
+        exit;
+      end;
+      Unicode_ToUtf8(tmp.buf, len, result[i]);
+    end;
+  finally
+    tmp.Done;
+  end;
+end;
+
+
 const
   _TokenVirtualizationEnabled = TTokenInformationClass(24); // for oldest Delphi
 
