@@ -20210,7 +20210,7 @@ end;
 
 procedure TNetworkProtocols.DoHttpFastCgi(Sender: TObject);
 var
-  app, raw: TCrtSocket;
+  app, raw, peer: TCrtSocket;
   th: TLoggedWorkThread;
   settings, settings2: THttpProxyServerSettings;
   url: THttpProxyUrlSettings;
@@ -20218,6 +20218,8 @@ var
   clt, clt2: THttpClientSocket;
   buf, par: TSynTempAdder;
   resp: TFastCgiResponse;
+  fcgi: TFastCgiAsyncConnections;
+  fcgiuri: TUri;
   front: TFileName;
   s, ctype, headers, frontroot, frontsrc: RawUtf8;
   body, bin: RawByteString;
@@ -20717,6 +20719,26 @@ begin
       end;
     finally
       settings2.Free;
+    end;
+    // a request sent just after Idle() got its timestamp has not expired
+    Check(fcgiuri.From('fcgi://127.0.0.1:8871'), 'idle uri');
+    raw := TCrtSocket.Bind('127.0.0.1:8871'); // an application with no answer
+    fcgi := TFastCgiAsyncConnections.Create(
+      proxy.Server, fcgiuri, {timeoutsec=}1, nil);
+    peer := nil;
+    try
+      start := GetTickCount64;
+      Check(fcgi.Send({http=}0, @start, SizeOf(start)), 'idle send');
+      peer := raw.AcceptIncoming(nil, {async=}false);
+      peer.SockRecv(@start, SizeOf(start));
+      fcgi.Idle(start - 100);
+      Check(peer.SockReceivePending(20) = cspNoData, 'idle before send');
+      fcgi.Idle(start + 5000);
+      Check(peer.SockReceivePending(5000) <> cspNoData, 'idle timeout');
+    finally
+      peer.Free;
+      fcgi.Free;
+      raw.Free;
     end;
     clt := THttpClientSocket.Open('127.0.0.1', '8881');
     if not fOwner.MultiThread then
