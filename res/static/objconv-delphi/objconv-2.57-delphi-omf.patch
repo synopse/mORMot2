@@ -1,0 +1,508 @@
+--- a/cof2omf.cpp
++++ b/cof2omf.cpp
+@@ -10,6 +10,9 @@
+ * Copyright 2007-2008 GNU General Public License http://www.gnu.org/licenses
+ *****************************************************************************/
+ #include "stdafx.h"
++#include <algorithm>
++#include <set>
++#include <vector>
+ 
+ CCOF2OMF::CCOF2OMF () {
+    // Constructor
+@@ -186,6 +189,27 @@
+ 
+    // Add 1 to section count because new section numbers are 1-based
+    SectionBufferNum = NSections + 1;
++
++   // Delphi 7 rejects referenced BSS segments placed after CONST segments.
++   // Number segments in CODE, DATA, BSS, CONST order, preserving the original
++   // order within each class. Do this before generating symbols and fixups,
++   // so every reference uses the new segment number. LNAMES indices and
++   // section offsets are independent and must remain unchanged.
++   CArrayBuf<uint32_t> SegmentMap;
++   SegmentMap.SetNum(NumSegments + 1);
++   uint32_t next = 0;
++   for (uint32_t cls = OMF_LNAME_CODE; cls <= OMF_LNAME_CONST; cls++) {
++      for (i = 1; i < SectionBufferNum; i++) {
++         if (SectionBuffer[i].NewNameI && SectionBuffer[i].Class == cls) {
++            SegmentMap[SectionBuffer[i].NewNumber] = ++next;
++         }
++      }
++   }
++   for (i = 1; i < SectionBufferNum; i++) {
++      if (SectionBuffer[i].NewNumber) {
++         SectionBuffer[i].NewNumber = SegmentMap[SectionBuffer[i].NewNumber];
++      }
++   }
+ }
+ 
+ 
+@@ -367,6 +391,46 @@
+          err.submit(2210);                       // Error: overlapping relocation sources
+       }
+    }
++   // Delphi's Win32 OMF linker does not accept local target displacements
++   // generated for COFF objects combined by ld -r. Encode the displacement
++   // in the relocated word instead (T4 instead of T0). Also resolve local
++   // EIP-relative fixups within one output segment: its base cancels out.
++   uint32_t kept = 0;
++   for (uint32_t i = 0; i < NumRelocations; i++) {
++      SOMFRelocation r = RelocationBuffer[i];
++      uint32_t sourceSegment = SectionBuffer[r.Section].NewNumber;
++      bool sameSegmentRelative = r.Mode == 0 && r.TargetSegment == sourceSegment;
++      if (r.Scope == S_LOCAL && sourceSegment && r.TargetSegment
++      && (r.Mode == 0 || r.Mode == 1) && (sameSegmentRelative || r.TargetOffset)) {
++         SCOFF_SectionHeader * section = &SectionHeaders[r.Section - 1];
++         if (SectionBuffer[r.Section].Class == OMF_LNAME_BSS || !section->PRawData) {
++            err.submit(2041);                    // Cannot modify uninitialized data
++         }
++         else if (r.SourceOffset > section->SizeOfRawData
++         || section->SizeOfRawData - r.SourceOffset < 4
++         || section->PRawData > GetDataSize()
++         || section->SizeOfRawData > GetDataSize() - section->PRawData) {
++            err.submit(2035);                    // Source outside input section/file
++         }
++         else {
++            int8_t * p = Buf() + section->PRawData + r.SourceOffset;
++            uint32_t addend;
++            memcpy(&addend, p, sizeof(addend));  // COFF32 inline addend
++            addend += r.TargetOffset;            // Arithmetic modulo 2^32
++            if (sameSegmentRelative) {
++               addend -= SectionBuffer[r.Section].Offset + r.SourceOffset + 4;
++            }
++            memcpy(p, &addend, sizeof(addend));
++            if (sameSegmentRelative) {
++               continue;                         // No link-time fixup needed
++            }
++            r.TargetOffset = 0;                  // Emit target without displacement
++         }
++      }
++      RelocationBuffer[kept++] = r;              // Keep original sorted order
++   }
++   RelocationBuffer.SetNum(kept);
++   NumRelocations = kept;
+ }
+ 
+ 
+@@ -420,13 +484,14 @@
+    OMF_SAttrib Attr;                             // Segment attributes bitfield
+    uint32_t align;                                 // Alignment in new file
+ 
+-   // Loop through SectionBuffer
+-   for (Sec = 0; Sec < SectionBufferNum; Sec++) {
+-
+-      if (SectionBuffer[Sec].NewNumber == SegNum+1 && SectionBuffer[Sec].NewNameI) {
+-
+-         // New segment found
+-         SegNum++;                               // Segment number
++   // Emit SEGDEFs in the assigned segment order, not original COFF order.
++   for (SegNum = 1; SegNum <= (uint32_t)NumSegments; SegNum++) {
++      for (Sec = 1; Sec < SectionBufferNum; Sec++) {
++         if (SectionBuffer[Sec].NewNumber == SegNum && SectionBuffer[Sec].NewNameI) {
++            break;
++         }
++      }
++      if (Sec < SectionBufferNum) {
+ 
+          // Make a SEGDEF record for this segment 
+          ToFile.StartRecord(OMF_SEGDEF + 1);     // Odd record number = 32 bit
+@@ -523,40 +588,107 @@
+ 
+ void CCOF2OMF::MakePUBDEF() {
+    // Make PUBDEF records
+-   uint32_t j;                                     // SymbolBuffer entry index
+-   uint32_t PubSymNum = 0;                         // Public symbol number
++   typedef std::pair<uint32_t, uint32_t> Location;
++   std::vector<SOMFSymbolList> publics;
++   std::set<Location> locations, anchors;
++   std::vector<uint32_t> classes(NumSegments + 1, 0);
++   std::vector<uint32_t> sizes(NumSegments + 1, 0);
++   std::vector<uint32_t> originalOrder(NumSegments + 1, 0);
++   for (int i = 1; i < SectionBufferNum; i++) {
++      const SOMFSegmentList & sec = SectionBuffer[i];
++      if (sec.NewNameI) {
++         classes[sec.NewNumber] = sec.Class;
++         sizes[sec.NewNumber] = sec.SegmentSize;
++         originalOrder[sec.NewNumber] = sec.NewNameI;
++      }
++   }
++   for (uint32_t j = 0; j < SymbolBuffer.GetNumEntries(); j++) {
++      if (SymbolBuffer[j].Scope == S_PUBLIC) {
++         publics.push_back(SymbolBuffer[j]);
++         locations.insert(Location(SymbolBuffer[j].Segment, SymbolBuffer[j].Offset));
++      }
++   }
+ 
+-   // Loop through SymbolBuffer
+-   for (j = 0; j < SymbolBuffer.GetNumEntries(); j++) {
+-      if (SymbolBuffer[j].Scope == S_PUBLIC && SymbolBuffer[j].NewIndex == PubSymNum+1) {
+-         // Found public symbol
+-         PubSymNum++;                            // Symbol number   
++   // Delphi 7 DCU import works with public anchors at the start of
++   // locally referenced segments. Writable data can also hold function
++   // pointers to otherwise private dispatch routines. Anchor these code
++   // targets as well, but do not split code at CONST switch table labels.
++   // MakeRelocationsList has already normalized the inline addends.
++   for (uint32_t j = 0; j < NumRelocations; j++) {
++      const SOMFRelocation & r = RelocationBuffer[j];
++      if (r.Scope != S_LOCAL || !r.TargetSegment || r.TargetSegment > (uint32_t)NumSegments
++      || r.Mode < 0 || !sizes[r.TargetSegment]) continue;
++      anchors.insert(Location(r.TargetSegment, 0));
++      if (r.Mode != 1 || classes[r.TargetSegment] != OMF_LNAME_CODE
++      || SectionBuffer[r.Section].Class != OMF_LNAME_DATA) continue;
++      const SCOFF_SectionHeader * sec = &SectionHeaders[r.Section - 1];
++      if (!sec->PRawData || r.SourceOffset > sec->SizeOfRawData
++      || sec->SizeOfRawData - r.SourceOffset < 4 || sec->PRawData > GetDataSize()
++      || sec->SizeOfRawData > GetDataSize() - sec->PRawData) continue;
++      uint32_t offset;
++      memcpy(&offset, Buf() + sec->PRawData + r.SourceOffset, 4);
++      offset += r.TargetOffset;
++      if (offset < sizes[r.TargetSegment]) anchors.insert(Location(r.TargetSegment, offset));
++   }
+ 
+-         // Make PUBDEF record for this symbol
+-         ToFile.StartRecord(OMF_PUBDEF + 1);     // Start new PUBDEF record, 32 bit
++   // Use a module-specific namespace, independent of the build directory.
++   const char * base = OutputFileName;
++   for (const char * p = base; *p; p++) {
++      if (*p == '/' || *p == '\\') base = p + 1;
++   }
++   uint32_t hash = 2166136261u;
++   for (const unsigned char * p = (const unsigned char *)base; *p; p++) {
++      hash = (hash ^ *p) * 16777619u;
++   }
++   unsigned added = 0;
++   for (std::set<Location>::const_iterator i = anchors.begin(); i != anchors.end(); ++i) {
++      if (locations.count(*i)) continue;
++      char name[64];
++      snprintf(name, sizeof(name), "mormot_omf_%08x_%u_%08x",
++               (unsigned)hash, (unsigned)i->first, (unsigned)i->second);
++      SOMFSymbolList symbol = {};
++      symbol.Scope = S_PUBLIC;
++      symbol.Segment = i->first;
++      symbol.Offset = i->second;
++      symbol.Name = NameBuffer.PushString(name);
++      publics.push_back(symbol);
++      added++;
++   }
++   if (added) {
++      std::stable_sort(publics.begin(), publics.end(),
++         [&originalOrder](const SOMFSymbolList & a, const SOMFSymbolList & b) {
++            return originalOrder[a.Segment] < originalOrder[b.Segment]
++                || (a.Segment == b.Segment && a.Offset < b.Offset);
++         });
++      printf("  %u Delphi OMF public anchors added\n", added);
++   }
+ 
+-         // Group index
+-         uint32_t Group = SymbolBuffer[j].Segment ? OMF_LNAME_FLAT : 0; // Group = FLAT, except for absolute symbols
+-         ToFile.PutIndex(Group);                 // Group name index
++   for (size_t j = 0; j < publics.size(); j++) {
++      const SOMFSymbolList & symbol = publics[j];
++      // Make PUBDEF record for this symbol
++      ToFile.StartRecord(OMF_PUBDEF + 1);     // Start new PUBDEF record, 32 bit
+ 
+-         // Segment index
+-         ToFile.PutIndex(SymbolBuffer[j].Segment);
++      // Group index
++      uint32_t Group = symbol.Segment ? OMF_LNAME_FLAT : 0; // Group = FLAT, except for absolute symbols
++      ToFile.PutIndex(Group);                 // Group name index
+ 
+-         // Base frame field if segment = 0
+-         if (SymbolBuffer[j].Segment == 0) ToFile.PutWord(0);
++      // Segment index
++      ToFile.PutIndex(symbol.Segment);
+ 
+-         // Put symbol name in record
+-         ToFile.PutString((char*)NameBuffer.Buf() + SymbolBuffer[j].Name);
++      // Base frame field if segment = 0
++      if (symbol.Segment == 0) ToFile.PutWord(0);
+ 
+-         // Offset relative to segment
+-         ToFile.PutNumeric(SymbolBuffer[j].Offset);
++      // Put symbol name in record
++      ToFile.PutString((char*)NameBuffer.Buf() + symbol.Name);
+ 
+-         // Type index
+-         ToFile.PutIndex(0);                     // Not used any more
++      // Offset relative to segment
++      ToFile.PutNumeric(symbol.Offset);
+ 
+-         // End record
+-         ToFile.EndRecord();                     // End PUBDEF record
+-      }
++      // Type index
++      ToFile.PutIndex(0);                     // Not used any more
++
++      // End record
++      ToFile.EndRecord();                     // End PUBDEF record
+    }
+ }
+ 
+--- a/cof2cof.cpp
++++ b/cof2cof.cpp
+@@ -10,6 +10,7 @@
+ * Copyright 2006-2008 GNU General Public License http://www.gnu.org/licenses
+ *****************************************************************************/
+ #include "stdafx.h"
++#include <vector>
+ 
+ 
+ CCOF2COF::CCOF2COF () {
+@@ -19,13 +20,231 @@
+ void CCOF2COF::Convert() {
+    // Do the conversion
+ 
++   // Delphi Win64 cannot resolve public functions with empty AUX records.
++   // Keep the original COFF64 code, data and unwind tables intact.
++   bool delphi64 = WordSize == 64 && cmd.OutputType == FILETYPE_COFF &&
++       !Executable && !FileHeader->SizeOfOptionalHeader;
++   if (delphi64) {
++      RemoveDelphi64EmptyAux();
++      if (err.Number()) return;
++   }
++
+    // Call the subfunctions
+    MakeSymbolTable();          // Symbol table and string tables
++   if (delphi64) {
++      AddDelphi64SectionAnchors();
++      if (err.Number()) return;
++   }
+    MakeBinaryFile();           // Putting sections together
+    *this << ToFile;            // Take over new file buffer
+ }
+ 
+ 
++// GCC/ld -r may leave an all-zero function-definition auxiliary entry.
++// Delphi's COFF64 linker fails to expose such functions. Remove only those
++// entries and remap every remaining symbol-table index. Never remove section
++// auxiliaries (COMDAT), real function metadata, or unwind information.
++void CCOF2COF::RemoveDelphi64EmptyAux() {
++   const uint32_t size = SIZE_SCOFF_SymTableEntry;
++   uint32_t count = NumberOfSymbols, start = FileHeader->PSymbolTable;
++   if (!start || !count) return;
++   uint64_t end = uint64_t(start) + uint64_t(count) * size;
++   if (end + 4 > DataSize || end + StringTableSize != DataSize) {
++      err.submit(2040); return;
++   }
++
++   std::vector<uint32_t> map(count + 1, uint32_t(-1));
++   std::vector<uint8_t> drop(count, 0);
++   uint8_t zero[SIZE_SCOFF_SymTableEntry] = {0};
++   uint32_t removed = 0;
++   for (uint32_t i = 0; i < count;) {
++      const SCOFF_SymTableEntry &s = Get<SCOFF_SymTableEntry>(start + i * size);
++      uint32_t aux = s.s.NumAuxSymbols;
++      if (aux >= count - i) { err.submit(2040); return; }
++      map[i] = i - removed;
++      if (s.s.StorageClass == COFF_CLASS_EXTERNAL && s.s.SectionNumber > 0 &&
++          s.s.Type == COFF_TYPE_FUNCTION && aux == 1 &&
++          !memcmp(Buf() + start + (i + 1) * size, zero, size)) {
++         drop[i + 1] = 1;
++         removed++;
++      }
++      i += aux + 1;
++   }
++   if (!removed) return;
++   map[count] = count - removed;
++
++   // Validate supported auxiliary layouts and the section relocation ranges
++   // before modifying the object. These are the layouts emitted by GCC.
++   for (uint32_t i = 0; i < count;) {
++      SCOFF_SymTableEntry &s = Get<SCOFF_SymTableEntry>(start + i * size);
++      uint32_t aux = s.s.NumAuxSymbols;
++      if (aux && !drop[i + 1]) {
++         SCOFF_SymTableEntry &a = Get<SCOFF_SymTableEntry>(start + (i + 1) * size);
++         if (s.s.StorageClass == COFF_CLASS_STATIC && s.s.Type == 0 && aux == 1) {
++            // Section auxiliary: its associated-section index is not a symbol index.
++         }
++         else if (s.s.StorageClass == COFF_CLASS_FILE) {
++            if (s.s.Value > count || map[s.s.Value] == uint32_t(-1)) {
++               err.submit(2040); return;
++            }
++            if (s.s.Value) s.s.Value = map[s.s.Value];
++         }
++         else if (s.s.StorageClass == COFF_CLASS_WEAK_EXTERNAL && aux == 1) {
++            uint32_t &index = a.weak.TagIndex;
++            if (index >= count || map[index] == uint32_t(-1)) {
++               err.submit(2040); return;
++            }
++            index = map[index];
++         }
++         else if (s.s.StorageClass == COFF_CLASS_EXTERNAL &&
++                  s.s.Type == COFF_TYPE_FUNCTION && aux == 1) {
++            uint32_t &tag = a.func.TagIndex, &next = a.func.PointerToNextFunction;
++            if (tag >= count || next > count ||
++                (tag && map[tag] == uint32_t(-1)) ||
++                (next && map[next] == uint32_t(-1))) {
++               err.submit(2040); return;
++            }
++            if (tag) tag = map[tag];
++            if (next) next = map[next];
++         }
++         else {
++            // Do not guess about unknown debug/auxiliary layouts.
++            err.submit(2040); return;
++         }
++      }
++      i += aux + 1;
++   }
++
++   for (int i = 0; i < NSections; i++) {
++      const SCOFF_SectionHeader &s = SectionHeaders[i];
++      if (s.PLineNumbers || s.NLineNumbers) { err.submit(2040); return; }
++      uint32_t n = s.NRelocations, first = 0;
++      if (s.Flags & PE_SCN_LNK_NRELOC_OVFL) {
++         if (n != 0xFFFF || uint64_t(s.PRelocations) + SIZE_SCOFF_Relocation > start) {
++            err.submit(2040); return;
++         }
++         n = Get<SCOFF_Relocation>(s.PRelocations).VirtualAddress;
++         first = 1; // extended count sentinel, not a relocation
++      }
++      if (n && (s.PRelocations < sizeof(SCOFF_FileHeader) + NSections * sizeof(SCOFF_SectionHeader) ||
++                uint64_t(s.PRelocations) + uint64_t(n) * SIZE_SCOFF_Relocation > start)) {
++         err.submit(2040); return;
++      }
++      for (uint32_t j = first; j < n; j++) {
++         SCOFF_Relocation &r = Get<SCOFF_Relocation>(s.PRelocations + j * SIZE_SCOFF_Relocation);
++         if (r.Type == COFF64_RELOC_ABS) continue;
++         if (r.SymbolTableIndex >= count || map[r.SymbolTableIndex] == uint32_t(-1)) {
++            err.submit(2040); return;
++         }
++         r.SymbolTableIndex = map[r.SymbolTableIndex];
++      }
++   }
++
++   // Compact the symbol table and move the unchanged string table down.
++   for (uint32_t i = 0, j = 0; i < count; i++) {
++      if (!drop[i]) {
++         memmove(Buf() + start + j * size, Buf() + start + i * size, size);
++         if (i + 1 < count && drop[i + 1])
++            Get<SCOFF_SymTableEntry>(start + j * size).s.NumAuxSymbols = 0;
++         j++;
++      }
++   }
++   uint32_t newcount = count - removed;
++   memmove(Buf() + start + newcount * size, Buf() + end, StringTableSize);
++   DataSize -= removed * size;
++   FileHeader->NumberOfSymbols = NumberOfSymbols = newcount;
++   StringTable = (char*)Buf() + start + newcount * size;
++   if (cmd.Verbose) printf("\n  %u Delphi COFF64 empty function AUX records removed\n", removed);
++}
++
++
++// Delphi Win64 may leave section-symbol relocations unapplied. Redirect
++// these to ordinary public symbols at exactly the same section and offset.
++// Keep the original section records, relocation types and inline addends.
++// In particular, do not modify .pdata/.xdata or COMDAT section metadata.
++void CCOF2COF::AddDelphi64SectionAnchors() {
++   const uint32_t size = SIZE_SCOFF_SymTableEntry;
++   uint32_t start = FileHeader->PSymbolTable, count = NumberOfSymbols;
++   if (!start || !count) return;
++   std::vector<uint32_t> anchors(count, uint32_t(-1));
++   std::vector<uint8_t> eligible(count, 0), normal(NSections, 0);
++
++   for (int i = 0; i < NSections; i++) {
++      const SCOFF_SectionHeader &s = SectionHeaders[i];
++      const char *name = GetSectionName(s.Name);
++      normal[i] = !(s.Flags & PE_SCN_LNK_COMDAT) &&
++         (!strcmp(name, ".text") || !strcmp(name, ".data") ||
++          !strcmp(name, ".rdata") || !strcmp(name, ".bss"));
++   }
++   for (uint32_t i = 0; i < count;) {
++      const SCOFF_SymTableEntry &s = Get<SCOFF_SymTableEntry>(start + i * size);
++      uint32_t aux = s.s.NumAuxSymbols;
++      if (aux >= count - i) { err.submit(2040); return; }
++      if (s.s.StorageClass == COFF_CLASS_STATIC && s.s.Type == 0 &&
++          aux == 1 && s.s.SectionNumber > 0 && s.s.SectionNumber <= NSections &&
++          normal[s.s.SectionNumber - 1]) {
++         // For ld -r there can be multiple section symbols at nonzero offsets.
++         // Keep each symbol's original value, not just its section number.
++         eligible[i] = 1;
++      }
++      i += aux + 1;
++   }
++
++   // Give each library its own deterministic public symbol namespace.
++   const char *base = OutputFileName ? OutputFileName : FileName;
++   for (const char *p = base; *p; p++)
++      if (*p == '/' || *p == '\\') base = p + 1;
++   uint32_t hash = 2166136261u;
++   for (const unsigned char *p = (const unsigned char *)base; *p; p++)
++      hash = (hash ^ *p) * 16777619u;
++
++   uint32_t added = 0, redirected = 0;
++   for (int i = 0; i < NSections; i++) {
++      if (!normal[i]) continue; // includes skipping all unwind sections
++      const SCOFF_SectionHeader &s = SectionHeaders[i];
++      uint32_t n = s.NRelocations, first = 0;
++      if (s.Flags & PE_SCN_LNK_NRELOC_OVFL) {
++         if (n != 0xFFFF || uint64_t(s.PRelocations) + SIZE_SCOFF_Relocation > start) {
++            err.submit(2040); return;
++         }
++         n = Get<SCOFF_Relocation>(s.PRelocations).VirtualAddress;
++         first = 1;
++      }
++      if (n && (s.PRelocations < sizeof(SCOFF_FileHeader) + NSections * sizeof(SCOFF_SectionHeader) ||
++                uint64_t(s.PRelocations) + uint64_t(n) * SIZE_SCOFF_Relocation > start)) {
++         err.submit(2040); return;
++      }
++      for (uint32_t j = first; j < n; j++) {
++         SCOFF_Relocation &r = Get<SCOFF_Relocation>(s.PRelocations + j * SIZE_SCOFF_Relocation);
++         if (r.Type != COFF64_RELOC_ABS64 &&
++             (r.Type < COFF64_RELOC_REL32 || r.Type > COFF64_RELOC_REL32 + 5)) continue;
++         uint32_t index = r.SymbolTableIndex;
++         if (index >= count) { err.submit(2040); return; }
++         if (!eligible[index]) continue;
++         if (anchors[index] == uint32_t(-1)) {
++            const SCOFF_SymTableEntry &old = Get<SCOFF_SymTableEntry>(start + index * size);
++            char name[64];
++            snprintf(name, sizeof(name), "mormot_coff64_%08x_%u",
++                     (unsigned)hash, (unsigned)index);
++            SCOFF_SymTableEntry a = {};
++            a.stringindex.offset = NewStringTable.GetDataSize();
++            a.s.Value = old.s.Value;
++            a.s.SectionNumber = old.s.SectionNumber;
++            a.s.StorageClass = COFF_CLASS_EXTERNAL;
++            NewStringTable.PushString(name);
++            anchors[index] = count + NewSymbolTable.GetNumEntries();
++            NewSymbolTable.Push(&a, size);
++            added++;
++         }
++         r.SymbolTableIndex = anchors[index];
++         redirected++;
++      }
++   }
++   if (added && cmd.Verbose)
++      printf("\n  %u Delphi COFF64 public anchors added, %u relocations redirected\n", added, redirected);
++}
++
++
+ void CCOF2COF::MakeSymbolTable() {
+    // Convert subfunction: Make symbol table and string tables
+    int isym;                   // current symbol table entry
+--- a/converters.h
++++ b/converters.h
+@@ -388,6 +388,8 @@
+    CCOF2COF();                                   // Constructor
+    void Convert();                               // Do the conversion
+ protected:
++   void RemoveDelphi64EmptyAux();                // Delphi Win64 COFF compatibility
++   void AddDelphi64SectionAnchors();             // Fix section-symbol relocations
+    void MakeSymbolTable();                       // Convert subfunction: Symbol table and string tables
+    void MakeBinaryFile();                        // Convert subfunction: Putting sections together
+    CMemoryBuffer NewSymbolTable;                 // Buffers for building new symbol table
+--- a/main.cpp
++++ b/main.cpp
+@@ -640,8 +640,8 @@
+                ELF2COF();
+                err.submit(1008);       // Warning: Converting to ELF and back again
+             }
+-            if (cmd.SymbolChangesRequested()) {
+-               COF2COF();              // Make symbol name changes in COFF file
++            if (cmd.SymbolChangesRequested() || (WordSize == 64 && !Executable)) {
++               COF2COF();              // Symbol changes and Delphi COFF64 compatibility
+             }
+             else if (cmd.DebugInfo != CMDL_DEBUG_STRIP && cmd.ExeptionInfo != CMDL_EXCEPTION_STRIP && !cmd.LibraryOptions) {
+                err.submit(1006);       // Warning: nothing to do
