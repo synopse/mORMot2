@@ -507,7 +507,8 @@ function TRttiInfo.RecordFieldsLayout: TRttiRecordAllFields;
 var
   n: PInteger;
   f: PRttiRecordField;
-  i: PtrInt;
+  p: PRttiRecordAllField;
+  i: integer;
 begin
   // all fields, managed or not, are stored just after their count
   n := @GetTypeData(@self)^.{$ifdef FPC_NEWRTTI}TotalFieldCount
@@ -515,12 +516,14 @@ begin
   f := AlignToPtr(PAnsiChar(n) + SizeOf(n^));
   result := nil;
   SetLength(result, n^);
-  for i := 0 to n^ - 1 do
+  p := pointer(result);
+  for i := 1 to n^ do
   begin
-    result[i].TypeInfo := DeRef(f^.{$ifdef HASDIRECTTYPEINFO}TypeInfo
+    p^.TypeInfo := DeRef(f^.{$ifdef HASDIRECTTYPEINFO}TypeInfo
                                    {$else}TypeInfoRef{$endif});
-    result[i].Offset := f^.Offset;
+    p^.Offset := f^.Offset;
     inc(f);
+    inc(p);
   end;
 end;
 

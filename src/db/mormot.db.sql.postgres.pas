@@ -433,10 +433,7 @@ function TSqlDBPostgresConnection.PrepareCached(
   const aSql: RawUtf8; aParamCount: integer; out aName: RawUtf8): integer;
 begin
   if fPrepared = nil then
-  begin
-    fPrepared := TRawUtf8List.CreateEx([fCaseSensitive, fNoDuplicate]);
-    result := -1;
-  end
+    fPrepared := TRawUtf8List.CreateEx([fCaseSensitive, fNoDuplicate])
   else
   begin
     result := fPrepared.IndexOf(aSql);

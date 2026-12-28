@@ -4187,6 +4187,7 @@ procedure ClassifyMember(var rec: TRecordClassifier; info: PRttiInfo;
   offset: PtrInt);
 var
   fields: TRttiRecordAllFields;
+  p: PRttiRecordAllField;
   size, count, i: PtrInt;
   mc: TMemberClass;
 begin
@@ -4197,9 +4198,12 @@ begin
       rkRecord:
         begin
           fields := info^.RecordFieldsLayout;
-          for i := 0 to length(fields) - 1 do
-            ClassifyMember(rec, fields[i].TypeInfo,
-              offset + PtrInt(fields[i].Offset));
+          p := pointer(fields);
+          for i := 1 to length(fields) do
+          begin
+            ClassifyMember(rec, p^.TypeInfo, offset + PtrInt(p^.Offset));
+            inc(p);
+          end;
           exit;
         end;
       rkArray:
@@ -4240,7 +4244,8 @@ begin
   else
     rec.NotHfa := true;
   // merge the class of the 8 bytes containing this member
-  if not (size in [1, 2, 4, 8, 16]) or
+  if (size > 16) or
+     not (byte(size) in [1, 2, 4, 8, 16]) or
      (offset and (MinPtrInt(size, 8) - 1) <> 0) or // unaligned
      (offset + size > 16) then
     rec.InMemory := true

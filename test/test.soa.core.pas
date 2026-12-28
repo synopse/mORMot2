@@ -2389,7 +2389,7 @@ begin
   {$endif CPU32}
   g := G1;
   I.VarGuid(g, 7, 2.5);
-  Check(IsEqualGuid(g, G3), Context);
+  CheckUtf8(IsEqualGuid(g, G3), Context);
   {$ifndef OSDARWINARM}
   CheckEqual(I.Guid3(1, 2, 3, G1, 7, 8.5),
     '1 2 3 00112233-4455-6677-8899-AABBCCDDEEFF 7 8.5', Context);
