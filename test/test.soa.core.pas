@@ -7,9 +7,26 @@ interface
 
 {$I ..\src\mormot.defines.inc}
 
+{$ifdef FPC}
+  {$define HASPARALOCS} // ParaLocs from typinfo.pp
+{$else}
+  {$ifdef ISDELPHI13}
+    {$ifdef CPUINTEL}
+      {$define HASPARALOCS} // GetParamLocs() from System.Rtti.pas
+    {$endif CPUINTEL}
+  {$endif ISDELPHI13}
+{$endif FPC}
+
 uses
   sysutils,
   classes,
+  {$ifdef HASPARALOCS}
+  {$ifdef FPC}
+  typinfo,
+  {$else}
+  System.Rtti,
+  {$endif FPC}
+  {$endif HASPARALOCS}
   mormot.core.base,
   mormot.core.os,
   mormot.core.text,
@@ -323,6 +340,105 @@ type
     {$endif HASNOSTATICRTTI}
   end;
 
+  {$ifndef HASNOSTATICRTTI}
+  TPoint2S = record
+    X, Y: single;
+  end;
+
+  // const records bigger than a pointer, as passed by value by FPC in one or
+  // two kinds of registers on SysV x64 and aarch64, or as a pointer
+  TRecord2D = record
+    X, Y: double;
+  end;
+  TRecord3S = record
+    A, B, C: single;
+  end;
+  TRecord4S = record // nested HFA
+    P: TPoint2S;
+    Q: array[0..1] of single;
+  end;
+  TRecordDI = record
+    D: double;
+    I: Int64;
+  end;
+  TRecordID = record
+    I: integer;
+    D: double;
+  end;
+  TRecordSI = record
+    A, B: single;
+    I: integer;
+  end;
+  TRecordIS = record // the first 8 bytes are not a floating point value
+    A: single;
+    I: integer;
+    B, C: single;
+  end;
+  TRecordDT = record // not a HFA for FPC
+    D: double;
+    T: TDateTime;
+  end;
+  TRecordTI = packed record
+    T: RawUtf8;
+    I: integer;
+  end;
+  TRecordBI = packed record // unaligned
+    B: byte;
+    I: Int64;
+  end;
+  {$ifdef CPU32}
+  TRecord1D = record // not bigger than a pointer on 64-bit
+    X: double;
+  end;
+  {$endif CPU32}
+
+  /// a test interface with const records, used by
+  // TTestServiceOrientedArchitecture.StackParameters
+  // - each record is followed by other parameters, with or without enough
+  // registers left for the record
+  IRecordParams = interface(IInvokable)
+    ['{D2A86B1F-93C4-4E07-B5D8-0C6E7F1A2B95}']
+    function Guid(const r: TGuid; i: integer; d: double): RawUtf8;
+    function TwoGuids(const r, s: TGuid; i: integer): RawUtf8;
+    function Doubles2(const r: TRecord2D; i: integer; d: double): RawUtf8;
+    function Doubles3(const r: TCoords3; i: integer; d: double): RawUtf8;
+    function DoubleDate(const r: TRecordDT; i: integer; d: double): RawUtf8;
+    function Hash(const r: THash128; i: integer; d: double): RawUtf8;
+    function Singles3(const r: TRecord3S; i: integer; d: double): RawUtf8;
+    function Singles4(d1: double; const r: TRecord4S; d: double): RawUtf8;
+    function DoubleInt(const r: TRecordDI; i: integer; d: double): RawUtf8;
+    function IntDouble(const r: TRecordID; i: integer; d: double): RawUtf8;
+    function SinglesInt(const r: TRecordSI; i: integer; d: double): RawUtf8;
+    function IntSingles(const r: TRecordIS; i: integer; d: double): RawUtf8;
+    function TextInt(const r: TRecordTI; i: integer; d: double): RawUtf8;
+    function ByteInt(const r: TRecordBI; i: integer; d: double): RawUtf8;
+    {$ifdef CPU32}
+    function Double1(const r: TRecord1D; i: integer; d: double): RawUtf8;
+    function Double1Last(d1, d2, d3, d4, d5, d6, d7, d8: double;
+      const r: TRecord1D; i: integer; j: Int64): RawUtf8;
+    {$endif CPU32}
+    procedure VarGuid(var r: TGuid; i: integer; d: double);
+    {$ifndef OSDARWINARM} // by value on the stack is not supported on macOS
+    function Guid3(i1, i2, i3: integer; const r: TGuid;
+      i: integer; d: double): RawUtf8;
+    function Guid5(i1, i2, i3, i4, i5: integer; const r: TGuid;
+      i: integer; d: double): RawUtf8;
+    function Doubles2Last(d1, d2, d3, d4, d5, d6, d7: double;
+      const r: TRecord2D; i: integer; d: double): RawUtf8;
+    function Doubles3Last(d1, d2, d3, d4, d5, d6: double;
+      const r: TCoords3; i: integer; d: double): RawUtf8;
+    function Singles4Last(d1, d2, d3, d4, d5: double;
+      const r: TRecord4S; i: integer; d: double): RawUtf8;
+    function DoubleInt6(i1, i2, i3, i4, i5, i6: integer; const r: TRecordDI;
+      i: integer; d: double): RawUtf8;
+    function DoubleIntLast(d1, d2, d3, d4, d5, d6, d7, d8: double;
+      const r: TRecordDI; i: integer; d: double): RawUtf8;
+    function TextInt6(b1, b2, b3, b4, b5, b6: boolean; const r: TRecordTI;
+      b: boolean; const s: TRecordTI; i: integer): RawUtf8;
+    {$endif OSDARWINARM}
+  end;
+  {$endif HASNOSTATICRTTI}
+
   {$ifdef OSDARWINARM}
   /// a TGuid is passed by value on the stack on aarch64: not supported yet
   IStackGuid = interface(IInvokable)
@@ -333,12 +449,12 @@ type
   {$endif OSDARWINARM}
 
   {$ifndef HASNOSTATICRTTI}
-  /// a HFA record after all integer registers: on the stack as a pointer,
-  // but passed by value on aarch64-darwin so not supported there yet
+  /// a HFA record after all integer and floating point registers
+  // - passed by value on aarch64-darwin so not supported there yet
   IStackHfa = interface(IInvokable)
     ['{C4A71F09-6B3E-4D25-8E90-1F5D2A7B3C66}']
     function Hfa(i1, i2, i3, i4, i5, i6, i7, i8: integer;
-      const p: TCoords3): RawUtf8;
+      d1, d2, d3, d4, d5, d6, d7, d8: double; const p: TCoords3): RawUtf8;
   end;
   {$endif HASNOSTATICRTTI}
 
@@ -356,6 +472,48 @@ type
       const r: TStackRecord): RawUtf8;
     {$endif HASNOSTATICRTTI}
   end;
+
+  {$ifndef HASNOSTATICRTTI}
+  TServiceRecordParams = class(TInterfacedObject, IRecordParams)
+  public
+    function Guid(const r: TGuid; i: integer; d: double): RawUtf8;
+    function TwoGuids(const r, s: TGuid; i: integer): RawUtf8;
+    function Doubles2(const r: TRecord2D; i: integer; d: double): RawUtf8;
+    function Doubles3(const r: TCoords3; i: integer; d: double): RawUtf8;
+    function DoubleDate(const r: TRecordDT; i: integer; d: double): RawUtf8;
+    function Hash(const r: THash128; i: integer; d: double): RawUtf8;
+    function Singles3(const r: TRecord3S; i: integer; d: double): RawUtf8;
+    function Singles4(d1: double; const r: TRecord4S; d: double): RawUtf8;
+    function DoubleInt(const r: TRecordDI; i: integer; d: double): RawUtf8;
+    function IntDouble(const r: TRecordID; i: integer; d: double): RawUtf8;
+    function SinglesInt(const r: TRecordSI; i: integer; d: double): RawUtf8;
+    function IntSingles(const r: TRecordIS; i: integer; d: double): RawUtf8;
+    function TextInt(const r: TRecordTI; i: integer; d: double): RawUtf8;
+    function ByteInt(const r: TRecordBI; i: integer; d: double): RawUtf8;
+    {$ifdef CPU32}
+    function Double1(const r: TRecord1D; i: integer; d: double): RawUtf8;
+    function Double1Last(d1, d2, d3, d4, d5, d6, d7, d8: double;
+      const r: TRecord1D; i: integer; j: Int64): RawUtf8;
+    {$endif CPU32}
+    procedure VarGuid(var r: TGuid; i: integer; d: double);
+    function Guid3(i1, i2, i3: integer; const r: TGuid;
+      i: integer; d: double): RawUtf8;
+    function Guid5(i1, i2, i3, i4, i5: integer; const r: TGuid;
+      i: integer; d: double): RawUtf8;
+    function Doubles2Last(d1, d2, d3, d4, d5, d6, d7: double;
+      const r: TRecord2D; i: integer; d: double): RawUtf8;
+    function Doubles3Last(d1, d2, d3, d4, d5, d6: double;
+      const r: TCoords3; i: integer; d: double): RawUtf8;
+    function Singles4Last(d1, d2, d3, d4, d5: double;
+      const r: TRecord4S; i: integer; d: double): RawUtf8;
+    function DoubleInt6(i1, i2, i3, i4, i5, i6: integer; const r: TRecordDI;
+      i: integer; d: double): RawUtf8;
+    function DoubleIntLast(d1, d2, d3, d4, d5, d6, d7, d8: double;
+      const r: TRecordDI; i: integer; d: double): RawUtf8;
+    function TextInt6(b1, b2, b3, b4, b5, b6: boolean; const r: TRecordTI;
+      b: boolean; const s: TRecordTI; i: integer): RawUtf8;
+  end;
+  {$endif HASNOSTATICRTTI}
 
   /// a test case which will test the interface-based SOA implementation of
   // the mORMot framework
@@ -383,6 +541,15 @@ type
     function RestErrorOverride(Ctxt: TRestServerUriContext; E: Exception): boolean;
     procedure StackParamsJson(Ctxt: TOnInterfaceStubExecuteParamsJson);
     procedure StackParamsCheck(const I: IStackParams; const Context: RawUtf8);
+    procedure ExecuteParams(Ctxt: TOnInterfaceStubExecuteParamsJson;
+      Info: PRttiInfo; Impl: pointer);
+    {$ifndef HASNOSTATICRTTI}
+    procedure RecordParamsJson(Ctxt: TOnInterfaceStubExecuteParamsJson);
+    procedure RecordParamsCheck(const I: IRecordParams; const Context: RawUtf8);
+    {$endif HASNOSTATICRTTI}
+    {$ifdef HASPARALOCS}
+    procedure ParaLocsCheck(Info: PRttiInfo);
+    {$endif HASPARALOCS}
     procedure FactoryGet(const Params: array of const);
     procedure OnIntercept(Sender: TInterfaceMethodExecuteRaw;
       Step: TInterfaceMethodExecuteEventStep);
@@ -707,6 +874,167 @@ function TServiceStackParams.Rec8(i1, i2, i3, i4, i5, i6, i7, i8: integer;
   const r: TStackRecord): RawUtf8;
 begin
   result := StackRecArgs([i1, i2, i3, i4, i5, i6, i7, i8], r);
+end;
+
+function TServiceRecordParams.Guid(const r: TGuid;
+  i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % %', [ToUtf8(r), i, d], result);
+end;
+
+function TServiceRecordParams.TwoGuids(const r, s: TGuid; i: integer): RawUtf8;
+begin
+  FormatUtf8('% % %', [ToUtf8(r), ToUtf8(s), i], result);
+end;
+
+function TServiceRecordParams.Doubles2(const r: TRecord2D;
+  i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % % %', [r.X, r.Y, i, d], result);
+end;
+
+function TServiceRecordParams.DoubleDate(const r: TRecordDT;
+  i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % % %', [r.D, double(r.T), i, d], result);
+end;
+
+function TServiceRecordParams.Hash(const r: THash128;
+  i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % %', [Md5DigestToString(r), i, d], result);
+end;
+
+function TServiceRecordParams.Doubles3(const r: TCoords3;
+  i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % % % %', [r.X, r.Y, r.Z, i, d], result);
+end;
+
+function TServiceRecordParams.Singles3(const r: TRecord3S;
+  i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % % % %', [r.A, r.B, r.C, i, d], result);
+end;
+
+function TServiceRecordParams.Singles4(d1: double; const r: TRecord4S;
+  d: double): RawUtf8;
+begin
+  FormatUtf8('% % % % % %', [d1, r.P.X, r.P.Y, r.Q[0], r.Q[1], d], result);
+end;
+
+function TServiceRecordParams.DoubleInt(const r: TRecordDI;
+  i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % % %', [r.D, r.I, i, d], result);
+end;
+
+function TServiceRecordParams.IntDouble(const r: TRecordID;
+  i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % % %', [r.I, r.D, i, d], result);
+end;
+
+function TServiceRecordParams.SinglesInt(const r: TRecordSI;
+  i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % % % %', [r.A, r.B, r.I, i, d], result);
+end;
+
+function TServiceRecordParams.IntSingles(const r: TRecordIS;
+  i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % % % % %', [r.A, r.I, r.B, r.C, i, d], result);
+end;
+
+function TServiceRecordParams.TextInt(const r: TRecordTI;
+  i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % % %', [r.T, r.I, i, d], result);
+end;
+
+function TServiceRecordParams.ByteInt(const r: TRecordBI;
+  i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % % %', [r.B, r.I, i, d], result);
+end;
+
+{$ifdef CPU32}
+
+function TServiceRecordParams.Double1(const r: TRecord1D;
+  i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % %', [r.X, i, d], result);
+end;
+
+function TServiceRecordParams.Double1Last(d1, d2, d3, d4, d5, d6, d7, d8: double;
+  const r: TRecord1D; i: integer; j: Int64): RawUtf8;
+begin
+  FormatUtf8('% % % % % % % % % % %',
+    [d1, d2, d3, d4, d5, d6, d7, d8, r.X, i, j], result);
+end;
+
+{$endif CPU32}
+
+procedure TServiceRecordParams.VarGuid(var r: TGuid; i: integer; d: double);
+begin
+  inc(r.D1, i);
+  inc(r.D2, trunc(d));
+end;
+
+function TServiceRecordParams.Guid3(i1, i2, i3: integer; const r: TGuid;
+  i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % % % % %', [i1, i2, i3, ToUtf8(r), i, d], result);
+end;
+
+function TServiceRecordParams.Guid5(i1, i2, i3, i4, i5: integer;
+  const r: TGuid; i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % % % % % % %', [i1, i2, i3, i4, i5, ToUtf8(r), i, d], result);
+end;
+
+function TServiceRecordParams.Doubles2Last(d1, d2, d3, d4, d5, d6, d7: double;
+  const r: TRecord2D; i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % % % % % % % % % %',
+    [d1, d2, d3, d4, d5, d6, d7, r.X, r.Y, i, d], result);
+end;
+
+function TServiceRecordParams.Doubles3Last(d1, d2, d3, d4, d5, d6: double;
+  const r: TCoords3; i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % % % % % % % % % %',
+    [d1, d2, d3, d4, d5, d6, r.X, r.Y, r.Z, i, d], result);
+end;
+
+function TServiceRecordParams.Singles4Last(d1, d2, d3, d4, d5: double;
+  const r: TRecord4S; i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % % % % % % % % % %',
+    [d1, d2, d3, d4, d5, r.P.X, r.P.Y, r.Q[0], r.Q[1], i, d], result);
+end;
+
+function TServiceRecordParams.DoubleInt6(i1, i2, i3, i4, i5, i6: integer;
+  const r: TRecordDI; i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % % % % % % % % %',
+    [i1, i2, i3, i4, i5, i6, r.D, r.I, i, d], result);
+end;
+
+function TServiceRecordParams.DoubleIntLast(
+  d1, d2, d3, d4, d5, d6, d7, d8: double; const r: TRecordDI;
+  i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % % % % % % % % % % %',
+    [d1, d2, d3, d4, d5, d6, d7, d8, r.D, r.I, i, d], result);
+end;
+
+function TServiceRecordParams.TextInt6(b1, b2, b3, b4, b5, b6: boolean;
+  const r: TRecordTI; b: boolean; const s: TRecordTI; i: integer): RawUtf8;
+begin
+  FormatUtf8('% % % % % % % % % % % %',
+    [b1, b2, b3, b4, b5, b6, r.T, r.I, b, s.T, s.I, i], result);
 end;
 
 {$endif HASNOSTATICRTTI}
@@ -1909,23 +2237,21 @@ begin
   Test(Inst);
 end;
 
-procedure TTestServiceOrientedArchitecture.StackParamsJson(
-  Ctxt: TOnInterfaceStubExecuteParamsJson);
+procedure TTestServiceOrientedArchitecture.ExecuteParams(
+  Ctxt: TOnInterfaceStubExecuteParamsJson; Info: PRttiInfo; Impl: pointer);
 var
-  impl: IStackParams;
   exec: TInterfaceMethodExecute;
   W: TJsonWriter;
   json: RawUtf8;
 begin
   // server side: execute the JSON parameters on the actual implementation
-  impl := TServiceStackParams.Create;
   json := '[' + Ctxt.Params + ']'; // ExecuteJson() parses in-place
   W := TJsonWriter.CreateOwnedStream;
   exec := TInterfaceMethodExecute.Create(
-    TInterfaceFactory.Get(TypeInfo(IStackParams)), Ctxt.Method, []);
+    TInterfaceFactory.Get(Info), Ctxt.Method, []);
   try
     W.Add('['); // ExecuteJson() writes only the values
-    if Check(exec.ExecuteJson([pointer(impl)], pointer(json), W), 'execute') then
+    if Check(exec.ExecuteJson([Impl], pointer(json), W), 'execute') then
     begin
       W.Add(']');
       Ctxt.Returns(W.Text); // e.g. '["1,2,3"]'
@@ -1963,6 +2289,258 @@ begin
   {$endif HASNOSTATICRTTI}
 end;
 
+procedure TTestServiceOrientedArchitecture.StackParamsJson(
+  Ctxt: TOnInterfaceStubExecuteParamsJson);
+var
+  impl: IStackParams;
+begin
+  impl := TServiceStackParams.Create;
+  ExecuteParams(Ctxt, TypeInfo(IStackParams), pointer(impl));
+end;
+
+{$ifndef HASNOSTATICRTTI}
+
+procedure TTestServiceOrientedArchitecture.RecordParamsJson(
+  Ctxt: TOnInterfaceStubExecuteParamsJson);
+var
+  impl: IRecordParams;
+begin
+  impl := TServiceRecordParams.Create;
+  ExecuteParams(Ctxt, TypeInfo(IRecordParams), pointer(impl));
+end;
+
+procedure TTestServiceOrientedArchitecture.RecordParamsCheck(
+  const I: IRecordParams; const Context: RawUtf8);
+const
+  G1: TGuid = '{00112233-4455-6677-8899-AABBCCDDEEFF}';
+  G2: TGuid = '{FFEEDDCC-BBAA-9988-7766-554433221100}';
+  G3: TGuid = '{0011223A-4457-6677-8899-AABBCCDDEEFF}'; // after VarGuid()
+var
+  g: TGuid;
+  d2: TRecord2D;
+  d3: TCoords3;
+  dt: TRecordDT;
+  s3: TRecord3S;
+  s4: TRecord4S;
+  di: TRecordDI;
+  id: TRecordID;
+  si: TRecordSI;
+  ss: TRecordIS;
+  ti, tj: TRecordTI;
+  bi: TRecordBI;
+  {$ifdef CPU32}
+  d1: TRecord1D;
+  {$endif CPU32}
+begin
+  d2.X := 1.5;
+  d2.Y := -2.5;
+  d3.X := 3.5;
+  d3.Y := 4.5;
+  d3.Z := -5.5;
+  dt.D := 10.5;
+  dt.T := 40000.25;
+  s3.A := 1.25;
+  s3.B := 2.25;
+  s3.C := -3.25;
+  s4.P.X := 4.25;
+  s4.P.Y := 5.25;
+  s4.Q[0] := 6.25;
+  s4.Q[1] := -7.25;
+  di.D := 0.5;
+  di.I := $123456789abc;
+  id.I := -10;
+  id.D := 20.5;
+  si.A := 8.25;
+  si.B := 9.25;
+  si.I := -11;
+  ss.I := 12;
+  ss.A := 1.75;
+  ss.B := 2.75;
+  ss.C := 3.75;
+  ti.T := 'first';
+  ti.I := 13;
+  tj.T := 'second';
+  tj.I := -14;
+  bi.B := 200;
+  bi.I := -$123456789abc;
+  CheckEqual(I.Guid(G1, 7, 8.5),
+    '00112233-4455-6677-8899-AABBCCDDEEFF 7 8.5', Context);
+  CheckEqual(I.TwoGuids(G1, G2, 7), '00112233-4455-6677-8899-AABBCCDDEEFF ' +
+    'FFEEDDCC-BBAA-9988-7766-554433221100 7', Context);
+  CheckEqual(I.Doubles2(d2, 7, 8.5), '1.5 -2.5 7 8.5', Context);
+  CheckEqual(I.Doubles3(d3, 7, 8.5), '3.5 4.5 -5.5 7 8.5', Context);
+  CheckEqual(I.DoubleDate(dt, 7, 8.5), '10.5 40000.25 7 8.5', Context);
+  CheckEqual(I.Hash(PHash128(@G1)^, 7, 8.5),
+    '33221100554477668899aabbccddeeff 7 8.5', Context);
+  CheckEqual(I.Singles3(s3, 7, 8.5), '1.25 2.25 -3.25 7 8.5', Context);
+  CheckEqual(I.Singles4(9.5, s4, 8.5),
+    '9.5 4.25 5.25 6.25 -7.25 8.5', Context);
+  CheckEqual(I.DoubleInt(di, 7, 8.5), '0.5 20015998343868 7 8.5', Context);
+  CheckEqual(I.IntDouble(id, 7, 8.5), '-10 20.5 7 8.5', Context);
+  CheckEqual(I.SinglesInt(si, 7, 8.5), '8.25 9.25 -11 7 8.5', Context);
+  CheckEqual(I.IntSingles(ss, 7, 8.5), '1.75 12 2.75 3.75 7 8.5', Context);
+  CheckEqual(I.TextInt(ti, 7, 8.5), 'first 13 7 8.5', Context);
+  CheckEqual(I.ByteInt(bi, 7, 8.5), '200 -20015998343868 7 8.5', Context);
+  {$ifdef CPU32}
+  d1.X := 6.5;
+  CheckEqual(I.Double1(d1, 7, 8.5), '6.5 7 8.5', Context);
+  CheckEqual(I.Double1Last(1, 2, 3, 4, 5, 6, 7, 8, d1, 7, 9),
+    '1 2 3 4 5 6 7 8 6.5 7 9', Context);
+  {$endif CPU32}
+  g := G1;
+  I.VarGuid(g, 7, 2.5);
+  Check(IsEqualGuid(g, G3), Context);
+  {$ifndef OSDARWINARM}
+  CheckEqual(I.Guid3(1, 2, 3, G1, 7, 8.5),
+    '1 2 3 00112233-4455-6677-8899-AABBCCDDEEFF 7 8.5', Context);
+  CheckEqual(I.Guid5(1, 2, 3, 4, 5, G1, 7, 8.5),
+    '1 2 3 4 5 00112233-4455-6677-8899-AABBCCDDEEFF 7 8.5', Context);
+  CheckEqual(I.Doubles2Last(1, 2, 3, 4, 5, 6, 7, d2, 8, 9.5),
+    '1 2 3 4 5 6 7 1.5 -2.5 8 9.5', Context);
+  CheckEqual(I.Doubles3Last(1, 2, 3, 4, 5, 6, d3, 8, 9.5),
+    '1 2 3 4 5 6 3.5 4.5 -5.5 8 9.5', Context);
+  CheckEqual(I.Singles4Last(1, 2, 3, 4, 5, s4, 8, 9.5),
+    '1 2 3 4 5 4.25 5.25 6.25 -7.25 8 9.5', Context);
+  CheckEqual(I.DoubleInt6(1, 2, 3, 4, 5, 6, di, 8, 9.5),
+    '1 2 3 4 5 6 0.5 20015998343868 8 9.5', Context);
+  CheckEqual(I.DoubleIntLast(1, 2, 3, 4, 5, 6, 7, 8, di, 9, 9.5),
+    '1 2 3 4 5 6 7 8 0.5 20015998343868 9 9.5', Context);
+  CheckEqual(I.TextInt6(true, false, true, false, true, true, ti, false, tj, 7),
+    '1 0 1 0 1 1 first 13 0 second -14 7', Context);
+  {$endif OSDARWINARM}
+end;
+
+{$endif HASNOSTATICRTTI}
+
+{$ifdef HASPARALOCS}
+
+procedure TTestServiceOrientedArchitecture.ParaLocsCheck(Info: PRttiInfo);
+var
+  factory: TInterfaceFactory;
+  reg, fpreg, stack: integer;
+
+  // our own layout should match the registers and the stack used by the compiler
+  procedure ParamCheck(const MethodName, Param: RawUtf8);
+  var
+    m, n: PtrInt;
+  begin
+    m := factory.FindMethodIndexExact(MethodName);
+    if CheckFailed(m >= 0, 'ParaLocs') then
+      exit;
+    with factory.Methods[m] do
+      for n := 1 to high(Args) do // ignore self and the result
+        with Args[n] do
+          if (ValueDirection <> imdResult) and
+             PropNameEquals(ShortStringToUtf8(ParamName^), Param) then
+            CheckUtf8((RegisterIdent = reg) and
+                      (FPRegisterIdent = fpreg) and
+                      (InStackOffset = stack),
+              '%.% reg=%/% fpreg=%/% stack=%/%', [InterfaceDotMethodName,
+               Param, RegisterIdent, reg, FPRegisterIdent, fpreg,
+               InStackOffset, stack]);
+  end;
+
+{$ifdef FPC}
+const // from 1 = first parameter register, as in RegisterIdent
+  {$ifdef ABIX86}
+  REGS: array[1..3] of byte = (0, 2, 1); // EAX EDX ECX
+  {$endif ABIX86}
+  {$ifdef ABIWINX64}
+  REGS: array[1..4] of byte = (1, 2, 8, 9); // RCX RDX R8 R9
+  SHADOW = 32; // included in the compiler offsets, but not in InStackOffset
+  {$else}
+  SHADOW = 0;
+  {$endif ABIWINX64}
+  {$ifdef ABISYSVX64}
+  REGS: array[1..6] of byte = (5, 4, 2, 1, 8, 9); // RDI RSI RDX RCX R8 R9
+  {$endif ABISYSVX64}
+  {$ifdef ABIA32}
+  REGS: array[1..4] of byte = (0, 1, 2, 3); // R0..R3
+  {$endif ABIA32}
+  {$ifdef ABIA64}
+  REGS: array[1..8] of byte = (0, 1, 2, 3, 4, 5, 6, 7); // X0..X7
+  {$endif ABIA64}
+var
+  table: PIntfMethodTable;
+  entry: PIntfMethodEntry;
+  param: PVmtMethodParam;
+  m, p, i: PtrInt;
+begin
+  factory := TInterfaceFactory.Get(Info);
+  table := PInterfaceData(GetTypeData(pointer(Info)))^.MethodTable;
+  for m := 0 to table^.Count - 1 do // without the inherited methods
+  begin
+    entry := table^.Method[m];
+    for p := 0 to entry^.ParamCount - 1 do
+    begin
+      param := entry^.Param[p];
+      reg := 0;
+      fpreg := 0;
+      stack := -1;
+      for i := param^.ParaLocs^.Count - 1 downto 0 do
+        with param^.ParaLocs^.Location[i]^ do
+          if Reference then
+            stack := Offset - SHADOW
+          else if RegType = TRegisterType.Int then
+            reg := ByteScanIndex(@REGS, length(REGS), RegNumber) + 1
+          else
+            fpreg := RegNumber + 1;
+      ParamCheck(ShortStringToUtf8(entry^.NamePtr^),
+        ShortStringToUtf8(param^.NamePtr^));
+    end;
+  end;
+end;
+{$else}
+var
+  ctx: TRttiContext;
+  method: System.Rtti.TRttiMethod;
+  params: TArray<TRttiParameter>;
+  invoke: TMethodImplementation.TInvokeInfo;
+  p, loc: integer;
+begin
+  factory := TInterfaceFactory.Get(Info);
+  for method in ctx.GetType(pointer(Info)).GetDeclaredMethods do
+  begin
+    params := method.GetParameters;
+    invoke := TMethodImplementation.TInvokeInfo.Create(
+      method.CallingConvention, {HasSelf=}true);
+    try
+      invoke.Populate(false, pointer(Info), params, method.ReturnType);
+      invoke.Seal;
+      for p := 0 to high(params) do
+      begin
+        loc := invoke.GetParamLocs[p + 1].FOffset; // [0] is self
+        reg := 0;
+        fpreg := 0;
+        stack := -1;
+        {$ifdef ABISYSVX64}
+        if loc >= $10000008 then // RDI RSI RDX RCX R8 R9
+          if (params[p].ParamType.Handle = TypeInfo(double)) and
+             not invoke.GetParamLocs[p + 1].FByRefParam then
+            continue // a double after XMM7 is on the stack, as actually called
+          else
+            reg := loc - $10000007
+        else if loc >= $10000000 then // XMM0..XMM7
+          fpreg := loc - $0fffffff
+        {$else}
+        if loc < -4 then // XMM0..XMM3 on Win64
+          fpreg := -4 - loc
+        else if loc < 0 then // EAX EDX ECX or RCX RDX R8 R9
+          reg := -loc
+        {$endif ABISYSVX64}
+        else
+          stack := loc;
+        ParamCheck(StringToUtf8(method.Name), StringToUtf8(params[p].Name));
+      end;
+    finally
+      invoke.Free;
+    end;
+  end;
+end;
+{$endif FPC}
+
+{$endif HASPARALOCS}
+
 procedure TTestServiceOrientedArchitecture.FactoryGet(const Params: array of const);
 begin
   TInterfaceFactory.Get(Params[0].VPointer);
@@ -1971,6 +2549,9 @@ end;
 procedure TTestServiceOrientedArchitecture.StackParameters;
 var
   I: IStackParams;
+  {$ifndef HASNOSTATICRTTI}
+  R: IRecordParams;
+  {$endif HASNOSTATICRTTI}
   m: integer;
 begin
   {$ifndef HASNOSTATICRTTI}
@@ -1987,23 +2568,48 @@ begin
       Executes(InterfaceFactory.Methods[m].Uri, StackParamsJson);
   StackParamsCheck(I, 'stub');
   I := nil;
+  {$ifndef HASNOSTATICRTTI}
+  // idem with const records, including TRecord2D as JSON object
+  Rtti.RegisterFromText(TypeInfo(TRecord2D), 'x,y:double');
+  R := TServiceRecordParams.Create;
+  RecordParamsCheck(R, 'direct');
+  R := nil;
+  with TInterfaceStub.Create(TypeInfo(IRecordParams), R) do
+    for m := 0 to InterfaceFactory.MethodsCount - 1 do
+      Executes(InterfaceFactory.Methods[m].Uri, RecordParamsJson);
+  RecordParamsCheck(R, 'stub');
+  R := nil;
+  {$endif HASNOSTATICRTTI}
+  {$ifdef HASPARALOCS}
+  ParaLocsCheck(TypeInfo(IStackParams));
+  ParaLocsCheck(TypeInfo(IRecordParams));
+  ParaLocsCheck(TypeInfo(ICalculator));
+  ParaLocsCheck(TypeInfo(IComplexCalculator));
+  {$endif HASPARALOCS}
   {$ifdef OSDARWINARM}
   // small records and HFA are passed by value on the stack: not supported yet
   CheckRaised(FactoryGet, [TypeInfo(IStackGuid)], EInterfaceFactory, 'guid');
   CheckRaised(FactoryGet, [TypeInfo(IStackHfa)], EInterfaceFactory, 'hfa');
   {$else}
   {$ifndef HASNOSTATICRTTI}
-  // a HFA with no integer register left should go on the stack as a pointer
-  // - SizeInFPR = 2..4 used to overflow ParamRegs[] on SysV x64 and aarch64
+  // a HFA with no register left should go on the stack, as a pointer or as value
   with TInterfaceFactory.Get(TypeInfo(IStackHfa)).Methods[0] do
-    if CheckEqual(length(Args), 11, 'hfa args') then
-      with Args[9] do
+    if CheckEqual(length(Args), 19, 'hfa args') then
+      with Args[17] do
       begin
         CheckEqualShort(ParamName^, 'p');
         Check(vIsHFA in ValueKindAsm, 'hfa');
         Check(vIsOnStack in ValueKindAsm, 'hfa stack');
         CheckEqual(RegisterIdent, 0, 'hfa reg');
         CheckEqual(FPRegisterIdent, 0, 'hfa fpreg');
+        {$ifdef FPC}
+        {$ifdef ABIA64}
+        {$ifdef OSPOSIX}
+        Check(RawExecute = reValStack, 'hfa value');
+        exit;
+        {$endif OSPOSIX}
+        {$endif ABIA64}
+        {$endif FPC}
         Check(RawExecute = reRefStack, 'hfa ref');
       end;
   {$endif HASNOSTATICRTTI}
