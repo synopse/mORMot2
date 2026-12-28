@@ -975,6 +975,8 @@ var
 // into .zip archive files
 // - resulting file will be named YYYYMM.zip and will be located in the
 // aDestinationPath directory, i.e. TSynLogFamily.ArchivePath+'\log\YYYYMM.zip'
+// - an existing YYYYMM.zip which can't be updated, e.g. because it was broken
+// by a crash, will be kept as is, but renamed with a timestamp suffix
 function EventArchiveZip(
   const aOldLogFileName, aDestinationPath: TFileName): boolean;
 
@@ -2043,7 +2045,7 @@ begin
   fInfo.OnProgress := OnInfoProgress;
   h := FileOpen(aFileName, fmOpenReadWrite or fmShareRead);
   if ValidHandle(h) then
-  begin
+  try
     // we need fDest for WriteRawHeader below
     Create(h, aFileName);
     // read the existing .zip directory
@@ -2159,6 +2161,9 @@ begin
     finally
       R.Free;
     end;
+  except
+    FreeAndNil(fDest); // no FinalFlush over this file in Destroy
+    raise;
   end
   else
     // we need to create a new .zip file
@@ -4114,8 +4119,22 @@ begin
     begin
       // ensure the .zip archive is opened
       if EventArchiveZipWrite = nil then
-        EventArchiveZipWrite := TZipWrite.CreateFrom(
-          copy(aDestinationPath, 1, length(aDestinationPath) - 1) + '.zip');
+      begin
+        zipname := copy(aDestinationPath, 1, length(aDestinationPath) - 1) +
+                     '.zip';
+        try
+          EventArchiveZipWrite := TZipWrite.CreateFrom(zipname);
+        except
+          on ESynZip do
+          begin
+            // e.g. broken by a crash during a previous call: keep this file
+            if not RenameFile(zipname,
+                     FormatString('%.%', [zipname, NowToFileShort])) then
+              raise;
+            EventArchiveZipWrite := TZipWrite.CreateFrom(zipname);
+          end;
+        end;
+      end;
       // compute readable, but unique timestamped filename in the .zip
       n := EventArchiveZipWrite.Count; // unique by design
       zipname := FormatString('%-%.log',

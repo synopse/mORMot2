@@ -16113,6 +16113,55 @@ var
     end;
   end;
 
+  procedure Rejected(const content: RawByteString; const ctx: string);
+  // CreateFrom() should not alter a file which it is not able to update
+  begin
+    Check(FileFromString(content, FN2), ctx);
+    try
+      TZipWrite.CreateFrom(FN2).Free;
+      Check(false, ctx);
+    except
+      on E: ESynZip do
+        Check(StringFromFile(FN2) = content, ctx);
+    end;
+  end;
+
+  procedure InterruptedArchive;
+  // EventArchiveZip() should not lose the content of a .zip with no directory
+  var
+    dir, log, zip: TFileName;
+    broken: RawByteString;
+    files: TFileNameDynArray;
+    i: integer;
+  begin
+    dir := EnsureDirectoryExists([WorkDir, 'ziplog']);
+    log := dir + 'test.log';
+    zip := dir + '202601.zip';
+    for i := 1 to 3 do
+    begin
+      Check(FileFromString(Data, log), 'log');
+      Check(EventArchiveZip(log, dir + '202601' + PathDelim), 'archive');
+      EventArchiveZip('', ''); // close the .zip
+      if i > 1 then
+        continue;
+      // as left by a process killed during EventArchiveZip()
+      broken := StringFromFile(zip);
+      SetLength(broken, length(broken) - SizeOf(TLastHeader));
+      Check(FileFromString(broken, zip), 'broken');
+    end;
+    with TZipRead.Create(zip) do
+    try
+      CheckEqual(Count, 2, 'new .zip');
+      Check(TestAll, 'new .zip content');
+    finally
+      Free;
+    end;
+    files := FileNames(dir, FILES_ALL, [ffoSortByFullName]);
+    if CheckEqual(length(files), 2, 'broken .zip') then
+      Check(StringFromFile(files[1]) = broken, 'broken .zip content');
+    Check(DirectoryDelete(dir), 'cleanup');
+  end;
+
   procedure DataDescriptorLastEntry;
   // some tools (e.g. LibreOffice for .xlsx) set FLAG_DATADESCRIPTOR on all
   // entries: retrieving the last one from a memory buffer should not need fSource
@@ -16458,6 +16507,7 @@ begin
     S.Free;
   end;
   StreamLevel0;
+  InterruptedArchive;
   // onprog := TStreamRedirect.ProgressInfoToConsole;
   onprog := TSynLog.ProgressInfo;
   for m := 1 to 2 do
@@ -16517,6 +16567,9 @@ begin
       mem := mem * 2;
     end;
     test(TZipRead.Create(FN2, 0, 0, mem), 5);
+    Rejected(StringFromFile(FN2), 'not a plain .zip');
+    Rejected(copy(StringFromFile(FN), 1, FileSize(FN) - SizeOf(minim)),
+      'truncated .zip');
     DeleteFile(FN2);
     if zip64 then
       FN2 := TemporaryFileName(WorkDir, 'json64', 'zip')
