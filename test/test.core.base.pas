@@ -7460,6 +7460,52 @@ procedure TTestCoreBase.Integers;
     Check(failed, 'VarLeb64 invalid input');
   end;
 
+  procedure CheckSorted(const values: array of integer);
+  var
+    v: TIntegerDynArray;
+    r: TFastReader;
+    w: TBufferWriter;
+    bin: RawByteString;
+    buf: array[0 .. 7] of Int64; // only the first 32 bytes should be used
+  begin
+    buf[4] := 7;
+    w := TBufferWriter.Create(TRawByteStringStream, @buf, 32);
+    try
+      w.WriteVarUInt32Values(@values, length(values), wkSorted);
+      w.WriteVarUInt32(97);
+      bin := w.FlushTo;
+    finally
+      w.Free;
+    end;
+    CheckEqual(buf[4], 7, 'wkSorted overflow');
+    r.Init(bin);
+    CheckEqual(r.ReadVarUInt32Array(v), length(values), 'wkSorted count');
+    Check(CompareMem(pointer(v), @values, length(values) * 4), 'wkSorted');
+    CheckEqual(r.VarUInt32, 97);
+    Check(r.EOF, 'wkSorted EOF');
+  end;
+
+  procedure CheckSortedRaw(const hex: RawUtf8; expected: integer);
+  var
+    v: TIntegerDynArray;
+    r: TFastReader;
+    bin: RawByteString;
+    n: PtrInt;
+  begin
+    SetLength(v, 8);
+    bin := mormot.core.text.HexToBin(hex);
+    r.Init(bin);
+    // TSynLog.Family.ExceptionIgnoreCurrentThread := true; made by caller
+    try
+      n := r.ReadVarUInt32Array(v);
+    except
+      on E: EFastReader do
+        n := -1;
+    end;
+    CheckEqual(n, expected, hex);
+    CheckEqual(v[ord(bin[1])], 0, 'wkSorted after last value');
+  end;
+
 var
   i8: TByteDynArray;
   i16: TWordDynArray;
@@ -7740,6 +7786,19 @@ begin
     for i := 0 to high(i64) do
       check(i64[i] = i);
   end;
+  // wkSorted with differences over 16-bit, several flushes and long ranges
+  CheckSorted([1, 65535, 65536, 131071, 140000, 300000, 300000, 300001]);
+  SetLength(i32, 2000);
+  i32[0] := 0;
+  for i := 1 to high(i32) do
+    if i and 63 < 20 then
+      i32[i] := i32[i - 1] + 1
+    else
+      i32[i] := i32[i - 1] + 1 shl (i mod 18);
+  CheckSorted(i32);
+  SetLength(i32, 500000);
+  FillIncreasing(pointer(i32), 1, length(i32));
+  CheckSorted(i32);
   SetLength(i32, 100000);
   n := 10;
   repeat
@@ -7785,6 +7844,13 @@ begin
     CheckLebError('80');
     CheckLebError('80808080808080808001');
     CheckLebError('80808080808080808080');
+    CheckSortedRaw('0203070000000100000000FFFF61', 2);
+    CheckSortedRaw('02030A0000000100000000FFFF00010061', -1); // 3 values
+    CheckSortedRaw('03030600000001000000FF0361', -1);         // 4 values
+    CheckSortedRaw('01030300000001000061', -1);               // truncated
+    CheckSortedRaw('0203060000000100000000FF61', -1);
+    CheckSortedRaw('04030600000001000000FE030061', -1);
+    CheckSortedRaw('04030500000001000000FF0361', -1);
   finally
     TSynLog.Family.ExceptionIgnoreCurrentThread := false;
   end;
