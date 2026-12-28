@@ -503,6 +503,27 @@ end;
 
 {$endif HASEXTRECORDRTTI}
 
+function TRttiInfo.RecordFieldsLayout: TRttiRecordAllFields;
+var
+  n: PInteger;
+  f: PRttiRecordField;
+  i: PtrInt;
+begin
+  // all fields, managed or not, are stored just after their count
+  n := @GetTypeData(@self)^.{$ifdef FPC_NEWRTTI}TotalFieldCount
+                            {$else}ManagedFldCount{$endif FPC_NEWRTTI};
+  f := AlignToPtr(PAnsiChar(n) + SizeOf(n^));
+  result := nil;
+  SetLength(result, n^);
+  for i := 0 to n^ - 1 do
+  begin
+    result[i].TypeInfo := DeRef(f^.{$ifdef HASDIRECTTYPEINFO}TypeInfo
+                                   {$else}TypeInfoRef{$endif});
+    result[i].Offset := f^.Offset;
+    inc(f);
+  end;
+end;
+
 function TRttiInfo.IsQWord: boolean;
 begin
   result := (Kind = rkQWord);

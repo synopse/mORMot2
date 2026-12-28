@@ -920,6 +920,12 @@ type
     // within the SOA (e.g. as DTOs) calling RegisterFromText, and don't rely on
     // this RTTI, since it will be more cross-platform, and more customizable
     function RecordAllFields(out RecSize: PtrInt): TRttiRecordAllFields;
+    /// for rkRecordTypes: retrieve the type and offset of all fields of this
+    // record, e.g. to know how the compiler would store it into registers
+    // - available on all FPC versions, but with no field Name: use instead
+    // RecordAllFields for JSON serialization
+    // - on Delphi, will just redirect to RecordAllFields
+    function RecordFieldsLayout: TRttiRecordAllFields;
     /// for rkDynArray: get the dynamic array standard RTTI of the stored item
     // - returns nil if the item has no managed field
     // - caller should ensure the type is indeed a dynamic array
