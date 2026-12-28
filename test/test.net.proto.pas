@@ -1036,6 +1036,7 @@ procedure TNetworkProtocols.WebSocketsHeartbeatWire;
           c.Settings^.HeartbeatDelay := 150;
           c.Settings^.LoopDelay := 10;
           c.Settings^.DisconnectAfterInvalidHeartbeatCount := 3;
+          c.Settings^.ClientAutoReconnect := false; // check the closed socket
           Check(c.WebSocketsUpgrade('', true) = '', 'client upgrade');
           frame.opcode := focPong;
           frame.content := [];

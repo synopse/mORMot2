@@ -331,6 +331,7 @@ type
   protected
     fOnWebSocketsUpgrade, fOnWebSocketsUpgraded: TOnClientNotify;
     fOnWebSocketsClosed: TNotifyEvent;
+    fReconnectThread: TSynBackgroundThreadProcess;
     fWebSocketProcessSettings: TWebSocketProcessSettings;
     fWebSocketLoopDelay: integer;
     fUpgradeCount: integer;
@@ -351,6 +352,7 @@ type
     function CallbackRequest(
       Ctxt: THttpServerRequestAbstract): cardinal; virtual;
     procedure InternalOpen; override;
+    function InternalIsOpen: boolean; override;
     function InternalRequest(const url, method: RawUtf8;
       var Header, Data, DataType: RawUtf8): Int64Rec; override;
   public
@@ -445,6 +447,7 @@ type
     // - it will be executed the first time, and also on each reconnection
     // occurring when the HTTP-TCP/IP link is re-created
     // - with ClientAutoReconnect, this handler may run on a background thread
+    // - may use this client, but should not wait for another thread using it
     // - this event handler is the right place to setup link-driven connection,
     // e.g. SOA real-time callbacks registration (using Sender.Services)
     property OnWebSocketsUpgraded: TOnClientNotify
@@ -1007,7 +1010,17 @@ procedure TRestHttpClientWebsockets.InternalOpen;
 begin
   if fSocketClass = nil then
     fSocketClass := THttpClientWebSockets;
+  fWebSocketUp := false; // until AfterUpgrade
   inherited InternalOpen;
+end;
+
+function TRestHttpClientWebsockets.InternalIsOpen: boolean;
+begin
+  // let IsOpen wait for any connection still pending in another thread
+  result := inherited InternalIsOpen and
+            (fWebSocketUp or
+             (fConnectThreadID = TThreadID(0)) or
+             (fConnectThreadID = GetCurrentThreadId));
 end;
 
 function TRestHttpClientWebsockets.InternalRequest(const url, method: RawUtf8;
@@ -1023,30 +1036,45 @@ end;
 
 function TRestHttpClientWebsockets.IsOpen: boolean;
 
-  function NeedConnect: boolean;
+  function ConnectAndUpgrade: boolean;
   var
     err: RawUtf8;
+    bak: TThreadID;
   begin
-    result := inherited IsOpen; // connect and call OnConnected
-    if not result then
-      exit;
-    with fWebSocketAutoUpgradeParams do
-      if AutoUpgrade or
-         (fReconnectThread <> nil) then
-      begin
+    // serialize the whole process, including the events, as in Reconnect()
+    fSafe.Enter;
+    bak := fConnectThreadID; // <> 0 if nested, i.e. from one of the events
+    fConnectThreadID := GetCurrentThreadId;
+    try
+      result := InternalIsOpen; // check again within lock
+      if result then
+        exit;
+      result := inherited IsOpen; // connect and call OnConnected
+      if not result then
+        exit;
+      with fWebSocketAutoUpgradeParams do
         err := WebSocketsUpgrade(Key, Ajax, BinaryOptions);
-        if err <> '' then
-        begin
-          if Assigned(fOnConnectionFailed) then
-            fOnConnectionFailed(self, nil, nil);
-          ERestHttpClient.RaiseUtf8(
-            '%.InternalOpen: WebSocketsUpgrade failed - %', [self, err]);
-        end;
-      end;
+      if err = '' then
+        exit;
+      InternalClose; // the next request should not use it as plain HTTP
+      if Assigned(fOnConnectionFailed) then
+        fOnConnectionFailed(self, nil, nil);
+      ERestHttpClient.RaiseUtf8(
+        '%.InternalOpen: WebSocketsUpgrade failed - %', [self, err]);
+    finally
+      fConnectThreadID := bak;
+      fSafe.Leave;
+    end;
   end;
 
 begin
-  result := InternalIsOpen or NeedConnect;
+  result := InternalIsOpen;
+  if not result then
+    if fWebSocketAutoUpgradeParams.AutoUpgrade or
+       (fReconnectThread <> nil) then
+      result := ConnectAndUpgrade
+    else
+      result := inherited IsOpen; // connect and call OnConnected
 end;
 
 function TRestHttpClientWebsockets.FakeCallbackRegister(Sender: TServiceFactory;
@@ -1055,7 +1083,9 @@ function TRestHttpClientWebsockets.FakeCallbackRegister(Sender: TServiceFactory;
 var
   sockets: THttpClientWebSockets;
 begin
-  sockets := WebSockets;
+  sockets := nil;
+  if IsOpen then // wait for any upgrade still pending in another thread
+    sockets := WebSockets;
   if sockets = nil then
     EServiceException.RaiseUtf8('Missing %.WebSocketsUpgrade() call ' +
       'to enable interface parameter callbacks for %.%(%: %)',
@@ -1302,6 +1332,7 @@ var
       BinaryOptions := aWebSocketsBinaryOptions;
       Ajax := aWebSocketsAjax;
     end;
+    fSafeProcess := true;
     if sockets.Settings^.ClientAutoReconnect and
        (fReconnectThread = nil) then
       fReconnectThread := TSynBackgroundThreadProcess.Create(
@@ -1318,7 +1349,7 @@ var
     end;
     RestoreCallbacks(sockets);
     if (sockets <> fSocket) or
-       not WebSocketsConnected then
+       (sockets.WebSockets.State <> wpsRun) then
       exit; // the REST error handler already closed or replaced this socket
     if Assigned(fOnWebSocketsUpgraded) then
       fOnWebSocketsUpgraded(self);
