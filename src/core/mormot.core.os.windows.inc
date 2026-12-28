@@ -3283,10 +3283,10 @@ begin
   tmp.Done;
 end;
 
-function TWinRegistry.ReadOpenValue(root: TWinRegistryRoot; keyname: PWideChar): boolean;
+function TWinRegistry.ReadOpenValue(root: TWinRegistryRoot; const keyname: TWideConst): boolean;
 begin
   key := 0;
-  result := RegOpenKeyExW(_HKEY[root], keyname, 0, KEY_QUERY_VALUE, key) = NO_ERROR;
+  result := RegOpenKeyExW(_HKEY[root], pointer(keyname), 0, KEY_QUERY_VALUE, key) = NO_ERROR;
 end;
 
 function TWinRegistry.ReadReOpen(root: TWinRegistryRoot;
@@ -3316,7 +3316,7 @@ begin
   PByte(kind)^ := rtype;
 end;
 
-function TWinRegistry.ReadTempBuffer(entry: PWideChar; var data: TSynTempBuffer;
+function TWinRegistry.ReadTempBuffer(const entry: TWideConst; var data: TSynTempBuffer;
   allowed: TWinRegistryKinds; kind: PWinRegistryKind): boolean;
 var
   rsize, res, rtype: DWord;
@@ -3327,14 +3327,14 @@ begin
     exit;
   rsize := {%H-}data.Init; // most of the time, a single call is enough
   rtype := 0;
-  res := RegQueryValueExW(key, entry, nil, @rtype, data.buf, @rsize);
+  res := RegQueryValueExW(key, pointer(entry), nil, @rtype, data.buf, @rsize);
   SetWinRegistryKind(@k, rtype);
   if (allowed <> []) and
      not (k in allowed) then
     exit;
   if res <> NO_ERROR then
     if res = ERROR_MORE_DATA then // need more than 4KB of data (unlikely)
-      res := RegQueryValueExW(key, entry, nil, nil, data.Init(rsize), @rsize)
+      res := RegQueryValueExW(key, pointer(entry), nil, nil, data.Init(rsize), @rsize)
     else
       exit; // most probably ERROR_FILE_NOT_FOUND for unknown entry name
   if res = NO_ERROR then
@@ -3350,7 +3350,7 @@ begin
     data.Done;
 end;
 
-function TWinRegistry.ReadString(entry: PWideChar; andtrim: boolean): RawUtf8;
+function TWinRegistry.ReadString(const entry: TWideConst; andtrim: boolean): RawUtf8;
 var
   k: TWinRegistryKind;
   tmp: TSynTempBuffer;
@@ -3365,7 +3365,7 @@ begin
   tmp.Done;
 end;
 
-function TWinRegistry.ReadStrings(entry: PWideChar; andtrim: boolean): TRawUtf8DynArray;
+function TWinRegistry.ReadStrings(const entry: TWideConst; andtrim: boolean): TRawUtf8DynArray;
 var
   n, l: PtrUInt;
   p: PWideChar;
@@ -3416,7 +3416,7 @@ begin
   tmp.Done;
 end;
 
-function TWinRegistry.ReadFileName(entry: PWideChar): TFileName;
+function TWinRegistry.ReadFileName(const entry: TWideConst): TFileName;
 var
   tmp: TSynTempBuffer;
 begin
@@ -3427,21 +3427,21 @@ begin
   tmp.Done;
 end;
 
-function TWinRegistry.ReadData(entry: PWideChar): RawByteString;
+function TWinRegistry.ReadData(const entry: TWideConst): RawByteString;
 var
   rsize: DWord;
 begin
   FastAssignNew(result);
   rsize := 0;
-  if (RegQueryValueExW(key, entry, nil, nil, nil, @rsize) <> NO_ERROR) and
+  if (RegQueryValueExW(key, pointer(entry), nil, nil, nil, @rsize) <> NO_ERROR) and
      (rsize <> 0) then
     exit;
-  if RegQueryValueExW(key, entry, nil, nil,
+  if RegQueryValueExW(key, pointer(entry), nil, nil,
        FastNewRawByteString(result, rsize), @rsize) <> NO_ERROR then
     FastAssignNew(result);
 end;
 
-function TWinRegistry.ReadDword(entry: PWideChar): cardinal;
+function TWinRegistry.ReadDword(const entry: TWideConst): cardinal;
 var
   n, t: DWord; // safer with an explicit n local variable
 begin
@@ -3454,7 +3454,7 @@ begin
     result := 0;
 end;
 
-function TWinRegistry.ReadQword(entry: PWideChar): QWord;
+function TWinRegistry.ReadQword(const entry: TWideConst): QWord;
 var
   q: QWord; // safer with an explicit local variable
 begin
@@ -3464,14 +3464,14 @@ begin
     result := 0;
 end;
 
-function TWinRegistry.ReadBuffer(entry: PWideChar; data: pointer; datalen: DWord;
+function TWinRegistry.ReadBuffer(const entry: TWideConst; data: pointer; datalen: DWord;
   kind: PWinRegistryKind): boolean;
 var
   rtype: DWord;
 begin
   rtype := 0;
   result := (key <> 0) and
-            (RegQueryValueExW(key, entry, nil, @rtype, data, @datalen) = NO_ERROR);
+            (RegQueryValueExW(key, pointer(entry), nil, @rtype, data, @datalen) = NO_ERROR);
   if result then
     SetWinRegistryKind(kind, rtype);
 end;
@@ -3484,7 +3484,7 @@ begin
   tmp.Done;
 end;
 
-function TWinRegistry.ReadMax(entry: PWideChar; Data: pointer; MaxDataLen: DWord): DWord;
+function TWinRegistry.ReadMax(const entry: TWideConst; Data: pointer; MaxDataLen: DWord): DWord;
 var
   tmp: RawByteString;
 begin
@@ -3497,13 +3497,13 @@ begin
   MoveFast(pointer(tmp)^, Data^, result);
 end;
 
-function TWinRegistry.ReadSize(entry: PWideChar; kind: PWinRegistryKind): integer;
+function TWinRegistry.ReadSize(const entry: TWideConst; kind: PWinRegistryKind): integer;
 var
   n, rtype: cardinal; // safer with an explicit local variable
 begin
   n := 0;
   rtype := 0;
-  if RegQueryValueExW(key, entry, nil, @rtype, nil, @n) = NO_ERROR then
+  if RegQueryValueExW(key, pointer(entry), nil, @rtype, nil, @n) = NO_ERROR then
   begin
     SetWinRegistryKind(kind, rtype);
     result := n;
@@ -3686,7 +3686,7 @@ begin
   end;
 end;
 
-function ReadRegString(Root: TWinRegistryRoot; Path, Value: PWideChar): string;
+function ReadRegString(Root: TWinRegistryRoot; const Path, Value: TWideConst): string;
 var
   reg: TWinRegistry;
 begin
@@ -3695,7 +3695,7 @@ begin
   reg.Close;
 end;
 
-function ReadRegDWord(Root: TWinRegistryRoot; Path, Value: PWideChar): cardinal;
+function ReadRegDWord(Root: TWinRegistryRoot; const Path, Value: TWideConst): cardinal;
 var
   reg: TWinRegistry;
 begin

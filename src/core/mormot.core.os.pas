@@ -2048,6 +2048,9 @@ type
   PWinRegistryKind = ^TWinRegistryKind;
   TWinRegistryKinds = set of TWinRegistryKind;
 
+  /// Delphi for WinARM seems to fail PWideChar constant alignment
+  TWideConst = {$ifdef WINARMDELPHI} SynUnicode {$else} PWideChar {$endif};
+
   /// direct access to the Windows Registry
   // - could be used as alternative to TRegistry, which doesn't behave the same on
   // all Delphi versions, and is enhanced on FPC (e.g. which supports REG_MULTI_SZ)
@@ -2066,7 +2069,7 @@ type
     function ReadOpen(root: TWinRegistryRoot; const keyname: RawUtf8;
       closefirst: boolean = false): boolean;
     /// start low-level read access to a Windows Registry node but not enumerate
-    function ReadOpenValue(root: TWinRegistryRoot; keyname: PWideChar): boolean;
+    function ReadOpenValue(root: TWinRegistryRoot; const keyname: TWideConst): boolean;
     /// start low-level read access to a Windows Registry node after ReadOpen()
     // - overload to ReadOpen(closefirst=true) with Join() keynames concatenation
     function ReadReOpen(root: TWinRegistryRoot; const keynames: array of RawByteString;
@@ -2077,39 +2080,39 @@ type
     // - in respect to Delphi's TRegistry, will properly handle REG_MULTI_SZ
     // (return the first value of the multi-list) - use ReadData() to retrieve
     // all REG_MULTI_SZ values as one blob or ReadStrings() as RawUtf8 array
-    function ReadString(entry: PWideChar; andtrim: boolean = true): RawUtf8;
+    function ReadString(const entry: TWideConst; andtrim: boolean = true): RawUtf8;
     /// read a UTF-8 string from the Windows Registry after ReadOpen()
     // - alternative to ReadString() allowing the key name as UTF-8
     function ReadStringU(const entry: RawUtf8; andtrim: boolean = true): RawUtf8;
     /// read one or several UTF-8 string from the Windows Registry after ReadOpen()
     // - will properly decode REG_MULTI_SZ values, but also plain REG_SZ
-    function ReadStrings(entry: PWideChar; andtrim: boolean = true): TRawUtf8DynArray;
+    function ReadStrings(const entry: TWideConst; andtrim: boolean = true): TRawUtf8DynArray;
     /// read a RTL string from the Windows Registry after ReadOpen()
-    function ReadFileName(entry: PWideChar): TFileName;
+    function ReadFileName(const entry: TWideConst): TFileName;
     /// read a Windows Registry content after ReadOpen()
     // - works with any kind of key, but was designed for REG_BINARY
-    function ReadData(entry: PWideChar): RawByteString;
+    function ReadData(const entry: TWideConst): RawByteString;
     /// read a Windows Registry 32-bit REG_DWORD value after ReadOpen()
-    function ReadDword(entry: PWideChar): cardinal;
+    function ReadDword(const entry: TWideConst): cardinal;
     /// read a Windows Registry 64-bit REG_QWORD value after ReadOpen()
-    function ReadQword(entry: PWideChar): QWord;
+    function ReadQword(const entry: TWideConst): QWord;
     /// read a Windows Registry content as binary buffer after ReadOpen()
     // - just a wrapper around RegQueryValueExW() API call
-    function ReadBuffer(entry: PWideChar; data: pointer; datalen: DWord;
+    function ReadBuffer(const entry: TWideConst; data: pointer; datalen: DWord;
       kind: PWinRegistryKind = nil): boolean;
     /// read a Windows Registry content as binary buffer after ReadOpen()
     // - return true and allocate and fill data.buf/len - caller should make data.Done
-    function ReadTempBuffer(entry: PWideChar; var data: TSynTempBuffer;
+    function ReadTempBuffer(const entry: TWideConst; var data: TSynTempBuffer;
       allowed: TWinRegistryKinds = []; kind: PWinRegistryKind = nil): boolean;
     /// read a Windows Registry content as binary buffer after ReadOpen()
     // - alternative to ReadBuffer() allowing the key name as UTF-8
     function ReadBufferU(const entry: RawUtf8; data: pointer; datalen: DWord): boolean;
     /// read a Windows Registry content as length-specified buffer after ReadOpen()
     // - returns the number of bytes written to Data
-    function ReadMax(entry: PWideChar; data: pointer; maxdatalen: DWord): DWord;
+    function ReadMax(const entry: TWideConst; data: pointer; maxdatalen: DWord): DWord;
     /// retrieve a Windows Registry content size as binary bytes after ReadOpen()
     // - returns -1 if the entry is not found
-    function ReadSize(entry: PWideChar; kind: PWinRegistryKind = nil): integer;
+    function ReadSize(const entry: TWideConst; kind: PWinRegistryKind = nil): integer;
     /// enumeration of all sub-entries names of a Windows Registry key
     function ReadEnumEntries: TRawUtf8DynArray;
   end;
@@ -2133,11 +2136,11 @@ function IsUacVirtualizationEnabled: boolean;
 
 /// quickly retrieve a RTL string/TFileName value (not RawUtf8) from Registry
 // - could be used if TWinRegistry is overkill, e.g. for a single value
-function ReadRegString(Root: TWinRegistryRoot; Path, Value: PWideChar): string;
+function ReadRegString(Root: TWinRegistryRoot; const Path, Value: TWideConst): string;
 
 /// quickly retrieve a 32-bit integer value from Registry
 // - could be used if TWinRegistry is overkill, e.g. for a single value
-function ReadRegDWord(Root: TWinRegistryRoot; Path, Value: PWideChar): cardinal;
+function ReadRegDWord(Root: TWinRegistryRoot; const Path, Value: TWideConst): cardinal;
 
 /// convenient late-binding of any external library function
 // - thread-safe wrapper around LoadLibray + GetProcAddress once over a pointer
