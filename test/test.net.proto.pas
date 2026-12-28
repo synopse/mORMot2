@@ -20862,7 +20862,7 @@ const
     '        for i in range(32): out.write(b"x" * 8192)'#10 +
     '    time.sleep(30)'#10 +
     'elif mode == "/slow":'#10 +
-    '    with open("started", "ab") as f: f.write(b"x")'#10 +
+    '    open("started%d" % os.getpid(), "w").close()'#10 +
     '    time.sleep(30)'#10 +
     'else:'#10 +
     '    sys.stdin.buffer.read()'#10 +
@@ -20914,6 +20914,23 @@ var
     while (FileSize(dir + name) < size) and (GetTickCount64 < untiltix) do
       SleepHiRes(5);
     Check(FileSize(dir + name) >= size, 'script ready');
+  end;
+
+  procedure WaitStarted(count: integer);
+  var
+    started: integer;
+    untiltix: Int64;
+  begin
+    // one file per script, since concurrent appends may be lost on Windows
+    untiltix := GetTickCount64 + 5000;
+    repeat
+      started := length(FindFiles(dir, 'started*'));
+      if (started >= count) or
+         (GetTickCount64 >= untiltix) then
+        break;
+      SleepHiRes(5);
+    until false;
+    Check(started >= count, 'scripts ready');
   end;
 
   procedure CheckEnded(const name: TFileName);
@@ -21060,11 +21077,12 @@ begin
       CheckEnded('leader');
       start := GetTickCount64;
       FillCharFast(pending, SizeOf(pending), 0);
+      DirectoryDelete(dir, 'started*', {onlyfiles=}true);
       try
         Check(length(pending) > proxy.Server.Async.ThreadPoolCount, 'worker count');
         for i := 0 to high(pending) do
           pending[i] := Send('/timeout/test.py/slow', unread);
-        WaitFile('started', length(pending));
+        WaitStarted(length(pending));
         tix := GetTickCount64;
         Expect('GET', APP + '/status', HTTP_CREATED);
         Timing('concurrent request', tix, 0, 3000);
@@ -21097,12 +21115,12 @@ begin
       clt := THttpClientSocket.Open('127.0.0.1', PORT);
       for i := 1 to 8 do // ended processes are released once a limit is reached
         Expect('GET', APP + '/redirect', HTTP_FOUND);
-      DeleteFile(dir + 'started');
+      DirectoryDelete(dir, 'started*', {onlyfiles=}true);
       raw := Send(APP + '/slow', '');
       try
         pending[0] := Send('/small/test.py/slow', '');
         try
-          WaitFile('started', 2);
+          WaitStarted(2);
           Expect('GET', APP + '/status', HTTP_UNAVAILABLE);
           FreeAndNil(clt);
           proxy.Stop; // cancel before closing the waiting clients
@@ -21125,10 +21143,10 @@ begin
     settings.AddCgi(dir, 'broken', dir + 'missing-interpreter');
     proxy.Start;
     clt := THttpClientSocket.Open('127.0.0.1', PORT);
-    DeleteFile(dir + 'started');
+    DirectoryDelete(dir, 'started*', {onlyfiles=}true);
     raw := Send(APP + '/slow', '');
     try
-      WaitFile('started', 1);
+      WaitStarted(1);
       Expect('GET', '/timeout/test.py/status', HTTP_UNAVAILABLE);
       Expect('GET', '/small/test.py/status', HTTP_CREATED);
       Expect('POST', '/small/test.py/status', HTTP_UNAVAILABLE, '', body);
