@@ -2390,6 +2390,9 @@ type
     /// update the hash of the existing Redirected stream content
     // - ready to Write() some new data after the existing
     procedure Append;
+    /// forget any previous Append or Write, to Write() everything from scratch
+    // - will truncate the Redirected stream, and reset its size and its hash
+    procedure Restart; virtual;
     /// notify end of process
     // - should be called explicitly when all Read()/Write() has been done
     procedure Ended;
@@ -2482,6 +2485,7 @@ type
     procedure AfterAppend; override;
     procedure ResetHash; override;
   public
+    procedure Restart; override;
     function GetHash: RawUtf8; override;
   end;
 
@@ -10196,6 +10200,14 @@ begin
   end;
 end;
 
+procedure TStreamRedirect.Restart;
+begin
+  fPosition := 0;
+  fInfo.CurrentSize := 0;
+  if fRedirected <> nil then // nil if we just want the hash
+    fRedirected.Size := 0;   // also set its Position
+end;
+
 procedure TStreamRedirect.Ended;
 begin
   if fInfo.CurrentSize = fInfo.ExpectedSize then
@@ -10319,6 +10331,13 @@ end;
 procedure TStreamRedirectHash32.ResetHash;
 begin
   fHash := fHashAppend; // restore after e.g. Seek(0, soBeginning)
+end;
+
+procedure TStreamRedirectHash32.Restart;
+begin
+  inherited Restart;
+  fHashAppend := 0; // reset the state saved by AfterAppend
+  ResetHash;
 end;
 
 function TStreamRedirectHash32.GetHash: RawUtf8;

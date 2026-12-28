@@ -661,6 +661,7 @@ type
   public
     // proper implement TStreamRedirect (abstract) virtual methods
     constructor Create(aDestination: TStream; aRead: boolean = false); override;
+    procedure Restart; override;
     function GetHash: RawUtf8; override;
     class function GetHashFileExt: RawUtf8; override;
     /// return the current state of the hash as its raw binary and algorithm
@@ -2986,6 +2987,13 @@ end;
 procedure TStreamRedirectSynHasher.ResetHash;
 begin
   fHash := fHashAppend; // restore after e.g. Seek(0, soBeginning)
+end;
+
+procedure TStreamRedirectSynHasher.Restart;
+begin
+  inherited Restart;
+  fHashAppend.Init(GetAlgo); // reset the state saved by AfterAppend
+  ResetHash;
 end;
 
 function TStreamRedirectSynHasher.GetHash: RawUtf8;
