@@ -536,9 +536,8 @@ function CompressStream(src: pointer; srcLen: integer;
   ZlibFormat: boolean = false; TempBufSize: integer = 0): cardinal;
 
 /// ZLib decompression from memory into a stream
-// - return the number of bytes written into the stream
-// - if checkCRC if not nil, it will contain the crc32; if aStream is nil, it
-// will only calculate the crc of the the Uncompressed memory block
+// - return the uncompressed size, and store its CRC32 in checkCRC if supplied
+// - set tmp to nil to compute the size and CRC32 without storing the output
 // - ZLibFormat defines the expected layout, and should match CompressStream()
 function UncompressStream(src: pointer; srcLen: integer; tmp: TStream;
   checkCRC: PCardinal = nil; ZlibFormat: boolean = false;
@@ -559,8 +558,7 @@ function CompressZipString(const src: RawByteString;
   ZlibFormat: boolean = false; TempBufSize: integer = 0): RawByteString; overload;
 
 /// ZLib decompression from memory into a RawByteString variable
-// - if checkCRC if not nil, it will contain the crc32; if aStream is nil, it
-// will only calculate the crc of the the Uncompressed memory block
+// - store the CRC32 of the uncompressed content in checkCRC if supplied
 // - ZLibFormat defines the expected layout, and should match CompressZipString()
 function UncompressZipString(src: pointer; srcLen: integer;
   checkCRC: PCardinal = nil; ZlibFormat: boolean = false;
@@ -906,7 +904,8 @@ begin
     inc(Written, n);
     if FlushCheckCRC <> nil then
       FlushCheckCRC^ := crc32(FlushCheckCRC^, FlushBuffer, n);
-    FlushStream.WriteBuffer(FlushBuffer^, n);
+    if FlushStream <> nil then
+      FlushStream.WriteBuffer(FlushBuffer^, n);
   end
   else if Code = Z_BUF_ERROR then
     Check(Code, [], 'DoFlush with no output'); // may occur on corrupted input 
