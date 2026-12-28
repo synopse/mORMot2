@@ -757,8 +757,8 @@ procedure TThreadSafeEngine.DoEndRequest;
 begin
   if fRequestFpuBackup[0] = 0 then
     exit;
-  dec(fRequestFpuBackup[0]);
   ResetFpuFlags(fRequestFpuBackup[fRequestFpuBackup[0]]);
+  dec(fRequestFpuBackup[0]);
 end;
 
 
