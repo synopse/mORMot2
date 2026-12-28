@@ -469,13 +469,6 @@ end;
 
 {$endif HASEXTRECORDRTTI}
 
-function TRttiInfo.RecordFieldsLayout: TRttiRecordAllFields;
-var
-  dummy: PtrInt;
-begin
-  result := RecordAllFields(dummy);
-end;
-
 function TRttiInfo.IsQWord: boolean;
 begin
   if @self = TypeInfo(QWord) then

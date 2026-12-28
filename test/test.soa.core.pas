@@ -9,6 +9,17 @@ interface
 
 {$ifdef FPC}
   {$define HASPARALOCS} // ParaLocs from typinfo.pp
+  // small const records are passed by value, as in mormot.core.interfaces.pas
+  {$ifdef ABISYSVX64}
+    {$define RECORDBYVALUE}
+  {$endif ABISYSVX64}
+  {$ifdef ABISYSVA64}
+    {$define RECORDBYVALUE}
+    {$define HFABYVALUE} // up to 4 double
+    {$ifdef OSDARWINARM}
+      {$define NORECORDONSTACK} // not supported by value on the macOS stack
+    {$endif OSDARWINARM}
+  {$endif ABISYSVA64}
 {$else}
   {$ifdef ISDELPHI13}
     {$ifdef CPUINTEL}
@@ -378,6 +389,10 @@ type
     D: double;
     T: TDateTime;
   end;
+  TRecord3N = record // nested HFA
+    P: TRecord2D;
+    D: double;
+  end;
   TRecordTI = packed record
     T: RawUtf8;
     I: integer;
@@ -431,7 +446,7 @@ type
     function Currencies(const r2: TRecord2C;
       const r3: TRecord3C; const cd: TRecordCD;
       i: integer; d: double): RawUtf8;
-    {$ifndef OSDARWINARM} // by value on the stack is not supported on macOS
+    {$ifndef NORECORDONSTACK}
     function CurrenciesLast(i1, i2, i3, i4, i5, i6: integer;
       const r2: TRecord2C; const r3: TRecord3C; i: integer): RawUtf8;
     function Guid3(i1, i2, i3: integer; const r: TGuid;
@@ -450,26 +465,75 @@ type
       const r: TRecordDI; i: integer; d: double): RawUtf8;
     function TextInt6(b1, b2, b3, b4, b5, b6: boolean; const r: TRecordTI;
       b: boolean; const s: TRecordTI; i: integer): RawUtf8;
-    {$endif OSDARWINARM}
+    {$endif NORECORDONSTACK}
   end;
   {$endif HASNOSTATICRTTI}
 
-  {$ifdef OSDARWINARM}
+  {$ifdef FPC}
+  // FPC has no RTTI about the fields of its bitpacked types
+  TRecordBD = bitpacked record
+    B: byte;
+    D: double; // unaligned
+  end;
+  TRecordBits = bitpacked record
+    A, B: 0 .. 15;
+    C: byte;
+  end;
+  TRecordBitsD = record
+    B: TRecordBits;
+    D: double;
+  end;
+  TRecordBitsI = packed record
+    B: TRecordBits;
+    I: Int64; // unaligned
+  end;
+  TRecordE = record
+    E: extended;
+  end;
+
+  /// a bitpacked record is not a supported type
+  IBitpacked = interface(IInvokable)
+    ['{6F0B3C1D-52E8-4A97-B1D4-3E8C7A90F215}']
+    procedure Bits(const r: TRecordBD);
+  end;
+
+  /// the location of a const record with a bitpacked member is unknown if this
+  // record is passed by value
+  IBitpackedMember = interface(IInvokable)
+    ['{A37D5E82-1C46-4F0B-9E73-5B2D8F61C04E}']
+    procedure Bits(const r: TRecordBitsD);
+  end;
+
+  /// those bitpacked members have no impact on how the record is passed
+  IBitpackedKnown = interface(IInvokable)
+    ['{0E9C4B17-D3A5-4862-8F1E-C75A2B6D4093}']
+    procedure BitsVar(var r: TRecordBitsD; i: integer);
+    procedure BitsInt(const r: TRecordBitsI; i: integer);
+  end;
+
+  /// a x87 value is passed by value on the stack on SysV x64
+  IExtendedMember = interface(IInvokable)
+    ['{B82F6A94-7E10-4D3C-A65B-19D7E3C0F582}']
+    procedure Ext(const r: TRecordE);
+  end;
+  {$endif FPC}
+
+  {$ifdef NORECORDONSTACK}
   /// a TGuid is passed by value on the stack on aarch64: not supported yet
   IStackGuid = interface(IInvokable)
     ['{8E5D2B61-0C47-4F3A-A1D9-52B6E7C3F048}']
     function Guid(i1, i2, i3, i4, i5, i6, i7, i8: integer;
       const g: TGuid): RawUtf8;
   end;
-  {$endif OSDARWINARM}
+  {$endif NORECORDONSTACK}
 
   {$ifndef HASNOSTATICRTTI}
   /// a HFA record after all integer and floating point registers
-  // - passed by value on aarch64-darwin so not supported there yet
+  // - FPC passes it by value on aarch64-darwin so not supported there yet
   IStackHfa = interface(IInvokable)
     ['{C4A71F09-6B3E-4D25-8E90-1F5D2A7B3C66}']
     function Hfa(i1, i2, i3, i4, i5, i6, i7, i8: integer;
-      d1, d2, d3, d4, d5, d6, d7, d8: double; const p: TCoords3): RawUtf8;
+      d1, d2, d3, d4, d5, d6, d7, d8: double; const p: TRecord3N): RawUtf8;
   end;
   {$endif HASNOSTATICRTTI}
 
@@ -987,8 +1051,9 @@ begin
   FormatUtf8('% % %', [r.X, i, d], result);
 end;
 
-function TServiceRecordParams.Double1Last(d1, d2, d3, d4, d5, d6, d7, d8: double;
-  const r: TRecord1D; i: integer; j: Int64): RawUtf8;
+function TServiceRecordParams.Double1Last(
+  d1, d2, d3, d4, d5, d6, d7, d8: double; const r: TRecord1D;
+  i: integer; j: Int64): RawUtf8;
 begin
   FormatUtf8('% % % % % % % % % % %',
     [d1, d2, d3, d4, d5, d6, d7, d8, r.X, i, j], result);
@@ -1590,7 +1655,9 @@ begin
       Check(not (vIsHFA in Args[1].ValueKindAsm), 'hfa1');
       CheckEqualShort(Args[2].ParamName^, 'Pos');
       CheckEqual(Args[2].ArgRtti.Name, 'TCoords');
+      {$ifdef RECORDBYVALUE} // is passed by reference otherwise
       Check(vIsHFA in Args[2].ValueKindAsm, 'hfa2');
+      {$endif RECORDBYVALUE}
     end;
   end;
   {$endif HASNOSTATICRTTI}
@@ -2427,7 +2494,7 @@ begin
   g := G1;
   I.VarGuid(g, 7, 2.5);
   CheckUtf8(IsEqualGuid(g, G3), Context);
-  {$ifndef OSDARWINARM}
+  {$ifndef NORECORDONSTACK}
   CheckEqual(I.Guid3(1, 2, 3, G1, 7, 8.5),
     '1 2 3 00112233-4455-6677-8899-AABBCCDDEEFF 7 8.5', Context);
   CheckEqual(I.Guid5(1, 2, 3, 4, 5, G1, 7, 8.5),
@@ -2444,7 +2511,7 @@ begin
     '1 2 3 4 5 6 7 8 0.5 20015998343868 9 9.5', Context);
   CheckEqual(I.TextInt6(true, false, true, false, true, true, ti, false, tj, 7),
     '1 0 1 0 1 1 first 13 0 second -14 7', Context);
-  {$endif OSDARWINARM}
+  {$endif NORECORDONSTACK}
   c2.A := 1.25;
   c2.B := -2.5;
   c3.A := 3.75;
@@ -2454,10 +2521,11 @@ begin
   cd.D := 7.5;
   CheckEqual(I.Currencies(c2, c3, cd, 8, 9.5),
     '1.25 -2.50 3.75 -4.50 5.25 -6.75 7.5 8 9.5', Context);
-  {$ifndef OSDARWINARM}
+  {$ifndef NORECORDONSTACK}
   CheckEqual(I.CurrenciesLast(1, 2, 3, 4, 5, 6, c2, c3, 7),
     '1 2 3 4 5 6 1.25 -2.50 3.75 -4.50 5.25 7', Context);
-  {$endif OSDARWINARM}end;
+  {$endif NORECORDONSTACK}
+end;
 
 {$endif HASNOSTATICRTTI}
 
@@ -2468,7 +2536,7 @@ var
   factory: TInterfaceFactory;
   reg, fpreg, stack: integer;
 
-  // our own layout should match the registers and the stack used by the compiler
+  // our own layout should match the registers and stack used by the compiler
   procedure ParamCheck(const MethodName, Param: RawUtf8);
   var
     m, n: PtrInt;
@@ -2635,34 +2703,44 @@ begin
   ParaLocsCheck(TypeInfo(ICalculator));
   ParaLocsCheck(TypeInfo(IComplexCalculator));
   {$endif HASPARALOCS}
-  {$ifdef OSDARWINARM}
+  {$ifdef FPC}
+  // records which could not be located from their RTTI should be rejected
+  CheckRaised(FactoryGet, [TypeInfo(IBitpacked)], EInterfaceFactory, 'bits1');
+  {$ifdef RECORDBYVALUE}
+  CheckRaised(FactoryGet, [TypeInfo(IBitpackedMember)],
+    EInterfaceFactory, 'bits2');
+  {$else}
+  Check(TInterfaceFactory.Get(TypeInfo(IBitpackedMember)) <> nil, 'bits2');
+  {$endif RECORDBYVALUE}
+  ParaLocsCheck(TypeInfo(IBitpackedKnown));
+  {$ifdef ABISYSVX64}
+  CheckRaised(FactoryGet, [TypeInfo(IExtendedMember)],
+    EInterfaceFactory, 'ext');
+  {$endif ABISYSVX64}
+  {$endif FPC}
+  {$ifdef NORECORDONSTACK}
   // small records and HFA are passed by value on the stack: not supported yet
   CheckRaised(FactoryGet, [TypeInfo(IStackGuid)], EInterfaceFactory, 'guid');
   CheckRaised(FactoryGet, [TypeInfo(IStackHfa)], EInterfaceFactory, 'hfa');
   {$else}
   {$ifndef HASNOSTATICRTTI}
-  // a HFA with no register left should go on the stack, as a pointer or as value
+  // a HFA with no register left should go on the stack, by reference or value
   with TInterfaceFactory.Get(TypeInfo(IStackHfa)).Methods[0] do
     if CheckEqual(length(Args), 19, 'hfa args') then
       with Args[17] do
       begin
         CheckEqualShort(ParamName^, 'p');
-        Check(vIsHFA in ValueKindAsm, 'hfa');
         Check(vIsOnStack in ValueKindAsm, 'hfa stack');
         CheckEqual(RegisterIdent, 0, 'hfa reg');
         CheckEqual(FPRegisterIdent, 0, 'hfa fpreg');
-        {$ifdef FPC}
-        {$ifdef ABIA64}
-        {$ifdef OSPOSIX}
+        {$ifdef HFABYVALUE}
         Check(RawExecute = reValStack, 'hfa value');
-        exit;
-        {$endif OSPOSIX}
-        {$endif ABIA64}
-        {$endif FPC}
+        {$else}
         Check(RawExecute = reRefStack, 'hfa ref');
+        {$endif HFABYVALUE}
       end;
   {$endif HASNOSTATICRTTI}
-  {$endif OSDARWINARM}
+  {$endif NORECORDONSTACK}
 end;
 
 type
