@@ -4117,9 +4117,171 @@ begin
   result := true;
 end;
 
+type
+  // the next free registers, when locating the parameters of one method
+  TParamLocator = record
+    Method: PInterfaceMethod;
+    Reg: integer;
+    {$ifdef HAS_FPREG}
+    FpReg: integer; // unused on Win64 x64, where FP registers follow Reg
+    {$endif HAS_FPREG}
+  end;
+
+procedure ParamToStack(var loc: TParamLocator; a: PInterfaceMethodArgument);
+begin
+  a^.InStackOffset := loc.Method^.ArgsSizeInStack;
+  inc(loc.Method^.ArgsSizeInStack, a^.SizeInStack);
+end;
+
+procedure ParamToReg(var loc: TParamLocator; a: PInterfaceMethodArgument);
+begin
+  a^.InStackOffset := -1;
+  a^.RegisterIdent := loc.Reg;
+  inc(loc.Reg);
+end;
+
+{$ifdef HAS_FPREG}
+function ParamIsFp(a: PInterfaceMethodArgument): boolean;
+begin
+  result := (a^.ValueType in [imvDouble, imvDateTime]) and
+            not (vPassedByReference in a^.ValueKindAsm);
+end;
+
+procedure ParamToFpReg(var reg: integer; a: PInterfaceMethodArgument);
+begin
+  a^.InStackOffset := -1;
+  a^.FPRegisterIdent := reg;
+  inc(reg);
+end;
+{$endif HAS_FPREG}
+
+// LocateParam() sets the register or the stack position of the next parameter,
+// following the rules of each ABI
+
+{$ifdef ABIX86}
+procedure LocateParam(var loc: TParamLocator; a: PInterfaceMethodArgument);
+begin
+  // EAX EDX ECX for 32-bit values only, and no floating-point register
+  if (a^.SizeInStack = POINTERBYTES) and
+     (loc.Reg <= PARAMREG_LAST) then
+    ParamToReg(loc, a)
+  else
+    ParamToStack(loc, a); // offsets are reversed once all sizes are known
+end;
+{$endif ABIX86}
+
+{$ifdef ABIWINX64}
+procedure LocateParam(var loc: TParamLocator; a: PInterfaceMethodArgument);
+begin
+  // the first 4 parameters use RCX RDX R8 R9 or XMM0..XMM3, from their position
+  if loc.Reg > PARAMREG_LAST then
+    ParamToStack(loc, a)
+  else if ParamIsFp(a) then
+    ParamToFpReg(loc.Reg, a)
+  else
+    ParamToReg(loc, a);
+end;
+{$endif ABIWINX64}
+
+{$ifdef ABISYSVX64}
+procedure LocateParam(var loc: TParamLocator; a: PInterfaceMethodArgument);
+begin
+  // RDI RSI RDX RCX R8 R9 and XMM0..XMM7 are allocated independently
+  if ParamIsFp(a) and
+     (loc.FpReg <= FPREG_LAST) then
+    ParamToFpReg(loc.FpReg, a)
+  else if not ParamIsFp(a) and
+          (loc.Reg <= PARAMREG_LAST) then
+    ParamToReg(loc, a)
+  else
+    ParamToStack(loc, a);
+end;
+{$endif ABISYSVX64}
+
+{$ifdef ABIA32}
+procedure LocateParam(var loc: TParamLocator; a: PInterfaceMethodArgument);
+begin
+  // R0..R3 and D0..D7 are allocated independently
+  if ParamIsFp(a) then
+  begin
+    if loc.FpReg <= FPREG_LAST then
+    begin
+      ParamToFpReg(loc.FpReg, a);
+      exit;
+    end;
+  end
+  else
+  begin
+    // ordinals>POINTERBYTES can also be placed in the normal registers !!
+    if (a^.SizeInStack > POINTERBYTES) and
+       ((loc.Reg and 1) = 0) then
+      inc(loc.Reg); // must be aligned on even boundary, i.e. R0:R1 or R2:R3
+    if loc.Reg <= PARAMREG_LAST then
+    begin
+      ParamToReg(loc, a);
+      if a^.SizeInStack > POINTERBYTES then
+        inc(loc.Reg);
+      exit;
+    end;
+  end;
+  // parameter must be aligned on a SizeInStack boundary
+  if a^.SizeInStack > POINTERBYTES then
+    inc(loc.Method^.ArgsSizeInStack,
+      loc.Method^.ArgsSizeInStack mod cardinal(a^.SizeInStack));
+  ParamToStack(loc, a);
+end;
+{$endif ABIA32}
+
+{$ifdef ABIA64}
+{$ifdef OSDARWINARM}
+procedure ParamToDarwinStack(var loc: TParamLocator;
+  a: PInterfaceMethodArgument);
+begin
+  // the Mac M1 does NOT follow the ARM ABI standard on stack :(
+  // https://developer.apple.com/documentation/xcode/
+  //    writing-arm64-code-for-apple-platforms#Pass-arguments-to-functions-correctly
+  // "arguments may consume slots on the stack that are not multiples of 8 bytes"
+  // - but a const variant or record > 16 bytes (not HFA) is passed by
+  // reference, i.e. as a pointer on the stack
+  // - smaller or HFA records are passed by value, so keep their size to
+  // raise "missing var or const?" later, as such records are unsupported
+  if (a^.ValueDirection = imdConst) and
+     (not (vPassedByReference in a^.ValueKindAsm) or
+      ((a^.ValueType = imvRecord) and
+       ((a^.ArgRtti.Size <= 16) or
+        (vIsHFA in a^.ValueKindAsm)))) then
+    a^.SizeInStack := a^.ArgRtti.Size;
+  // - and each argument is aligned to its natural alignment, e.g. an
+  // integer (4 bytes) after a boolean (1 byte), or a pointer after an integer
+  if a^.SizeInStack in [2, 4, 8] then
+    while loc.Method^.ArgsSizeInStack and (cardinal(a^.SizeInStack) - 1) <> 0 do
+      inc(loc.Method^.ArgsSizeInStack);
+  ParamToStack(loc, a);
+end;
+{$endif OSDARWINARM}
+
+procedure LocateParam(var loc: TParamLocator; a: PInterfaceMethodArgument);
+begin
+  // X0..X7 and D0..D7 are allocated independently, also on Windows
+  if ParamIsFp(a) and
+     (loc.FpReg <= FPREG_LAST) then
+    ParamToFpReg(loc.FpReg, a)
+  else if not ParamIsFp(a) and
+          (loc.Reg <= PARAMREG_LAST) then
+    ParamToReg(loc, a)
+  else
+    {$ifdef OSDARWINARM}
+    ParamToDarwinStack(loc, a);
+    {$else}
+    ParamToStack(loc, a);
+    {$endif OSDARWINARM}
+end;
+{$endif ABIA64}
+
 constructor TInterfaceFactory.Create(aInterface: PRttiInfo);
 var
-  nm, na, reg: integer;
+  nm, na: integer;
+  loc: TParamLocator;
   a: PInterfaceMethodArgument;
   m: PInterfaceMethod;
   WR: TJsonWriter;
@@ -4127,17 +4289,8 @@ var
   used: array[TInterfaceMethodValueType] of word;
   u: PRawUtf8;
   ErrorMsg: RawUtf8;
-  {$ifdef HAS_FPREG}
-  SizeInFPR: integer; // 0 if not in FPR, or the number of FPR involved
-  {$endif HAS_FPREG}
   {$ifdef ABIX86}
   offs: integer;
-  {$else}
-  {$ifndef ABIWINX64} // not used for the x64 Windows ABI
-  {$ifdef HAS_FPREG}
-  fpreg: integer;
-  {$endif HAS_FPREG}
-  {$endif ABIWINX64}
   {$endif ABIX86}
 begin
   // validate supplied TypeInfo() RTTI input
@@ -4346,11 +4499,10 @@ begin
     SetLength(m^.ArgsName, length(m^.Args));
     u := pointer(m^.ArgsName);
     // prepare stack and register layout
-    reg := PARAMREG_FIRST;
+    loc.Method := m;
+    loc.Reg := PARAMREG_FIRST;
     {$ifdef HAS_FPREG}
-    {$ifndef ABIWINX64} // only the x64 Windows ABI overlaps int and FP indexes
-    fpreg := FPREG_FIRST;
-    {$endif ABIWINX64}
+    loc.FpReg := FPREG_FIRST;
     {$endif HAS_FPREG}
     a := pointer(m^.Args);
     for na := 0 to high(m^.Args) do
@@ -4369,7 +4521,6 @@ begin
       a^.RegisterIdent := 0;
       {$ifdef HAS_FPREG}
       a^.FPRegisterIdent := 0;
-      SizeInFPR := 0;
       {$endif HAS_FPREG}
       a^.IndexVar := m^.ArgsUsedCount[a^.ValueVar];
       inc(m^.ArgsUsedCount[a^.ValueVar]);
@@ -4385,12 +4536,6 @@ begin
         imvInt64:
           if rcfQWord in a^.ArgRtti.Cache.Flags then
             include(a^.ValueKindAsm, vIsQword);
-        {$ifdef HAS_FPREG}
-        imvDouble,
-        imvDateTime:
-          if not (vPassedByReference in a^.ValueKindAsm) then
-            SizeInFPR := 1; // stored in one FP register
-        {$endif HAS_FPREG}
         imvDynArray:
           if (a^.ArgRtti.ArrayRtti <> nil) and
              ((rcfBinary in a^.ArgRtti.ArrayRtti.Flags) or
@@ -4415,12 +4560,7 @@ begin
               // to be fair, both ABIWINX64 and ABISYSVX64 could handle those
               // and transmit them within a register
             if RecordIsHfa(a^.ArgRtti.Props) then
-            begin
               include(a^.ValueKindAsm, vIsHFA); // e.g. record x, y: double end;
-              {$ifdef HAS_FPREG}
-              SizeInFPR := a^.ArgRtti.Size shr 3; // how many FP registers
-              {$endif HAS_FPREG}
-            end;
          end;
       end;
       a^.OffsetAsValue := m^.ArgsSizeAsValue;
@@ -4448,115 +4588,15 @@ begin
       else
       {$endif CPU32}
         a^.SizeInStack := POINTERBYTES; // always 8 bytes aligned on 64-bit
-      if
-        {$ifndef ABIA32}
-        // on ARM, ordinals>POINTERBYTES can also be placed in the normal registers !!
-        (a^.SizeInStack <> POINTERBYTES) or
-        {$endif ABIA32}
-        {$ifdef HAS_FPREG}
-        {$ifdef ABIWINX64}
-        (reg > PARAMREG_LAST) // Win64 x64: XMMs overlap regular registers
-        {$else}  // Linux x64, armhf, aarch64 - and aarch64 on Windows
-        ((SizeInFPR = 1) and (fpreg > FPREG_LAST)) or // too many FP registers
-        ((SizeInFPR <> 1) and (reg > PARAMREG_LAST)) // too many int registers
-        {$endif ABIWINX64}
-        {$else}
-        (reg > PARAMREG_LAST) // Win32, Linux x86, armel
-        {$endif HAS_FPREG}
-        {$ifdef FPC}
-        or ((a^.ValueType in [imvRecord]) and
-          // trunk i386/x86_64\cpupara.pas: DynArray const is passed as register
-           not (vPassedByReference in a^.ValueKindAsm))
-        {$endif FPC} then
-      begin
-        // this parameter will go on the stack
-        {$ifdef OSDARWINARM}
-        // the Mac M1 does NOT follow the ARM ABI standard on stack :(
-        // https://developer.apple.com/documentation/xcode/
-        //    writing-arm64-code-for-apple-platforms#Pass-arguments-to-functions-correctly
-        // "arguments may consume slots on the stack that are not multiples of 8 bytes"
-        // - but a const variant or record > 16 bytes (not HFA) is passed by
-        // reference, i.e. as a pointer on the stack
-        // - smaller or HFA records are passed by value, so keep their size to
-        // raise "missing var or const?" below, as such records are unsupported
-        if (a^.ValueDirection = imdConst) and
-           (not (vPassedByReference in a^.ValueKindAsm) or
-            ((a^.ValueType = imvRecord) and
-             ((a^.ArgRtti.Size <= 16) or
-              (vIsHFA in a^.ValueKindAsm)))) then
-          a^.SizeInStack := a^.ArgRtti.Size;
-        // - and each argument is aligned to its natural alignment, e.g. an
-        // integer (4 bytes) after a boolean (1 byte), or a pointer after an integer
-        if a^.SizeInStack in [2, 4, 8] then
-          while m^.ArgsSizeInStack and (cardinal(a^.SizeInStack) - 1) <> 0 do
-            inc(m^.ArgsSizeInStack);
-        {$else}
-        {$ifdef ABIA32}
-        // parameter must be aligned on a SizeInStack boundary
-        if a^.SizeInStack > POINTERBYTES then
-          inc(m^.ArgsSizeInStack, m^.ArgsSizeInStack mod cardinal(a^.SizeInStack));
-        {$endif ABIA32}
-        {$endif OSDARWINARM}
-        a^.InStackOffset := m^.ArgsSizeInStack;
-        inc(m^.ArgsSizeInStack, a^.SizeInStack);
-      end
-      else
-      begin
-        // this parameter will go in a register
-        a^.InStackOffset := -1;
-        {$ifndef ABIX86}
-        {$ifndef DELPHI_AARCH64_RESULT_X8} // X8 is used instead
-        if (m^.ArgsResultIndex >= 0) and
-           (reg = PARAMREG_RESULT) and
-           (m^.Args[m^.ArgsResultIndex].ValueType in ARGS_RESULT_BY_REF) then
-          inc(reg); // this register is reserved for method result pointer
-        {$endif DELPHI_AARCH64_RESULT_X8}
-        {$endif ABIX86}
-        {$ifdef HAS_FPREG}
-        if SizeInFPR = 1 then
-        begin
-          // put in next floating-point register
-          {$ifdef ABIWINX64}
-          a^.FPRegisterIdent := reg; // Win64 x64 ABI: reg and fpreg do overlap
-          inc(reg);
-          {$else}
-          // SysV x64, armhf and aarch64 (POSIX or Windows) have a separate
-          // floating-point register bank with its own index
-          a^.FPRegisterIdent := fpreg;
-          inc(fpreg);
-          {$endif ABIWINX64}
-        end
-        else
-        {$endif HAS_FPREG}
-        begin
-          // put in an integer register
-          {$ifdef ABIA32}
-          // on 32-bit ARM, ordinals>POINTERBYTES are also placed in registers
-          if (a^.SizeInStack > POINTERBYTES) and
-             ((reg and 1) = 0) then
-            inc(reg); // must be aligned on even boundary
-          // check if we have still enough registers, after previous increments
-          if ((PARAMREG_LAST - reg + 1) * POINTERBYTES) < a^.SizeInStack then
-          begin
-            // no space, put on stack
-            a^.InStackOffset := m^.ArgsSizeInStack;
-            inc(m^.ArgsSizeInStack, a^.SizeInStack);
-            // all params following the current one, must also be placed on stack
-            reg := PARAMREG_LAST + 1;
-            inc(a);
-            continue;
-          end;
-          a^.RegisterIdent := reg;
-          if a^.SizeInStack > POINTERBYTES then
-            inc(reg, a^.SizeInStack shr POINTERSHR)
-          else
-            inc(reg);
-          {$else}
-          a^.RegisterIdent := reg;
-          inc(reg);
-          {$endif ABIA32}
-        end;
-      end;
+      LocateParam(loc, a);
+      {$ifndef ABIX86}
+      {$ifndef DELPHI_AARCH64_RESULT_X8} // X8 is used instead
+      if (na = 0) and
+         (m^.ArgsResultIndex >= 0) and
+         (m^.Args[m^.ArgsResultIndex].ValueType in ARGS_RESULT_BY_REF) then
+        inc(loc.Reg); // PARAMREG_RESULT is reserved for method result pointer
+      {$endif DELPHI_AARCH64_RESULT_X8}
+      {$endif ABIX86}
       inc(a);
     end;
     // pre-compute the TInterfaceMethodExecuteRaw.RawExecute expectations
