@@ -805,12 +805,6 @@ function OdbcInstalledDriversList(const aIncludeVersion: boolean; var aDrivers: 
 
 implementation
 
-{$ifdef OSWINDOWS}
-uses
-  Windows,
-  Registry; // for OdbcInstalledDriversList
-{$endif OSWINDOWS}
-
 
 { ************ Native ODBC Memory Structures }
 
@@ -984,35 +978,40 @@ end;
 
 function OdbcInstalledDriversList(const aIncludeVersion: boolean;
   var aDrivers: TStrings): boolean;
+const
+  ODBCINST = 'Software\ODBC\ODBCINST.INI';
 var
+  reg: TWinRegistry;
+  names: TRawUtf8DynArray;
   i: PtrInt;
-  s: string;
+  s, driver: string;
 begin
-  with TRegistry.Create do
+  result := false;
+  reg.key := 0;
   try
-    RootKey := HKEY_LOCAL_MACHINE;
-    result := OpenKeyReadOnly('Software\ODBC\ODBCINST.INI\ODBC Drivers') or
-              OpenKeyReadOnly('Software\ODBC\ODBCINST.INI');
-    if result then
+    if not reg.ReadOpen(wrLocalMachine, ODBCINST + '\ODBC Drivers') then
+      if not reg.ReadOpen(wrLocalMachine, ODBCINST) then
+        exit;
+    names := reg.ReadEnumValueNames;
+    if Assigned(aDrivers) then
+      aDrivers.Clear
+    else
+      aDrivers := TStringList.Create;
+    for i := 0 to length(names) - 1 do
     begin
-      if not Assigned(aDrivers) then
-        aDrivers := TStringList.Create;
-      GetValueNames(aDrivers);
+      Utf8ToStringVar(names[i], driver);
       if aIncludeVersion then
-        for i := 0 to aDrivers.Count - 1 do
+        if reg.ReadReOpen(wrLocalMachine, [ODBCINST + '\', names[i]]) then
         begin
-          CloseKey;
-          result := OpenKeyReadOnly('Software\ODBC\ODBCINST.INI\'  +  aDrivers[i]);
-          if result then
-          begin
-            // expand environment variable, e.g. %windir%
-            s := ExpandEnvVars(ReadString('Driver'));
-            aDrivers[i] := aDrivers[i]  +  '='  +  GetFullFileVersion(s);
-          end;
+          s := ExpandEnvVars(reg.ReadFileName('Driver'));
+          if s <> '' then
+            driver := driver + '=' + GetFullFileVersion(s);
         end;
+      aDrivers.Add(driver);
     end;
+    result := true;
   finally
-    Free;
+    reg.Close;
   end;
 end;
 
