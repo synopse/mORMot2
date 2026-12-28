@@ -105,8 +105,6 @@ x64callmethod:
     cmp cl, 8
     je .Lstore_xmm
     cmp cl, 9
-    je .Lstore_xmm
-    cmp cl, 10
     jne .Lend
 
 .Lstore_xmm:
