@@ -391,6 +391,16 @@ type
     X: double;
   end;
   {$endif CPU32}
+  TRecord2C = record
+    A, B: Currency;
+  end;
+  TRecord3C = record
+    A, B, C: Currency;
+  end;
+  TRecordCD = record
+    C: Currency;
+    D: Double;
+  end;
 
   /// a test interface with const records, used by
   // TTestServiceOrientedArchitecture.StackParameters
@@ -418,7 +428,12 @@ type
       const r: TRecord1D; i: integer; j: Int64): RawUtf8;
     {$endif CPU32}
     procedure VarGuid(var r: TGuid; i: integer; d: double);
+    function Currencies(const r2: TRecord2C;
+      const r3: TRecord3C; const cd: TRecordCD;
+      i: integer; d: double): RawUtf8;
     {$ifndef OSDARWINARM} // by value on the stack is not supported on macOS
+    function CurrenciesLast(i1, i2, i3, i4, i5, i6: integer;
+      const r2: TRecord2C; const r3: TRecord3C; i: integer): RawUtf8;
     function Guid3(i1, i2, i3: integer; const r: TGuid;
       i: integer; d: double): RawUtf8;
     function Guid5(i1, i2, i3, i4, i5: integer; const r: TGuid;
@@ -496,6 +511,11 @@ type
       const r: TRecord1D; i: integer; j: Int64): RawUtf8;
     {$endif CPU32}
     procedure VarGuid(var r: TGuid; i: integer; d: double);
+    function Currencies(const r2: TRecord2C;
+      const r3: TRecord3C; const cd: TRecordCD;
+      i: integer; d: double): RawUtf8;
+    function CurrenciesLast(i1, i2, i3, i4, i5, i6: integer;
+      const r2: TRecord2C; const r3: TRecord3C; i: integer): RawUtf8;
     function Guid3(i1, i2, i3: integer; const r: TGuid;
       i: integer; d: double): RawUtf8;
     function Guid5(i1, i2, i3, i4, i5: integer; const r: TGuid;
@@ -980,6 +1000,20 @@ procedure TServiceRecordParams.VarGuid(var r: TGuid; i: integer; d: double);
 begin
   inc(r.D1, i);
   inc(r.D2, trunc(d));
+end;
+
+function TServiceRecordParams.Currencies(const r2: TRecord2C; const r3: TRecord3C;
+  const cd: TRecordCD; i: integer; d: double): RawUtf8;
+begin
+  FormatUtf8('% % % % % % % % %',
+    [r2.A, r2.B, r3.A, r3.B, r3.C, cd.C, cd.D, i, d], result);
+end;
+
+function TServiceRecordParams.CurrenciesLast(i1, i2, i3, i4, i5, i6: integer;
+  const r2: TRecord2C; const r3: TRecord3C; i: integer): RawUtf8;
+begin
+  FormatUtf8('% % % % % % % % % % % %',
+    [i1, i2, i3, i4, i5, i6, r2.A, r2.B, r3.A, r3.B, r3.C, i], result);
 end;
 
 function TServiceRecordParams.Guid3(i1, i2, i3: integer; const r: TGuid;
@@ -2331,6 +2365,9 @@ var
   {$ifdef CPU32}
   d1: TRecord1D;
   {$endif CPU32}
+  c2: TRecord2C;
+  c3: TRecord3C;
+  cd: TRecordCD;
 begin
   d2.X := 1.5;
   d2.Y := -2.5;
@@ -2408,7 +2445,19 @@ begin
   CheckEqual(I.TextInt6(true, false, true, false, true, true, ti, false, tj, 7),
     '1 0 1 0 1 1 first 13 0 second -14 7', Context);
   {$endif OSDARWINARM}
-end;
+  c2.A := 1.25;
+  c2.B := -2.5;
+  c3.A := 3.75;
+  c3.B := -4.5;
+  c3.C := 5.25;
+  cd.C := -6.75;
+  cd.D := 7.5;
+  CheckEqual(I.Currencies(c2, c3, cd, 8, 9.5),
+    '1.25 -2.50 3.75 -4.50 5.25 -6.75 7.5 8 9.5', Context);
+  {$ifndef OSDARWINARM}
+  CheckEqual(I.CurrenciesLast(1, 2, 3, 4, 5, 6, c2, c3, 7),
+    '1 2 3 4 5 6 1.25 -2.50 3.75 -4.50 5.25 7', Context);
+  {$endif OSDARWINARM}end;
 
 {$endif HASNOSTATICRTTI}
 
