@@ -263,12 +263,15 @@ function DNsToCN(const dc, ou, cn: TRawUtf8DynArray;
 
 /// normalize a Distinguished Name into its standard layout
 // - trim spaces, and use CN= OU= DC= specifiers
+// - values are kept as supplied, i.e. already escaped if needed
 function NormalizeDN(const DN: RawUtf8; extend: TNormalizeDNs = DN_ALL): RawUtf8;
 
 /// low-level parse a Distinguished Name text into its DC= OU= CN= parts
 // - on parsing error, raise ELdap or return false if NoRaise was set to true
+// - values are unescaped, unless ValueRaw was set to true
 function ParseDN(const DN: RawUtf8; out dc, ou, cn: TRawUtf8DynArray;
-  ValueEscapeCN: boolean = false; NoRaise: boolean = false): boolean; overload;
+  ValueEscapeCN: boolean = false; NoRaise: boolean = false;
+  ValueRaw: boolean = false): boolean; overload;
 
 type
   /// one name / value pair from ParseDN()
@@ -3229,7 +3232,7 @@ end;
 { **************** LDAP Protocol Definitions }
 
 function ParseDN(const DN: RawUtf8; out dc, ou, cn: TRawUtf8DynArray;
-  ValueEscapeCN, NoRaise: boolean): boolean;
+  ValueEscapeCN, NoRaise, ValueRaw: boolean): boolean;
 var
   p: PUtf8Char;
   kind, value: RawUtf8;
@@ -3251,7 +3254,8 @@ begin
         exit
       else
         ELdap.RaiseUtf8('ParseDN(%): invalid Distinguished Name', [DN]);
-    if not PropNameValid(pointer(value)) then // simple alphanum is always fine
+    if not ValueRaw and
+       not PropNameValid(pointer(value)) then // simple alphanum is always fine
     begin
       value := LdapUnescape(value); // may need some (un)escape
       if ValueEscapeCN then
@@ -3335,7 +3339,7 @@ var
 begin
   FastAssignNew(result);
   if (DN = '') or
-     not ParseDN(DN, dc, ou, cn, {valueEscapeCN=}true, {noraise=}true) then
+     not ParseDN(DN, dc, ou, cn, false, {noraise=}true, {raw=}true) then
     exit;
   if dnCN in extend then
     for i := 0 to length(cn) - 1 do
