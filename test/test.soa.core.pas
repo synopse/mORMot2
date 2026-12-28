@@ -389,6 +389,8 @@ type
     procedure InstanceGarbageCollection;
     /// validate OpenApiFromModel() against the actual requests and responses
     procedure OpenApi;
+    /// test the caching policies of TMvcRunWithViews.SetCache()
+    procedure MvcViewsCache;
   public
     { all threaded callbacks for validating all client side modes }
     /// test the client-side in RESTful mode with values transmitted as Json objects
@@ -4141,6 +4143,138 @@ end;
 type
   TMvcViewsMustacheHack = class(TMvcViewsMustache); // to call protected Render
 
+  IMvcItems = interface(IMvcApplication)
+    ['{7FE795E9-5D73-4564-BADE-6E07610BCFE4}']
+    procedure Item(const code: RawUtf8; out title: RawUtf8);
+  end;
+
+  TMvcItems = class(TMvcApplication, IMvcItems)
+  public
+    Rendered: integer;
+    procedure Default(var Scope: variant);
+    procedure Item(const code: RawUtf8; out title: RawUtf8);
+  end;
+
+procedure TMvcItems.Default(var Scope: variant);
+begin
+end;
+
+procedure TMvcItems.Item(const code: RawUtf8; out title: RawUtf8);
+begin
+  inc(Rendered); // a page from the cache keeps its original number
+  Make([code, Rendered], title);
+end;
+
+procedure TTestServiceOrientedArchitecture.MvcViewsCache;
+const
+  INVALID = 'Cookie: mORMot=deprecated'; // e.g. from another server instance
+var
+  folder: TFileName;
+  app: TMvcItems;
+  run: TMvcRunWithViews;
+  session: TMvcSessionWithRenderer;
+  cookie, cookie2: RawUtf8;
+  tix: cardinal;
+
+  procedure SetPolicy(policy: TMvcRendererCachePolicy);
+  begin
+    run.SetCache('Item', policy, 60);
+    app.Rendered := 0;
+  end;
+
+  function Get(const code: RawUtf8; const headers: RawUtf8 = '';
+    renderer: TMvcRendererReturningDataClass = nil): RawUtf8;
+  var
+    r: TMvcRendererReturningData;
+    ctxt: variant;
+  begin
+    if code <> '' then
+      ctxt := _ObjFast(['code', code]);
+    if renderer = nil then
+      renderer := TMvcRendererFromViews;
+    r := renderer.Create;
+    try
+      r.Prepare(run, '', '', tix, @ctxt, pointer(headers),
+        app.Factory.FindMethod('Item'));
+      r.ExecuteCommand;
+      CheckEqual(r.Output.Status, HTTP_SUCCESS);
+      result := r.Output.Content;
+    finally
+      r.Free;
+    end;
+  end;
+
+begin
+  folder := WorkDir + 'mvccache';
+  ForceDirectories(folder);
+  FileFromString('{{title}}', MakePath([folder, 'Item.html']));
+  app := TMvcItems.Create;
+  try
+    app.SetInterface(TypeInfo(IMvcItems));
+    run := TMvcRunWithViews.Create(app, folder, nil, [], [mGET]);
+    app.fMainRunner := run; // owned by app
+    session := TMvcSessionWithRenderer.Create(app);
+    app.CurrentSession := session;
+    session.Context.Generate(cookie);
+    cookie := 'Cookie: mORMot=' + cookie;
+    session.Context.Generate(cookie2);
+    cookie2 := 'Cookie: mORMot=' + cookie2;
+    tix := 1000;
+    // cache only the page with no parameter
+    SetPolicy(cacheRootIgnoringSession);
+    CheckEqual(Get('A'), 'A1');
+    CheckEqual(Get(''), '2', 'not the page of A');
+    CheckEqual(Get('A'), 'A3');
+    CheckEqual(Get(''), '2', 'cached root');
+    // cache only the page of the guests
+    SetPolicy(cacheRootIfNoSession);
+    CheckEqual(Get('', cookie), '1');
+    CheckEqual(Get(''), '2', 'not the page of the session');
+    CheckEqual(Get('', cookie), '3');
+    CheckEqual(Get(''), '2', 'cached guest');
+    // cache one page per session
+    SetPolicy(cacheRootWithSession);
+    CheckEqual(Get('', cookie), '1');
+    CheckEqual(Get('', cookie2), '2');
+    CheckEqual(Get('', INVALID), '3', 'guest');
+    CheckEqual(Get('', cookie), '1', 'cached session');
+    CheckEqual(Get('', cookie2), '2', 'cached session 2');
+    CheckEqual(Get(''), '3', 'cached guest');
+    // cache only the pages of the valid sessions
+    SetPolicy(cacheRootIfSession);
+    CheckEqual(Get('', cookie), '1');
+    CheckEqual(Get('', INVALID), '2', 'not a session');
+    CheckEqual(Get('', cookie2), '1', 'cached for all sessions');
+    SetPolicy(cacheWithParametersIfSession);
+    CheckEqual(Get('c', cookie), 'c1');
+    CheckEqual(Get('c', INVALID), 'c2', 'not a session');
+    CheckEqual(Get('c', cookie2), 'c1', 'cached for all sessions');
+    // cache one page per parameter value, until it expires
+    SetPolicy(cacheWithParametersIgnoringSession);
+    CheckEqual(Get('b'), 'b1');
+    CheckEqual(Get('B'), 'B2', 'case sensitive');
+    CheckEqual(Get('b'), 'b1', 'cached parameter');
+    inc(tix, 59);
+    CheckEqual(Get('b'), 'b1', 'not expired');
+    inc(tix);
+    CheckEqual(Get('b'), 'b3', 'expired');
+    // flush all kind of pages
+    CheckEqual(Get(''), '4');
+    app.FlushAnyCache;
+    CheckEqual(Get(''), '5', 'flushed root');
+    CheckEqual(Get('b'), 'b6', 'flushed parameter');
+    // the views and their JSON context do not share the cache
+    Check(PosEx('"title"', Get('', '', TMvcRendererJson)) > 0, 'json');
+    CheckEqual(Get(''), '5', 'cached view');
+    app.FlushAnyCache;
+    Check(PosEx('"title"', Get('', '', TMvcRendererJson)) > 0, 'json first');
+    CheckEqual(Get(''), '9', 'not the json');
+  finally
+    app.Free;
+    DirectoryDelete(folder);
+  end;
+end;
+
 procedure TTestServiceOrientedArchitecture.MustacheViewsTranslate(
   var English: string);
 begin
@@ -4177,6 +4311,7 @@ begin
     views.Free;
     DirectoryDelete(folder);
   end;
+  MvcViewsCache;
 end;
 
 
