@@ -2091,6 +2091,10 @@ begin
   D := S;
   s1 := TRawByteStringStream.Create(S);
   try
+    CheckEqual(s1.Seek(-17, soEnd), length(S) - 17, 'before the end');
+    CheckEqual(s1.Read(tmp, SizeOf(tmp)), 17);
+    Check(CompareMem(@tmp, @S[length(S) - 16], 17));
+    CheckEqual(s1.Seek(17, soEnd), length(S), 'not after the end');
     for buflen := 8 to 32 do
       for chunk := 1 to buflen * 3 do
       begin
