@@ -457,8 +457,9 @@ begin
   tobereleased := nil;
   fEngines.Safe.WriteLock;
   try // some exceptions may occur from now on
-    if (existing > fEngines.Count) or
-       (fEngines.List[existing] <> result) then
+    if (existing >= 0) and
+       ((existing >= fEngines.Count) or
+        (fEngines.List[existing] <> result)) then
       existing := GetThreadEngineIndex(tid); // paranoid
     if existing >= 0 then
     begin
