@@ -3759,7 +3759,7 @@ begin
     main := self;
   main.fOnProcess := Event;
   for i := 0 to length(main.fSubThreads) - 1 do
-    main.fSubThreads[i].OnProcess := Event;
+    main.fSubThreads[i].fOnProcess := Event;
 end;
 
 procedure TSynBackgroundQueue.SetOnProcessMS(ms: cardinal);
@@ -3772,7 +3772,7 @@ begin
     main := self;
   main.fOnProcessMS := ms;
   for i := 0 to length(main.fSubThreads) - 1 do
-    main.fSubThreads[i].OnProcessMS := ms;
+    main.fSubThreads[i].fOnProcessMS := ms;
 end;
 
 

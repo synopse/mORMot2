@@ -149,6 +149,7 @@ type
     // TSynQueue workers
     procedure TSynQueueSlow1(Sender: TObject);
     procedure TSynQueueSlow2(Sender: TObject);
+    function QueueProcess(Sender: TSynBackgroundQueue; Event: pointer): boolean;
     // single-thread TSynEvent state transitions - should run in the main thread
     procedure CoreClassesMainThread;
   published
@@ -1358,9 +1359,17 @@ begin
 end;
 
 
+function TTestCoreThreads.QueueProcess(Sender: TSynBackgroundQueue;
+  Event: pointer): boolean;
+begin
+  result := true;
+end;
+
 procedure TTestCoreThreads.TSynQueueSlow2(Sender: TObject);
 var
   i: PtrInt;
+  bg: TSynBackgroundQueue;
+  sub: TSynBackgroundQueues;
   j, v, expected, mask, waiters: integer;
   p: pointer;
   q: TSynQueue;
@@ -1611,6 +1620,28 @@ begin
   finally
     CleanupQueue;
     q.Free;
+  end;
+  // OnProcess and OnProcessMS are replicated to all threads of a queue
+  bg := TSynBackgroundQueue.Create(
+    'queue', TypeInfo(TIntegerDynArray), 10, nil, {threads=}3);
+  sub := bg.SubThreads;
+  try
+    CheckEqual(length(sub), 2);
+    bg.OnProcessMS := 20;
+    for i := 0 to high(sub) do
+      CheckEqual(sub[i].OnProcessMS, 20, 'from main thread');
+    sub[0].DelayProcess(21);
+    CheckEqual(bg.OnProcessMS, 21, 'from sub thread');
+    for i := 0 to high(sub) do
+      CheckEqual(sub[i].OnProcessMS, 21);
+    bg.OnProcess := QueueProcess;
+    for i := 0 to high(sub) do
+      Check(Assigned(sub[i].OnProcess));
+  finally
+    bg.Terminate; // also terminate the sub threads
+    for i := 0 to high(sub) do
+      sub[i].Free; // before bg.Free, which owns their shared queue
+    bg.Free;
   end;
 end;
 
