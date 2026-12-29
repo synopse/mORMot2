@@ -2497,6 +2497,45 @@ var
   F: TFV;
   TLNow: TTimeLog;
 
+  procedure TestSQL;
+  var
+    Decoder: TJsonObjectDecoder;
+    Params: TExtractInlineParameters;
+    J, J2, U, U2: RawUtf8;
+  begin
+    J := '{"a":"\uFFF0not base64","b":"\uFFF1not date",' +
+         '"c":"\uFFF0YWJj","d":"\uFFF12026-12-29"}';
+    U := Copy(BinToBase64WithMagic('abc'), 1, 3);
+    U2 := U;
+    U2[3] := #$b1;
+    U := U + 'not base64';
+    U2 := U2 + 'not date';
+    // direct JSON to SQL decoding
+    J2 := J;
+    P := UniqueRawUtf8(J2);
+    inc(P);
+    Decoder.DecodeInPlace(P, nil, pNonQuoted);
+    CheckEqual(Decoder.FieldCount, 4);
+    CheckEqual(Decoder.FieldValues[0], U);
+    CheckEqual(Decoder.FieldValues[1], U2);
+    CheckEqual(Decoder.FieldValues[2], 'abc');
+    CheckEqual(Decoder.FieldValues[3], '2026-12-29');
+    Check(Decoder.FieldTypeApproximation[0] = ftaString);
+    Check(Decoder.FieldTypeApproximation[1] = ftaString);
+    Check(Decoder.FieldTypeApproximation[2] = ftaBlob);
+    Check(Decoder.FieldTypeApproximation[3] = ftaDate);
+    // inlined SQL parameter decoding
+    Params.Parse(GetJsonObjectAsSql(J, false, true));
+    CheckEqual(Params.Count, 4);
+    CheckEqual(Params.Values[0], U);
+    CheckEqual(Params.Values[1], U2);
+    CheckEqual(Params.Values[2], 'abc');
+    CheckEqual(Params.Values[3], '2026-12-29');
+    Check(Params.Types[0] = sptText);
+    Check(Params.Types[1] = sptText);
+    Check(Params.Types[2] = sptBlob);
+  end;
+
   procedure TestDirectProperties;
   var
     rec: TDirectJsonRecords;
@@ -3929,6 +3968,7 @@ begin
   TestDirectProperties;
   TestSimpleEnum;
   TestJopProcess;
+  TestSQL;
   TestJsonArrayAsCsv('', '');
   TestJsonArrayAsCsv('123', '');
   TestJsonArrayAsCsv('[1]', '1');

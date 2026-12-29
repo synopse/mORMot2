@@ -3051,15 +3051,15 @@ begin
           if c = JSON_BASE64_MAGIC_C then
           begin
             // ':("\uFFF0base64encodedbinary"):' format -> decode
-            Base64MagicDecode(Values[Count]); // in-place to avoid temp. string
-            spt := sptBlob;
+            if TryBase64MagicDecode(Values[Count]) then
+              spt := sptBlob;
           end
           else if (c = JSON_SQLDATE_MAGIC_C) and
                   IsIso8601(PUtf8Char(v) + 3, L) then
           begin
             // handle ':("\uFFF112012-05-04"):' format
-            Delete(Values[Count], 1, 3);   // return only ISO-8601 text
-            spt := sptDateTime;   // identified as Date/Time
+            Delete(Values[Count], 1, 3);
+            spt := sptDateTime;
           end;
         end;
       end;
@@ -4033,37 +4033,40 @@ begin
     info.GetJsonField;
     if info.WasString then
     begin
-      c := PInteger(info.Value)^ and $00ffffff;
+      c := 0;
+      if info.ValueLen > 3 then
+        c := PInteger(info.Value)^ and $00ffffff;
       if c = JSON_BASE64_MAGIC_C then
       begin
-        FieldType := ftaBlob;
-        case Params of
-          pInlined:
-            // untouched -> recognized as BLOB by TExtractInlineParameters
-            QuotedStr(info.Value, info.ValueLen, '''', FieldValue);
-        else
-          // returned directly as RawByteString (e.g. for INSERT/UPDATE)
-          Base64ToBin(PAnsiChar(info.Value) + 3, info.ValueLen - 3,
-            RawByteString(FieldValue));
-        end;
-      end
-      else
-      begin
-        if c = JSON_SQLDATE_MAGIC_C then
+        if Params = pInlined then
         begin
-          FieldType := ftaDate;
-          inc(info.Value, 3); // ignore \uFFF1 magic marker
-        end
-        else
-          FieldType := ftaString;
-        // regular string content
-        if Params = pNonQuoted then
-          // returned directly as RawUtf8
-          FastSetString(FieldValue, info.Value, info.ValueLen)
-        else
-          // single-quote SQL strings as in the official SQLite3 documentation
+          // untouched -> recognized as BLOB by TExtractInlineParameters
+          FieldType := ftaBlob;
           QuotedStr(info.Value, info.ValueLen, '''', FieldValue);
+          exit;
+        end;
+        if Base64ToBin(PAnsiChar(info.Value) + 3, info.ValueLen - 3,
+            RawByteString(FieldValue)) then
+        begin
+          // returned directly as RawByteString (e.g. for INSERT/UPDATE)
+          FieldType := ftaBlob;
+          exit;
+        end;
       end;
+      FieldType := ftaString;
+      if (c = JSON_SQLDATE_MAGIC_C) and
+         IsIso8601(info.Value + 3, info.ValueLen - 3) then
+      begin
+        FieldType := ftaDate;
+        inc(info.Value, 3); // ignore \uFFF1 magic marker
+        dec(info.ValueLen, 3);
+      end;
+      if Params = pNonQuoted then
+        // returned directly as RawUtf8
+        FastSetString(FieldValue, info.Value, info.ValueLen)
+      else
+        // single-quote SQL strings as in the official SQLite3 documentation
+        QuotedStr(info.Value, info.ValueLen, '''', FieldValue);
     end
     else if info.Value = nil then
     begin
