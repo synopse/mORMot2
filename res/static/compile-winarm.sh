@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # mORMot 2.5 — Windows ARM64 / ARM64EC static libraries.
 # Install beside res/static/compile-static.sh.
-# ./compile-winarm.sh [all|aarch64-win64|arm64ec-win64] [all|sqlite3|zlib]
-# ./compile-winarm.sh install
+# ./compile-winarm.sh [all|aarch64-win64|arm64ec-win64] [all|sqlite3|zlib|armv8]
+# ./compile-winarm.sh install [all|sqlite3|zlib|armv8]
 set -euo pipefail
 cd "$(dirname "$0")"
 STATIC=$PWD
@@ -14,21 +14,30 @@ GNU="$HOME/toolchains/binutils-winarm/bin/aarch64-w64-mingw32"
 export PATH="$LLVM:$PATH"
 
 install_static() {
-  local target lib file dir count=0
+  local target lib file dir count=0 only="${1:-all}"
   local -a files
   for target in aarch64-win64 arm64ec-win64; do
     dir="$OUT/$target"
     [[ -d "$dir" && ! -L "$dir" ]] || continue
-    for lib in sqlite3 zlib; do
-      [[ -s "$dir/$lib.sha256" ]] || continue
+    for lib in sqlite3 zlib armv8; do
+      [[ "$only" == all || "$only" == "$lib" ]] || continue
+      if [[ "$lib" != armv8 ]]; then
+        [[ -s "$dir/$lib.sha256" ]] || continue
+      fi
       case "$target/$lib" in
         aarch64-win64/sqlite3)
           files=(sqlite3-winarm.o chkstk.S.obj libkernel32-fpc.a libucrt-fpc.a);;
         arm64ec-win64/sqlite3)
           files=(libsqlite3.a libsqlite3-kernel32.a libsqlite3-ucrt.a);;
         */zlib) files=(libz.a);;
+        aarch64-win64/armv8) files=(armv8.o);;
+        arm64ec-win64/armv8) files=(libarmv8.a);;
       esac
-      (cd "$dir"; sha256sum -c "$lib.sha256")
+      if [[ "$lib" == armv8 ]]; then
+        [[ -s "$dir/${files[0]}" ]] || continue
+      else
+        (cd "$dir"; sha256sum -c "$lib.sha256")
+      fi
       for file in "${files[@]}"; do
         [[ -s "$dir/$file" ]] || { echo "Missing $target/$file" >&2; return 1; }
       done
@@ -44,8 +53,11 @@ install_static() {
 }
 
 if [[ "${1:-}" == install ]]; then
-  [[ $# == 1 ]] || { echo "Usage: $0 install" >&2; exit 1; }
-  install_static
+  [[ $# -le 2 ]] || { echo "Usage: $0 install [all|sqlite3|zlib|armv8]" >&2; exit 1; }
+  case "${2:-all}" in
+    all|sqlite3|zlib|armv8) install_static "${2:-all}";;
+    *) echo "Unknown WinARM library: $2" >&2; exit 1;;
+  esac
   exit 0
 fi
 
@@ -55,8 +67,8 @@ case "${1:-all}" in
   *) echo "Unknown WinARM target: $1" >&2; exit 1;;
 esac
 case "${2:-all}" in
-  all) libraries=(sqlite3 zlib);;
-  sqlite3|zlib) libraries=("$2");;
+  all) libraries=(sqlite3 zlib armv8);;
+  sqlite3|zlib|armv8) libraries=("$2");;
   *) echo "Unknown WinARM library: $2" >&2; exit 1;;
 esac
 [[ $# -le 2 ]] || { echo "Too many arguments" >&2; exit 1; }
@@ -142,6 +154,31 @@ build_zlib() (
   llvm-nm -u libz.a > zlib-undefined.txt
   llvm-readobj --file-headers libz.a > zlib-coff.txt
   sha256sum libz.a > zlib.sha256
+)
+
+# Only this object uses the CRC and crypto architecture extensions.
+build_armv8() (
+  cd "$DST"
+  # Do not let a failed build leave an old candidate ready to install.
+  rm -f armv8.o libarmv8.a armv8.sha256 armv8.tmp.o libarmv8.tmp.a
+  "$CC" -O3 -march=armv8-a+crc+crypto -fno-common -fno-lto \
+    -fno-stack-protector -fno-ident -ffreestanding \
+    -c "$STATIC/armv8/armv8.c" -o armv8.tmp.o 2>&1 | tee armv8-compile.txt
+  llvm-readobj --file-headers --sections --symbols --relocations --unwind \
+    armv8.tmp.o > armv8-coff.txt
+  case "$target" in
+    aarch64-win64) grep -Fq 'Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)' armv8-coff.txt;;
+    arm64ec-win64) grep -Fq 'Machine: IMAGE_FILE_MACHINE_ARM64EC (0xA641)' armv8-coff.txt;;
+  esac
+  llvm-nm --defined-only --extern-only armv8.tmp.o > armv8-defined.txt
+  llvm-nm -u armv8.tmp.o > armv8-undefined.txt
+  llvm-objdump -d armv8.tmp.o > armv8-disasm.txt
+  mv armv8.tmp.o armv8.o
+  if [[ "$target" == arm64ec-win64 ]]; then
+    llvm-ar rcs libarmv8.tmp.a armv8.o
+    llvm-readobj --file-headers libarmv8.tmp.a > armv8-archive-coff.txt
+    mv libarmv8.tmp.a libarmv8.a
+  fi
 )
 
 # Same flags as the successful Stage B/C builds; retain ARM unwind metadata.

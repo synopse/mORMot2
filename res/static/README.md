@@ -299,14 +299,7 @@ and Kernel32 import libraries. No Intel objconv conversion is used.
 
 ### Pascal Validation
 
-Use the matching experimental Pascal units. Define
-`MORMOT_WINARM_SQLITE` and/or `MORMOT_WINARM_ZLIB` in the project
-to enable the corresponding static library. With FPC, specify
-`-Fo<static/aarch64-win64>` and `-Fl<static/aarch64-win64>`;
-with Delphi use `-O<static/arm64ec-win64>` (letter O).
+Our Pascal units enable SQlite3 and Zlib static linking on the `OSWINARM` target.
 
-Rebuild the units and run the SQLite3 and zlib probes on Windows ARM,
-then the relevant database, encryption, compression and ZIP regression
-tests. Successful C builds and Pascal links do not establish runtime
-compatibility. Libdeflate, QuickJS, Lizard and ARMv8 assembly acceleration
-are not enabled by this script.
+With Delphi use an explicit `-O<static/arm64ec-win64>` (letter O) option
+is needed to let the linker find the needed static files.

@@ -7,30 +7,62 @@
 #include <stdint.h>
 #include <arm_neon.h>
 
-#define CRC32X(crc, value) __asm__("crc32x %w[c], %w[c], %x[v]":[c]"+r"(crc):[v]"r"(value))
-#define CRC32W(crc, value) __asm__("crc32w %w[c], %w[c], %w[v]":[c]"+r"(crc):[v]"r"(value))
-#define CRC32H(crc, value) __asm__("crc32h %w[c], %w[c], %w[v]":[c]"+r"(crc):[v]"r"(value))
-#define CRC32B(crc, value) __asm__("crc32b %w[c], %w[c], %w[v]":[c]"+r"(crc):[v]"r"(value))
-#define CRC32CX(crc, value) __asm__("crc32cx %w[c], %w[c], %x[v]":[c]"+r"(crc):[v]"r"(value))
-#define CRC32CW(crc, value) __asm__("crc32cw %w[c], %w[c], %w[v]":[c]"+r"(crc):[v]"r"(value))
-#define CRC32CH(crc, value) __asm__("crc32ch %w[c], %w[c], %w[v]":[c]"+r"(crc):[v]"r"(value))
-#define CRC32CB(crc, value) __asm__("crc32cb %w[c], %w[c], %w[v]":[c]"+r"(crc):[v]"r"(value))
+#include <arm_acle.h>
+
+// Fixed-size copies compile into unaligned loads/stores on AArch64.
+// Do not dereference a wider integer pointer into a caller's byte buffer.
+static inline uint16_t load16(const void *p)
+{
+  uint16_t v;
+  __builtin_memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+static inline uint32_t load32(const void *p)
+{
+  uint32_t v;
+  __builtin_memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+static inline uint64_t load64(const void *p)
+{
+  uint64_t v;
+  __builtin_memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+static inline void store32(void *p, uint32_t v)
+{
+  __builtin_memcpy(p, &v, sizeof(v));
+}
+
+#define CRC32X(crc, value)  ((crc) = __crc32d((crc), (value)))
+#define CRC32W(crc, value)  ((crc) = __crc32w((crc), (value)))
+#define CRC32H(crc, value)  ((crc) = __crc32h((crc), (value)))
+#define CRC32B(crc, value)  ((crc) = __crc32b((crc), (value)))
+#define CRC32CX(crc, value) ((crc) = __crc32cd((crc), (value)))
+#define CRC32CW(crc, value) ((crc) = __crc32cw((crc), (value)))
+#define CRC32CH(crc, value) ((crc) = __crc32ch((crc), (value)))
+#define CRC32CB(crc, value) ((crc) = __crc32cb((crc), (value)))
 
 uint32_t crc32arm64(uint32_t crc, const uint8_t *p, unsigned int len)
 {
 	int64_t length = len;
+  if (!p)
+    return crc;
   crc = ~crc;
   
   if (length >= 32)
   {
     // align reads to 8 bytes
     if ((uint64_t)p & sizeof(uint32_t)) {
-      CRC32W(crc, *((uint32_t *)p));
+      CRC32W(crc, load32(p));
       p += sizeof(uint32_t);
       length -= sizeof(uint32_t);
     }
     if ((uint64_t)p & sizeof(uint16_t)) {
-      CRC32H(crc, *((uint16_t *)p));
+      CRC32H(crc, load16(p));
       p += sizeof(uint16_t);
       length -= sizeof(uint16_t);
     }
@@ -42,33 +74,33 @@ uint32_t crc32arm64(uint32_t crc, const uint8_t *p, unsigned int len)
     }
     // handle 32 bytes per loop
     while ((length -= 32) >= 0) {
-      CRC32X(crc, *((uint64_t *)p));
+      CRC32X(crc, load64(p));
       p += sizeof(uint64_t);
-      CRC32X(crc, *((uint64_t *)p));
+      CRC32X(crc, load64(p));
       p += sizeof(uint64_t);
-      CRC32X(crc, *((uint64_t *)p));
+      CRC32X(crc, load64(p));
       p += sizeof(uint64_t);
-      CRC32X(crc, *((uint64_t *)p));
+      CRC32X(crc, load64(p));
       p += sizeof(uint64_t);
     }
   }
   // remaining 0..31 bytes
 	if (length & 16) {
-		CRC32X(crc, *((uint64_t *)p));
+		CRC32X(crc, load64(p));
 		p += sizeof(uint64_t);
-		CRC32X(crc, *((uint64_t *)p));
+		CRC32X(crc, load64(p));
 		p += sizeof(uint64_t);
 	}
 	if (length & sizeof(uint64_t)) {
-		CRC32X(crc, *((uint64_t *)p));
+		CRC32X(crc, load64(p));
 		p += sizeof(uint64_t);
 	}
 	if (length & sizeof(uint32_t)) {
-		CRC32W(crc, *((uint32_t *)p));
+		CRC32W(crc, load32(p));
 		p += sizeof(uint32_t);
 	}
 	if (length & sizeof(uint16_t)) {
-		CRC32H(crc, *((uint16_t *)p));
+		CRC32H(crc, load16(p));
 		p += sizeof(uint16_t);
 	}
 	if (length & sizeof(uint8_t))
@@ -80,18 +112,20 @@ uint32_t crc32arm64(uint32_t crc, const uint8_t *p, unsigned int len)
 uint32_t crc32carm64(uint32_t crc, const uint8_t *p, unsigned int len)
 {
 	int64_t length = len;
+  if (!p)
+    return crc;
   crc = ~crc;
 
   if (length >= 32)
   {
     // align reads to 8 bytes
     if ((uint64_t)p & sizeof(uint32_t)) {
-      CRC32CW(crc, *((uint32_t *)p));
+      CRC32CW(crc, load32(p));
       p += sizeof(uint32_t);
       length -= sizeof(uint32_t);
     }
     if ((uint64_t)p & sizeof(uint16_t)) {
-      CRC32CH(crc, *((uint16_t *)p));
+      CRC32CH(crc, load16(p));
       p += sizeof(uint16_t);
       length -= sizeof(uint16_t);
     }
@@ -103,33 +137,33 @@ uint32_t crc32carm64(uint32_t crc, const uint8_t *p, unsigned int len)
     }
     // handle 32 bytes per loop
     while ((length -= 32) >= 0) {
-      CRC32CX(crc, *((uint64_t *)p));
+      CRC32CX(crc, load64(p));
       p += sizeof(uint64_t);
-      CRC32CX(crc, *((uint64_t *)p));
+      CRC32CX(crc, load64(p));
       p += sizeof(uint64_t);
-      CRC32CX(crc, *((uint64_t *)p));
+      CRC32CX(crc, load64(p));
       p += sizeof(uint64_t);
-      CRC32CX(crc, *((uint64_t *)p));
+      CRC32CX(crc, load64(p));
       p += sizeof(uint64_t);
     }
   }
   // remaining 0..31 bytes
 	if (length & 16) {
-		CRC32CX(crc, *((uint64_t *)p));
+		CRC32CX(crc, load64(p));
 		p += sizeof(uint64_t);
-		CRC32CX(crc, *((uint64_t *)p));
+		CRC32CX(crc, load64(p));
 		p += sizeof(uint64_t);
 	}
 	if (length & sizeof(uint64_t)) {
-		CRC32CX(crc, *((uint64_t *)p));
+		CRC32CX(crc, load64(p));
 		p += sizeof(uint64_t);
 	}
 	if (length & sizeof(uint32_t)) {
-		CRC32CW(crc, *((uint32_t *)p));
+		CRC32CW(crc, load32(p));
 		p += sizeof(uint32_t);
 	}
 	if (length & sizeof(uint16_t)) {
-		CRC32CH(crc, *((uint16_t *)p));
+		CRC32CH(crc, load16(p));
 		p += sizeof(uint16_t);
 	}
 	if (length & sizeof(uint8_t))
@@ -146,39 +180,41 @@ uint32_t crc32cby4arm64(uint32_t crc, uint32_t value)
 
 void crc32blockarm64(uint32_t *crc128, uint32_t *data128)
 {
-    uint32_t crc0 = crc128[0];
-    uint32_t crc1 = crc128[1];
-    uint32_t crc2 = crc128[2];
-    uint32_t crc3 = crc128[3];
-		CRC32CW(crc0, data128[0]);
-		CRC32CW(crc1, data128[1]);
-		CRC32CW(crc2, data128[2]);
-		CRC32CW(crc3, data128[3]);
-    crc128[0] = crc0;
-    crc128[1] = crc1;
-    crc128[2] = crc2;
-    crc128[3] = crc3;
+  unsigned char *c = (unsigned char *)crc128;
+  const unsigned char *d = (const unsigned char *)data128;
+  uint32_t crc0 = load32(c),     crc1 = load32(c + 4);
+  uint32_t crc2 = load32(c + 8), crc3 = load32(c + 12);
+  CRC32CW(crc0, load32(d));
+  CRC32CW(crc1, load32(d + 4));
+  CRC32CW(crc2, load32(d + 8));
+  CRC32CW(crc3, load32(d + 12));
+  store32(c, crc0);
+  store32(c + 4, crc1);
+  store32(c + 8, crc2);
+  store32(c + 12, crc3);
 }
 
 void crc32blocksarm64(uint32_t *crc128, uint32_t *data128, int count)
 {
-    uint32_t crc0 = crc128[0];
-    uint32_t crc1 = crc128[1];
-    uint32_t crc2 = crc128[2];
-    uint32_t crc3 = crc128[3];
-    while (count > 0)
-    {
-  		CRC32CW(crc0, data128[0]);
-	  	CRC32CW(crc1, data128[1]);
-		  CRC32CW(crc2, data128[2]);
-		  CRC32CW(crc3, data128[3]);
-      data128 += 4;
-      count--;
-    }
-    crc128[0] = crc0;
-    crc128[1] = crc1;
-    crc128[2] = crc2;
-    crc128[3] = crc3;
+  unsigned char *c = (unsigned char *)crc128;
+  const unsigned char *d = (const unsigned char *)data128;
+  uint32_t crc0, crc1, crc2, crc3;
+  if (count <= 0)
+    return;
+  crc0 = load32(c);     crc1 = load32(c + 4);
+  crc2 = load32(c + 8); crc3 = load32(c + 12);
+  do
+  {
+    CRC32CW(crc0, load32(d));
+    CRC32CW(crc1, load32(d + 4));
+    CRC32CW(crc2, load32(d + 8));
+    CRC32CW(crc3, load32(d + 12));
+    d += 16;
+  } while (--count > 0);
+  store32(c, crc0);
+  store32(c + 4, crc1);
+  store32(c + 8, crc2);
+  store32(c + 12, crc3);
 }
 
 static void aesencrypt(uint8_t* keys, uint32_t rounds,
@@ -253,13 +289,13 @@ void aesdecryptarm256(uint8_t* keys, const uint8_t* inBlock, uint8_t* outBlock)
   aesdecrypt(keys, 14, inBlock, outBlock);
 }
 
-// the vmull_p64 intrinsic uses the wrong argument types
-#define vmull_low_p64(A, B) ({                               \
-	poly128_t res__;                                         \
-	asm("pmull    %0.1q, %1.1d, %2.1d                \n\t"   \
-        : "=w" (res__) : "w" (A), "w" (B) );                 \
-    res__;                                                   \
-})
+// ACLE vmull_p64 accepts scalar polynomial lanes; vmull_high_p64
+// accepts vectors and selects their high lanes. Let the compiler allocate
+// registers (in particular the ARM64EC restricted register set).
+static inline poly128_t vmull_low_p64(poly64x2_t a, poly64x2_t b)
+{
+  return vmull_p64(vgetq_lane_p64(a, 0), vgetq_lane_p64(b, 0));
+}
 
 // GCM multiplication: a = a times b in GF(2^128)
 void gf_mul_h_arm(unsigned char* a, const unsigned char* b )
