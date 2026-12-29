@@ -2424,7 +2424,7 @@ end;
 procedure TSynNameValue.AddJoined(const aName: RawUtf8;
   const aValue: array of RawByteString; aTag: PtrInt);
 begin
-  Add(aName, Join(aValue));
+  Add(aName, Join(aValue), aTag);
 end;
 
 function TSynNameValue.FindItem(const aName: RawUtf8): PSynNameValueItem;
