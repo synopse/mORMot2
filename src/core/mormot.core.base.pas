@@ -11913,7 +11913,7 @@ end;
 
 {$ifdef OSWINDOWS} // use WinAPI on aarch64-win64
 
-function IsProcessorFeaturePresent(ProcessorFeature: cardinal): boolean;
+function IsProcessorFeaturePresent(ProcessorFeature: cardinal): LongBool;
   stdcall; external 'kernel32.dll';
 
 const
@@ -11923,7 +11923,7 @@ const
 procedure TestCpuFeatures;
 begin
   if IsProcessorFeaturePresent(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE) then
-    CpuFeatures := CpuFeatures + [ahcAES, ahcSHA1, ahcSHA2];
+    CpuFeatures := CpuFeatures + [ahcAES, ahcSHA1, ahcSHA2, ahcPMULL];
   if IsProcessorFeaturePresent(PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE) then
     include(CpuFeatures, ahcCRC32);
 end;

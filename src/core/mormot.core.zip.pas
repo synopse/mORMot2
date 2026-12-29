@@ -4118,16 +4118,14 @@ begin
       // ensure the .zip archive is opened
       if EventArchiveZipWrite = nil then
       begin
-        zipname := copy(aDestinationPath, 1, length(aDestinationPath) - 1) +
-                     '.zip';
+        zipname := copy(aDestinationPath, 1, length(aDestinationPath) - 1) + '.zip';
         try
           EventArchiveZipWrite := TZipWrite.CreateFrom(zipname);
         except
           on ESynZip do
           begin
             // e.g. broken by a crash during a previous call: keep this file
-            if not RenameFile(zipname,
-                     FormatString('%.%', [zipname, NowToFileShort])) then
+            if not RenameFile(zipname, MakeString([zipname, '.', NowToFileShort])) then
               raise;
             EventArchiveZipWrite := TZipWrite.CreateFrom(zipname);
           end;

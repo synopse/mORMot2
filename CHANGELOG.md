@@ -5,7 +5,7 @@ Details are available [on out GitHub repository](https://github.com/synopse/mORM
 
 ## [2.5.stable] - trunk
 ### Added 
-- Preliminary compatibility with Delphi 13.1+ Linux MacOS Android iOS
+- Preliminary compatibility with Delphi 13.1+ Linux MacOS Android iOS and WinArm
 - New `mormot.core.fmt.pas` `mormot.crypt.factory.pas` `mormot.net.peercache.pas` `mormot.net.server.win.pas` `mormot.net.proxy.pas` extracted units
 - Native CNG support on Windows via `mormot.crypt.win.pas`
 - Zip file password encryption via `mormot.crypt.zip.pas`

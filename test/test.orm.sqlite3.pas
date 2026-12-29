@@ -1580,7 +1580,12 @@ var
   begin
     try
       check(ClientDist.SetUser('User', 'synopse'));
-      TestSqlRights(ClientDist);
+      TSynLog.Family.ExceptionIgnore.Add(EOrmBatchException);
+      try
+        TestSqlRights(ClientDist);
+      finally
+        TSynLog.Family.ExceptionIgnore.Remove(EOrmBatchException);
+      end;
       TestFTS3(ClientDist);
       TestDynArray(ClientDist);
       TestObject(ClientDist);
