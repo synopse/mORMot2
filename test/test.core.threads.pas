@@ -101,6 +101,7 @@ type
     fGate: TSynEvent;
     fDone: TSynEvent;
     fProbeResult: cardinal;
+    fProbeThread: TThreadID;
     fMainOwns: cardinal;
     procedure Setup; override;
     procedure CleanUp; override;
@@ -144,6 +145,10 @@ type
     procedure TestRWKind(Kind: TRWLockKind);
     procedure StressRW;
     procedure StressTryRW;
+    // TSynParallelProcess methods
+    procedure ParallelRange(IndexStart, IndexStop: integer);
+    procedure ParallelIdle(Sender: TObject);
+    procedure TestParallelProcess;
     // TSynEvent worker
     procedure EventWorker(Sender: TObject);
     // TSynQueue workers
@@ -1110,6 +1115,46 @@ begin
   end;
 end;
 
+procedure TTestCoreThreads.ParallelRange(IndexStart, IndexStop: integer);
+var
+  i: integer;
+begin
+  if GetCurrentThreadId = fProbeThread then
+    LockedAdd32(fProbeResult, 32); // executed by the calling thread
+  for i := IndexStart to IndexStop do
+    LockedAdd32(fProbeResult, 1 shl i);
+end;
+
+procedure TTestCoreThreads.ParallelIdle(Sender: TObject);
+begin
+  // the calling thread should only wait for the thread pool
+end;
+
+procedure TTestCoreThreads.TestParallelProcess;
+var
+  n: integer;
+  pool: TSynParallelProcess;
+begin
+  fProbeThread := GetCurrentThreadId;
+  for n := 2 downto 0 do
+  begin
+    pool := TSynParallelProcess.Create(n, 'parallel');
+    try
+      fProbeResult := 0;
+      pool.ParallelRunAndWait(ParallelRange, 5);
+      CheckEqual(fProbeResult, 32 + 31, 'ParallelRunAndWait');
+      fProbeResult := 0;
+      pool.ParallelRunAndWait(ParallelRange, 5, ParallelIdle);
+      CheckEqual(fProbeResult, 32 * ord(n = 0) + 31, 'OnMainThreadIdle');
+      fProbeResult := 0;
+      pool.ParallelRunAndWait(ParallelRange, 1, ParallelIdle);
+      CheckEqual(fProbeResult, 32 * ord(n = 0) + 1, 'OnMainThreadIdle single');
+    finally
+      pool.Free;
+    end;
+  end;
+end;
+
 procedure TTestCoreThreads.CoreClasses;
 begin
   // the Android FMX runner executes tests from a worker thread
@@ -1132,6 +1177,7 @@ begin
   WaitTasks('TSynEvent task done', WaitMS);
   // TSynQueueSlow1/2 above still use the test framework background worker
   RunWait(false, 5, false);
+  TestParallelProcess;
 end;
 
 type

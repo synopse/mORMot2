@@ -4334,14 +4334,14 @@ begin
   if (MethodCount <= 0) or
      (not Assigned(Method)) then
     exit;
-  if not Assigned(OnMainThreadIdle) then
-    if (self = nil) or
-       (MethodCount = 1) or
-       (fThreadPoolCount = 0) then
-    begin
-      Method(0, MethodCount - 1); // no need (or impossible) to use background thread
-      exit;
-    end;
+  if (self = nil) or
+     (fThreadPoolCount = 0) or
+     ((MethodCount = 1) and
+      not Assigned(OnMainThreadIdle)) then
+  begin
+    Method(0, MethodCount - 1); // no need (or impossible) to use any thread
+    exit;
+  end;
   use := MethodCount;
   t := fThreadPoolCount;
   if not Assigned(OnMainThreadIdle) then
@@ -4352,10 +4352,10 @@ begin
   try
     // start secondary threads
     perthread := cardinal(MethodCount) div cardinal(use);
-    if perthread = 0 then
-      use := 1;
+    if not Assigned(OnMainThreadIdle) then
+      dec(use); // the current thread will run the last items
     n := 0;
-    for t := 0 to use - 2 do
+    for t := 0 to use - 1 do
     begin
       repeat
         case fPool[t].AcquireThread of
@@ -4371,25 +4371,22 @@ begin
         if Assigned(OnMainThreadIdle) then
           OnMainThreadIdle(self);
       until false;
+      if (t = use - 1) and
+         Assigned(OnMainThreadIdle) then
+        perthread := MethodCount - n; // run all remaining items
       fPool[t].Start(Method, n, n + perthread - 1);
       inc(n, perthread);
       inc(fParallelRunCount);
     end;
-    // run remaining items in the current/last thread
+    // run remaining items in the current thread
     if n < MethodCount then
     begin
-      if Assigned(OnMainThreadIdle) then
-      begin
-        fPool[use - 1].Start(Method, n, MethodCount - 1);
-        inc(use); // also wait for the last thread
-      end
-      else
-        Method(n, MethodCount - 1);
+      Method(n, MethodCount - 1);
       inc(fParallelRunCount);
     end;
   finally
     // wait for the process to finish
-    for t := 0 to use - 2 do
+    for t := 0 to use - 1 do
     try
       fPool[t].WaitForFinished(0, OnMainThreadIdle);
     except
