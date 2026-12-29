@@ -3088,8 +3088,23 @@ begin
       [GetTickCount64 - start, pending]);
     // 3. the stream is over for its producer
     CheckEqual(ord(ctx.Chunk(data)), ord(acrClosed), 'silent chunk after close');
+    // 4. same if the close is notified while the producer owns the connection
+    client := TCrtSocket.Open('127.0.0.1', srv.Sock.Port, nlTcp, 5000);
+    if not Check(ctx.Request(client), 'busy request') or
+       CheckFailed(ctx.Start = acrAccepted, 'busy start') then
+      exit;
+    repeat
+      client.SockRecvLn(line); // response headers
+    until line = '';
+    conn := srv.Async.ConnectionFindAndWaitLock(ctx.Handle, false, 1000);
+    if CheckFailed(conn <> nil, 'busy lock') then
+      exit;
+    FreeAndNil(client);
+    SleepHiRes(10); // let the server be notified: it can't read for now
+    conn.UnLock(false);
+    CheckEqual(ctx.Pending(-1), -1, 'busy close');
     // AsyncResponseEnd() closes the connection from the producer thread: check
-    // it with a second client, which has a tiny receive buffer, set before
+    // it with another client, which has a tiny receive buffer, set before
     // connect() to limit its window, and which won't read anything until
     // AsyncResponseEnd() returned
     if CheckFailed(addr.SetFrom('127.0.0.1', srv.Sock.Port,

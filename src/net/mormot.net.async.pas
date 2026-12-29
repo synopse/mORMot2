@@ -7486,7 +7486,14 @@ begin
   if HasFlagFast(fRelayActive) then
     exit;
   if fHttp.State in [hrsWaitAsyncProcessing .. hrsResponseDone] then
+  begin
+    // the read armed by AsyncResponseStart() was notified while the producer
+    // was owning the lock: process it, to notice a closed peer
+    if (fHttp.State = hrsSendChunked) and
+       HasFlagFast(fHttpResumeRead) then
+      SetFlag(fHttpReadArmed); // transfer the read to ProcessHttpResume
     exit;
+  end;
   fReadThread := Sender;
   if fRd.Len <> 0 then
   begin
