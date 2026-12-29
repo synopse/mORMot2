@@ -4909,9 +4909,9 @@ var
   cookie, cookie2: RawUtf8;
   tix: cardinal;
 
-  procedure SetPolicy(policy: TMvcRendererCachePolicy);
+  procedure SetPolicy(policy: TMvcRendererCachePolicy; seconds: cardinal = 60);
   begin
-    run.SetCache('Item', policy, 60);
+    run.SetCache('Item', policy, seconds);
     app.Rendered := 0;
   end;
 
@@ -5002,6 +5002,13 @@ begin
     app.FlushAnyCache;
     Check(PosEx('"title"', Get('', '', TMvcRendererJson)) > 0, 'json first');
     CheckEqual(Get(''), '9', 'not the json');
+    // default aTimeOutSeconds = 0 means 15 minutes
+    SetPolicy(cacheRootIgnoringSession, 0);
+    CheckEqual(Get(''), '1');
+    inc(tix, 15 * 60 - 1);
+    CheckEqual(Get(''), '1', 'default not expired');
+    inc(tix);
+    CheckEqual(Get(''), '2', 'default expired');
   finally
     app.Free;
     DirectoryDelete(folder);

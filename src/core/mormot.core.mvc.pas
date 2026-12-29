@@ -657,12 +657,15 @@ type
     /// method called to flush the caching mechanism for a MVC command
     procedure NotifyContentChangedForMethod(aMethodIndex: integer); override;
     /// defines the caching policy for a given MVC command
-    // - a time expiration period (up to 5 minutes) can also be defined per
-    // MVC command - leaving default 0 will set to 5 minutes expiration delay
+    // - only the rendered views are cached: TMvcRendererJson neither reads nor
+    // updates this cache
+    // - a time expiration period (up to 15 minutes) can also be defined per
+    // MVC command - leaving default 0 will set to 15 minutes expiration delay
     // - function calls can be chained to create some fluent definition interface
-    // like in TAnyBLogapplication.Create:
-    // ! fMainRunner := TMvcRunWithViews.Create(self).
-    // !   SetCache('default', cacheRoot);
+    // as such:
+    // ! fMainRunner := TMvcRunOnRestServer.Create(self, aTemplatesFolder).
+    // !   SetCache('Default', cacheRootIfNoSession, 15).
+    // !   SetCache('ArticleView', cacheWithParametersIfNoSession, 60);
     function SetCache(const aMethodName: RawUtf8;
       aPolicy: TMvcRendererCachePolicy;
       aTimeOutSeconds: cardinal = 0): TMvcRunWithViews; virtual;
@@ -1821,7 +1824,7 @@ var
   c: ^TMvcRunCacheMethod;
 begin
   ndx := fApplication.fFactory.CheckMethodIndex(aMethodName);
-  if aTimeOutSeconds - 1 >= MAX_CACHE_TIMEOUT then
+  if cardinal(aTimeOutSeconds - 1) >= MAX_CACHE_TIMEOUT then // 0 = default
     aTimeOutSeconds := MAX_CACHE_TIMEOUT; // c^.TimeOutSeconds is 16-bit
   c := @fMethodCache[ndx];
   c^.Safe.Lock;
