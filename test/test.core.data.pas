@@ -15990,10 +15990,21 @@ end;
 procedure TTestCoreCompression.InMemoryCompression;
 var
   tmp: RawByteString;
-  hash: cardinal;
+  hash, crc: cardinal;
   len, i: Integer;
+  zlib: boolean;
 begin
   Check(Crc32String('TestCRC32') = $2CB8CDF3);
+  for zlib := false to true do
+    try
+      tmp := CompressZipString('TestCRC32', 6, zlib);
+      CheckEqual(
+        UncompressStream(pointer(tmp), length(tmp), nil, @crc, zlib), 9);
+      CheckEqual(crc, $2CB8CDF3, 'no output stream');
+    except
+      on E: Exception do
+        FailedRaised(E, 'UncompressStream(nil)');
+    end;
   for i := 1 to 10 do
   begin
     tmp := RandomTextParagraph(1000 * i * i * i);
