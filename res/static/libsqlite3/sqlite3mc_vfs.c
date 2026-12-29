@@ -556,39 +556,67 @@ static int mcReadSubJournal(sqlite3_file* pFile, const void* buffer, int count, 
 }
 
 
-static int mcReadWal(sqlite3_file* pFile, const void* buffer, int count, sqlite3_int64 offset)
+/*
+** WAL checksums are still calculated on plaintext, as in older mORMot.
+** Recover/validate complete frames as well as ordinary page reads.
+*/
+static int mcReadWal(sqlite3_file* pFile, void* buffer, int count, sqlite3_int64 offset)
 {
-  int rc = SQLITE_OK;
   sqlite3mc_file* mcFile = (sqlite3mc_file*)pFile;
-  Codec* codec = (mcFile->pMainDb) ? mcFile->pMainDb->codec : 0;
+  Codec* codec = mcFile->pMainDb ? mcFile->pMainDb->codec : 0;
+  int pageSize, frameSize, rc;
+  unsigned int pageNo;
+  unsigned char* data = (unsigned char*)buffer;
+  unsigned char ac[4];
 
-  if (codec != 0 && CodecIsEncrypted(codec))
+  if (!codec || !CodecIsEncrypted(codec) || !CodecHasReadKey(codec))
+    return SQLITE_OK;
+
+  pageSize = sqlite3mcGetPageSize(codec);
+  frameSize = pageSize + walFrameHeaderSize;
+
+  /* Recovery and walRewriteChecksums() read a whole frame at once. */
+  if (offset >= walFileHeaderSize && count == frameSize &&
+      (offset - walFileHeaderSize) % frameSize == 0)
   {
-    const int pageSize = sqlite3mcGetPageSize(codec);
+    pageNo = sqlite3Get4byte(data);
+    /* Let SQLite reject an empty/invalid frame during recovery. */
+    if (!pageNo) return SQLITE_OK;
+    data += walFrameHeaderSize;
+  }
+  /* sqlite3WalReadFrame() reads the full page or a prefix of it. */
+  else if (offset >= walFileHeaderSize + walFrameHeaderSize &&
+           (offset - walFileHeaderSize - walFrameHeaderSize) % frameSize == 0 &&
+           count > 0 && count <= pageSize)
+  {
+    rc = REALFILE(pFile)->pMethods->xRead(
+      REALFILE(pFile), ac, 4, offset - walFrameHeaderSize);
+    if (rc != SQLITE_OK) return rc;
+    pageNo = sqlite3Get4byte(ac);
+    if (!pageNo) return SQLITE_IOERR_READ;
 
-    if (count == pageSize)
+    if (count < pageSize)
     {
-      int pageNo = 0;
-      char ac[4];
-      rc = REALFILE(pFile)->pMethods->xRead(REALFILE(pFile), ac, 4, offset - walFrameHeaderSize);
-      if (rc == SQLITE_OK)
-      {
-        pageNo = sqlite3Get4byte(ac);
-      }
-      if (pageNo != 0)
-      {
-        void* bufferDecrypted = sqlite3mcCodec(codec, (char*)buffer, pageNo, 3);
-      }
+      unsigned char* pageBuffer = CodecGetPageBuffer(codec);
+      rc = REALFILE(pFile)->pMethods->xRead(
+        REALFILE(pFile), pageBuffer, pageSize, offset);
+      if (rc != SQLITE_OK) return rc;
+      rc = CodecDecrypt(codec, pageNo, pageBuffer, pageSize);
+      if (rc == SQLITE_OK) memcpy(data, pageBuffer, count);
+      return rc;
     }
   }
-  return rc;
+  else
+    return SQLITE_OK; /* WAL file/frame header or checksum fields */
+
+  return CodecDecrypt(codec, pageNo, data, pageSize);
 }
 
 static int mcIoRead(sqlite3_file* pFile, void* buffer, int count, sqlite3_int64 offset)
 {
   sqlite3mc_file* mcFile = (sqlite3mc_file*)pFile;
   int rc = REALFILE(pFile)->pMethods->xRead(REALFILE(pFile), buffer, count, offset);
-  if (rc == SQLITE_IOERR_SHORT_READ)
+  if (rc != SQLITE_OK)
   {
     return rc;
   }
@@ -734,45 +762,41 @@ static int mcWriteSubJournal(sqlite3_file* pFile, const void* buffer, int count,
   return rc;
 }
 
+/*
+** Called by the two patched WAL page-write paths with the actual page
+** number. Do not modify the pager's plaintext cache or its checksums.
+** SQLite 3.55 may write page data before its frame header, and may split
+** a write at a sync boundary. Encrypt the whole page before either occurs.
+*/
+SQLITE_PRIVATE int sqlite3mcWalEncryptPage(sqlite3_file* pFile, void** data,
+                                         unsigned int pageNo, int pageSize)
+{
+  sqlite3mc_file* mcFile;
+  Codec* codec;
+  unsigned char* pageBuffer;
+  int rc;
+
+  if (pFile->pMethods != &mcIoMethodsGlobal)
+    return SQLITE_OK;
+  mcFile = (sqlite3mc_file*)pFile;
+  codec = mcFile->pMainDb ? mcFile->pMainDb->codec : 0;
+  if (!codec || !CodecIsEncrypted(codec) || !CodecHasReadKey(codec))
+    return SQLITE_OK;
+  if (!pageNo || pageSize != sqlite3mcGetPageSize(codec))
+    return SQLITE_IOERR_WRITE;
+
+  /* Same read key as the historical sqlite3mcCodec(..., 7) path. */
+  pageBuffer = CodecGetPageBuffer(codec);
+  memcpy(pageBuffer, *data, pageSize);
+  rc = CodecEncrypt(codec, pageNo, pageBuffer, pageSize, 0);
+  if (rc == SQLITE_OK) *data = pageBuffer;
+  return rc;
+}
+
 static int mcWriteWal(sqlite3_file* pFile, const void* buffer, int count, sqlite3_int64 offset)
 {
-  int rc = SQLITE_OK;
-  sqlite3mc_file* mcFile = (sqlite3mc_file*)pFile;
-  Codec* codec = (mcFile->pMainDb) ? mcFile->pMainDb->codec : 0;
-
-  if (codec != 0 && CodecIsEncrypted(codec))
-  {
-    const int pageSize = sqlite3mcGetPageSize(codec);
-
-    if (count == pageSize)
-    {
-      int pageNo = 0;
-      char ac[4];
-      rc = REALFILE(pFile)->pMethods->xRead(REALFILE(pFile), ac, 4, offset - walFrameHeaderSize);
-      if (rc == SQLITE_OK)
-      {
-        pageNo = sqlite3Get4byte(ac);
-      }
-      if (pageNo != 0)
-      {
-        void* bufferEncrypted = sqlite3mcCodec(codec, (char*)buffer, pageNo, 7);
-        rc = REALFILE(pFile)->pMethods->xWrite(REALFILE(pFile), bufferEncrypted, pageSize, offset);
-      }
-      else
-      {
-        rc = REALFILE(pFile)->pMethods->xWrite(REALFILE(pFile), buffer, count, offset);
-      }
-    }
-    else
-    {
-      rc = REALFILE(pFile)->pMethods->xWrite(REALFILE(pFile), buffer, count, offset);
-    }
-  }
-  else
-  {
-    rc = REALFILE(pFile)->pMethods->xWrite(REALFILE(pFile), buffer, count, offset);
-  }
-  return rc;
+  /* Page payloads have already been encrypted by sqlite3mcWalEncryptPage(). */
+  return REALFILE(pFile)->pMethods->xWrite(REALFILE(pFile), buffer, count, offset);
 }
 
 static int mcIoWrite(sqlite3_file* pFile, const void* buffer, int count, sqlite3_int64 offset)
