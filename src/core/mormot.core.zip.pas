@@ -510,7 +510,7 @@ type
     // - only used for FLAG_DATADESCRIPTOR files (MacOS)
     nextlocal: PLocalFileHeader;
     /// offset to the next local file header in the .zip archive
-    // - only used for FLAG_DATADESCRIPTOR files (MacOS)
+    // - points to the central directory for the last entry
     nextlocaloffs: QWord;
     /// the WinZip AES information of this file, as stored just after dir
     // - nil if this file is not AES encrypted
@@ -2121,10 +2121,9 @@ begin
           begin
             // we can keep the file content in-place -> just update dir entry
             d^.h32.SetVersion(info.f32.IsZip64);
-            d^.h64.offset := writepos;
             if d^.h64.zip64id = 0 then
             begin
-              d^.h32.localHeadOff := writepos;
+              d^.h32.localHeadOff := d^.h64.offset;
               d^.h32.fileInfo.extraLen := 0; // FinalFlush writes our extras
               if zweAes in d^.flags then
                 d^.h32.fileInfo.extraLen := SizeOf(TFileInfoExtra) + d^.aes.size;
@@ -2147,7 +2146,7 @@ begin
             end;
             SetString(d^.intName, s^.storedName, d^.h32.fileInfo.nameLen);
             NormalizeIntZipName(d^.intName);
-            inc(writepos, info.localsize + Int64(info.f64.zzipSize));
+            writepos := s^.nextlocaloffs; // include any data descriptor
           end;
           inc(fCount);
           inc(d);
@@ -2251,6 +2250,9 @@ begin
       // big files requires the zip64 format with h64 extra information
       include(flags, zweZip64);
     h32.SetVersion(zweZip64 in flags);
+    // moved or copied entries have known sizes and no trailing descriptor
+    if h32.fileInfo.flags and FLAG_ENCRYPTED = 0 then
+      h32.fileInfo.flags := h32.fileInfo.flags and not FLAG_DATADESCRIPTOR;
     if zweZip64 in flags then
     begin
       fNeedZip64 := true;
@@ -2786,10 +2788,6 @@ begin
     begin
       // retrieve file information, as expected by WriteHeader()
       z := @ZipSource.Entry[ZipEntry];
-      if (z^.dir64 = nil) and
-         (h32.fileInfo.flags and FLAG_DATADESCRIPTOR <> 0) then
-        ESynZip.RaiseUtf8('%.AddFromZip failed on %: unexpected ' +
-          'FLAG_DATADESCRIPTOR (MacOS) format', [self, z^.zipName]);
       h32 := z^.dir^;
       h64:= z^.fileinfo; // from TZipRead.Create()
       flags := [];

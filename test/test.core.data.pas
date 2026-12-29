@@ -16165,6 +16165,8 @@ var
     p: PAnsiChar;
     tmp: TTemp512;
     info: TFileInfoFull;
+    fn: TFileName;
+    z: TZipRead;
   begin
     p := @tmp;
     for i := 0 to 1 do
@@ -16229,6 +16231,52 @@ var
       finally
         Free;
       end;
+      // append one file: the existing entries are kept in place
+      fn := WorkDir + 'datadescriptor-update.zip';
+      Check(FileFromBuffer(@tmp, p - PAnsiChar(@tmp), fn));
+      with TZipWrite.CreateFrom(fn) do
+      try
+        Check(Dest.Position = cdoffs, 'datadesc append position');
+        AddStored('f2.tx', pointer(DATA[0]), length(DATA[0]));
+      finally
+        Free;
+      end;
+      with TZipRead.Create(fn) do
+      try
+        CheckEqual(Count, 3, 'datadesc append count');
+        Check(TestAll, 'datadesc append testall');
+        for i := 0 to 1 do
+        begin
+          Check(Entry[i].fileinfo.offset = offs[i], 'datadesc append offset');
+          CheckEqual(UnZip(i), DATA[i], 'datadesc append kept');
+        end;
+        CheckEqual(UnZip(2), DATA[0], 'datadesc append added');
+      finally
+        Free;
+      end;
+      // move f1 over f0, then copy f0 from the original archive
+      Check(FileFromBuffer(@tmp, p - PAnsiChar(@tmp), fn));
+      z := TZipRead.Create(@tmp, p - PAnsiChar(@tmp));
+      try
+        with TZipWrite.CreateFromIgnore(fn, ['f0.tx']) do
+        try
+          AddFromZip(z, 0);
+        finally
+          Free;
+        end;
+      finally
+        z.Free;
+      end;
+      with TZipRead.Create(fn) do
+      try
+        CheckEqual(Count, 2, 'datadesc move count');
+        Check(TestAll, 'datadesc move testall');
+        CheckEqual(UnZip(0), DATA[1], 'datadesc moved');
+        CheckEqual(UnZip(1), DATA[0], 'datadesc copied');
+      finally
+        Free;
+      end;
+      Check(DeleteFile(fn));
     except
       on E: Exception do
         FailedRaised(E);
