@@ -2603,11 +2603,14 @@ var
   sep, key, r: RawUtf8;
 begin
   PCardinal(@Result)^ := varNull;
-  if _Safe(Value, a) and
-     (a^.Count in [1 .. 3]) and
-     _Safe(a^.Value[0], v) then
+  if not _Safe(Value, a) then
+    exit;
+  if a^.IsObject then // {{ joinvalues obj }}
+    PVariantToCsv(pointer(a^.Values), a^.Count, ',', {rev=}false, r)
+  else if (a^.Count in [1 .. 3]) and
+          _Safe(a^.Value[0], v) then
   begin
-    if a^.Count = 1 then // {{ joinvalues obj }}
+    if a^.Count = 1 then
       sep := ','
     else if not VarIsUtf8(a^.Value[1], sep) then // a^.Count in [2,3]
       exit;
@@ -2615,9 +2618,9 @@ begin
       PVariantToCsv(pointer(v^.Values), v^.Count, sep, {rev=}false, r)
     else if VarIsUtf8(a^.Value[2], key) then
       r := v^.ReduceAsCsv(key, sep); // {{ joinvalues objorarr,",","keyname" }}
-    if r <> '' then
-      RawUtf8ToVariant(r, Result);
   end;
+  if r <> '' then
+    RawUtf8ToVariant(r, Result);
 end;
 
 class procedure TSynMustacheStandardHelpers.Sub(const Value: variant;

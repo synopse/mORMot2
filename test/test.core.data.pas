@@ -1172,6 +1172,13 @@ begin
   html := mustache.RenderJson('{}', nil, TSynMustache.HelpersGetStandardList);
   check((html <> '') and
         (TextToGuid(@html[2], @Guid) <> nil));
+  mustache := TSynMustache.Parse(
+    '{{joinvalues route}} {{joinvalues route,"/"}} ' +
+    '{{joinvalues legs,"/","km"}}');
+  html := mustache.RenderJson(
+    '{route:{from:"Bath",to:"Leeds"},legs:[{km:120},{km:215}]}',
+    nil, TSynMustache.HelpersGetStandardList);
+  CheckEqual(html, 'Bath,Leeds Bath/Leeds 120/215');
   CheckEqual(TSynMustache.Parse('{{Upper name}} {{Lower name}}').
     Render(_ObjFast(['name', 'Test']), nil, TSynMustache.HelpersGetStandardList),
     'TEST test');
