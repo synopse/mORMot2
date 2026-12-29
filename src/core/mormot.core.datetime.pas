@@ -1621,7 +1621,7 @@ begin
   {$endif CPU64}
   m := Year - (d * 100);
   if Day > DaysPerMonth[(Year and 3 = 0) and // inlined IsLeapYear()
-            ((m <> 0) or ((d and 3) = 0))][Month] then
+                        ((m <> 0) or ((d and 3) = 0))][Month] then
     exit;
   if Month > 2 then
     dec(Month, 3)
@@ -1795,7 +1795,8 @@ begin
     while P[L] <> #0 do
       inc(L);
   i := 0;
-  if (L > 0) and (P[0] = 'T') then
+  if (L > 0) and
+     (P[0] = 'T') then
     inc(i);
   if (L - i < 2) or
      not (P[i] in ['0'..'9']) or
@@ -1808,7 +1809,9 @@ begin
   if iso.H >= 24 then
     exit;
   inc(i, 2);
-  if (i = L) or ((i + 1 = L) and (P[i] = 'Z')) then
+  if (i = L) or
+     ((i + 1 = L) and
+      (P[i] = 'Z')) then
   begin
     result := true;
     exit;
@@ -1825,7 +1828,9 @@ begin
   if iso.M >= 60 then
     exit;
   inc(i, 2);
-  if (i = L) or ((i + 1 = L) and (P[i] = 'Z')) then
+  if (i = L) or
+     ((i + 1 = L) and
+      (P[i] = 'Z')) then
   begin
     result := true;
     exit;
@@ -1842,19 +1847,23 @@ begin
   if iso.S >= 60 then
     exit;
   inc(i, 2);
-  if (i < L) and (P[i] = '.') then
+  if (i < L) and
+     (P[i] = '.') then
   begin
     inc(i);
     if (i = L) or not (P[i] in ['0'..'9']) then
       exit;
     iso.MS := Iso8601FractionToMS(@P[i], L - i);
-    while (i < L) and (P[i] in ['0'..'9']) do
+    while (i < L) and
+          (P[i] in ['0'..'9']) do
       inc(i);
   end;
   // preserve the existing UTC marker and unconverted numeric offset policy
   result := (i = L) or
-            ((i + 1 = L) and (P[i] = 'Z')) or
-            ((i < L) and (P[i] in ['+', '-']));
+            ((i + 1 = L) and
+             (P[i] = 'Z')) or
+            ((i < L) and
+             (P[i] in ['+', '-']));
 end;
 
 procedure Iso8601ToDateTimePUtf8CharVar(P: PUtf8Char; L: PtrInt;
@@ -1891,8 +1900,10 @@ begin
     if L < 2 then
       exit;
   end;
-  if (P[0] = 'T') or (L = 2) or
-     ((L >= 3) and (P[2] = ':')) then
+  if (P[0] = 'T') or
+     (L = 2) or
+     ((L >= 3) and
+      (P[2] = ':')) then
   begin
     if not _Iso8601DecodeTime(P, L, t) then
       exit;
@@ -2017,12 +2028,17 @@ function Iso8601CheckAndDecode(P: PUtf8Char; L: PtrInt;
 begin
   if P = nil then
     result := false
-  else if (((L = 9) or (L = 13)) and // quickly validate the allowed masks
-            (P[0] = 'T') and (P[3] = ':')) or
+  else if (((L = 9) or
+            (L = 13)) and // quickly validate the allowed masks
+           (P[0] = 'T') and
+           (P[3] = ':')) or
           ((L = 10) and
-           (P[4] = '-') and (P[7] = '-')) or
-          (((L = 19) or (L = 23)) and
-           (P[4] = '-') and (P[10] = 'T')) then
+           (P[4] = '-') and
+           (P[7] = '-')) or
+          (((L = 19) or
+            (L = 23)) and
+           (P[4] = '-') and
+           (P[10] = 'T')) then
   begin
     Iso8601ToDateTimePUtf8CharVar(P, L, Value);
     result := PInt64(@Value)^ <> 0;
@@ -2037,7 +2053,8 @@ var
 begin
   result := Iso8601ToTimeLogPUtf8Char(P, L) <> 0;
   // the TTimeLog encoding of midnight without a date is zero, not an error
-  if not result and (P <> nil) then
+  if not result and
+     (P <> nil) then
     result := _Iso8601DecodeTime(P, L, t);
 end;
 
@@ -4469,8 +4486,10 @@ begin
       inc(L);
   if L = 0 then
     exit;
-  if (P[0] = 'T') or (L = 2) or
-     ((L >= 3) and (P[2] = ':')) then
+  if (P[0] = 'T') or
+     (L = 2) or
+     ((L >= 3) and
+      (P[2] = ':')) then
   begin
     if _Iso8601DecodeTime(P, L, t) then
       result := (t.H shl 12) + (t.M shl 6) + t.S; // t.MS is ignored
@@ -4502,7 +4521,8 @@ begin
     else
       v := v * 10 + b;
     result := Int64(v) shl 26;  // store YYYY
-    if (L > 4) and (P[4] in ['-', '/']) then
+    if (L > 4) and
+       (P[4] in ['-', '/']) then
     begin
       inc(P);
       dec(L);
@@ -4518,7 +4538,8 @@ begin
         result := 0;
         exit;
       end;
-      if (L > 6) and (P[6] in ['-', '/']) then
+      if (L > 6) and
+         (P[6] in ['-', '/']) then
       begin
         inc(P);
         dec(L);
@@ -4528,8 +4549,10 @@ begin
         // YYYYMMDD
         v := ord(P[6]) * 10 + ord(P[7]) - (48 + 480 + 1); // Day 1..31 -> 0..30
         if (v <= 30) and
-           ((L = 8) or (L = 14) or
-            ((L > 8) and (P[8] in [' ', 'T']))) then
+           ((L = 8) or
+            (L = 14) or
+            ((L > 8) and
+             (P[8] in [' ', 'T']))) then
           inc(result, v shl 17)
         else
         begin
@@ -4544,7 +4567,8 @@ begin
         ContainsNoTime^ := true;
       exit;
     end;
-    if (L = 14) and (P[8] in ['0'..'9']) then
+    if (L = 14) and
+       (P[8] in ['0'..'9']) then
     begin
       // Legacy compact YYYYMMDDhhmmss (without 'T').
       if not _Iso8601DecodeTime(@P[8], 6, t) then
