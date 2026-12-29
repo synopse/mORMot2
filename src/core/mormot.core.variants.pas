@@ -7611,9 +7611,9 @@ begin
   else
     if Doc^.Has(dvoJsonParseDoNotGuessCount) then
       if IsObject then
-        result := 4
+        result := 2  // TDynArrayRec header is already 2 pointers long
       else
-        result := 8
+        result := 4
     else
     begin
       P := Get.Json;
