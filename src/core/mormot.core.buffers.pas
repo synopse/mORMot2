@@ -4297,6 +4297,8 @@ begin
   begin
     pi^ := VarUInt64;
     dec(n);
+    if n = 0 then
+      exit;
     diff := VarUInt32;
     if diff <> 0 then
     begin
@@ -4988,11 +4990,11 @@ begin
   if DataLayout in [wkOffsetU, wkOffsetI] then
   begin
     fPos := PtrUInt(ToVarUInt32(vp, @fBuffer^[fPos])) - PtrUInt(fBuffer);
-    diff := Values^[1] - vp;
-    inc(PInteger(Values));
     dec(ValuesCount);
     if ValuesCount = 0 then
       exit;
+    diff := Values^[1] - vp;
+    inc(PInteger(Values));
     if diff > 0 then
     begin
       for i := 1 to ValuesCount - 1 do
@@ -5092,11 +5094,11 @@ begin
   begin
     fBuffer^[fPos] := ord(wkOffset64);
     fPos := PtrUInt(ToVarUInt64(PI^[0], @fBuffer^[fPos + 1])) - PtrUInt(fBuffer);
-    diff := PI^[1] - PI^[0];
-    inc(PByte(PI), 8);
     dec(ValuesCount);
     if ValuesCount = 0 then
       exit;
+    diff := PI^[1] - PI^[0];
+    inc(PByte(PI), 8);
     if (diff > 0) and
        (diff < MaxInt) then
     begin

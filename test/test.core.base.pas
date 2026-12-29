@@ -7367,6 +7367,35 @@ procedure TTestCoreBase.Integers;
     Includes64;
   end;
 
+  procedure CheckOneOffset;
+  var
+    one, values: TInt64DynArray;
+    bin: RawByteString;
+    r: TFastReader;
+    w: TBufferWriter;
+    buf: TTemp16;
+  begin
+    SetLength(one, 1);
+    one[0] := 7000000000;
+    w := TBufferWriter.Create(TRawByteStringStream, @buf, SizeOf(buf));
+    try
+      w.WriteVarUInt64DynArray(one, 1, {offset=}true);
+      w.WriteVarUInt32(21);
+      w.WriteVarUInt32(97);
+      bin := w.FlushTo;
+    finally
+      w.Free;
+    end;
+    r.Init(bin);
+    CheckEqual(r.ReadVarUInt64Array(values), 1, 'one offset');
+    CheckEqual(values[0], one[0]);
+    CheckEqual(r.VarUInt32, 21, 'next value');
+    Check(not r.EOF);
+    if not r.EOF then
+      CheckEqual(r.VarUInt32, 97);
+    Check(r.EOF);
+  end;
+
   procedure CheckLeb(const hex: RawUtf8; expected: Int64);
   var
     bin, encoded: RawByteString;
@@ -7726,6 +7755,7 @@ begin
   CheckEqual(length(i32), 2);
   CheckEqual(i32[0], 1);
   CheckEqual(i32[1], 2);
+  CheckOneOffset;
   // validate signed LEB128 as used by DWARF/DuckDB/Quack/WebAssembly
   CheckLeb('00', 0);
   CheckLeb('01', 1);
