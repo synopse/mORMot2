@@ -4268,6 +4268,13 @@ begin
   CheckEqual(DNToCN('dc=ad,dc=company,dc=it'), 'ad.company.it');
   CheckEqual(DNToCN('cn=foo, ou=bar'), '/bar/foo');
   CheckEqual(NormalizeDN('cn=foo, ou = bar'), 'CN=foo,OU=bar');
+  // the values are kept, and not escaped as in a canonical name
+  u := 'CN=Smith\, John,OU=St. Louis,DC=xyz,DC=local';
+  CheckEqual(NormalizeDN(
+    'cn=Smith\, John, ou = St. Louis, dc=xyz, dc=local'), u);
+  CheckEqual(DNToCN(u), 'xyz.local/St\. Louis/Smith, John');
+  u := 'CN=Smith\2c John,CN=#0C03426F62,CN=a+OU=b,OU=\#1 \\ a/b,DC=xyz';
+  CheckEqual(NormalizeDN(u), u);
   Check(ParseDn('dc=ad, dc=company, dc = it', dn));
   CheckEqual(length(dn), 3);
   CheckEqual(dn[0].Name, 'dc');
