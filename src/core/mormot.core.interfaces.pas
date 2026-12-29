@@ -119,8 +119,8 @@ type
   // - vIsDynArrayString is set for ValueType=imvDynArray of string values
   // - vIsInterfaceJson is set for an interface with custom JSON serializers
   // - vIsOnStack is set when the Value is to be located on stack
-  // - vIsHFA is set for Homogeneous Floating-point Aggregate records (at most
-  // four continuous floating point members on SYSVABI) - pointless on x86
+  // - vIsHFA is set for a Homogeneous Floating-point Aggregate record passed by
+  // value, i.e. up to four single or double, with FPC on 64-bit POSIX
   // - vIsHfaSingle is set if the vIsHFA members are single and not double
   // - vIsFpFirst is set for a reValMixedRegs record if its first 8 bytes are in
   // the FPRegisterIdent register, and the next bytes in RegisterIdent
@@ -4158,6 +4158,7 @@ begin
 end;
 
 type
+  {$ifdef RECORDBYVALUE}
   // the kind of register expected by 8 bytes of a record - mcInteger wins
   TMemberClass = (
     mcNone,
@@ -4170,8 +4171,10 @@ type
     FpCount: integer;   // number of FpType members
     NotHfa: boolean;    // has another type of member
     InMemory: boolean;  // has a member which should not be in a register
+    Unknown: boolean;   // has a member with no RTTI, or a x87 value
     Half: array[0..1] of TMemberClass;
   end;
+  {$endif RECORDBYVALUE}
 
   // the next free registers, when locating the parameters of one method
   TParamLocator = record
@@ -4180,8 +4183,12 @@ type
     {$ifdef HAS_FPREG}
     FpReg: integer; // unused on Win64 x64, where FP registers follow Reg
     {$endif HAS_FPREG}
+    {$ifdef RECORDBYVALUE}
     Rec: TRecordClassifier; // of the current imvRecord
+    {$endif RECORDBYVALUE}
   end;
+
+{$ifdef RECORDBYVALUE}
 
 procedure ClassifyMember(var rec: TRecordClassifier; info: PRttiInfo;
   offset: PtrInt);
@@ -4193,46 +4200,54 @@ var
 begin
   size := 0;
   mc := mcInteger;
-  if info <> nil then // nil if Delphi has not enough RTTI
-    case info^.Kind of
-      rkRecord:
+  case info^.Kind of
+    rkRecord:
+      begin
+        fields := info^.RecordFieldsLayout;
+        p := pointer(fields);
+        for i := 1 to length(fields) do
         begin
-          fields := info^.RecordFieldsLayout;
-          p := pointer(fields);
-          for i := 1 to length(fields) do
-          begin
-            ClassifyMember(rec, p^.TypeInfo, offset + PtrInt(p^.Offset));
-            inc(p);
-          end;
-          exit;
+          ClassifyMember(rec, p^.TypeInfo, offset + PtrInt(p^.Offset));
+          inc(p);
         end;
-      rkArray:
-        begin
-          info := info^.ArrayItemTypeExtended(count, size);
-          for i := 0 to count - 1 do
-            ClassifyMember(rec, info, offset + i * (size div count));
-          exit;
-        end;
-      rkFloat:
-        begin
-          size := info^.RttiSize;
-          if info^.RttiFloat in [rfSingle, rfDouble] then
-            mc := mcFp
-          else if info^.RttiFloat = rfExtended then
-            size := 0; // x87 value
-        end;
-      rkSet:
-        begin
-          size := info^.RttiSize;
-          if size > 4 then
-            size := 0; // stored by FPC as 32 bytes
-        end;
-      rkSString
-      {$ifdef FPC}, rkObject{$endif}:
-        ; // always in memory
-    else
+        exit;
+      end;
+    rkArray:
+      begin
+        info := info^.ArrayItemTypeExtended(count, size);
+        for i := 0 to count - 1 do
+          ClassifyMember(rec, info, offset + i * (size div count));
+        exit;
+      end;
+    rkFloat:
+      begin
+        size := info^.RttiSize;
+        if info^.RttiFloat in [rfSingle, rfDouble] then
+          mc := mcFp
+        else if info^.RttiFloat = rfExtended then
+          mc := mcNone; // x87 value
+      end;
+    rkSet:
+      begin
+        size := info^.RttiSize;
+        if size > 4 then
+          size := 0; // stored by FPC as 32 bytes
+      end;
+    rkSString,
+    rkObject:
+      ; // always in memory
+  else
+    begin
       size := info^.RttiSize;
+      if size = 0 then
+        mc := mcNone; // e.g. rkUnknown for any bitpacked record or array
     end;
+  end;
+  if mc = mcNone then
+  begin
+    rec.Unknown := true;
+    exit;
+  end;
   // check if all members have the very same floating-point type
   if (mc = mcFp) and
      ((rec.FpType = nil) or
@@ -4255,36 +4270,36 @@ begin
         rec.Half[i] := mc;
 end;
 
-procedure ClassifyRecord(var rec: TRecordClassifier;
-  a: PInterfaceMethodArgument);
-begin
-  FillCharFast(rec, SizeOf(rec), 0);
-  if a^.ArgRtti.Size > 4 * SizeOf(double) then
-    exit; // too big for any register
-  ClassifyMember(rec, a^.ArgRtti.Info, 0);
-  if rec.NotHfa or
-     not (rec.FpCount in [1 .. 4]) or
-     (rec.FpType^.RttiSize * rec.FpCount <> a^.ArgRtti.Size) then
-    exit;
-  include(a^.ValueKindAsm, vIsHFA); // e.g. record x, y: double end;
-  if rec.FpType^.RttiFloat = rfSingle then
-    include(a^.ValueKindAsm, vIsHfaSingle);
-end;
-
-{$ifdef RECORDBYVALUE}
 function RecordIsByValue(var rec: TRecordClassifier;
   a: PInterfaceMethodArgument): boolean;
 begin
+  FillCharFast(rec, SizeOf(rec), 0);
   result := (a^.ValueDirection = imdConst) and
             (a^.ArgRtti.Kind = rkRecord) and // not for rkArray or rkObject
-            {$ifdef ABIA64}
-            ((a^.ArgRtti.Size <= 16) or
-             (vIsHFA in a^.ValueKindAsm));
-            {$else}
-            (a^.ArgRtti.Size <= 16) and
-            not rec.InMemory;
-            {$endif ABIA64}
+            (a^.ArgRtti.Size <= {$ifdef ABIA64} 32 {$else} 16 {$endif});
+  if not result then
+    exit;
+  ClassifyMember(rec, a^.ArgRtti.Info, 0);
+  if not rec.NotHfa and
+     (rec.FpCount in [1 .. 4]) and
+     (rec.FpType^.RttiSize * rec.FpCount = a^.ArgRtti.Size) then
+  begin
+    include(a^.ValueKindAsm, vIsHFA); // e.g. record x, y: double end;
+    if rec.FpType^.RttiFloat = rfSingle then
+      include(a^.ValueKindAsm, vIsHfaSingle);
+  end;
+  {$ifdef ABIA64}
+  result := (a^.ArgRtti.Size <= 16) or
+            (vIsHFA in a^.ValueKindAsm);
+  if rec.NotHfa then
+    rec.Unknown := false; // only the size matters
+  {$else}
+  result := not rec.InMemory;
+  if rec.InMemory then
+    rec.Unknown := false; // always passed by reference
+  {$endif ABIA64}
 end;
+
 {$endif RECORDBYVALUE}
 
 procedure ParamToStack(var loc: TParamLocator; a: PInterfaceMethodArgument);
@@ -4420,15 +4435,12 @@ begin
   // https://developer.apple.com/documentation/xcode/
   //    writing-arm64-code-for-apple-platforms#Pass-arguments-to-functions-correctly
   // "arguments may consume slots on the stack that are not multiples of 8 bytes"
-  // - but a const variant or record > 16 bytes (not HFA) is passed by
-  // reference, i.e. as a pointer on the stack
-  // - smaller or HFA records are passed by value, with an alignment which is
-  // not part of the RTTI, so are not supported and will raise later
+  // - but anything passed by reference is a pointer on the stack, e.g. a const
+  // variant or a big record, or any const record with Delphi
+  // - FPC passes smaller or HFA records by value, with an alignment which is
+  // not part of the RTTI, so they are not supported and will raise later
   if (a^.ValueDirection = imdConst) and
-     (not (vPassedByReference in a^.ValueKindAsm) or
-      ((a^.ValueType = imvRecord) and
-       ((a^.ArgRtti.Size <= 16) or
-        (vIsHFA in a^.ValueKindAsm)))) then
+     not (vPassedByReference in a^.ValueKindAsm) then
     a^.SizeInStack := a^.ArgRtti.Size;
   // - and each argument is aligned to its natural alignment, e.g. an
   // integer (4 bytes) after a boolean (1 byte), or a pointer after an integer
@@ -4760,10 +4772,14 @@ begin
                  a^.ParamName^, POINTERBYTES + 1]);
               // to be fair, both ABIWINX64 and ABISYSVX64 could handle those
               // and transmit them within a register
-            ClassifyRecord(loc.Rec, a);
             {$ifdef RECORDBYVALUE}
             if RecordIsByValue(loc.Rec, a) then
               exclude(a^.ValueKindAsm, vPassedByReference);
+            if loc.Rec.Unknown then
+              EInterfaceFactory.RaiseUtf8(
+                '%.Create: % record has unsupported members (e.g. bitpacked) ' +
+                'in %.% method % parameter: use var instead',
+                [self, a^.ArgTypeName^, fInterfaceName, m^.URI, a^.ParamName^]);
             {$endif RECORDBYVALUE}
           end;
       end;
