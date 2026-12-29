@@ -4247,8 +4247,9 @@ begin
       c := pointer(async.ConnectionFind(h)); // all fPending[] are FastCGI
       if c = nil then
         continue; // this connection has been closed
+      // signed comparison, since fLastRead may be set after NowTix was read
       if (e <= high(expired)) and // any other at the next second
-         (cardinal(NowTix) - c.fLastRead >= cardinal(fTimeoutSec) * 1000) then
+         (integer(cardinal(NowTix) - c.fLastRead) >= fTimeoutSec * 1000) then
       begin
         expired[e] := h;
         inc(e);
