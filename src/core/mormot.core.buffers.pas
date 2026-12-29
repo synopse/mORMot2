@@ -1182,6 +1182,9 @@ procedure BinToBase64WithMagic(Data: pointer; DataLen: integer;
 // - input ParamValue shall have been checked to match the expected pattern
 procedure Base64MagicDecode(var ParamValue: RawUtf8);
 
+/// just a wrapper around Base64ToBin() for in-place decode of JSON_BASE64_MAGIC_C
+function TryBase64MagicDecode(var ParamValue: RawUtf8): boolean;
+
 /// check and decode '\uFFF0base64encodedbinary' content into binary
 // - this method will check the supplied value to match the expected
 // JSON_BASE64_MAGIC_C pattern, decode and set Blob and return TRUE
@@ -7158,13 +7161,19 @@ begin
 end;
 
 procedure Base64MagicDecode(var ParamValue: RawUtf8);
-var
-  tmp: RawUtf8;
 begin
-  tmp := ParamValue;
-  if not Base64ToBinSafe(PAnsiChar(pointer(tmp)) + 3, length(tmp) - 3,
-          RawByteString(ParamValue)) then
+  if not TryBase64MagicDecode(ParamValue) then
     FastAssignNew(ParamValue);
+end;
+
+function TryBase64MagicDecode(var ParamValue: RawUtf8): boolean;
+var
+  tmp: RawByteString;
+begin
+  result := Base64ToBinSafe(
+              PAnsiChar(pointer(ParamValue)) + 3, length(ParamValue) - 3, tmp);
+  if result then
+    ParamValue := tmp;
 end;
 
 function Base64MagicCheckAndDecode(Value: PUtf8Char; var Blob: RawByteString): boolean;
