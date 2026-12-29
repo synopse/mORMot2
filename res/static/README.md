@@ -198,3 +198,115 @@ In addition:
 
 - Our patches follow the third-party libraries' terms;
 - Our own compilation scripts are published as GPL v3.
+
+## Windows ARM64 and ARM64EC (Experimental)
+
+The separate [`compile-winarm.sh`](compile-winarm.sh) script builds SQLite3
+and zlib for native FPC ARM64 (`aarch64-win64`) and Delphi ARM64EC
+(`arm64ec-win64`). These are different ABIs: their objects and archives must
+not be mixed. The existing Intel/POSIX build and install scripts are unchanged.
+
+### Debian 13 Build Environment
+
+On an x86_64 Debian 13 host, install the standard build tools:
+
+```sh
+sudo apt update
+sudo apt install build-essential bison flex texinfo zlib1g-dev libzstd-dev \
+  ca-certificates curl xz-utils unzip zip patch python3
+```
+
+Install the tested LLVM-MinGW UCRT toolchain into `~/toolchains`:
+
+```sh
+mkdir -p ~/toolchains
+cd ~/toolchains
+curl -fLO https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz
+tar -xf llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz
+```
+
+LLVM-MinGW supplies both the `aarch64-w64-mingw32-clang` and
+`arm64ec-w64-mingw32-clang` compilers. Native FPC additionally needs
+GNU binutils 2.44 for ARM64 COFF import libraries and archives, because
+the tested FPC internal linker cannot consume the LLVM mixed-format
+Kernel32 import archive directly. Build this toolchain separately:
+
+```sh
+cd ~/toolchains
+curl -fLO https://ftp.gnu.org/gnu/binutils/binutils-2.44.tar.xz
+tar -xf binutils-2.44.tar.xz
+mkdir -p build-binutils-winarm
+cd build-binutils-winarm
+../binutils-2.44/configure --target=aarch64-w64-mingw32 \
+  --prefix="$HOME/toolchains/binutils-winarm" \
+  --disable-nls --disable-werror --disable-gprofng
+make -j"$(nproc)"
+make install
+```
+
+No system-wide installation is needed for either toolchain. Adjust the two
+paths at the top of the WinARM script if other versions are installed.
+
+For Pascal testing, use a separate fpcupdeluxe installation in
+`~/fpcuptrunk`: install FPC trunk for the Linux host and its
+AArch64/Win64 cross-compiler and RTL. Keep the stable FPC installation
+in `~/fpcup` for the other targets. Check the cross-compiler with:
+
+```sh
+~/fpcuptrunk/fpc/bin/x86_64-linux/fpc.sh -Paarch64 -Twin64 -i
+```
+
+Delphi ARM64EC compilation and Windows runtime testing require the
+corresponding Delphi compiler on Windows.
+
+### Build and Install
+
+The script shares the existing `build-static/sources` cache and the pinned
+SQLite3 3.55.0 / zlib 1.4 sources and checksums. SQLite3 requires the
+current mORMot `libsqlite3/patchsqlite3.sh`, including its ARM64EC
+timer fix (ARM64EC must use the native AArch64 implementation, not x86
+`rdtsc` inline assembly).
+
+```sh
+cd ~/dev/lib2/res/static
+bash compile-winarm.sh
+bash compile-winarm.sh install
+```
+
+To rebuild just one target or library:
+
+```sh
+bash compile-winarm.sh aarch64-win64
+bash compile-winarm.sh arm64ec-win64 sqlite3
+bash compile-winarm.sh all zlib
+```
+
+Builds are staged under `res/static/build-static/<target>/` with
+compiler, symbol, COFF and SHA256 diagnostics. The `install` command
+checks the recorded checksums and copies the completed library groups
+into the corresponding `static/<target>/` folders. It supports partial
+builds and does not copy logs or intermediate objects.
+
+| Target | SQLite3 | zlib |
+| --- | --- | --- |
+| `static/aarch64-win64` | `sqlite3-winarm.o`, `chkstk.S.obj`, `libkernel32-fpc.a`, `libucrt-fpc.a` | `libz.a` |
+| `static/arm64ec-win64` | `libsqlite3.a`, `libsqlite3-kernel32.a`, `libsqlite3-ucrt.a` | `libz.a` |
+
+The native SQLite3 object is linked directly by FPC, with the real
+compiler-rt stack probe and conventional GNU import libraries.
+Delphi uses LLVM ARM64EC archives and the corresponding LLVM-MinGW UCRT
+and Kernel32 import libraries. No Intel objconv conversion is used.
+
+### Pascal Validation
+
+Use the matching experimental Pascal units. Define
+`MORMOT_WINARM_SQLITE` and/or `MORMOT_WINARM_ZLIB` in the project
+to enable the corresponding static library. With FPC, specify
+`-Fo<static/aarch64-win64>` and `-Fl<static/aarch64-win64>`;
+with Delphi use `-O<static/arm64ec-win64>` (letter O).
+
+Rebuild the units and run the SQLite3 and zlib probes on Windows ARM,
+then the relevant database, encryption, compression and ZIP regression
+tests. Successful C builds and Pascal links do not establish runtime
+compatibility. Libdeflate, QuickJS, Lizard and ARMv8 assembly acceleration
+are not enabled by this script.
