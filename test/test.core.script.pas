@@ -332,6 +332,18 @@ begin
     finally
       engine.Free;
     end;
+    // one engine per thread, recreated when ContentVersion changes
+    try
+      engine := manager.ThreadSafeEngine as TQuickJSEngine;
+      res := engine.Evaluate('6 * 7');
+      CheckEqual(integer(res), 42, 'thread engine');
+      Check(manager.ThreadSafeEngine = engine, 'same engine');
+      manager.ContentVersion := 1;
+      engine := manager.ThreadSafeEngine as TQuickJSEngine;
+      CheckEqual(engine.ContentVersion, 1, 'new engine');
+    finally
+      manager.Engines.Clear; // before manager.Free
+    end;
   finally
     manager.Free;
   end;
