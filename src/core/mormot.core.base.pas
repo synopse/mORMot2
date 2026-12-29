@@ -14661,7 +14661,7 @@ begin
       soBeginning:
         result := Offset;
       soEnd:
-        result := size - Offset;
+        result := size + Offset;
     else
       result := Position + Offset; // soCurrent
     end;
