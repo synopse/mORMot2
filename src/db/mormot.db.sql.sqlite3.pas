@@ -791,6 +791,8 @@ begin
       fDB.Lock;
     try
       result := fStatement.Step = SQLITE_ROW;
+      if not result then
+        fStatement.Reset; // macOS system library has no automatic reset
     finally
       fDB.UnLock;
     end;
