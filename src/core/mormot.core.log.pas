@@ -1924,7 +1924,6 @@ type
     procedure LoadFromMap(AverageLineLength: integer = 32); override;
     procedure CleanLevels;
     procedure RecomputeTime(p: PSynLogFileProc);
-    function ComputeProperTime(start: PSynLogFileProc): PSynLogFileProc;
     /// compute fLevels[] + fLogProcNatural[] for each .log line during initial reading
     procedure ProcessOneLine(LineBeg, LineEnd: PUtf8Char); override;
     /// called by LogProcSort method
@@ -8059,45 +8058,6 @@ begin // only called when out-of-range '99.xxx.xxx' was written in sllLeave
   until false;
 end;
 
-function TSynLogFile.ComputeProperTime(start: PSynLogFileProc): PSynLogFileProc;
-var
-  ndx: PtrInt;
-  thd: cardinal;
-begin
-  result := start;
-  result^.ProperTime := result^.Time;
-  ndx := result^.Index;
-  if fThreads <> nil then
-    thd := fThreads[ndx] // will only check sllEnter/sllLeave in this thread
-  else
-    thd := 0;
-  repeat
-    inc(ndx);
-    if ndx = fCount then
-      break;
-    if (thd = 0) or
-       (fThreads[ndx] = thd) then
-      case fLevels[ndx] of
-        sllEnter:
-          begin
-            inc(result);
-            result := ComputeProperTime(result);
-          end;
-        sllLeave:
-          begin
-            while PtrUInt(result) > PtrUInt(start) do
-            begin
-              if (thd = 0) or
-                 (fThreads[result^.Index] = thd) then
-                dec(start^.ProperTime, result^.ProperTime);
-              dec(result);
-            end;
-            break;
-          end;
-      end;
-  until false;
-end;
-
 function StrPosILen(P, PEnd: PUtf8Char; SearchUp: PAnsiChar): PUtf8Char;
 var
   tab: PNormTable;
@@ -8282,12 +8242,12 @@ begin
       if fp^.Time >= 99000000 then
         // 99.xxx.xxx means over range -> compute fp^.Time from nested calls
         RecomputeTime(fp);
-      inc(fp);
-    end;
-    fp := pointer(fLogProcNatural);
-    while PtrUInt(fp) < PtrUInt(fpe) do
-    begin
-      fp := ComputeProperTime(fp);
+      i := fp^.ProperTime; // = 1 + index of the caller, from ProcessOneLine()
+      fp^.ProperTime := fp^.Time;
+      if i <> 0 then
+        // Time includes all nested calls, but is 0 if there was no sllLeave
+        with fLogProcNatural[i - 1] do
+          dec(ProperTime, MinPtrUInt(ProperTime, fp^.Time));
       inc(fp);
     end;
     LogProcMerged := false; // set LogProp[]
@@ -8454,6 +8414,7 @@ end;
 procedure TSynLogFile.ProcessOneLine(LineBeg, LineEnd: PUtf8Char);
 var
   thread: PtrUInt;
+  n: PtrInt;
   MS: integer;
   L: TSynLogLevel;
   p: PCardinalArray;
@@ -8549,6 +8510,12 @@ begin
         // but is needed as such for any AddInMemoryLine() appended row
         fLogProcNatural[fLogProcNaturalCount].Index := fCount - 1;
         // fLogProcNatural[].### fields will be set later during parsing
+        n := fLogProcStackCount[thread] - 2; // position of the caller, if any
+        if (n >= 0) and
+           (fAppendedLinesCount = 0) then
+          // = 1 + index of the caller, until LoadFromMap() computes ProperTime
+          fLogProcNatural[fLogProcNaturalCount].ProperTime :=
+            fLogProcStack[thread][n] + 1;
         inc(fLogProcNaturalCount);
       end;
     sllLeave:

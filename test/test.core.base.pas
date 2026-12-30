@@ -15013,6 +15013,47 @@ procedure TTestCoreBase.Debugging;
     end;
   end;
 
+  procedure TestProperTime;
+  const
+    THREAD1 = '20260213 16410200  !  ';
+    THREAD2 = '20260213 16410200  "  ';
+    PROPER: array[0 .. 9] of integer = (
+      4000, 5000, 2000, 1000, 2000, 0, 2000, 0, 0, 0);
+  var
+    log: TSynLogFile;
+    source: RawUtf8;
+    i: PtrInt;
+  begin
+    source := 'test.exe 1.0.0 (2026-02-13 16:41:00)'#13#10 +
+      'Host=Test User=Test CPU=1 OS=0 Wow64=0 Freq=1000000'#13#10 +
+      'TSynLog 2.0 2026-02-13T16:41:00'#13#10#13#10 +
+      THREAD1 + '+    Invoice'#13#10 +
+      THREAD2 + '+    Refund'#13#10 +
+      THREAD1 + '+    '#9'Line'#13#10 +
+      THREAD1 + '+    '#9#9'Tax'#13#10 +
+      THREAD1 + '-    '#9#9'00.001.000'#13#10 +
+      THREAD1 + '-    '#9'00.003.000'#13#10 +
+      THREAD2 + '-    00.005.000'#13#10 +
+      THREAD1 + '+    '#9'Total'#13#10 +
+      THREAD1 + '-    '#9'00.002.000'#13#10 +
+      THREAD1 + '-    00.009.000'#13#10 +
+      THREAD1 + '+    Report'#13#10 + // still running
+      THREAD1 + '+    '#9'Page'#13#10 +
+      THREAD1 + '-    '#9'00.002.000'#13#10 +
+      THREAD2 + '+    Backup'#13#10 + // three nested methods still running
+      THREAD2 + '+    '#9'Dump'#13#10 +
+      THREAD2 + '+    '#9#9'Write'#13#10;
+    log := TSynLogFile.Create(pointer(source), length(source));
+    try
+      if CheckEqual(log.LogProcCount, length(PROPER)) then
+        for i := 0 to high(PROPER) do
+          CheckEqual(log.LogProc[i].ProperTime, PROPER[i],
+            log.EventText[log.LogProc[i].Index]);
+    finally
+      log.Free;
+    end;
+  end;
+
   procedure TestPlainText;
   var
     log: TSynLogFileView;
@@ -15514,6 +15555,7 @@ begin
   // validate TSynLogFile
   TestLiveAppendedLines;
   TestPlainText;
+  TestProperTime;
   TestNoProcNoEvent;
   TestZonedLayout;
   TestSaveToExeSigned;
