@@ -7068,6 +7068,7 @@ procedure TTestCoreProcess._TDocVariantArrayDataSet;
 var
   rows: TVariantDynArray;
   ds: TDocVariantArrayDataSet;
+  ft: TSqlDBFieldType;
   id: Int64;
 
   procedure CheckInvalidCount(count: integer);
@@ -7165,6 +7166,24 @@ begin
     CheckEqual(ds.Fields[1].AsInteger, 123);
   finally
     ds.Free;
+  end;
+  rows[1] := _JsonFast('{"id":2,"n":"none"}');  // not a number
+  rows[6] := _JsonFast('{"n":3.14159,"id":7}'); // stored as text
+  for ft := mormot.db.core.ftDouble to mormot.db.core.ftCurrency do
+  begin
+    ds := VariantsToDataSet(nil, rows, length(rows), ['n'], [ft]);
+    try
+      ds.First;
+      CheckSame(ds.Fields[0].AsFloat, 10);
+      ds.Next;
+      Check(ds.Fields[0].IsNull);
+      Check(ds.Locate('id', 6, []));
+      CheckSame(ds.Fields[0].AsFloat, 6.5);
+      ds.Next;
+      CheckSame(ds.Fields[0].AsFloat, 3.14159);
+    finally
+      ds.Free;
+    end;
   end;
   // the positional hint and name fallback must agree on case sensitivity
   rows[0] := _Json('{"Id":1,"name":"a"}', JSON_FAST + [dvoNameCaseSensitive]);
