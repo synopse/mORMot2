@@ -1343,17 +1343,16 @@ begin
     result := fMarkAllowed and
               (fMarked <> nil) and
               Marked[Row] and
-              (GetBitsCount(fMarked[0], RowCount) = 1);
+              (GetBitsCount(fMarked[0], Table.RowCount) = 1);
 end;
 
 function TOrmTableToGrid.GetMarkedTotalCount: integer;
 begin
-  with TDrawGrid(Owner) do
-    if not fMarkAllowed or
-       (fMarked = nil) then
-      result := 0
-    else
-      result := GetBitsCount(fMarked[0], RowCount);
+  if not fMarkAllowed or
+     (fMarked = nil) then
+    result := 0
+  else
+    result := GetBitsCount(fMarked[0], Table.RowCount);
 end;
 
 function TOrmTableToGrid.ExpandRowAsString(Row: PtrInt; Model: TOrmModel): string;
