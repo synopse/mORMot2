@@ -32,6 +32,7 @@ uses
   mormot.orm.core,
   {%H-}mormot.orm.rest,
   mormot.orm.mongodb,
+  mormot.rest.server,
   mormot.rest.sqlite3;
 
 const
@@ -332,9 +333,17 @@ begin
   bytes := fClient.BytesTransmitted;
   Coll.Insert(fValues); // insert all values at once
   NotifyTestSpeed('rows inserted', Coll.Count, fClient.BytesTransmitted - bytes);
+  CheckEqual(Coll.Insert([]), 0, 'no document');
   jsonArray := Coll.FindJSON(null, BSONVariant('{_id:0}'));
   CheckEqual(JSONArrayCount(@jsonArray[2]), COLL_COUNT);
   CheckEqual(Hash32(jsonArray), HASH1, 'projection over a collection');
+  try
+    fDB.CollectionOrCreate['in$valid'].Save(fValues[0]);
+    Check(false, 'refused by the server');
+  except
+    on E: EMongoException do
+      Check(BSONVariantType.IsOfKind(fValues[0]._id, betObjectID), '_id');
+  end;
 end;
 
 procedure TTestDirect.GracefulReconnect;
@@ -478,6 +487,7 @@ begin
   Check(fDB <> nil);
   CheckEqual(fDB.Name, DB_NAME);
   Check(fMongoClient.ServerBuildInfoNumber <> 0);
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // requires remote ORM
   fModel := TSQLModel.Create([TOrmOdm]);
   fClient := TSQLRestClientDB.Create(fModel, nil, ':memory:', TSQLRestServerDB);
   fStorageMongoDB := OrmMapMongoDB(TOrmOdm, fClient.Server.OrmInstance, fDB, 'mORMot');
