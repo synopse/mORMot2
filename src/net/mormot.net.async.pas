@@ -1968,7 +1968,7 @@ begin
       end;
       if fWr.Len = 0 then
       begin
-        sock.SetLinger(-1)       // normal close: don't wait for peer
+        sock.SetLinger(-1);      // normal close: don't wait for peer
         sock.ShutdownAndClose({rdwr=}false);
       end
       else
