@@ -6871,6 +6871,54 @@ implementation
   {$include mormot.core.os.windows.inc}
 {$endif OSWINDOWS}
 
+// aarch64 shared crc32/crc32c static linking for POSIX or Windows
+// - defined in this unit and not mormot.core.base since CpuFeatures may be
+// eventually set from mormot.core.os InitializeSpecificUnit
+
+{$ifdef ARMV8STATIC}
+
+{$ifdef FPC}
+  {$ifdef OSLINUXANDROID}
+    {$L ..\..\static\aarch64-linux\armv8.o}
+  {$else}
+    {$L ..\..\static\aarch64-win64\armv8.o}
+  {$endif OSLINUXANDROID}
+  // Delphi links the EC archive as per-function external 'lib.a' name 'func'
+{$endif FPC}
+
+function crc32carm64(crc: cardinal; buf: PAnsiChar; len: cardinal): cardinal;
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32carm64'{$endif};
+function crc32arm64(crc: cardinal; buf: PAnsiChar; len: cardinal): cardinal;
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32arm64'{$endif};
+function crc32cby4arm64(crc, value: cardinal): cardinal;
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32cby4arm64'{$endif};
+procedure crc32blockarm64(crc128, data128: PBlock128);
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32blockarm64'{$endif};
+procedure crc32blocksarm64(crc128, data128: PBlock128; count: integer);
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32blocksarm64'{$endif};
+
+procedure InitArmV8Crc;
+const
+  probe: cardinal = 1;
+begin
+  if ahcCrc32 in CpuFeatures then
+    try
+      // probe instruction availability only; known-answer tests are external
+      crc32cby4arm64(0, 1);
+      crc32arm64(0, @probe, SizeOf(probe));
+      crc32           := @crc32arm64;
+      crc32c          := @crc32carm64;
+      crc32cby4       := @crc32cby4arm64;
+      crcblock        := @crc32blockarm64;
+      crcblocks       := @crc32blocksarm64;
+      DefaultHasher   := @crc32carm64;
+      InterningHasher := @crc32carm64;
+    except
+      exclude(CpuFeatures, ahcCrc32);
+    end;
+end;
+{$endif ARMV8STATIC}
+
 
 { ****************** Some Cross-System Type and Constant Definitions }
 
@@ -14432,6 +14480,9 @@ begin
   GlobalCriticalSection.Init;
   ConsoleCriticalSection.Init;
   // main initialization sub-functions
+  {$ifdef ARMV8STATIC}
+  InitArmV8Crc;
+  {$endif ARMV8STATIC}
   InitializeSpecificUnit; // in mormot.core.os.posix/windows.inc files
   InitializeProcessInfo;  // cross-platform info - e.g. User/Host + Executable
   // setup some constants

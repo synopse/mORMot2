@@ -1891,7 +1891,7 @@ SYSV aarch64:
     {$endif OSANDROID}
   {$endif ABIA32}
   {$ifdef ABIA64}
-    {$if defined(OSANDROID) or defined(OSDARWIN)}
+    {$if defined(OSANDROID) or defined(OSDARWIN) or defined(WINARMDELPHI)}
       // Delphi's LLVM aarch64 compiler follows AAPCS64 and passes a by-ref
       // result in the dedicated X8 register, so it does not consume X1 as FPC
       // does: the external aarch64fakestub (assembled from delphi-aarch64.s)
@@ -1900,7 +1900,7 @@ SYSV aarch64:
       // - the very same code is used as ELF for Android and as Mach-O for iOS
       // - macOS aarch64 links the very same Mach-O code (delphi-macos-arm64.o:
       // delphi-ios-arm64.o with LC_BUILD_VERSION retargeted to macOS 11.0)
-      // - Windows aarch64 would need its own object: not done yet
+      // - Windows ARM64EC uses native static VMT entries and SEH unwind info
       {$define DELPHI_AARCH64_RESULT_X8}
       // iOS terminates an app which runs code it wrote itself, so the VMT
       // entry points come compiled in (aarch64fakethunks) instead of JITted
@@ -5242,14 +5242,16 @@ exports
 const
   // the same code, one object per binary format and platform
   AARCH64OBJ =
-    {$if defined(OSANDROID)}
-      '../../res/static/delphillvm/delphi-android-arm64.o'  // ELF
+    {$if defined(WINARMDELPHI)}
+      'libdelphillvm.a' // native ARM64EC COFF
+    {$elseif defined(OSANDROID)}
+      '../../static/aarch64-android/delphi-android-arm64.o'  // ELF
     {$elseif defined(IOSSIMULATOR)}
-      '../../res/static/delphillvm/delphi-iossim-arm64.o'   // Mach-O
+      '../../static/aarch64-iossim/delphi-iossim-arm64.o'   // Mach-O
     {$elseif not defined(IOS)}
-      '../../res/static/delphillvm/delphi-macos-arm64.o'    // Mach-O macOS
+      '../../static/aarch64-darwin/delphi-macos-arm64.o'    // Mach-O macOS
     {$else}
-      '../../res/static/delphillvm/delphi-ios-arm64.o'      // Mach-O
+      '../../static/aarch64-ios/delphi-ios-arm64.o'      // Mach-O
     {$ifend};
 
 procedure aarch64fakestub; external AARCH64OBJ
@@ -5294,7 +5296,7 @@ exports
   DelphiArmFakeCall name 'fakecall';
 
 const
-  ARMOBJ = '../../res/static/delphillvm/delphi-android-arm.o'; // ELF
+  ARMOBJ = '../../static/arm-android/delphi-android-arm.o'; // ELF
 
 procedure armfakestub; external ARMOBJ
   name 'armfakestub';
@@ -5321,7 +5323,7 @@ function FakeThunkBase: pointer; cdecl; external ARMOBJ
 {$ifdef ABIX64}
 
 {$ifdef FPC_TEST}
-  {$L ../../res/static/delphillvm/delphi-linux-x64.o}
+  {$L ../../static/x86_64-linux/delphi-linux-x64.o}
   {$define NOASMBLOCK} // for testing with FPC
 {$endif FPC}
 
@@ -5340,7 +5342,7 @@ exports
 {$endif ISDELPHI}
 
 procedure x64FakeStub; external
-{$ifdef ISDELPHI} '../../res/static/delphillvm/delphi-linux-x64.o' {$endif}
+{$ifdef ISDELPHI} '../../static/x86_64-linux/delphi-linux-x64.o' {$endif}
   name 'x64fakestub';
 
 {$else}
@@ -7599,6 +7601,12 @@ asmcall_end:
 end;
 {$else}
 {$ifdef DELPHI_AARCH64_RESULT_X8}
+{$ifdef WINARMDELPHI}
+{$if MAX_EXECSTACK > 192}
+  {$message fatal 'delphi-aarch64.s: increase EXECSTACK'}
+{$ifend}
+// Only native ARM64EC method addresses may be passed to CallMethod.
+{$endif WINARMDELPHI}
 procedure CallMethod(var Args: TCallMethodArgs); external
   AARCH64OBJ name 'aarch64callmethod';
 {$else}
@@ -7614,7 +7622,7 @@ end;
 
 {$ifdef NOASMBLOCK}
 procedure CallMethod(var Args: TCallMethodArgs); external
-  {$ifdef ISDELPHI} '../../res/static/delphillvm/delphi-linux-x64.o' {$endif}
+  {$ifdef ISDELPHI} '../../static/x86_64-linux/delphi-linux-x64.o' {$endif}
   name 'x64callmethod';
 {$else}
 

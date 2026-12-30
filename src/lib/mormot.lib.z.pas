@@ -12,8 +12,7 @@ unit mormot.lib.z;
    - Low-Level libdeflate in-memory Compression Library
    - Simple Wrapper Functions for Deflate/ZLib Process
 
-  FPC Intel-Linux and Win32 use the faster libdeflate for in-memory compression
-  Note: when compiling on i386-linux .so library, define NOLIBDEFLATESTATIC
+  Most common targets use the faster libdeflate for in-memory compression
 
   *****************************************************************************
 
@@ -29,41 +28,39 @@ interface
      not defined(ZLIBEXT)}
 
   // select best known choice if not overriden for the whole project
-  {$ifdef FPC}
-    {$ifdef OSWINDOWS}
-      {$ifdef CPUINTEL}
-        {$define ZLIBSTATIC} // FPC Win32 Win64: we supply our static .o
-      {$else}
-        {$define ZLIBPAS}    // aarch64-win64: no static yet
-      {$endif CPUINTEL}
+  {$if defined(OSWINARM)}
+    {$define ZLIBSTATIC}
+  {$elseif defined(FPC)}
+    {$ifdef MORMOT_FPC_STATIC}
+      {$define ZLIBSTATIC} // bundled Z_SOLO zlib: no system libz dependency
     {$else}
-      {$ifdef OSANDROID}
-        {$define ZLIBPAS}  // FPC Android: paszlib (Alf reported problems)
+      {$if defined(OSWINDOWS) or defined(OSANDROID)}
+        {$define ZLIBPAS}
       {$else}
-        {$ifdef CPUARM}
-          {$define ZLIBSTATIC} // use our static/arm-linux/libz.a for FPC
-        {$else}
-          {$define ZLIBEXT}  // FPC other POSIX: system's libz.so
-        {$endif CPUARM}
-      {$endif OSANDROID}
-    {$endif OSWINDOWS}
-  {$else not FPC}
-    {$ifdef WIN32}
-      {$define ZLIBSTATIC} // Delphi Win32: our static .obj
+        {$define ZLIBEXT}
+      {$ifend}
+    {$endif MORMOT_FPC_STATIC}
+  {$else}
+    {$if defined(OSWINTEL) and not defined(NOLIBCSTATIC)}
+      {$define ZLIBSTATIC} // Delphi Win32/Win64: our static objects
+      {$define LIBDEFLATESTATIC}
     {$else}
       {$define ZLIBRTL}    // system.zlib.pas from Delphi RTL is good enough
-    {$endif WIN32}
-  {$endif FPC}
+    {$ifend}
+  {$ifend}
 
 {$ifend}
 
 
-{.$define LIBDEFLATESTATIC}
-// you may try to enable it e.g. for arm/aarch64-linux (not tested yet)
-
 {$ifdef NOLIBDEFLATESTATIC} // override mormot.defines.inc default support
   {$undef LIBDEFLATESTATIC}
 {$endif NOLIBDEFLATESTATIC}
+
+// Delphi links all public symbols in an OMF object into this unit.
+// Keep zlib's checksum entry points external, even with libdeflate enabled.
+{$if defined(ZLIBSTATIC) and defined(OSWINTEL)}
+  {$define ZLIBDELPHISTATIC}
+{$ifend}
 
 uses
   sysutils,
@@ -105,9 +102,14 @@ type
   {$endif ZLIBEXT}
 
   {$ifdef ZLIBSTATIC}
-  // our statically linked library expects 32-bit long/crc even on FPC Win64
+  // C unsigned long is 32-bit on Windows, pointer-sized on POSIX.
+  // This is the z_stream ABI, not the width of the CRC polynomial.
+  {$ifdef OSWINDOWS}
   TZLong = cardinal;
-  TZCRC = cardinal;
+  {$else}
+  TZLong = PtrUInt;
+  {$endif OSWINDOWS}
+  TZCRC = TZLong;
   {$define ZLIBC}
   {$endif ZLIBSTATIC}
 
@@ -189,16 +191,22 @@ type
 /// compute the crc32 checksum of the supplied memory buffer
 // - can use the much faster libdeflate (16GB/s) instead of plain zlib (800MB/s)
 function crc32(crc: TZCRC; buf: pointer; len: cardinal): TZCRC;
-  {$ifdef LIBDEFLATESTATIC} inline; {$else}
-  {$ifdef ZLIBEXT} cdecl; {$else} {$ifdef ZLIBSTATIC} cdecl; {$else}
-    {$ifdef FPC} inline; {$endif} {$endif} {$endif} {$endif}
+  {$if defined(LIBDEFLATESTATIC) and not defined(ZLIBDELPHISTATIC)}
+    {$ifdef HASINLINE} inline; {$endif}
+  {$else}
+    {$ifdef ZLIBEXT} cdecl; {$else} {$ifdef ZLIBSTATIC} cdecl; {$else}
+      {$ifdef FPC} inline; {$endif} {$endif} {$endif}
+  {$ifend}
 
 /// compute the adler32 checksum of the supplied memory buffer
 // - can use the much faster libdeflate (22GB/s) instead of plain zlib (1.8GB/s)
 function adler32(adler: TZCRC; buf: pointer; len: cardinal): TZCRC;
-  {$ifdef LIBDEFLATESTATIC} inline; {$else}
-  {$ifdef ZLIBEXT} cdecl; {$else} {$ifdef ZLIBSTATIC} cdecl; {$else}
-    {$ifdef FPC} inline; {$endif} {$endif} {$endif} {$endif}
+  {$if defined(LIBDEFLATESTATIC) and not defined(ZLIBDELPHISTATIC)}
+    {$ifdef HASINLINE} inline; {$endif}
+  {$else}
+    {$ifdef ZLIBEXT} cdecl; {$else} {$ifdef ZLIBSTATIC} cdecl; {$else}
+      {$ifdef FPC} inline; {$endif} {$endif} {$endif}
+  {$ifend}
 
 /// compute the maximum potential compressed size of an uncompressed buffer
 function zlibCompressMax(input: PtrUInt): PtrUInt;
@@ -206,7 +214,8 @@ function zlibCompressMax(input: PtrUInt): PtrUInt;
 
 
 const
-  ZLIB_VERSION = '1.2.3'; // conservative API version
+  // the API version used for our static zlib files
+  ZLIB_VERSION = '1.4';
 
   // block methods results
   Z_NO_FLUSH      = 0;
@@ -581,7 +590,7 @@ implementation
 { ****************** Low-Level ZLib Streaming Access }
 
 const
-  z_errmsg: array[0..9] of PAnsiChar = (
+  ZLIB_ERR: array[0..9] of PAnsiChar = (
     'need dictionary',       // Z_NEED_DICT       2
     'stream end',            // Z_STREAM_END      1
     '',                      // Z_OK              0
@@ -598,50 +607,90 @@ begin
   Code := 2 - Code;
   if (Code >= 0) and
      (Code <= 8) then
-    result := z_errmsg[Code]
+    result := ZLIB_ERR[Code]
   else
     result := nil;
 end;
 
 {$ifdef ZLIBSTATIC}
 
-{$ifdef FPC} // we supply our own static zlib files in coff format for Windows
+{$ifdef FPC} // we supply static zlib objects or Windows archives
 
-  {$ifdef WIN32}
-    {$L ..\..\static\i386-win32\deflate.o}
-    {$L ..\..\static\i386-win32\trees.o}
-    {$L ..\..\static\i386-win32\zutil.o}
-    {$L ..\..\static\i386-win32\inffast.o}
-    {$L ..\..\static\i386-win32\inflate.o}
-    {$L ..\..\static\i386-win32\inftrees.o}
-    {$L ..\..\static\i386-win32\adler32.o}
-    {$L ..\..\static\i386-win32\crc32.o}
-  {$endif WIN32}
+  {$ifdef OSWINDOWS}
+    {$ifdef CPUX86}
+      {$linklib ..\..\static\i386-win32\libz.a}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$linklib ..\..\static\x86_64-win64\libz.a}
+    {$endif CPUX64}
+    {$ifdef CPUAARCH64}
+      {$linklib ..\..\static\aarch64-win64\libz.a}
+    {$endif CPUAARCH64}
+  {$endif OSWINDOWS}
+  {$ifdef OSLINUX}
+    {$ifdef CPUX86}
+      {$L ..\..\static\i386-linux\zlib.o}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$L ..\..\static\x86_64-linux\zlib.o}
+    {$endif CPUX64}
+    {$ifdef CPUARM}
+      {$L ..\..\static\arm-linux\zlib.o}
+    {$endif CPUARM}
+    {$ifdef CPUAARCH64}
+      {$L ..\..\static\aarch64-linux\zlib.o}
+    {$endif CPUAARCH64}
+  {$endif OSLINUX}
+  {$ifdef OSFREEBSD}
+    {$ifdef CPUX86}
+      {$L ..\..\static\i386-freebsd\zlib.o}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$L ..\..\static\x86_64-freebsd\zlib.o}
+    {$endif CPUX64}
+  {$endif OSFREEBSD}
+  {$ifdef OSOPENBSD}
+    {$ifdef CPUX86}
+      {$L ..\..\static\i386-openbsd\zlib.o}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$L ..\..\static\x86_64-openbsd\zlib.o}
+    {$endif CPUX64}
+  {$endif OSOPENBSD}
+  {$ifdef OSDARWIN}
+    {$ifdef CPUX86}
+      {$L ..\..\static\i386-darwin\zlib.o}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$L ..\..\static\x86_64-darwin\zlib.o}
+    {$endif CPUX64}
+    {$ifdef CPUAARCH64}
+      {$L ..\..\static\aarch64-darwin\zlib.o}
+    {$endif CPUAARCH64}
+  {$endif OSDARWIN}
+  {$ifdef OSANDROID}
+    {$ifdef CPUX86}
+      {$L ..\..\static\i386-android\zlib.o}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$L ..\..\static\x86_64-android\zlib.o}
+    {$endif CPUX64}
+    {$ifdef CPUARM}
+      {$L ..\..\static\arm-android\zlib.o}
+    {$endif CPUARM}
+    {$ifdef CPUAARCH64}
+      {$L ..\..\static\aarch64-android\zlib.o}
+    {$endif CPUAARCH64}
+  {$endif OSANDROID}
 
-  {$ifdef WIN64}
-    {$L ..\..\static\x86_64-win64\inffast.o}  
-    {$L ..\..\static\x86_64-win64\inftrees.o}
-    {$L ..\..\static\x86_64-win64\inflate.o}
-    {$L ..\..\static\x86_64-win64\deflate.o}
-    {$L ..\..\static\x86_64-win64\trees.o}
-    {$L ..\..\static\x86_64-win64\zutil.o}
-    {$L ..\..\static\x86_64-win64\adler32.o}
-    {$L ..\..\static\x86_64-win64\crc32.o}
-  {$endif WIN64}
+{$else} // Delphi Windows: native static zlib
+{$ifndef WINARMDELPHI}
 
-  {$ifdef CPUARM}
-    {$linklib ../../static/arm-linux/libz.a}
-  {$endif CPUARM}
-
-{$else} // for Delphi Win32 - Delphi 7 has no reliable zlib.pas
-
-  {$L ..\..\static\delphi\zlibdeflate.obj}
-  {$L ..\..\static\delphi\zlibtrees.obj}
-  {$L ..\..\static\delphi\zlibinflate.obj}
-  {$L ..\..\static\delphi\zlibinftrees.obj}
-  {$L ..\..\static\delphi\zlibadler32.obj}
-  {$L ..\..\static\delphi\zlibcrc32.obj}
-  {$L ..\..\static\delphi\zlibinffast.obj}
+  {$ifdef CPUX64}
+    {$L ..\..\static\delphi\zlib.o}
+  {$else}
+    {$L ..\..\static\delphi\zlib.obj}
+  {$endif CPUX64}
 
 // inlined zutil.obj for Delphi Win32
 
@@ -657,41 +706,58 @@ begin
   FreeMem(Block);
 end;
 
-procedure memset(P: pointer; B: integer; count: integer); cdecl;
+function memset(P: pointer; B: integer; count: PtrInt): pointer; cdecl;
 begin
   FillCharFast(P^, count, B);
+  result := P;
 end;
 
-procedure memcpy(dest, source: pointer; count: integer); cdecl;
+function memcpy(dest, source: pointer; count: PtrInt): pointer; cdecl;
 begin
   MoveFast(source^, dest^, count);
+  result := dest;
 end;
 
-procedure _llmod; // this C++ Builder intrisinc is not cdecl
+function memmove(dest, src: pointer; count: PtrInt): pointer; cdecl;
+begin
+  MoveFast(src^, dest^, count);
+  result := dest;
+end;
+
+{$ifdef CPUX86}
+procedure __moddi3;
 asm
-  jmp System.@_llmod
+  jmp mormot.lib.static.moddi3
 end;
+{$else}
+procedure ___chkstk_ms;
+asm
+  .noframe
+  jmp mormot.lib.static.__chkstk_ms
+end;
+{$endif CPUX86}
 
+{$endif WINARMDELPHI}
 {$endif FPC}
 
-function deflate(var strm: TZStream; flush: integer): integer; cdecl; external;
-function deflateEnd(var strm: TZStream): integer; cdecl; external;
-function inflate(var strm: TZStream; flush: integer): integer; cdecl; external;
-function inflateEnd(var strm: TZStream): integer; cdecl; external;
+function deflate(var strm: TZStream; flush: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libz.a'{$endif};
+function deflateEnd(var strm: TZStream): integer; cdecl; external {$ifdef WINARMDELPHI}'libz.a'{$endif};
+function inflate(var strm: TZStream; flush: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libz.a'{$endif};
+function inflateEnd(var strm: TZStream): integer; cdecl; external {$ifdef WINARMDELPHI}'libz.a'{$endif};
 function deflateInit_(var strm: TZStream; level: integer;
-  version: PAnsiChar; stream_size: integer): integer; cdecl; external;
+  version: PAnsiChar; stream_size: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libz.a'{$endif};
 function inflateInit_(var strm: TZStream;
-  version: PAnsiChar; stream_size: integer): integer; cdecl; external;
+  version: PAnsiChar; stream_size: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libz.a'{$endif};
 function deflateInit2_(var strm: TZStream;
   level, method, windowBits, memLevel, strategy: integer;
-  version: PAnsiChar; stream_size: integer): integer; cdecl; external;
+  version: PAnsiChar; stream_size: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libz.a'{$endif};
 function inflateInit2_(var strm: TZStream; windowBits: integer;
-  version: PAnsiChar; stream_size: integer): integer; cdecl; external;
-function get_crc_table: pointer; cdecl; external;
-{$ifndef LIBDEFLATESTATIC}
-function crc32(crc: TZCRC; buf: pointer; len: cardinal): TZCRC; cdecl; external;
-function adler32(adler: TZCRC; buf: pointer; len: cardinal): TZCRC; cdecl; external;
-{$endif LIBDEFLATESTATIC}
+  version: PAnsiChar; stream_size: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libz.a'{$endif};
+function get_crc_table: pointer; cdecl; external {$ifdef WINARMDELPHI}'libz.a'{$endif};
+{$if not defined(LIBDEFLATESTATIC) or defined(ZLIBDELPHISTATIC)}
+function crc32(crc: TZCRC; buf: pointer; len: cardinal): TZCRC; cdecl; external {$ifdef WINARMDELPHI}'libz.a'{$endif};
+function adler32(adler: TZCRC; buf: pointer; len: cardinal): TZCRC; cdecl; external {$ifdef WINARMDELPHI}'libz.a'{$endif};
+{$ifend}
 
 {$endif ZLIBSTATIC}
 
@@ -956,77 +1022,113 @@ procedure libdeflate_free_decompressor;     external;
 function libdeflate_adler32;                external;
 function libdeflate_crc32;                  external;
 
+{$ifdef OSWINX86}
+procedure libdeflate_mormot_force_scalar; cdecl; external;
+{$endif OSWINX86}
+
 // original code is patched for proper linking and cdecl use
 // - see res/static/libdeflate for patched source and build instructions
 // - used libdeflatepas.a to avoid collision with libdeflate.a of libdeflate-dev
-// - we still use 1.7 old revision because latest 1.13 is actually... slower...
-// maybe due to the gcc compiler we use or unefficient compilation flags
-{$ifdef OSLINUX}
-  {$ifdef CPUX86}
-    {$linklib ..\..\static\i386-linux\libdeflatepas.a}
-  {$endif CPUX86}
-  {$ifdef CPUX64}
-    {$linklib ..\..\static\x86_64-linux\libdeflatepas.a}
-  {$endif CPUX64}
-  {$ifdef CPUAARCH64}
-    // compiles but untested yet
-    {$L ..\..\static\aarch64-linux\libdeflate_u.o}  // utils.o
-    {$L ..\..\static\aarch64-linux\libdeflate_cf.o} // cpu_features.o
-    {$L ..\..\static\aarch64-linux\libdeflate_a.o}  // adler32.o
-    {$L ..\..\static\aarch64-linux\libdeflate_c.o}  // crc32.o
-    {$L ..\..\static\aarch64-linux\libdeflate_dc.o} // deflate_compress.o
-    {$L ..\..\static\aarch64-linux\libdeflate_dd.o} // deflate_decompress.o
-    {$L ..\..\static\aarch64-linux\libdeflate_zc.o} // zlib_compress.o
-    {$L ..\..\static\aarch64-linux\libdeflate_zd.o} // zlib_decompress.o
-    {$linklib ..\..\static\aarch64-linux\libgcc.a}
-  {$endif CPUAARCH64}
-  {$ifdef CPUARM}
-    // current supplied .o don't link yet
-    {$L ..\..\static\arm-linux\libdeflate_u.o}  // utils.o
-    {$L ..\..\static\arm-linux\libdeflate_cf.o} // cpu_features.o
-    {$L ..\..\static\arm-linux\libdeflate_a.o}  // adler32.o
-    {$L ..\..\static\arm-linux\libdeflate_c.o}  // crc32.o
-    {$L ..\..\static\arm-linux\libdeflate_dc.o} // deflate_compress.o
-    {$L ..\..\static\arm-linux\libdeflate_dd.o} // deflate_decompress.o
-    {$L ..\..\static\arm-linux\libdeflate_zc.o} // zlib_compress.o
-    {$L ..\..\static\arm-linux\libdeflate_zd.o} // zlib_decompress.o
-    {$linklib ..\..\static\arm-linux\libgcc.a}
-  {$endif CPUARM}
-  const
-    _PU = '';
-{$endif OSLINUX}
+// - libdeflate 1.27: Win32 uses scalar dispatch on Windows XP/2003
+{$ifdef FPC}
 
-{$ifdef OSWINDOWS}
-  {$ifdef CPUX86}
-    {$linklib ..\..\static\i386-win32\libdeflatepas.a}
-    const
-      _PU = '_';
-  {$endif CPUX86}
-  // note: FPC 3.2 + Win64 internal linker makes internal error 200603061
-  // - to compile on Win64, try the -Xe option or a newer FPC
-  {$ifdef CPUX64}
-    {$linklib ..\..\static\x86_64-win64\libdeflatepas.a}
-    const
-      _PU = '';
-  {$endif CPUX64}
-{$endif OSWINDOWS}
+  {$ifdef OSWINDOWS}
+    {$ifdef CPUX86}
+      {$linklib ..\..\static\i386-win32\libdeflatepas.a}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$linklib ..\..\static\x86_64-win64\libdeflatepas.a}
+    {$endif CPUX64}
+  {$endif OSWINDOWS}
+  {$ifdef OSLINUX}
+    {$ifdef CPUX86}
+      {$linklib ..\..\static\i386-linux\libdeflatepas.a}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$linklib ..\..\static\x86_64-linux\libdeflatepas.a}
+    {$endif CPUX64}
+    {$ifdef CPUARM}
+      {$linklib ..\..\static\arm-linux\libdeflatepas.a}
+    {$endif CPUARM}
+    {$ifdef CPUAARCH64}
+      {$linklib ..\..\static\aarch64-linux\libdeflatepas.a}
+    {$endif CPUAARCH64}
+  {$endif OSLINUX}
+  {$ifdef OSFREEBSD}
+    {$ifdef CPUX86}
+      {$linklib ..\..\static\i386-freebsd\libdeflatepas.a}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$linklib ..\..\static\x86_64-freebsd\libdeflatepas.a}
+    {$endif CPUX64}
+  {$endif OSFREEBSD}
+  {$ifdef OSOPENBSD}
+    {$ifdef CPUX86}
+      {$linklib ..\..\static\i386-openbsd\libdeflatepas.a}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$linklib ..\..\static\x86_64-openbsd\libdeflatepas.a}
+    {$endif CPUX64}
+  {$endif OSOPENBSD}
+  {$ifdef OSDARWIN}
+    {$ifdef CPUX86}
+      {$linklib ..\..\static\i386-darwin\libdeflatepas.a}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$linklib ..\..\static\x86_64-darwin\libdeflatepas.a}
+    {$endif CPUX64}
+    {$ifdef CPUAARCH64}
+      {$linklib ..\..\static\aarch64-darwin\libdeflatepas.a}
+    {$endif CPUAARCH64}
+  {$endif OSDARWIN}
+  {$ifdef OSANDROID}
+    {$ifdef CPUX86}
+      {$linklib ..\..\static\i386-android\libdeflatepas.a}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$linklib ..\..\static\x86_64-android\libdeflatepas.a}
+    {$endif CPUX64}
+    {$ifdef CPUARM}
+      {$linklib ..\..\static\arm-android\libdeflatepas.a}
+    {$endif CPUARM}
+    {$ifdef CPUAARCH64}
+      {$linklib ..\..\static\aarch64-android\libdeflatepas.a}
+    {$endif CPUAARCH64}
+  {$endif OSANDROID}
+
+const
+  _PU = _PREFIX; // Mach-O and Win32 have a leading underscore
+
+{$else}
+
+  {$ifdef OSWINDOWS}
+    {$ifdef CPUX86}
+      {$L ..\..\static\delphi\libdeflate.obj}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$L ..\..\static\delphi\libdeflate.o}
+    {$endif CPUX64}
+  {$endif OSWINDOWS}
+
+{$endif FPC}
 
 
 // utils.c source is patched to directly use those functions
 
-function libdeflate_malloc(size: cardinal): pointer;
-  public name _PU + 'libdeflate_malloc'; cdecl;
+function libdeflate_malloc(size: PtrUInt): pointer;
+  {$ifdef FPC} public name _PU + 'libdeflate_malloc'; {$endif} cdecl;
 begin
-  result := GetMem(size); // use Delphi/FPC RTL heap
+  GetMem(result, Size); // use Delphi/FPC RTL heap
 end;
 
 procedure libdeflate_free(P: pointer);
-  public name _PU + 'libdeflate_free'; cdecl;
+  {$ifdef FPC} public name _PU + 'libdeflate_free'; {$endif} cdecl;
 begin
   FreeMem(P);
 end;
 
-{$ifndef ZLIBPAS}
+{$if not defined(ZLIBPAS) and not defined(ZLIBRTL) and
+     not defined(ZLIBDELPHISTATIC)}
 function crc32(crc: TZCRC; buf: pointer; len: cardinal): TZCRC;
 begin
   result := libdeflate_crc32(crc, buf, len);
@@ -1036,7 +1138,7 @@ function adler32(adler: TZCRC; buf: pointer; len: cardinal): TZCRC;
 begin
   result := libdeflate_adler32(adler, buf, len);
 end;
-{$endif ZLIBPAS}
+{$ifend}
 
 {$endif LIBDEFLATESTATIC}
 
@@ -1258,12 +1360,27 @@ end;
 {$endif LIBDEFLATESTATIC}
 
 initialization
+  {$if defined(LIBDEFLATESTATIC) and defined(OSWINX86)}
+  // check before any libdeflate call can setup a SIMD implementation
+  if {$ifdef ISDELPHI}
+     // old Delphi linker does not preserve SIMD constant alignments
+     (CompilerVersion < 23.0) or
+     {$endif ISDELPHI}
+     // check OS-aware CPU feature (missing in libdeflate)
+     not (cfAVX in CpuFeatures) then
+    libdeflate_mormot_force_scalar;
+  {$ifend}
   (*{$ifdef ZLIBSTATIC} writeln('ZLIBSTATIC'); {$endif}
   {$ifdef ZLIBPAS} writeln('ZLIBPAS');  {$endif}
   {$ifdef ZLIBEXT} writeln('ZLIBEXT');  {$endif}
   {$ifdef LIBDEFLATESTATIC} writeln('LIBDEFLATE'); {$endif}*)
-  mormot.core.base.crc32   := @crc;
-  mormot.core.base.adler32 := @adler;
+  mormot.core.base.adler32 := @adler; // zlib or libdeflate
+  {$ifdef ARMV8STATIC}
+  {$ifndef LIBDEFLATESTATIC}
+  if not (ahcCRC32 in CpuFeatures) then // zlib as fallback if no libarmv8
+  {$endif LIBDEFLATESTATIC}
+  {$endif ARMV8STATIC}
+    mormot.core.base.crc32 := @crc; // zlib or libdeflate
 
 end.
 

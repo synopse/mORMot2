@@ -4251,7 +4251,7 @@ begin
       if (e <= high(expired)) and
          // signed 32-bit difference to handle concurrent updates
          // and GetTickCount64 low 32-bit rollover
-         (integer(cardinal(NowTix) - c.fLastRead) >= fTimeoutSec * 1000) then
+         (integer(cardinal(NowTix) - c.fLastRead) {%H-}>= fTimeoutSec * 1000) then
       begin
         expired[e] := h;
         inc(e);

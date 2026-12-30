@@ -6,17 +6,17 @@ unit mormot.db.raw.sqlite3.static;
 {
   *****************************************************************************
 
-    Statically linked SQLite3 3.51.2 engine with optional AES encryption
+    Statically linked SQLite3 3.55.0 engine with optional AES encryption
     - TSqlite3LibraryStatic Implementation
     - Encryption-Related Functions
 
       Just include this unit in your uses clause, and the mormot.db.raw.sqlite3
-    sqlite3 global variable will be filled with linked .o/.obj API entries -
+    sqlite3 global variable will be filled with linked .a/.o/.obj API entries -
     ensure you downloaded latest https://synopse.info/files/mormot2static.7z
     or https://synopse.info/files/mormot2static.tgz
       If the platform is not supported yet, fallback loading a system library.
       To patch and compile the official SQLite3 amalgamation file, follow the
-    instruction from the res/static/sqlite3 folder.
+    instructions from the res/static/libsqlite3 folder.
 
   *****************************************************************************
 }
@@ -71,6 +71,13 @@ uses
   mormot.lib.static,
   mormot.db.raw.sqlite3;
 
+{.$define SQLITE3_LEGACYXP}
+// set at project level for the frozen SQLite3 3.53.4 Win32 build (Delphi/FPC)
+// - this old last official XP support won't receive subsequent security fixes
+{$ifndef OSWINX86}
+  {$undef SQLITE3_LEGACYXP} // legacy archives/objects exist only for Win32
+{$endif OSWINX86}
+
 
 { ************ TSqlite3LibraryStatic Implementation }
 
@@ -97,7 +104,11 @@ const
   /// the exact version expected by the current state of this unit
   // - an error message is generated via DisplayFatalError() if the statically
   // linked sqlite3.o(bj) does not match this expected value
-  EXPECTED_SQLITE3_VERSION = '3.51.2';
+  {$ifdef SQLITE3_LEGACYXP}
+  EXPECTED_SQLITE3_VERSION = '3.53.4';
+  {$else}
+  EXPECTED_SQLITE3_VERSION = '3.55.0';
+  {$endif}
 
   /// the github release tag associated with this EXPECTED_SQLITE3_VERSION
   // - to be used if you don't want the latest version of sqlite3, but the very
@@ -181,21 +192,32 @@ uses
 
 { ************ TSqlite3LibraryStatic Implementation }
 
-// ---------------- link raw .o .obj files
+// ---------------- link Windows archives/objects or native POSIX .o files
 
 // see res/static/libsqlite3 for patched source and build instructions
 
-{$ifdef FPC}  // FPC expects .o linking
+{$ifdef FPC} // FPC links native POSIX objects or Windows archives
 
   {$ifdef OSWINDOWS}
     {$ifdef CPUINTEL}
       {$ifdef CPU64}
-        {$L ..\..\static\x86_64-win64\sqlite3.o}
+        {$linklib ..\..\static\x86_64-win64\libsqlite3.a}
       {$else}
-        {$L ..\..\static\i386-win32\sqlite3.o}
+        {$ifdef SQLITE3_LEGACYXP}
+          {$linklib ..\..\static\i386-win32\libsqlite3legacyxp.a}
+        {$else}
+          {$linklib ..\..\static\i386-win32\libsqlite3.a}
+        {$endif SQLITE3_LEGACYXP}
       {$endif CPU64}
     {$else}
-      'unsupported yet'
+      {$ifdef OSWINARM}
+        {$L ..\..\static\aarch64-win64\sqlite3-winarm.o}
+        {$L ..\..\static\aarch64-win64\chkstk.S.obj}
+        {$linklib ..\..\static\aarch64-win64\libkernel32-fpc.a}
+        {$linklib ..\..\static\aarch64-win64\libucrt-fpc.a}
+      {$else}
+        'unsupported yet'
+      {$endif OSWINARM}
     {$endif CPUINTEL}
   {$endif OSWINDOWS}
 
@@ -204,10 +226,10 @@ uses
       {$L ..\..\static\aarch64-darwin\sqlite3.o}
     {$endif CPUAARCH64}
     {$ifdef CPUX86}
-      {$linklib ..\..\static\i386-darwin\libsqlite3.a}
+      {$L ..\..\static\i386-darwin\sqlite3.o}
     {$endif CPUX86}
     {$ifdef CPUX64}
-      {$linklib ..\..\static\x86_64-darwin\libsqlite3.a}
+      {$L ..\..\static\x86_64-darwin\sqlite3.o}
     {$endif CPUX64}
   {$endif OSDARWIN}
 
@@ -223,17 +245,15 @@ uses
     {$endif CPUX86}
     {$ifdef CPUX64}
       {$L ..\..\static\x86_64-android\sqlite3.o}
-      // x86_64-linux-android-ld.bfd: final link failed
-      // (Nonrepresentable section on output)
     {$endif CPUX64}
   {$endif OSANDROID}
 
   {$ifdef OSFREEBSD}
     {$ifdef CPUX86}
-    {$L ..\..\static\i386-freebsd\sqlite3.o}
+      {$L ..\..\static\i386-freebsd\sqlite3.o}
     {$endif CPUX86}
     {$ifdef CPUX64}
-    {$L ..\..\static\x86_64-freebsd\sqlite3.o}
+      {$L ..\..\static\x86_64-freebsd\sqlite3.o}
     {$endif CPUX64}
   {$endif OSFREEBSD}
 
@@ -264,15 +284,19 @@ uses
   {$endif OSLINUX}
 
 {$else FPC} // Delphi static linking has diverse expectations
+{$ifdef WINTELDELPHI} // WINARMDELPHI will use explicit external 'libsqlite3.a'
 
-  // Delphi has a diverse linking strategy, since $linklib doesn't exist :(
+  // no $linklib on Delphi Windows + Intel
   {$ifdef OSWINDOWS}
+    // compiled with MinGW GCC and our own objconv for patching
     {$ifdef CPU64}
-      // compiled with C++ Builder 10.3 Community Edition bcc64
-      {$L ..\..\static\delphi\sqlite3.o}
+      {$L ..\..\static\delphi\sqlite3.o} // Delphi COFF64 format
     {$else}
-      // compiled with the free Borland C++ Compiler 5.5
-      {$L ..\..\static\delphi\sqlite3.obj}
+      {$ifdef SQLITE3_LEGACYXP}
+        {$L ..\..\static\delphi\sqlite3legacyxp.obj} // frozen to 3.54.3
+      {$else}
+        {$L ..\..\static\delphi\sqlite3.obj}         // latest official version
+      {$endif SQLITE3_LEGACYXP}
     {$endif CPU64}
   {$endif OSWINDOWS}
 
@@ -303,78 +327,9 @@ end;
 
 {$ifdef OSWINDOWS}
 
-{$ifdef CPU32} // Delphi Win32 will link static C++ Builder sqlite3.obj
+{$ifdef CPU32} // Delphi Win32 will link static sqlite3.obj
 
-// we then implement all needed C++ Builder runtime functions in pure pascal:
-
-function _ftol: Int64;
-// C++ Builder float to integer (Int64) conversion
-asm
-          jmp System.@Trunc  // FST(0) -> EDX:EAX, as expected by BCC32 compiler
-end;
-
-function _ftoul: Int64;
-// C++ Builder float to integer (Int64) conversion
-asm
-          jmp System.@Trunc  // FST(0) -> EDX:EAX, as expected by BCC32 compiler
-end;
-
-var
-  __turbofloat: word; { not used, but must be present for linking }
-
-// C++ Builder and Delphi share the same low level Int64 _ll*() functions:
-
-procedure _lldiv;
-asm
-          jmp System.@_lldiv
-end;
-
-procedure _lludiv;
-asm
-          jmp System.@_lludiv
-end;
-
-procedure _llmod;
-asm
-          jmp System.@_llmod
-end;
-
-procedure _llmul;
-asm
-          jmp System.@_llmul
-end;
-
-procedure _llumod;
-asm
-          jmp System.@_llumod
-end;
-
-procedure _llshl;
-asm
-          jmp System.@_llshl
-end;
-
-procedure _llshr;
-asm
-          // need this code for Borland/CodeGear default System.pas
-          shrd    eax, edx, cl
-          sar     edx, cl
-          cmp     cl, 32
-          jl      @done
-          cmp     cl, 64
-          jge     @sign
-          mov     eax, edx
-          sar     edx, 31
-          ret
-@sign:    sar     edx, 31
-          mov     eax, edx
-@done:
-end;
-
-procedure _llushr;
-asm
-          jmp System.@_llushr
-end;
+// implement all needed runtime functions in pure pascal
 
 function log(const val: double): double; cdecl;
 asm
@@ -389,7 +344,60 @@ begin
   result := abs(x);
 end;
 
+procedure __chkstk_ms;
+asm
+  jmp mormot.lib.static.__chkstk_ms
+end;
+
+procedure __divdi3;
+asm
+  jmp mormot.lib.static.divdi3
+end;
+
+procedure __divmoddi4;
+asm
+  jmp mormot.lib.static.__divmoddi4
+end;
+
+procedure __moddi3;
+asm
+  jmp mormot.lib.static.moddi3
+end;
+
+procedure __udivdi3;
+asm
+  jmp mormot.lib.static.udivdi3
+end;
+
+procedure __udivmoddi4;
+asm
+  jmp mormot.lib.static.udivmoddi4
+end;
+
+procedure __umoddi3;
+asm
+  jmp mormot.lib.static.umoddi3
+end;
+
 {$endif CPU32}
+
+{$ifdef OSWINDOWS}
+var
+  imp_beginthreadex: pointer;
+  imp_endthreadex: pointer;
+  imp_LeaveCriticalSection: pointer;
+  imp_TryEnterCriticalSection: pointer;
+  imp_EnterCriticalSection: pointer;
+  imp_DeleteCriticalSection: pointer;
+  imp_InitializeCriticalSection: pointer;
+  imp_CloseHandle: pointer;
+  imp_GetCurrentThreadId: pointer;
+  {$ifndef SQLITE3_LEGACYXP}
+  imp_TryAcquireSRWLockExclusive: pointer;
+  imp_InitializeSRWLock: pointer;
+  imp_GetOverlappedResult: pointer;
+  {$endif SQLITE3_LEGACYXP}
+{$endif OSWINDOWS}
 
 function strchr(p: PAnsiChar; chr: AnsiChar): PAnsiChar; cdecl;
 begin // needed since 3.46.1
@@ -420,21 +428,21 @@ end;
 
 {$endif OSWINDOWS}
 
-function memset(P: pointer; B: integer; count: integer): pointer; cdecl;
+function memset(P: pointer; B: integer; count: PtrInt): pointer; cdecl;
 // a fast full pascal version of the standard C library function
 begin
   FillCharFast(P^, count, B);
   result := P;
 end;
 
-function memmove(dest, source: pointer; count: integer): pointer; cdecl;
+function memmove(dest, source: pointer; count: PtrInt): pointer; cdecl;
 // a fast full pascal version of the standard C library function
 begin
   MoveFast(source^, dest^, count); // move() is overlapping-friendly
   result := dest;
 end;
 
-function memcpy(dest, source: pointer; count: integer): pointer; cdecl;
+function memcpy(dest, source: pointer; count: PtrInt): pointer; cdecl;
 // a fast full pascal version of the standard C library function
 begin
   MoveFast(source^, dest^, count);
@@ -510,6 +518,19 @@ begin
   result := @atm;
 end;
 
+{$ifdef CPU32}
+function _localtime32(t: PCardinal): pointer; cdecl;
+begin
+  result := localtime(t);
+end;
+{$else}
+function _localtime64(t: PInt64): pointer; cdecl;
+begin
+  localtime64_s(t^, atm);
+  result := @atm;
+end;
+{$endif CPU32}
+
 function _beginthreadex(security: pointer; stksize: dword;
   start, arg: pointer; flags: dword; var threadid: dword): THandle; cdecl;
   external _CLIB;
@@ -519,7 +540,41 @@ procedure _endthreadex(exitcode: dword); cdecl;
 
 {$ifdef CPU64}
 
-// Delphi Win64 will link its own static sqlite3.o (diverse from FPC's)
+// GCC Win64 COFF runtime helpers.
+procedure ___chkstk_ms;
+asm
+  .noframe
+  jmp mormot.lib.static.__chkstk_ms
+end;
+
+function fabs(x: double): double; cdecl;
+begin
+  result := abs(x);
+end;
+
+procedure __udivti3;
+asm
+  .noframe
+  jmp mormot.lib.static.__udivti3
+end;
+
+procedure __udivmodti4;
+asm
+  .noframe
+  jmp mormot.lib.static.__udivmodti4
+end;
+
+procedure __divti3;
+asm
+  .noframe
+  jmp mormot.lib.static.__divti3
+end;
+
+procedure __umodti3;
+asm
+  .noframe
+  jmp mormot.lib.static.__umodti3
+end;
 
 function _log(x: double): double; export; // to link LLVM bcc64 compiler
 begin
@@ -549,6 +604,7 @@ var
 
 {$endif OSWINDOWS}
 
+{$endif WINTELDELPHI}
 {$endif FPC}
 
 
@@ -616,8 +672,8 @@ begin
   s.AssignTo(k, aes, {encrypt=}true);
 end;
 
-function CodecGetReadKey(codec: pointer):  PAes; cdecl; external;
-function CodecGetWriteKey(codec: pointer): PAes; cdecl; external;
+function CodecGetReadKey(codec: pointer):  PAes; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function CodecGetWriteKey(codec: pointer): PAes; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 
 procedure CodecGenerateReadKey(codec: pointer;
   userPassword: PUtf8Char; passwordLength: integer); cdecl;
@@ -718,6 +774,15 @@ begin
   CodecGetWriteKey(codec)^.Done;
   result := SQLITE_OK;
 end;
+
+{$ifdef WINARMDELPHI}
+exports
+  CodecGenerateReadKey,
+  CodecGenerateWriteKey,
+  CodecEncrypt,
+  CodecDecrypt,
+  CodecTerm;
+{$endif WINARMDELPHI}
 
 function ChangeSqlEncryptTablePassWord(const FileName: TFileName;
   const OldPassWord, NewPassword: RawUtf8): boolean;
@@ -890,227 +955,228 @@ begin
   FileClose(F);
 end;
 
-function sqlite3_initialize: integer; cdecl; external;
-function sqlite3_shutdown: integer; cdecl; external;
-function sqlite3_open(filename: PUtf8Char; var DB: TSqlite3DB): integer; cdecl; external;
+function sqlite3_initialize: integer; cdecl; external
+  {$ifdef WINARMDELPHI}'libsqlite3.a' dependency 'sqlite3-kernel32', 'sqlite3-ucrt'{$endif};
+function sqlite3_shutdown: integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_open(filename: PUtf8Char; var DB: TSqlite3DB): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_open_v2(filename: PUtf8Char; var DB: TSqlite3DB; flags: integer;
-  vfs: PUtf8Char): integer; cdecl; external;
-function sqlite3_close(DB: TSqlite3DB): integer; cdecl; external;
-function sqlite3_key(DB: TSqlite3DB; key: pointer; keyLen: integer): integer; cdecl; external;
-function sqlite3_rekey(DB: TSqlite3DB; key: pointer; keyLen: integer): integer; cdecl; external;
+  vfs: PUtf8Char): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_close(DB: TSqlite3DB): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_key(DB: TSqlite3DB; key: pointer; keyLen: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_rekey(DB: TSqlite3DB; key: pointer; keyLen: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_create_function(DB: TSqlite3DB; FunctionName: PUtf8Char;
   nArg, eTextRep: integer; pApp: pointer; xFunc, xStep: TSqlFunctionFunc;
-  xFinal: TSqlFunctionFinal): integer; cdecl; external;
+  xFinal: TSqlFunctionFinal): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_create_function_v2(DB: TSqlite3DB; FunctionName: PUtf8Char;
   nArg, eTextRep: integer; pApp: pointer; xFunc, xStep: TSqlFunctionFunc;
-  xFinal: TSqlFunctionFinal; xDestroy: TSqlDestroyPtr): integer; cdecl; external;
+  xFinal: TSqlFunctionFinal; xDestroy: TSqlDestroyPtr): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_create_window_function(DB: TSqlite3DB; FunctionName: PUtf8Char;
   nArg, eTextRep: integer; pApp: pointer; xStep: TSqlFunctionFunc;
   xFinal, xValue: TSqlFunctionFinal; xInverse: TSqlFunctionFunc;
-  xDestroy: TSqlDestroyPtr): integer; cdecl; external;
+  xDestroy: TSqlDestroyPtr): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 procedure sqlite3_set_auxdata(Context: TSqlite3FunctionContext; N: integer;
-  Value: pointer; DestroyPtr: TSqlDestroyPtr); cdecl; external;
-function sqlite3_get_auxdata(Context: TSqlite3FunctionContext; N: integer): pointer; cdecl; external;
+  Value: pointer; DestroyPtr: TSqlDestroyPtr); cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_get_auxdata(Context: TSqlite3FunctionContext; N: integer): pointer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_create_collation(DB: TSqlite3DB; CollationName: PUtf8Char;
-  StringEncoding: integer; CollateParam: pointer; cmp: TSqlCollateFunc): integer; cdecl; external;
-function sqlite3_libversion: PUtf8Char; cdecl; external;
-function sqlite3_libversion_number: integer; cdecl; external;
-function sqlite3_sourceid: PUtf8Char; cdecl; external;
-function sqlite3_threadsafe: integer; cdecl; external;
-function sqlite3_errcode(DB: TSqlite3DB): integer; cdecl; external;
-function sqlite3_extended_errcode(DB: TSqlite3DB): integer; cdecl; external;
-function sqlite3_errmsg(DB: TSqlite3DB): PUtf8Char; cdecl; external;
-function sqlite3_errstr(Code: integer): PUtf8Char; cdecl; external;
-function sqlite3_system_errno(DB: TSqlite3DB): integer; cdecl; external;
-function sqlite3_extended_result_codes(DB: TSqlite3DB; OnOff: integer): integer; cdecl; external;
-function sqlite3_complete(SQL: PUtf8Char): integer; cdecl; external;
-function sqlite3_keyword_count: integer; cdecl; external;
+  StringEncoding: integer; CollateParam: pointer; cmp: TSqlCollateFunc): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_libversion: PUtf8Char; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_libversion_number: integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_sourceid: PUtf8Char; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_threadsafe: integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_errcode(DB: TSqlite3DB): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_extended_errcode(DB: TSqlite3DB): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_errmsg(DB: TSqlite3DB): PUtf8Char; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_errstr(Code: integer): PUtf8Char; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_system_errno(DB: TSqlite3DB): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_extended_result_codes(DB: TSqlite3DB; OnOff: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_complete(SQL: PUtf8Char): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_keyword_count: integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_keyword_name(Nth: integer; var Identifier: PUtf8Char;
-  L: PInteger): integer; cdecl; external;
-function sqlite3_keyword_check(Identifier: PUtf8Char; L: integer): integer; cdecl; external;
-function sqlite3_txn_state(DB: TSqlite3DB; SchemaName: PUtf8Char): integer; cdecl; external;
+  L: PInteger): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_keyword_check(Identifier: PUtf8Char; L: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_txn_state(DB: TSqlite3DB; SchemaName: PUtf8Char): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_create_collation_v2(DB: TSqlite3DB; CollationName: PUtf8Char;
   StringEncoding: integer; CollateParam: pointer; cmp: TSqlCollateFunc;
-  DestroyPtr: TSqlDestroyPtr): integer; cdecl; external;
+  DestroyPtr: TSqlDestroyPtr): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_collation_needed(DB: TSqlite3DB; CollateParam: pointer;
-  Callback: TSqlCollationNeededCallback): integer; cdecl; external;
-function sqlite3_last_insert_rowid(DB: TSqlite3DB): Int64; cdecl; external;
-procedure sqlite3_set_last_insert_rowid(DB: TSqlite3DB; R: Int64); cdecl; external;
-function sqlite3_busy_timeout(DB: TSqlite3DB; Milliseconds: integer): integer; cdecl; external;
+  Callback: TSqlCollationNeededCallback): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_last_insert_rowid(DB: TSqlite3DB): Int64; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+procedure sqlite3_set_last_insert_rowid(DB: TSqlite3DB; R: Int64); cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_busy_timeout(DB: TSqlite3DB; Milliseconds: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_busy_handler(DB: TSqlite3DB;
-  CallbackPtr: TSqlBusyHandler; user: pointer): integer;  cdecl; external;
+  CallbackPtr: TSqlBusyHandler; user: pointer): integer;  cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_prepare_v2(DB: TSqlite3DB; SQL: PUtf8Char; SQL_bytes: integer;
-  var S: TSqlite3Statement; var SQLtail: PUtf8Char): integer; cdecl; external;
+  var S: TSqlite3Statement; var SQLtail: PUtf8Char): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_prepare_v3(DB: TSqlite3DB; SQL: PUtf8Char; SQL_bytes: integer;
-  prepFlags: cardinal; var S: TSqlite3Statement; var SQLtail: PUtf8Char): integer; cdecl; external;
-function sqlite3_finalize(S: TSqlite3Statement): integer; cdecl; external;
+  prepFlags: cardinal; var S: TSqlite3Statement; var SQLtail: PUtf8Char): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_finalize(S: TSqlite3Statement): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_exec(DB: TSqlite3DB; SQL: PUtf8Char; Callback: TSqlExecCallback;
-  UserData: pointer; var ErrorMsg: PUtf8Char): integer; cdecl; external;
-function sqlite3_next_stmt(DB: TSqlite3DB; S: TSqlite3Statement): TSqlite3Statement; cdecl; external;
-function sqlite3_reset(S: TSqlite3Statement): integer; cdecl; external;
-procedure sqlite3_interrupt(DB: TSqlite3DB); cdecl; external;
+  UserData: pointer; var ErrorMsg: PUtf8Char): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_next_stmt(DB: TSqlite3DB; S: TSqlite3Statement): TSqlite3Statement; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_reset(S: TSqlite3Statement): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+procedure sqlite3_interrupt(DB: TSqlite3DB); cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 procedure sqlite3_progress_handler(DB: TSqlite3DB; N: integer; Callback: TSqlProgressCallback;
-  UserData: pointer); cdecl; external;
-function sqlite3_stmt_busy(S: TSqlite3Statement): integer; cdecl; external;
-function sqlite3_stmt_isexplain(S: TSqlite3Statement): integer; cdecl; external;
-function sqlite3_stmt_readonly(S: TSqlite3Statement): integer; cdecl; external;
+  UserData: pointer); cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_stmt_busy(S: TSqlite3Statement): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_stmt_isexplain(S: TSqlite3Statement): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_stmt_readonly(S: TSqlite3Statement): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_stmt_scanstatus(S: TSqlite3Statement; idx: integer; iScanStatusOp: integer;
-  pOut: pointer): integer; cdecl; external;
-procedure sqlite3_stmt_scanstatus_reset(S: TSqlite3Statement); cdecl; external;
+  pOut: pointer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+procedure sqlite3_stmt_scanstatus_reset(S: TSqlite3Statement); cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_stmt_status(S: TSqlite3Statement; Operation: integer;
-  resetFlag: integer): integer; cdecl; external;
-function sqlite3_db_handle(S: TSqlite3Statement): TSqlite3DB; cdecl; external;
-function sqlite3_sql(S: TSqlite3Statement): PUtf8Char; cdecl; external;
-function sqlite3_expanded_sql(S: TSqlite3Statement): PUtf8Char; cdecl; external;
-function sqlite3_normalized_sql(S: TSqlite3Statement): PUtf8Char; cdecl; external;
-function sqlite3_step(S: TSqlite3Statement): integer; cdecl; external;
+  resetFlag: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_db_handle(S: TSqlite3Statement): TSqlite3DB; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_sql(S: TSqlite3Statement): PUtf8Char; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_expanded_sql(S: TSqlite3Statement): PUtf8Char; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_normalized_sql(S: TSqlite3Statement): PUtf8Char; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_step(S: TSqlite3Statement): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_table_column_metadata(DB: TSqlite3DB; zDbName, zTableName, zColumnName: PUtf8Char;
   var pzDataType, pzCollSeq: PUtf8Char;
-  out pNotNull, pPrimaryKey, pAutoinc: integer): integer; cdecl; external;
-function sqlite3_column_count(S: TSqlite3Statement): integer; cdecl; external;
-function sqlite3_column_type(S: TSqlite3Statement; Col: integer): integer; cdecl; external;
-function sqlite3_column_decltype(S: TSqlite3Statement; Col: integer): PUtf8Char; cdecl; external;
-function sqlite3_column_name(S: TSqlite3Statement; Col: integer): PUtf8Char; cdecl; external;
-function sqlite3_column_database_name(S: TSqlite3Statement; Col: integer): PUtf8Char; cdecl; external;
-function sqlite3_column_table_name(S: TSqlite3Statement; Col: integer): PUtf8Char; cdecl; external;
-function sqlite3_column_origin_name(S: TSqlite3Statement; Col: integer): PUtf8Char; cdecl; external;
-function sqlite3_column_bytes(S: TSqlite3Statement; Col: integer): integer; cdecl; external;
-function sqlite3_column_value(S: TSqlite3Statement; Col: integer): TSqlite3Value; cdecl; external;
-function sqlite3_column_double(S: TSqlite3Statement; Col: integer): double; cdecl; external;
-function sqlite3_column_int(S: TSqlite3Statement; Col: integer): integer; cdecl; external;
-function sqlite3_column_int64(S: TSqlite3Statement; Col: integer): int64; cdecl; external;
-function sqlite3_column_text(S: TSqlite3Statement; Col: integer): PUtf8Char; cdecl; external;
-function sqlite3_column_text16(S: TSqlite3Statement; Col: integer): PWideChar; cdecl; external;
-function sqlite3_column_blob(S: TSqlite3Statement; Col: integer): PUtf8Char; cdecl; external;
-function sqlite3_value_type(Value: TSqlite3Value): integer; cdecl; external;
-function sqlite3_value_subtype(Value: TSqlite3Value): cardinal; cdecl; external;
-function sqlite3_value_numeric_type(Value: TSqlite3Value): integer; cdecl; external;
-function sqlite3_value_nochange(Value: TSqlite3Value): integer; cdecl; external;
-function sqlite3_value_frombind(Value: TSqlite3Value): integer; cdecl; external;
-function sqlite3_value_bytes(Value: TSqlite3Value): integer; cdecl; external;
-function sqlite3_value_dup(Value: TSqlite3Value): TSqlite3Value; cdecl; external;
-procedure sqlite3_value_free(Value: TSqlite3Value); cdecl; external;
-function sqlite3_value_pointer(Value: TSqlite3Value; Typ: PUtf8Char): pointer; cdecl; external;
-function sqlite3_value_double(Value: TSqlite3Value): double; cdecl; external;
-function sqlite3_value_int64(Value: TSqlite3Value): Int64; cdecl; external;
-function sqlite3_value_text(Value: TSqlite3Value): PUtf8Char; cdecl; external;
-function sqlite3_value_blob(Value: TSqlite3Value): pointer; cdecl; external;
+  out pNotNull, pPrimaryKey, pAutoinc: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_column_count(S: TSqlite3Statement): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_column_type(S: TSqlite3Statement; Col: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_column_decltype(S: TSqlite3Statement; Col: integer): PUtf8Char; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_column_name(S: TSqlite3Statement; Col: integer): PUtf8Char; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_column_database_name(S: TSqlite3Statement; Col: integer): PUtf8Char; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_column_table_name(S: TSqlite3Statement; Col: integer): PUtf8Char; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_column_origin_name(S: TSqlite3Statement; Col: integer): PUtf8Char; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_column_bytes(S: TSqlite3Statement; Col: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_column_value(S: TSqlite3Statement; Col: integer): TSqlite3Value; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_column_double(S: TSqlite3Statement; Col: integer): double; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_column_int(S: TSqlite3Statement; Col: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_column_int64(S: TSqlite3Statement; Col: integer): int64; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_column_text(S: TSqlite3Statement; Col: integer): PUtf8Char; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_column_text16(S: TSqlite3Statement; Col: integer): PWideChar; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_column_blob(S: TSqlite3Statement; Col: integer): PUtf8Char; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_value_type(Value: TSqlite3Value): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_value_subtype(Value: TSqlite3Value): cardinal; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_value_numeric_type(Value: TSqlite3Value): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_value_nochange(Value: TSqlite3Value): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_value_frombind(Value: TSqlite3Value): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_value_bytes(Value: TSqlite3Value): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_value_dup(Value: TSqlite3Value): TSqlite3Value; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+procedure sqlite3_value_free(Value: TSqlite3Value); cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_value_pointer(Value: TSqlite3Value; Typ: PUtf8Char): pointer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_value_double(Value: TSqlite3Value): double; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_value_int64(Value: TSqlite3Value): Int64; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_value_text(Value: TSqlite3Value): PUtf8Char; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_value_blob(Value: TSqlite3Value): pointer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 procedure sqlite3_result_pointer(Context: TSqlite3FunctionContext; Value: pointer;
-  Typ: PUtf8Char; DestroyPtr: TSqlDestroyPtr); cdecl; external;
-procedure sqlite3_result_null(Context: TSqlite3FunctionContext); cdecl; external;
-procedure sqlite3_result_int64(Context: TSqlite3FunctionContext; Value: Int64); cdecl; external;
-procedure sqlite3_result_double(Context: TSqlite3FunctionContext; Value: double); cdecl; external;
+  Typ: PUtf8Char; DestroyPtr: TSqlDestroyPtr); cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+procedure sqlite3_result_null(Context: TSqlite3FunctionContext); cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+procedure sqlite3_result_int64(Context: TSqlite3FunctionContext; Value: Int64); cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+procedure sqlite3_result_double(Context: TSqlite3FunctionContext; Value: double); cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 procedure sqlite3_result_blob(Context: TSqlite3FunctionContext; Value: pointer;
-  Value_bytes: integer = 0; DestroyPtr: TSqlDestroyPtr = SQLITE_TRANSIENT); cdecl; external;
-procedure sqlite3_result_zeroblob(Context: TSqlite3FunctionContext; Value_bytes: integer); cdecl; external;
+  Value_bytes: integer = 0; DestroyPtr: TSqlDestroyPtr = SQLITE_TRANSIENT); cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+procedure sqlite3_result_zeroblob(Context: TSqlite3FunctionContext; Value_bytes: integer); cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 procedure sqlite3_result_text(Context: TSqlite3FunctionContext; Value: PUtf8Char;
-  Value_bytes: integer = -1; DestroyPtr: TSqlDestroyPtr = SQLITE_TRANSIENT); cdecl; external;
-procedure sqlite3_result_value(Context: TSqlite3FunctionContext; Value: TSqlite3Value); cdecl; external;
-procedure sqlite3_result_subtype(Context: TSqlite3FunctionContext; Value: cardinal); cdecl; external;
+  Value_bytes: integer = -1; DestroyPtr: TSqlDestroyPtr = SQLITE_TRANSIENT); cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+procedure sqlite3_result_value(Context: TSqlite3FunctionContext; Value: TSqlite3Value); cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+procedure sqlite3_result_subtype(Context: TSqlite3FunctionContext; Value: cardinal); cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 procedure sqlite3_result_error(Context: TSqlite3FunctionContext; Msg: PUtf8Char;
-  MsgLen: integer = -1); cdecl; external;
-function sqlite3_user_data(Context: TSqlite3FunctionContext): pointer; cdecl; external;
-function sqlite3_context_db_handle(Context: TSqlite3FunctionContext): TSqlite3DB; cdecl; external;
-function sqlite3_aggregate_context(Context: TSqlite3FunctionContext; nBytes: integer): pointer; cdecl; external;
+  MsgLen: integer = -1); cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_user_data(Context: TSqlite3FunctionContext): pointer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_context_db_handle(Context: TSqlite3FunctionContext): TSqlite3DB; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_aggregate_context(Context: TSqlite3FunctionContext; nBytes: integer): pointer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_bind_text(S: TSqlite3Statement; Param: integer;Text: PUtf8Char;
-  Text_bytes: integer = -1; DestroyPtr: TSqlDestroyPtr = SQLITE_TRANSIENT): integer;cdecl; external;
+  Text_bytes: integer = -1; DestroyPtr: TSqlDestroyPtr = SQLITE_TRANSIENT): integer;cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_bind_blob(S: TSqlite3Statement; Param: integer; Buf: pointer; Buf_bytes: integer;
-  DestroyPtr: TSqlDestroyPtr = SQLITE_TRANSIENT): integer; cdecl; external;
-function sqlite3_bind_zeroblob(S: TSqlite3Statement; Param: integer; Size: integer): integer; cdecl; external;
-function sqlite3_bind_double(S: TSqlite3Statement; Param: integer; Value: double): integer; cdecl; external;
-function sqlite3_bind_int(S: TSqlite3Statement; Param: integer; Value: integer): integer; cdecl; external;
-function sqlite3_bind_int64(S: TSqlite3Statement; Param: integer; Value: Int64): integer; cdecl; external;
-function sqlite3_bind_null(S: TSqlite3Statement; Param: integer): integer; cdecl; external;
+  DestroyPtr: TSqlDestroyPtr = SQLITE_TRANSIENT): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_bind_zeroblob(S: TSqlite3Statement; Param: integer; Size: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_bind_double(S: TSqlite3Statement; Param: integer; Value: double): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_bind_int(S: TSqlite3Statement; Param: integer; Value: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_bind_int64(S: TSqlite3Statement; Param: integer; Value: Int64): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_bind_null(S: TSqlite3Statement; Param: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_bind_pointer(S: TSqlite3Statement; Param: integer; Value: pointer; Typ: PUtf8Char;
-  DestroyPtr: TSqlDestroyPtr): integer; cdecl; external;
-function sqlite3_bind_value(S: TSqlite3Statement; Param: integer; Value: TSqlite3Value): integer; cdecl; external;
-function sqlite3_clear_bindings(S: TSqlite3Statement): integer; cdecl; external;
-function sqlite3_bind_parameter_count(S: TSqlite3Statement): integer; cdecl; external;
-function sqlite3_bind_parameter_index(S: TSqlite3Statement; ParamName: PUtf8Char): integer; cdecl; external;
-function sqlite3_bind_parameter_name(S: TSqlite3Statement; Param: integer): PUtf8Char; cdecl; external;
+  DestroyPtr: TSqlDestroyPtr): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_bind_value(S: TSqlite3Statement; Param: integer; Value: TSqlite3Value): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_clear_bindings(S: TSqlite3Statement): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_bind_parameter_count(S: TSqlite3Statement): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_bind_parameter_index(S: TSqlite3Statement; ParamName: PUtf8Char): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_bind_parameter_name(S: TSqlite3Statement; Param: integer): PUtf8Char; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_blob_open(DB: TSqlite3DB; DBName, TableName, ColumnName: PUtf8Char;
-  RowID: Int64; Flags: integer; var Blob: TSqlite3Blob): integer; cdecl; external;
-function sqlite3_blob_reopen(DB: TSqlite3DB; RowID: Int64): integer; cdecl; external;
-function sqlite3_blob_close(Blob: TSqlite3Blob): integer; cdecl; external;
-function sqlite3_blob_read(Blob: TSqlite3Blob; const Data; Count, Offset: integer): integer; cdecl; external;
-function sqlite3_blob_write(Blob: TSqlite3Blob; const Data; Count, Offset: integer): integer; cdecl; external;
-function sqlite3_blob_bytes(Blob: TSqlite3Blob): integer; cdecl; external;
+  RowID: Int64; Flags: integer; var Blob: TSqlite3Blob): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_blob_reopen(DB: TSqlite3DB; RowID: Int64): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_blob_close(Blob: TSqlite3Blob): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_blob_read(Blob: TSqlite3Blob; const Data; Count, Offset: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_blob_write(Blob: TSqlite3Blob; const Data; Count, Offset: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_blob_bytes(Blob: TSqlite3Blob): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_create_module_v2(DB: TSqlite3DB; const zName: PUtf8Char;
-  var p: TSqlite3Module; pClientData: pointer; xDestroy: TSqlDestroyPtr): integer; cdecl; external;
-function sqlite3_drop_modules(DB: TSqlite3DB; azKeep: PUtf8Char): integer; cdecl; external;
-function sqlite3_declare_vtab(DB: TSqlite3DB; const zSQL: PUtf8Char): integer; cdecl; external;
-function sqlite3_vtab_collation(var IndexInfo: TSqlite3IndexInfo; Index: integer): PUtf8Char; cdecl; external;
-function sqlite3_vtab_config(DB: TSqlite3DB; op: integer): integer; cdecl; external;
-function sqlite3_vtab_nochange(Context: TSqlite3FunctionContext): integer; cdecl; external;
-function sqlite3_vtab_on_conflict(DB: TSqlite3DB): integer; cdecl; external;
-function sqlite3_overload_function(DB: TSqlite3DB; zFuncName: PUtf8Char; nArg: integer): integer; cdecl; external;
-function sqlite3_auto_extension(xEntryPoint: TSqlEntryPointCallback): integer; cdecl; external;
-function sqlite3_cancel_auto_extension(xEntryPoint: TSqlEntryPointCallback): integer; cdecl; external;
-procedure sqlite3_reset_auto_extension; cdecl; external;
+  var p: TSqlite3Module; pClientData: pointer; xDestroy: TSqlDestroyPtr): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_drop_modules(DB: TSqlite3DB; azKeep: PUtf8Char): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_declare_vtab(DB: TSqlite3DB; const zSQL: PUtf8Char): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_vtab_collation(var IndexInfo: TSqlite3IndexInfo; Index: integer): PUtf8Char; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_vtab_config(DB: TSqlite3DB; op: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_vtab_nochange(Context: TSqlite3FunctionContext): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_vtab_on_conflict(DB: TSqlite3DB): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_overload_function(DB: TSqlite3DB; zFuncName: PUtf8Char; nArg: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_auto_extension(xEntryPoint: TSqlEntryPointCallback): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_cancel_auto_extension(xEntryPoint: TSqlEntryPointCallback): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+procedure sqlite3_reset_auto_extension; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_load_extension(DB: TSqlite3DB; zFile, zProc: PUtf8Char;
-  var pzErrMsg: PUtf8Char): integer; cdecl; external;
-function sqlite3_get_autocommit(DB: TSqlite3DB): integer; cdecl; external;
+  var pzErrMsg: PUtf8Char): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_get_autocommit(DB: TSqlite3DB): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_set_authorizer(DB: TSqlite3DB; xAuth: TSqlAuthorizerCallback;
-  pUserData: pointer): integer; cdecl; external;
+  pUserData: pointer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_preupdate_hook(DB: TSqlite3DB; xCallback: TSqlPreUpdateCallback;
-  pArg: pointer): pointer; cdecl; external;
-function sqlite3_preupdate_old(DB: TSqlite3DB; N: integer; var Value: TSqlite3Value): integer; cdecl; external;
-function sqlite3_preupdate_new(DB: TSqlite3DB; N: integer; var Value: TSqlite3Value): integer; cdecl; external;
-function sqlite3_preupdate_count(DB: TSqlite3DB): integer; cdecl; external;
-function sqlite3_preupdate_depth(DB: TSqlite3DB): integer; cdecl; external;
+  pArg: pointer): pointer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_preupdate_old(DB: TSqlite3DB; N: integer; var Value: TSqlite3Value): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_preupdate_new(DB: TSqlite3DB; N: integer; var Value: TSqlite3Value): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_preupdate_count(DB: TSqlite3DB): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_preupdate_depth(DB: TSqlite3DB): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_unlock_notify(pBlocked: TSqlite3DB; xNotify: TSqlUnlockNotify;
-  pArg: pointer): pointer; cdecl; external;
+  pArg: pointer): pointer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_update_hook(DB: TSqlite3DB; xCallback: TSqlUpdateCallback;
-  pArg: pointer): pointer; cdecl; external;
+  pArg: pointer): pointer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_commit_hook(DB: TSqlite3DB; xCallback: TSqlCommitCallback;
-  pArg: pointer): pointer; cdecl; external;
+  pArg: pointer): pointer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_rollback_hook(DB: TSqlite3DB;  xCallback: TSqlCommitCallback;
-  pArg: pointer): pointer; cdecl; external;
-function sqlite3_changes(DB: TSqlite3DB): integer; cdecl; external;
-function sqlite3_total_changes(DB: TSqlite3DB): integer; cdecl; external;
-function sqlite3_malloc(n: integer): pointer; cdecl; external;
-function sqlite3_realloc(pOld: pointer; n: integer): pointer; cdecl; external;
-procedure sqlite3_free(p: pointer); cdecl; external;
-function sqlite3_msize(p: pointer): Int64; cdecl; external;
-function sqlite3_release_memory(N: integer): integer; cdecl; external;
-function sqlite3_db_release_memory(DB: TSqlite3DB): integer; cdecl; external;
-function sqlite3_memory_used: Int64; cdecl; external;
-function sqlite3_memory_highwater(resetFlag: integer): Int64; cdecl; external;
+  pArg: pointer): pointer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_changes(DB: TSqlite3DB): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_total_changes(DB: TSqlite3DB): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_malloc(n: integer): pointer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_realloc(pOld: pointer; n: integer): pointer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+procedure sqlite3_free(p: pointer); cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_msize(p: pointer): Int64; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_release_memory(N: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_db_release_memory(DB: TSqlite3DB): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_memory_used: Int64; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_memory_highwater(resetFlag: integer): Int64; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_status64(Operation: integer; pCurrent, pHighwater: PInt64;
-  resetFlag: integer): integer; cdecl; external;
+  resetFlag: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_db_status(DB: TSqlite3DB; Operation: integer; pCurrent, pHighwater: PInteger;
-  resetFlag: integer): Integer; cdecl; external;
-function sqlite3_db_cacheflush(DB: TSqlite3DB): integer; cdecl; external;
-function sqlite3_db_filename(DB: TSqlite3DB; DBName: PUtf8Char): PUtf8Char; cdecl; external;
-function sqlite3_db_readonly(DB: TSqlite3DB; DBName: PUtf8Char): integer; cdecl; external;
-function sqlite3_limit(DB: TSqlite3DB; id,newValue: integer): integer; cdecl; external;
+  resetFlag: integer): Integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_db_cacheflush(DB: TSqlite3DB): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_db_filename(DB: TSqlite3DB; DBName: PUtf8Char): PUtf8Char; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_db_readonly(DB: TSqlite3DB; DBName: PUtf8Char): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_limit(DB: TSqlite3DB; id,newValue: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_backup_init(DestDB: TSqlite3DB; DestDatabaseName: PUtf8Char;
-  SourceDB: TSqlite3DB; SourceDatabaseName: PUtf8Char): TSqlite3Backup; cdecl; external;
-function sqlite3_backup_step(Backup: TSqlite3Backup; nPages: integer): integer; cdecl; external;
-function sqlite3_backup_finish(Backup: TSqlite3Backup): integer; cdecl; external;
-function sqlite3_backup_remaining(Backup: TSqlite3Backup): integer; cdecl; external;
-function sqlite3_backup_pagecount(Backup: TSqlite3Backup): integer; cdecl; external;
+  SourceDB: TSqlite3DB; SourceDatabaseName: PUtf8Char): TSqlite3Backup; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_backup_step(Backup: TSqlite3Backup; nPages: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_backup_finish(Backup: TSqlite3Backup): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_backup_remaining(Backup: TSqlite3Backup): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_backup_pagecount(Backup: TSqlite3Backup): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_serialize(DB: TSqlite3DB; Schema: PUtf8Char; Size: PInt64;
-  Flags: cardinal): pointer; cdecl; external;
+  Flags: cardinal): pointer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_deserialize(DB: TSqlite3DB; Schema: PUtf8Char; Data: pointer;
-  DBSize, BufSize: Int64; Flags: cardinal): pointer; cdecl; external;
-function sqlite3_wal_hook(DB: TSqlite3DB; Callback: TSqlWalHookCallback; UserData: pointer): pointer; cdecl; external;
-function sqlite3_wal_autocheckpoint(DB: TSqlite3DB; N: integer): integer; cdecl; external;
+  DBSize, BufSize: Int64; Flags: cardinal): pointer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_wal_hook(DB: TSqlite3DB; Callback: TSqlWalHookCallback; UserData: pointer): pointer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_wal_autocheckpoint(DB: TSqlite3DB; N: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_wal_checkpoint_v2(DB: TSqlite3DB; zDb: PUtf8Char; eMode: integer;
-  var pnLog, pnCkpt: integer): integer; cdecl; external;
+  var pnLog, pnCkpt: integer): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_snapshot_get(DB: TSqlite3DB; zSchema: PUtf8Char;
-  var Snapshot: PSqlite3Snapshot): integer; cdecl; external;
+  var Snapshot: PSqlite3Snapshot): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_snapshot_open(DB: TSqlite3DB; zSchema: PUtf8Char;
-  Snapshot: PSqlite3Snapshot): integer; cdecl; external;
-function sqlite3_snapshot_recover(DB: TSqlite3DB; zDB: PUtf8Char): integer; cdecl; external;
-function sqlite3_snapshot_cmp(DB: TSqlite3DB; P1, P2: PSqlite3Snapshot): integer; cdecl; external;
-function sqlite3_snapshot_free(DB: TSqlite3DB; Snapshot: PSqlite3Snapshot): integer; cdecl; external;
-function sqlite3_soft_heap_limit64(N: Int64): Int64; cdecl; external;
-function sqlite3_config(operation: integer): integer; cdecl varargs; external;
-function sqlite3_db_config(DB: TSqlite3DB; operation: integer): integer; cdecl varargs; external;
+  Snapshot: PSqlite3Snapshot): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_snapshot_recover(DB: TSqlite3DB; zDB: PUtf8Char): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_snapshot_cmp(DB: TSqlite3DB; P1, P2: PSqlite3Snapshot): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_snapshot_free(DB: TSqlite3DB; Snapshot: PSqlite3Snapshot): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_soft_heap_limit64(N: Int64): Int64; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_config(operation: integer): integer; cdecl varargs; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_db_config(DB: TSqlite3DB; operation: integer): integer; cdecl varargs; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 function sqlite3_trace_v2(DB: TSqlite3DB; Mask: integer; Callback: TSqlTraceCallback;
-  UserData: pointer): pointer; cdecl; external;
-function sqlite3_error_offset(DB: TSqlite3DB): integer; cdecl; external;
+  UserData: pointer): pointer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
+function sqlite3_error_offset(DB: TSqlite3DB): integer; cdecl; external {$ifdef WINARMDELPHI}'libsqlite3.a'{$endif};
 
 
 { TSqlite3LibraryStatic }
@@ -1340,11 +1406,51 @@ begin
   end;
 end;
 
+{$ifdef WINTELDELPHI}
+function GetFileSizeEx(hFile: THandle; var FileSize: Int64): BOOL;
+  stdcall; external kernel32;
+function SetFilePointerEx(hFile: THandle; liDistanceToMove: Int64;
+  lpNewFilePointer: PInt64; dwMoveMethod: DWORD): BOOL; stdcall; external kernel32;
+
+{$ifndef SQLITE3_LEGACYXP}
+procedure sqlite_AcquireSRWLockExclusive(var P: pointer); stdcall;
+begin
+  mormot.core.os.AcquireSRWLockExclusive(P);
+end;
+
+procedure sqlite_ReleaseSRWLockExclusive(var P: pointer); stdcall;
+begin
+  mormot.core.os.ReleaseSRWLockExclusive(P);
+end;
+
+function sqlite_GetTickCount64: Int64; stdcall;
+begin
+  result := mormot.core.os.GetTickCount64;
+end;
+{$endif SQLITE3_LEGACYXP}
+{$endif WINTELDELPHI}
 
 initialization
+  {$ifdef WINTELDELPHI}
+  imp_beginthreadex := @_beginthreadex;
+  imp_endthreadex := @_endthreadex;
+  imp_LeaveCriticalSection := @Windows.LeaveCriticalSection;
+  imp_TryEnterCriticalSection := @Windows.TryEnterCriticalSection;
+  imp_EnterCriticalSection := @Windows.EnterCriticalSection;
+  imp_DeleteCriticalSection := @Windows.DeleteCriticalSection;
+  imp_InitializeCriticalSection := @Windows.InitializeCriticalSection;
+  imp_CloseHandle := @Windows.CloseHandle;
+  imp_GetCurrentThreadId := @Windows.GetCurrentThreadId;
+  {$ifndef SQLITE3_LEGACYXP}
+  imp_GetOverlappedResult := @Windows.GetOverlappedResult;
+  imp_TryAcquireSRWLockExclusive := GetProcAddress(kernelHandle, 'TryAcquireSRWLockExclusive');
+  imp_InitializeSRWLock := GetProcAddress(kernelHandle, 'InitializeSRWLock');
+  {$endif SQLITE3_LEGACYXP}
+  {$endif WINTELDELPHI}
   FreeAndNil(sqlite3);
   sqlite3 := TSqlite3LibraryStatic.Create;
 
 {$endif NOSQLITE3STATIC} // conditional defined -> auto-load local .dll/.so
 
 end.
+

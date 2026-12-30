@@ -7105,24 +7105,6 @@ end;
 
 {$endif CPUARM3264}
 
-{$undef ARMV8STATIC}
-{$ifdef CPUAARCH64}
-{$ifdef OSLINUXANDROID}
-// AARCH64 armv8.o is only validated on Linux
-// (it should work on other POSIX ABI, but was reported to fail)
-
-{$define ARMV8STATIC}
-{$L ..\..\static\aarch64-linux\armv8.o} // ARMv8 crc32c Linux code
-
-function crc32carm64(crc: cardinal; buf: PAnsiChar; len: cardinal): cardinal; external;
-function crc32arm64(crc: cardinal; buf: PAnsiChar; len: cardinal): cardinal; external;
-function crc32cby4arm64(crc, value: cardinal): cardinal; external;
-procedure crc32blockarm64(crc128, data128: PBlock128); external;
-procedure crc32blocksarm64(crc128, data128: PBlock128; count: integer); external;
-
-{$endif OSLINUXANDROID}
-{$endif CPUAARCH64}
-
 procedure InitializeSpecificUnit;
 var
   i: PtrInt;
@@ -7166,25 +7148,6 @@ begin
   MoveFast := @MoveFastLibC;
   FillCharFast := @FillCharLibC;
   ByteScanIndex := @ByteScanIndexLibC; // FPC RTL IndexByte() is a byte loop
-  {$ifdef ARMV8STATIC}
-  if ahcCrc32 in CpuFeatures then
-    try
-      if (crc32cby4arm64(0, 1) = 3712330424) and
-         (crc32carm64(0, @uts, SizeOf(uts)) = crc32cfast(0, @uts, SizeOf(uts))) then
-      begin
-        crc32c          := @crc32carm64;
-        DefaultHasher   := @crc32carm64; // no murmur-like finalizer on ARMv8 yet
-        InterningHasher := @crc32carm64;
-        crc32cby4       := @crc32cby4arm64;
-        crcblock        := @crc32blockarm64;
-        crcblocks       := @crc32blocksarm64;
-      end;
-      if crc32arm64(0, @uts, SizeOf(uts)) = crc32fast(0, @uts, SizeOf(uts)) then
-        crc32 := @crc32arm64;
-    except
-      exclude(CpuFeatures, ahcCrc32); // crc32 was actually not supported
-    end;
-  {$endif ARMV8STATIC}
   {$endif CPUARM3264}
   // retrieve Kernel and Hardware information
   StdOut := StdOutputHandle;

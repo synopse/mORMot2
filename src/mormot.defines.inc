@@ -171,7 +171,7 @@
     ABIX86 ABIX64 ABIWINX64 ABISYSVX64 ABIA32 ABIA64 ABIWINA64 ABISYSVA64
     TSYNEXTENDED80 EXTENDEDTOSHORT_USESTR DOUBLETOSHORT_USEGRISU
     OSWINDOWS OSWINTEL OSWINX86 OSWINX64 OSWINARM
-    OSPOSIX OSBSD OSDARWIN OSBSDDARWIN OSOPENBSD OSFREEBSD
+    OSPOSIX OSBSD OSDARWIN OSDARWINARM OSBSDDARWIN OSOPENBSD OSFREEBSD
     OSLINUX OSANDROID OSLINUXINTEL OSLINUXX64 OSLINUXX86
     OSLINUXANDROID OSANDROIDARM64 OSELF OSFUTEX
     PUREMORMOT2
@@ -363,11 +363,13 @@
         // conditionals for Linux
         {$define OSLINUX}       // e.g. to disable epoll API
         {$define FPCLINUX}
+        {$define FPCLINUXANDROID}
       {$else}
         {$ifdef ANDROID}
           // conditionals for Android
           {$define OSANDROID}
           {$define FPCANDROID}
+          {$define FPCLINUXANDROID}
           {$define NOPATCHRTL}  // don't mess with asm stuff
           {$ifdef CPUX86}
             {$define FPC_PIC}
@@ -963,9 +965,13 @@
       {$ifdef OSPOSIX}
         {$define ABISYSVA64}
       {$endif OSPOSIX}
+      {$ifdef FPCLINUXANDROID}
+        {$define ARMV8STATIC}  // link static\aarch64-linux\armv8.o
+      {$endif FPCLINUXANDROID}
       {$ifdef OSWINDOWS}
         {$define ABIWINA64}    // win64-aarch64 target
         {$define NOLIBCSTATIC} // ease linking until stabilized
+        {$define ARMV8STATIC}  // link static\aarch64-win64\armv8.o
       {$endif OSWINDOWS}
     {$endif CPUAARCH64}
   {$endif CPUARM3264}
@@ -1092,81 +1098,69 @@
   // https://github.com/synopse/mORMot2/releases
 
 {$ifdef FPC}
-  // Delphi doesn't accept GCC object files and libdeflate requires GCC
-  {$if defined(OSOPENBSD) and defined(FPC_CROSSCOMPILING)}
-    {$define NOSQLITE3STATIC} // OpenBSD problems with fpcupdeluxe libgcc.a
-  {$ifend}
-  {$define LIZARD_EXTERNALONLY}     // Lizard is disabled but on some targets
-  {$ifdef OSLINUX}
+  // mORMot 2.5: all four archives are supplied for these 17 targets
+  {$undef MORMOT_FPC_STATIC}
+  {$ifndef NOLIBCSTATIC}
     {$ifdef CPUINTEL}
-      {$define LIBDEFLATESTATIC}    // libdeflate static binding
-      {$define LIBQUICKJSSTATIC}    // quickjs static binding
-      {$undef LIZARD_EXTERNALONLY}  // static liblizard.a
-    {$endif CPUINTEL}
-    {$ifdef CPUARM}
-      {$define LIBDEFLATESTATIC}    // seems stable enough since mORMot 2.4
-      {.$undef LIZARD_EXTERNALONLY} // static liblizard.a is not tested
-      {.$define LIBQUICKJSSTATIC}   // compiles, but untested
-    {$endif CPUARM}
-    {$ifdef CPUAARCH64}
-      {$define LIBDEFLATESTATIC}
-      {$undef LIZARD_EXTERNALONLY}  // static liblizard.a seems OK
-      {.$define LIBQUICKJSSTATIC}   // compiles, but access violations
-    {$endif CPUAARCH64}
-  {$endif OSLINUX}
-  {$ifdef OSWINDOWS}
-    {$ifdef CPUINTEL}
-      {$undef LIZARD_EXTERNALONLY}    // static liblizard.a
-      {$ifdef CPUX86}
-        {$define LIBDEFLATESTATIC}
-        {$define LIBQUICKJSSTATIC}
-      {$endif CPUX86}
-      {$ifdef CPUX64}
-        {.$define LIBDEFLATESTATIC} // seems unstable with some FPC compilers :(
-        {$define LIBQUICKJSSTATIC}
-      {$endif CPUX64}
-    {$else}
-      {$define NOSQLITE3STATIC} // no static SQLite3 yet on aarch64-win64
-      {$undef LIBDEFLATESTATIC}
-      {$define NOLIBDEFLATESTATIC}
-      {$undef LIBQUICKJSSTATIC}
-    {$endif CPUINTEL}
-  {$endif OSWINDOWS}
-  {$ifdef CPUARM3264}
-    {$ifdef OSDARWIN}               // unsupported arch (e.g. Aarch64-Darwin)
-      {$define OSDARWINARM}
-      {$define LIZARD_EXTERNALONLY}
-      {$define NOLIBCSTATIC}
-    {$endif OSDARWIN}
-  {$endif CPUARM3264}
-{$else}
-  // Delphi
-  {$define LIZARD_EXTERNALONLY}     // no static .obj for Delphi Win32/Win64 yet
-  {$ifdef CPUINTEL}
-    {$ifdef CPUX86}
-      {$define LIBQUICKJSSTATIC}      // our quickjs.obj seems fine on Win32 :)
-    {$endif CPUX86}
-    // there is a linking bug with Delphi XE4 on Win64
-    {$ifdef CPUX64}
-      {$if (CompilerVersion = 23.0) or
-           (CompilerVersion = 24.0) or
-           (CompilerVersion = 25.0) or
-           (CompilerVersion = 28.0) or
-           (CompilerVersion = 29.0)}  // exactly XE2/XE3/XE4/XE7/XE8 fail
-        // other Win32/Win64 Delphi platforms "should work" (tm) as expected
-        {$define NOSQLITE3STATIC}
+      // i386/x86_64: Windows, Linux, Android, FreeBSD, OpenBSD and Darwin
+      {$if defined(OSWINDOWS) or defined(OSLINUXANDROID) or
+           defined(OSFREEBSD) or defined(OSOPENBSD) or defined(OSDARWIN)}
+        {$define MORMOT_FPC_STATIC}
       {$ifend}
-      {$define LIBQUICKJSSTATIC}      // seems fine BUT on Delphi 10.4+ Win64
-      {$if CompilerVersion >= 34.0}    // = Delphi 10.4 and later
-        {$undef LIBQUICKJSSTATIC}
-      {$ifend}
-    {$endif CPUX64}
+    {$endif CPUINTEL}
+    {$ifdef CPUARM3264}
+      // arm/aarch64: Linux and Android
+      {$ifdef OSLINUXANDROID}
+        {$define MORMOT_FPC_STATIC}
+      {$endif OSLINUXANDROID}
+      // aarch64: Darwin
+      {$ifdef OSDARWINARM}
+        {$define MORMOT_FPC_STATIC}
+      {$endif OSDARWINARM}
+    {$endif CPUARM3264}
+  {$endif NOLIBCSTATIC}
+  {$ifdef MORMOT_FPC_STATIC}
+    {$define LIBDEFLATESTATIC}
+    {$define LIBQUICKJSSTATIC}
   {$else}
-    // Delphi for WinArm has no SQlite3/QuickJS static support yet
-    {$define NOSQLITE3STATIC}
-    {$undef LIBQUICKJSSTATIC}
-  {$endif CPUINTEL}
+    {$ifndef OSWINARM}
+      {$define NOSQLITE3STATIC} // we have aarch64-win64\sqlite3-winarm.o
+    {$endif}
+    {$define NOLIBDEFLATESTATIC}
+    {$define NOLIBQUICKJSSTATIC}
+  {$endif MORMOT_FPC_STATIC}
+  {$define LIZARD_EXTERNALONLY}
+  {$if (defined(OSLINUX) and (defined(CPUINTEL) or defined(CPUAARCH64))) or
+       defined(OSWINTEL)}
+    // Lizard static validated only for Linux intel+arm64 and Windows intel
+    {$undef LIZARD_EXTERNALONLY}
+  {$ifend}
+  {$ifdef OSBSD}
+    // FreeBSD and OpenBSD fail to cross-compile QuickJS: stabilize first
+    {$define NOLIBQUICKJSSTATIC}
+  {$endif OSBSD}
+{$else}
+  {$define LIZARD_EXTERNALONLY}
+  {$if defined(OSWINTEL) and not defined(NOLIBCSTATIC)}
+    // Delphi Win32/Win64: all four static objects generated by objconv
+    {$define LIBDEFLATESTATIC}
+    {$define LIBQUICKJSSTATIC}
+  {$else}
+    {$ifndef OSWINARM} // we provide our ARM64EC static for Delphi
+      {$define NOSQLITE3STATIC}
+    {$endif OSWINARM}
+    {$define NOLIBDEFLATESTATIC}
+    {$define NOLIBQUICKJSSTATIC}
+  {$ifend}
 {$endif FPC}
+
+// explicit project-level opt-outs take precedence over supported targets
+{$ifdef NOLIBDEFLATESTATIC}
+  {$undef LIBDEFLATESTATIC}
+{$endif NOLIBDEFLATESTATIC}
+{$ifdef NOLIBQUICKJSSTATIC}
+  {$undef LIBQUICKJSSTATIC}
+{$endif NOLIBQUICKJSSTATIC}
 
 {$ifdef OSWINDOWS}
   // on Windows: enable Microsoft AES Cryptographic Provider (XP SP3 and up)
@@ -1224,6 +1218,13 @@
     {$ifdef CPUARM3264}
       {$define LIBCURLSTATIC}
     {$endif CPUARM3264}
+
+    {$ifdef CPUARM}
+      // fpcupdeluxe only publishes the deprecated Android_ARMEL_API_18.zip NDK
+      {$undef LIBQUICKJSSTATIC}
+      {$undef LIBCURLSTATIC}
+      {$undef USELIBCURL}
+    {$endif CPUARM}
 
     {$ifndef FPC}
       {$ifndef USELIBCURL}

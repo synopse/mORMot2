@@ -94,10 +94,13 @@ type
 {$endif ASMX86NOTPIC}
 
 {$ifdef CPUAARCH64}
-  {$ifdef OSLINUXANDROID}
+  {$ifdef ARMV8STATIC}
+    // AARCH64 armv8.o arm/gcm opcode on Linux/Android/WinArm
     {$define USEARMCRYPTO}
-    // AARCH64 armv8.o / sha256armv8.o are only validated on Linux yet
-    // (it should work on other POSIX ABI, but was reported to fail)
+  {$endif ARMV8STATIC}
+  {$ifdef OSLINUXANDROID}
+    {$define USEARMSHA}
+    // AARCH64 sha256armv8.o are only validated on Linux yet
   {$endif OSLINUXANDROID}
 {$endif CPUAARCH64}
 
@@ -3997,23 +4000,33 @@ end;
 
 var
   AesArmAvailable,
-  ShaArmAvailable,
   PmullArmAvailable: boolean;
+{$ifdef USEARMSHA}
+  ShaArmAvailable: boolean;
+{$endif USEARMSHA}
 
 {$ifdef CPUAARCH64}
 
-// aes/gcm code is already included in armv8.o from mormot.core.os:
-procedure aesencryptarm128(rk, bi, bo: pointer); external;
-procedure aesencryptarm192(rk, bi, bo: pointer); external;
-procedure aesencryptarm256(rk, bi, bo: pointer); external;
-//procedure MakeDecrKeyArm(rounds: integer; rk: pointer); external; buggy
-procedure aesdecryptarm128(rk, bi, bo: pointer); external;
-procedure aesdecryptarm192(rk, bi, bo: pointer); external;
-procedure aesdecryptarm256(rk, bi, bo: pointer); external;
-procedure gf_mul_h_arm(a, b: pointer); external;
+// armv8.o is already linked by mormot.core.os on FPC
+procedure aesencryptarm128(const Ctxt, Source, Dest);
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesencryptarm128'{$endif};
+procedure aesencryptarm192(const Ctxt, Source, Dest);
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesencryptarm192'{$endif};
+procedure aesencryptarm256(const Ctxt, Source, Dest);
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesencryptarm256'{$endif};
+procedure aesdecryptarm128(const Ctxt, Source, Dest);
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesdecryptarm128'{$endif};
+procedure aesdecryptarm192(const Ctxt, Source, Dest);
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesdecryptarm192'{$endif};
+procedure aesdecryptarm256(const Ctxt, Source, Dest);
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesdecryptarm256'{$endif};
+procedure gf_mul_h_arm(a, b: pointer);
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'gf_mul_h_arm'{$endif};
 
+{$ifdef USEARMSHA}
 {$L ..\..\static\aarch64-linux\sha256armv8.o}
 procedure sha256_block_data_order(ctx, bi: pointer; count: PtrInt); external;
+{$endif USEARMSHA}
 
 {$endif CPUAARCH64}
 
@@ -8214,11 +8227,11 @@ begin
       Sha256Sse4(Data^, Hash, 1) // Intel SSE4.2 asm
   else
   {$endif ASMX64NOTPIC}
-  {$ifdef USEARMCRYPTO}
+  {$ifdef USEARMSHA}
   if ShaArmAvailable then
     sha256_block_data_order(@Hash, Data, 1) // from sha256armv8.o
   else
-  {$endif USEARMCRYPTO}
+  {$endif USEARMSHA}
     Sha256CompressPas(TShaHash(Hash), Data);
 end;
 
@@ -10830,7 +10843,9 @@ procedure InitializeUnit;
 {$ifdef USEARMCRYPTO}
 var
   bi, bo: TAesBlock;
+  {$ifdef USEARMSHA}
   i: PtrInt;
+  {$endif USEARMSHA}
 {$endif USEARMCRYPTO}
 begin
   {$ifndef USEAESNI}
@@ -10881,9 +10896,10 @@ begin
   end;
   {$endif USEAESNIHASH}
   {$ifdef USEARMCRYPTO}
+  // probe the advertised HW instructions; known-answer tests are external
   if ahcAes in CpuFeatures then
     try
-      aesencryptarm128(@TD0, @bi, @bo); // try HW opcodes over stack random
+      aesencryptarm128(TD0, bi, bo);
       AesArmAvailable := true;
     except
       // ARMv8 AES HW opcodes seem not available
@@ -10891,12 +10907,13 @@ begin
     end;
   if ahcPmull in CpuFeatures then
     try
-      gf_mul_h_arm(@bi, @bo); // try HW opcodes over stack random
+      gf_mul_h_arm(@bi, @bo);
       PmullArmAvailable := true;
     except
       // ARMv8 PMULL HW opcodes seem not available
       exclude(CpuFeatures, ahcPmull);
     end;
+  {$ifdef USEARMSHA}
   if ahcSha2 in CpuFeatures then
     try
       sha256_block_data_order(@SystemEntropy, @SystemEntropy, 1); // shuffle
@@ -10916,6 +10933,7 @@ begin
     if ahcAes in CpuFeatures then
       insert(' aes', CpuInfoText, i);
   end;
+  {$endif USEARMSHA}
   {$endif USEARMCRYPTO}
   assert(SizeOf(TMd5Buf) = SizeOf(TMd5Digest));
   assert(SizeOf(TAes) <= 300); // lib/static/libsqlite3/sqlite3mc.c KEYLENGTH

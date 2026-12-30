@@ -1725,31 +1725,69 @@ uses
 
 {$ifdef FPC}
 
-  {$ifdef OSLINUX}
-
+  {$ifdef OSWINDOWS}
     {$ifdef CPUX86}
-      {$L  ..\..\static\i386-linux\quickjs.o}
+      {$linklib ..\..\static\i386-win32\libquickjs.a}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$linklib ..\..\static\x86_64-win64\libquickjs.a}
+    {$endif CPUX64}
+  {$endif OSWINDOWS}
+  {$ifdef OSLINUX}
+    {$ifdef CPUX86}
+      {$L ..\..\static\i386-linux\quickjs.o}
     {$endif CPUX86}
     {$ifdef CPUX64}
       {$L ..\..\static\x86_64-linux\quickjs.o}
     {$endif CPUX64}
-    {$ifdef CPUAARCH64}
-      {$L ..\..\static\aarch64-linux\quickjs.o}
-    {$endif CPUAARCH64}
     {$ifdef CPUARM}
       {$L ..\..\static\arm-linux\quickjs.o}
     {$endif CPUARM}
-
+    {$ifdef CPUAARCH64}
+      {$L ..\..\static\aarch64-linux\quickjs.o}
+    {$endif CPUAARCH64}
   {$endif OSLINUX}
-
-  {$ifdef OSWINDOWS}
+  {$ifdef OSFREEBSD}
     {$ifdef CPUX86}
-      {$L ..\..\static\i386-win32\quickjs.o}
+      {$L ..\..\static\i386-freebsd\quickjs.o}
     {$endif CPUX86}
     {$ifdef CPUX64}
-      {$L ..\..\static\x86_64-win64\quickjs.o}
+      {$L ..\..\static\x86_64-freebsd\quickjs.o}
     {$endif CPUX64}
-  {$endif OSWINDOWS}
+  {$endif OSFREEBSD}
+  {$ifdef OSOPENBSD}
+    {$ifdef CPUX86}
+      {$L ..\..\static\i386-openbsd\quickjs.o}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$L ..\..\static\x86_64-openbsd\quickjs.o}
+    {$endif CPUX64}
+  {$endif OSOPENBSD}
+  {$ifdef OSDARWIN}
+    {$ifdef CPUX86}
+      {$L ..\..\static\i386-darwin\quickjs.o}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$L ..\..\static\x86_64-darwin\quickjs.o}
+    {$endif CPUX64}
+    {$ifdef CPUAARCH64}
+      {$L ..\..\static\aarch64-darwin\quickjs.o}
+    {$endif CPUAARCH64}
+  {$endif OSDARWIN}
+  {$ifdef OSANDROID}
+    {$ifdef CPUX86}
+      {$L ..\..\static\i386-android\quickjs.o}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$L ..\..\static\x86_64-android\quickjs.o}
+    {$endif CPUX64}
+    {$ifdef CPUARM}
+      {$L ..\..\static\arm-android\quickjs.o}
+    {$endif CPUARM}
+    {$ifdef CPUAARCH64}
+      {$L ..\..\static\aarch64-android\quickjs.o}
+    {$endif CPUAARCH64}
+  {$endif OSANDROID}
 
 {$else}
 
@@ -2208,12 +2246,14 @@ end;
 {$endif FPC}
 
 procedure js_std_dump_error1(ctx: JSContext; exc: JSValueRaw);
+  {$ifdef FPC} cdecl; {$endif}
   {$ifdef FPC} public name _PREFIX + 'js_std_dump_error1'; {$endif}
 begin
   ctx.ErrorDump({stacktrace=}true, @exc);
 end;
 
 procedure js_std_dump_error(ctx: JSContext);
+  {$ifdef FPC} cdecl; {$endif}
   {$ifdef FPC} public name _PREFIX + 'js_std_dump_error'; {$endif}
 begin
   ctx.ErrorDump({stacktrace=}true, nil);
