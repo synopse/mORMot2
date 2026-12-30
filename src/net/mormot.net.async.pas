@@ -1966,15 +1966,17 @@ begin
       except
         pointer(fSecure) := nil; // leak better than propagated GPF
       end;
-      if fWr.Len = 0 then
-      begin
-        sock.SetLinger(-1);      // normal close: don't wait for peer
-        sock.ShutdownAndClose({rdwr=}false);
-      end
-      else
+      {$ifndef OSDARWIN} // macOS may lose this RST: the client would hang
+      if fWr.Len <> 0 then
       begin
         sock.SetLinger(0);       // unfinished write: RST + discard pending data
         sock.Close;
+      end
+      else
+      {$endif OSDARWIN}
+      begin
+        sock.SetLinger(-1);      // normal close: don't wait for peer
+        sock.ShutdownAndClose({rdwr=}false);
       end;
     end;
     // finalize the instance
