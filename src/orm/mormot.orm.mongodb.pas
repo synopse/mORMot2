@@ -1051,19 +1051,17 @@ begin
     doc := fCollection.FindDoc(
       BsonVariant(['_id', aID]), fBsonProjectionBlobFields, 1);
     docv := _Safe(doc);
-    if docv^.Kind <> dvObject then
-      exit; // not found
+    if (docv^.Kind <> dvObject) or
+       docv^.Exists('errmsg') then
+      exit; // not found, or {ok:0,errmsg:...} from the server
     for f := 0 to high(fStoredClassRecordProps.BlobFields) do
     begin
+      FastAssignNew(blobRaw); // void if this field is null or missing
       if (f < docv^.Count) and // optimistic O(1) search
          PropNameEquals(docv^.Names[f], fBsonProjectionBlobFieldsNames[f]) then
         BsonVariantType.ToBlob(docv^.Values[f], blobRaw)
       else if docv^.GetVarData(fBsonProjectionBlobFieldsNames[f], blob) then
-        BsonVariantType.ToBlob(variant(blob), blobRaw)
-      else
-        EOrmMongoDB.RaiseUtf8(
-          '%.RetrieveBlobFields(%): field [%] not found',
-          [self, Value, fBsonProjectionBlobFieldsNames[f]]);
+        BsonVariantType.ToBlob(variant(blob), blobRaw);
       (fStoredClassRecordProps.BlobFields[f] as TOrmPropInfoRttiRawBlob).
         SetBlob(Value, blobRaw);
     end;
