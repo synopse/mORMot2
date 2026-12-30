@@ -369,9 +369,32 @@ var
   docs: variant;
   jsonOne, jsonArray: RawUTF8;
   bytes: Int64;
+  {$ifndef MONGO_OLDPROTOCOL}
+  cmd: variant;
+  bson: TBsonDocument;
+  item: TBsonIterator;
+  {$endif MONGO_OLDPROTOCOL}
 begin
   Coll := fDB.Collection[COLL_NAME];
   CheckEqual(Coll.Count, COLL_COUNT);
+  {$ifndef MONGO_OLDPROTOCOL}
+  try
+    docs := Coll.FindDoc('{Name:{$unknown:1}}', []);
+    Check(false, 'refused by the server');
+  except
+    on E: EMongoRequestException do
+      Check(E.ErrorDoc.errmsg <> '', 'errmsg');
+  end;
+  // batchSize=0 defers the division by zero until getMore
+  cmd := BsonVariant('{aggregate:?,pipeline:[{$project:{x:' +
+    '{$divide:[1,"$Number"]}}}],cursor:{batchSize:0}}', [], [COLL_NAME]);
+  Check(fDB.RunCommand(cmd, docs, COLL_NAME) <> '', 'getMore error');
+  Check(docs.errmsg <> '', 'getMore errmsg');
+  Check(not fDB.RunCommand(cmd, bson, COLL_NAME), 'getMore BSON error');
+  Check(item.Init(bson) and item.Next);
+  CheckEqual(item.Item.DocItemToInteger('ok', 1), 0);
+  Check(not item.Next);
+  {$endif MONGO_OLDPROTOCOL}
   bytes := fClient.BytesTransmitted;
   jsonArray := Coll.FindJSON(null, BSONVariant('{_id:0}'));
   CheckEqual(JSONArrayCount(@jsonArray[2]), COLL_COUNT);
