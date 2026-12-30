@@ -190,6 +190,30 @@ finish_posix() {
     "$OBJCONV" -np:pthread:_pthread -np:dl:_dl "${objects[0]}" sqlite3-compat.o
     mv sqlite3-compat.o "${objects[0]}"
   fi
+  # Preserve older glibc compatibility on 64-bit Linux.
+  local glibc= objcopy=objcopy
+  case "$FPCARCH" in
+    x86_64-linux) glibc=GLIBC_2.2.5;;
+    aarch64-linux)
+      glibc=GLIBC_2.17
+      objcopy="${CC%-gcc}-objcopy";;
+  esac
+  if [[ -n "$glibc" ]]; then
+    case "$name" in
+      sqlite3)
+        "$objcopy" --redefine-sym "fcntl64=fcntl@$glibc" \
+          --redefine-sym "log=log@$glibc" "${objects[0]}";;
+      quickjs)
+        # Recent glibc headers inline atoi() via __isoc23_strtol().
+        "$objcopy" --redefine-sym "__isoc23_strtol=strtol@$glibc" \
+          --redefine-sym "exp=exp@$glibc" \
+          --redefine-sym "log=log@$glibc" \
+          --redefine-sym "log2=log2@$glibc" \
+          --redefine-sym "pow=pow@$glibc" \
+          --redefine-sym "hypot=hypot@$glibc" \
+          --redefine-sym "fmod=fmod@$glibc" "${objects[0]}";;
+    esac
+  fi
   if [[ "$name" == libdeflate ]]; then
     output=$archive
     [[ "$FPCARCH" != *-darwin ]] || arflags=(--format=darwin rcs)

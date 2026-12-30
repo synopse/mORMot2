@@ -202,12 +202,14 @@ uses
     {$ifdef CPUINTEL}
       {$ifdef CPU64}
         {$linklib ..\..\static\x86_64-win64\libsqlite3.a}
+        {$linklib ..\..\static\x86_64-win64\libkernel32.a}
       {$else}
         {$ifdef SQLITE3_LEGACYXP}
           {$linklib ..\..\static\i386-win32\libsqlite3legacyxp.a}
         {$else}
           {$linklib ..\..\static\i386-win32\libsqlite3.a}
         {$endif SQLITE3_LEGACYXP}
+        {$linklib ..\..\static\i386-win32\libkernel32.a}
       {$endif CPU64}
     {$else}
       {$ifdef OSWINARM}
