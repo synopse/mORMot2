@@ -499,7 +499,13 @@ begin
       // Mach OS has its own ICU set of libraries
       icu := LibraryOpen('libicuuc.dylib');
       if icu <> 0 then
-        icui18n := LibraryOpen('libicui18n.dylib');
+        icui18n := LibraryOpen('libicui18n.dylib')
+      else
+      begin
+        icu := LibraryOpen('libicucore.dylib'); // system ICU
+        if icu <> 0 then
+          icui18n := LibraryOpen('libicucore.dylib');
+      end;
       {$else}
       // libicudata should be loaded first because other two depend on it
       icudata := LibraryOpen('libicudata.so');
@@ -827,13 +833,13 @@ end;
 function AnsiToWideRTL(CodePage: cardinal; A: PAnsiChar; W: PWideChar;
   AL, WL: PtrInt): PtrInt;
 begin
-  result := 0;
+  result := UnicodeFromLocaleChars(CodePage, 0, A, AL, W, WL); // Delphi RTL
 end;
 
 function WideToAnsiRTL(CodePage: cardinal; W: PWideChar; A: PAnsiChar;
   WL, AL: PtrInt): PtrInt;
 begin
-  result := 0;
+  result := LocaleCharsFromUnicode(CodePage, 0, W, WL, A, AL, nil, nil);
 end;
 
 {$endif FPC}
