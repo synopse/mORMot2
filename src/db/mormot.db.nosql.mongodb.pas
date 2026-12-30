@@ -2542,6 +2542,8 @@ begin
 end;
 
 procedure TMongoReplyCursor.GetDocument(index: integer; var result: variant);
+var
+  b: PByte;
 begin
   if cardinal(index) >= cardinal(fDocumentCount) then
     EMongoException.RaiseUtf8('TMongoReplyCursor.GetDocument(index %>=%)',
@@ -2549,11 +2551,11 @@ begin
   {$ifdef MONGO_OLDPROTOCOL}
   if fDocumentsOffset = nil then
     ComputeDocumentsList;
-  BsonToDoc(pointer(PAnsiChar(fFirstDocument) + fDocumentsOffset[index]),
-    result, 0, asDocVariantPerReference);
-  {$else}
-  BsonToDoc(fFirstDocument, result, 0, asDocVariantPerReference);
   {$endif MONGO_OLDPROTOCOL}
+  b := pointer(fFirstDocument);
+  if fDocumentsOffset <> nil then // may be nil without a batch
+    inc(b, fDocumentsOffset[index]);
+  BsonToDoc(b, result, 0, asDocVariantPerReference);
 end;
 
 function TMongoReplyCursor.Next(out doc: variant;

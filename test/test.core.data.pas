@@ -7468,11 +7468,16 @@ begin
   CheckEqual(ord(bbtCompressedBsonColumn), $07);
   CheckEqual(ord(bbtUser), $80);
   {$ifndef MONGO_OLDPROTOCOL}
+  ReadMongoBatch('{ok:1}');
+  Check(cursor.Document[0].ok = 1, 'no batch');
   ReadMongoBatch('{cursor:{id:5200000123,firstBatch:[{qty:2}]},ok:1}');
   CheckEqual(cursor.DocumentCount, 1);
   CheckEqual(cursor.CursorID, Int64(5200000123), 'getMore required');
   ReadMongoBatch('{cursor:{id:0,nextBatch:[{qty:3}]},ok:1}');
   CheckEqual(cursor.CursorID, 0, 'last batch');
+  ReadMongoBatch('{cursor:{id:0,firstBatch:[{qty:7},{qty:12}]},ok:1}');
+  Check(cursor.Document[1].qty = 12);
+  Check(cursor.Document[0].qty = 7);
   {$endif MONGO_OLDPROTOCOL}
   CheckEqual(SizeOf(TBsonObjectID), 12);
   CheckEqual(SizeOf(TBsonVariantData), SizeOf(variant));
