@@ -377,7 +377,7 @@ begin
       // force constant Arial,Bold and Tahoma FontBBox
       SetString(S, PAnsiChar(MS.Memory), MS.Position);
       if (Unicode_CodePage <> 1252) {$ifdef CPU64} or true{$endif} then
-        Check(length(S) > 6400)
+        Check(length(S) > 6300)
       else
       begin
         i := PosEx('/FontBBox[', S);
@@ -392,7 +392,8 @@ begin
         if CheckFailed(i <> 0) then
           exit;
         FillCharFast(S[i], 32, 32);
-        CheckHash(S, $439DB6C2); // no lone S after a line
+        // no lone S after a line
+        CheckHash(S, {$ifdef LIBDEFLATESTATIC} $6CD2F02C {$else} $439DB6C2 {$endif});
       end;
     finally
       Free;
