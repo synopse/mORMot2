@@ -13745,6 +13745,38 @@ var
       poll.Unsubscribe(peer, TAG + 3);
       Check(not poll.GetOne(0, 'reuse', notif), 'removed reused registration');
       CheckEqual(poll.Count, 0, 'no reused registration left');
+      // several owners could be queued before the poll owner applies anything
+      Check(poll.Subscribe(peer, [pseWrite], TAG), 'owner A');
+      poll.Unsubscribe(peer, TAG);
+      Check(poll.Subscribe(peer, [pseWrite], TAG + 2), 'owner B');
+      poll.Unsubscribe(peer, TAG + 2);
+      Check(poll.Subscribe(peer, [pseWrite], TAG + 3), 'owner C');
+      if Check(poll.GetOne(1000, 'order', notif), 'last owner') then
+        CheckEqual(ResToTag(notif), TAG + 3, 'last owner tag');
+      CheckEqual(poll.Count, 1, 'last owner count');
+      // a redundant Unsubscribe() should not cancel a later Subscribe()
+      poll.Unsubscribe(peer, TAG + 3);
+      poll.Unsubscribe(peer, TAG + 3);
+      Check(poll.Subscribe(peer, [pseRead], TAG + 4), 'owner D');
+      Check(poll.UpdateInterest(peer, [pseWrite], TAG + 4), 'queued update');
+      if Check(poll.GetOne(1000, 'order', notif), 'after redundant') then
+      begin
+        CheckEqual(ResToTag(notif), TAG + 4, 'updated owner tag');
+        Check(ResToEvents(notif) = [pseWrite], 'updated mask');
+      end;
+      CheckEqual(poll.Count, 1, 'updated owner count');
+      // an update queued before Unsubscribe() should not reach the next owner
+      Check(poll.UpdateInterest(peer, [pseRead], TAG + 4), 'obsolete update');
+      poll.Unsubscribe(peer, TAG + 4);
+      Check(poll.Subscribe(peer, [pseWrite], TAG + 5), 'owner E');
+      if Check(poll.GetOne(1000, 'order', notif), 'after obsolete update') then
+      begin
+        CheckEqual(ResToTag(notif), TAG + 5, 'final owner tag');
+        Check(ResToEvents(notif) = [pseWrite], 'final owner mask');
+      end;
+      poll.Unsubscribe(peer, TAG + 5);
+      Check(not poll.GetOne(0, 'order', notif), 'removed final owner');
+      CheckEqual(poll.Count, 0, 'no ordered registration left');
       // the opposite direction remains usable after read EOF and removal
       ch := 'x';
       Check(peer.SendAll(@ch, 1) = nrOk, 'reverse direction');
@@ -14565,7 +14597,9 @@ var
            not Check(addr.SocketBind(refused) = nrOk, 'bind without listening') or
            not Check(refused.GetName(addr) = nrOk, 'get refused upstream address') then
           exit;
-        {$ifdef OSDARWIN} // a bound socket with no listen() would timeout on macOS
+        {$ifdef OSDARWIN}
+        // a bound socket with no listen() would timeout on macOS: release the
+        // port just before dialing
         refused.Close;
         refused := nil;
         {$endif OSDARWIN}
@@ -16409,13 +16443,15 @@ begin
        not Check(refused.GetName(addr) = nrOk) then
       exit;
     env.RefusedPort := UInt32ToUtf8(addr.Port);
-    {$ifdef OSDARWIN} // a bound socket with no listen() would timeout on macOS
-    refused.Close;
-    refused := nil;
-    {$endif OSDARWIN}
     env.First := Start('proxy-first');
     env.Second := Start('proxy-second', [hsoHeadersUnfiltered]);
     env.Front := Start('proxy-front', [hsoHeadersUnfiltered]);
+    {$ifdef OSDARWIN}
+    // a bound socket with no listen() would timeout on macOS: release the port
+    // once all servers did bind their own
+    refused.Close;
+    refused := nil;
+    {$endif OSDARWIN}
     client := THttpClientSocket.Open('127.0.0.1', env.Front.Async.Server.Port);
     if not Check(client <> nil) then
       exit;
