@@ -8718,8 +8718,7 @@ begin
           inc(i);
           inc(P);
         until (i >= fLogProcNaturalCount) or
-              (StrICompLeftTrim(PUtf8Char(fLines[LogProc[i - 1].Index]) + 22,
-                                PUtf8Char(fLines[P^.Index]) + 22) <> 0);
+              (LogProcSortCompByName(i - 1, i) <> 0);
         inc(n);
       until i >= fLogProcNaturalCount;
       SetLength(fLogProcMerged, n);
