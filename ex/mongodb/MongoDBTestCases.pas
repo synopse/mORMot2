@@ -32,6 +32,7 @@ uses
   mormot.orm.core,
   {%H-}mormot.orm.rest,
   mormot.orm.mongodb,
+  mormot.rest.server,
   mormot.rest.sqlite3;
 
 const
@@ -360,6 +361,16 @@ var
 begin
   Coll := fDB.Collection[COLL_NAME];
   CheckEqual(Coll.Count, COLL_COUNT);
+  try
+    docs := Coll.FindDoc('{Name:{$unknown:1}}', []);
+    Check(false, 'refused by the server');
+  except
+    on E: EMongoRequestException do
+      Check(E.ErrorDoc.errmsg <> '', 'errmsg');
+  end;
+  Check(fDB.RunCommand(BSONVariant('{aggregate:?,pipeline:[{$project:{x:' +
+    '{$divide:[1,"$Number"]}}}],cursor:{batchSize:0}}', [], [COLL_NAME]),
+    docs, COLL_NAME) <> '', 'getMore error as text');
   bytes := fClient.BytesTransmitted;
   jsonArray := Coll.FindJSON(null, BSONVariant('{_id:0}'));
   CheckEqual(JSONArrayCount(@jsonArray[2]), COLL_COUNT);
@@ -478,6 +489,7 @@ begin
   Check(fDB <> nil);
   CheckEqual(fDB.Name, DB_NAME);
   Check(fMongoClient.ServerBuildInfoNumber <> 0);
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // requires remote ORM
   fModel := TSQLModel.Create([TOrmOdm]);
   fClient := TSQLRestClientDB.Create(fModel, nil, ':memory:', TSQLRestServerDB);
   fStorageMongoDB := OrmMapMongoDB(TOrmOdm, fClient.Server.OrmInstance, fDB, 'mORMot');

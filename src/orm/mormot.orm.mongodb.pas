@@ -478,12 +478,15 @@ begin
     exit;
   end;
   fStorageSafe.Lock;
-  if (fEngineLastID = 0) or
-     (fEngineAddCompute in [eacLastIDEachTime, eacMaxIDEachTime]) then
-    ComputeMax_ID;
-  inc(fEngineLastID);
-  result := fEngineLastID;
-  fStorageSafe.UnLock;
+  try
+    if (fEngineLastID = 0) or
+       (fEngineAddCompute in [eacLastIDEachTime, eacMaxIDEachTime]) then
+      ComputeMax_ID; // raise an exception if the server refused the query
+    inc(fEngineLastID);
+    result := fEngineLastID;
+  finally
+    fStorageSafe.UnLock;
+  end;
 end;
 
 function TRestStorageMongoDB.DocFromJson(const Json: RawUtf8;

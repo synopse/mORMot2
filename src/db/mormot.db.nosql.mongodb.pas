@@ -503,6 +503,7 @@ type
   protected
     fCommand: variant;
     fCompressed: integer; // zlib compression ratio, 0 if uncompressed
+    fRunCommand: boolean; // RunCommand() returns the server error as text
   public
     /// initialize a MongoDB client message to access a database instance
     // - Collection is set for "find" and "aggregate" commands, to unest any
@@ -560,7 +561,8 @@ type
       StartMS: Int64);
     {$ifndef MONGO_OLDPROTOCOL}
     /// extract the firstBatch/nextBatch: nested array after Init()
-    procedure ExtractBatch;
+    // - return FALSE if there is no nested "cursor", e.g. on server error
+    function ExtractBatch: boolean;
     {$endif MONGO_OLDPROTOCOL}
 
     /// iterate over the next document in the list, as a TDocVariant instance
@@ -810,7 +812,7 @@ type
     // will raise an EMongoException
     // - then will parse and return a cursor to the reply message as sent back
     // by the database, with logging if necessary
-    // - raise an EMongoException if mrfQueryFailure flag is set in the reply
+    // - raise an EMongoException if the server returned a query failure
     procedure SendAndGetCursor(Request: TMongoRequest; var Result: TMongoReplyCursor);
     /// low-level method to send a query to the server, calling a callback event
     // on each reply
@@ -2465,7 +2467,7 @@ begin
   end;
 end;
 
-procedure TMongoReplyCursor.ExtractBatch;
+function TMongoReplyCursor.ExtractBatch: boolean;
 var
   len, cap: PtrInt;
   bson, batch: PByte;
@@ -2473,8 +2475,9 @@ var
 begin
   bson := pointer(fFirstDocument);
   BsonParseLength(bson);
-  if not item.FromSearch(bson, 'cursor') or
-     (item.Kind <> betDoc) then
+  result := item.FromSearch(bson, 'cursor') and
+            (item.Kind = betDoc);
+  if not result then
     exit;
   // handle find/getMore result with nested cursor.firstBach/nextBatch
   batch := nil;
@@ -3001,6 +3004,7 @@ begin
                      'batchSize', Client.GetMoreBatchSize]),
         [], Request.NumberToReturn);
       try
+        msg.fRunCommand := TMongoMsg(Request).fRunCommand;
         SendAndGetCursor(msg, reply);
         //writeln('<< ', reply.ToJson);
         if reply.DocumentCount > 0 then
@@ -3152,7 +3156,11 @@ begin
     raise EMongoRequestException.Create('Query failure', self, Request, Result);
   {$else}
   if Request.CollectionName <> '' then
-    Result.ExtractBatch; // from "find", "aggregate" or "getMore" commands
+    // from "find", "aggregate" or "getMore" commands
+    if not Result.ExtractBatch and
+       not (Request as TMongoMsg).fRunCommand then
+      raise EMongoRequestException.Create(
+        'Query failure', self, Request, Result);
   {$endif MONGO_OLDPROTOCOL}
 end;
 
@@ -3241,6 +3249,7 @@ begin
     BsonVariantType.AddItem(_command,
       ['$readPreference', BsonVariant(['mode', 'primaryPreferred'])]);
   result := TMongoMsg.Create(c, db, aCollectionName, _command, flags, 1);
+  TMongoMsg(result).fRunCommand := true;
 end;
 {$endif MONGO_OLDPROTOCOL}
 
@@ -3362,6 +3371,7 @@ function EMongoRequestException.GetErrorDoc: variant;
 begin
   if TVarData(fErrorDoc).VType = varEmpty then
   begin
+    fError.Rewind; // the reply has been read if it was logged
     if not fError.Next(fErrorDoc) then
       SetVariantNull(fErrorDoc);
   end;
