@@ -104,6 +104,8 @@ type
     procedure SharedTransactionCommitFailure;
     /// NewStatementPrepared() cache after a connection lost without Disconnect
     procedure StatementCacheLostConnection;
+    /// ReleaseRows should close the SQLite3 cursor of a cached statement
+    procedure SQLite3ReleaseRows;
     /// split an external BATCH DELETE and clear the associated references
     procedure BatchDelete;
     /// initialize needed RESTful client (and server) instances
@@ -1840,6 +1842,64 @@ begin
     ESqlDBException.RaiseU('forced IBX rollback failure');
 end;
 {$endif USEIBX}
+
+procedure TTestExternalDatabase.SQLite3ReleaseRows;
+var
+  props: TSqlDBSQLite3ConnectionProperties;
+  rows: ISqlDBRows;
+  i: integer;
+
+  procedure Exec(const sql: RawUtf8);
+  var
+    msg: string;
+  begin
+    msg := '';
+    try
+      props.MainSQLite3DB.Execute(sql);
+    except
+      on E: Exception do
+        msg := E.Message;
+    end;
+    Check(msg = '', msg);
+  end;
+
+begin
+  // a cached SELECT whose rows were not all retrieved was still pending after
+  // ReleaseRows, so DROP TABLE (and also ALTER TABLE DROP COLUMN since SQLite3
+  // 3.55) did fail as SQLITE_LOCKED, even on another table
+  props := TSqlDBSQLite3ConnectionProperties.Create(
+    SQLITE_MEMORY_DATABASE_NAME, '', '', '');
+  try
+    Exec('CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT)');
+    Exec('CREATE TABLE u(id INTEGER PRIMARY KEY)');
+    Exec('INSERT INTO t VALUES (1,''a'',''b''),(2,''c'',''d'')');
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+    try
+      for i := 1 to 2 do // the 2nd time is from the statements cache
+      begin
+        rows := props.Execute('select id from t order by id', []);
+        Check(rows.Step, 'step');
+        CheckEqual(rows.ColumnInt(0), 1, 'first row');
+        rows.ReleaseRows;
+        rows.ReleaseRows; // no-op
+        rows := nil;
+      end;
+      Exec('ALTER TABLE t DROP COLUMN b');
+      Exec('DROP TABLE u');
+      rows := props.Execute('select count(*) from t', []);
+      Check(rows.Step, 'count');
+      CheckEqual(rows.ColumnInt(0), 2, 'rows');
+      rows.ReleaseRows;
+      rows := nil;
+      Exec('DROP TABLE t');
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := false;
+    end;
+  finally
+    rows := nil;
+    props.Free;
+  end;
+end;
 
 procedure TTestExternalDatabase.SharedTransactionCommitFailure;
 
