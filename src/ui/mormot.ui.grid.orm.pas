@@ -1307,6 +1307,7 @@ begin
             begin
               min.Value := 1; // = 1 second after Jesus' birth = not <> 0
               max.From(NowUTC - DIFFTIME[aAction], true);
+              inc(max.Value); // keep the cutoff date's midnight inclusive
             end;
         else
           exit;
@@ -1315,7 +1316,7 @@ begin
         begin
           v := Table.GetAsInt64(i, fFieldIndexTimeLogForMark);
           if (v >= min.Value) and
-             (v <= max.Value) then
+             (v < max.Value) then // max is the start of the next period
             Marked[i] := true;
         end;
       end;
