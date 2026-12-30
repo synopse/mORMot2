@@ -4107,7 +4107,15 @@ begin
   else if fSessionClosed then
     result := -1
   else
+  begin
     result := 0;
+    // a handshake or DecryptMessage() may have left some SECBUFFER_EXTRA
+    if (fAcceptState = tasReady) and
+       (fInputCount >= 5) then
+      // check for a complete TLS record before reporting pending input
+      if fInputCount >= integer(5 + (ord(fInput[4]) shl 8) + ord(fInput[5])) then
+        result := fInputCount;
+  end;
 end;
 
 function TSChannelNetTls.Receive(Buffer: pointer; var Length: integer): TNetResult;
@@ -4409,6 +4417,40 @@ end;
 function NewSChannelNetTls: INetTls;
 begin
   result := TSChannelNetTls.Create;
+end;
+
+function SChannelTestReceivePending(Tls: TObject): boolean;
+var
+  s: TSChannelNetTls;
+  hdr: array[0..4] of byte;
+  n: integer;
+  partial: boolean;
+begin
+  result := false;
+  if not (Tls is TSChannelNetTls) then
+    exit;
+  s := TSChannelNetTls(Tls);
+  if (s.fAcceptState <> tasReady) or
+     (s.fInputCount <> 0) or (s.fDataCount <> 0) then
+    exit;
+  // emulate SECBUFFER_EXTRA with the next genuine TLS application record
+  if (s.fSocket.RecvAll(1000, @hdr[0], SizeOf(hdr)) <> nrOK) or
+     (hdr[0] <> 23) then
+    exit;
+  n := (integer(hdr[3]) shl 8) + hdr[4];
+  if n = 0 then
+    exit;
+  EnsureLength(s.fInput, n + 5, TLS_IN_MIN, 0);
+  MoveFast(hdr, pointer(s.fInput)^, 5);
+  if s.fSocket.RecvAll(1000, @PByteArray(s.fInput)[5], n) <> nrOK then
+    exit;
+  // test a partial header, partial payload, then the complete wire record
+  s.fInputCount := 4;
+  partial := s.ReceivePending = 0;
+  s.fInputCount := n + 4;
+  partial := (s.ReceivePending = 0) and partial;
+  s.fInputCount := n + 5;
+  result := (s.ReceivePending > 0) and partial;
 end;
 
 var

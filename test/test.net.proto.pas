@@ -22345,6 +22345,14 @@ begin
       end;
       Test.Check((stfKeyUpdate in Flags) = updated, 'missing SSL_key_update');
     end;
+    if [stfExpected, stfSchannelClient, stfOpenSslServer,
+        stfDisableTls13] <= Flags then
+    begin
+      Test.CheckUtf8(PosEx('TLSv1.2', tls.CipherName) <> 0,
+        'expected TLS 1.2, negotiated %', [tls.CipherName]);
+      Test.Check(SChannelTestReceivePending(ObjectFromInterface(secure)),
+        'SChannel pending encrypted TLS record');
+    end;
     SetLength(reply, 4096);
     len := length(reply);
     net := secure.Receive(pointer(reply), len);

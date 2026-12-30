@@ -1447,6 +1447,11 @@ var
 // @NewOpenSslNetTls from mormot.lib.openssl11 by executing:
 // ! @NewNetTls := @NewSChannelNetTls;
 function NewSChannelNetTls: INetTls;
+
+/// regression-test helper: stage one encrypted record on an established
+// SChannel connection, check ReceivePending, and leave the record for Receive
+// - for use by test.net.proto only
+function SChannelTestReceivePending(Tls: TObject): boolean;
 {$endif OSWINDOWS}
 
 
