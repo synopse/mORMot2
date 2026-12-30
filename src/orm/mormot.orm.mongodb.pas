@@ -1006,7 +1006,8 @@ end;
 
 function TRestStorageMongoDB.RetrieveBlobFields(Value: TOrm): boolean;
 var
-  aID, f: integer;
+  aID: TID;
+  f: PtrInt;
   doc: variant;
   docv: PDocVariantData;
   blob: TVarData;
