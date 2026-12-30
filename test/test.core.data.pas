@@ -6521,6 +6521,8 @@ begin
   {$else}
   l2 := DocList('[{a:1,b:2},{a:2,b:4},"oups",{a:3,b:6}]');
   d := l2.D[0];
+  l3 := DocList('[{"A":7,"B":7,"C":7,"D":{"E":{"F":"ff"}}},{"a":1,"b":2},' +
+    '{"a":2,"b":4},"oups",{"a":3,"b":6}]'); // as with Delphi 2010+
   {$endif HASIMPLICITOPERATOR}
   // validate IDocDict process
   d2 := DocDict('{"FloatVal": 24.4}');
