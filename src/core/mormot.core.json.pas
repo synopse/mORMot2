@@ -9121,7 +9121,10 @@ begin
     begin
       v.VType := 0;
       try
-        _JL_Variant(@v, self); // VariantLoadJson() over Ctxt
+        if Info.Parser = ptVariant then
+          TRttiJsonLoad(Info.JsonLoad)(@v, self) // e.g. from TNullableFloat
+        else
+          _JL_Variant(@v, self); // VariantLoadJson() over Ctxt
         Valid := Valid and Prop^.Prop.SetValue(Data, variant(v));
       finally
         VarClearProc(v.Data);

@@ -2299,6 +2299,14 @@ end;
 
 // TNullableFloat
 
+procedure _JL_NullableFloat(Data: PVariant; var Ctxt: TJsonParserContext);
+begin
+  // same as _JL_Variant() but always as if jpoAllowDouble was defined
+  JsonToAnyVariant(Data^, PGetJsonField(@Ctxt)^, Ctxt.CustomVariant,
+    {allowdouble=}true);
+  Ctxt.Valid := Ctxt.Json <> nil;
+end;
+
 function NullableFloat(const Value: double): TNullableFloat;
 begin
   PVariant(@result)^ := Value;
@@ -4674,6 +4682,7 @@ begin
       MAX_SQLFIELDS_INDEX[j, i] := i; // fill array of ShortInt or SmallInt
   end;
   GetEnumTrimmedNames(TypeInfo(TSqlDBDefinition), @DBDEF_TXT);
+  Rtti.RegisterType(TypeInfo(TNullableFloat)).JsonLoad := @_JL_NullableFloat;
 end;
 
 initialization

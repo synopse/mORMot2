@@ -537,6 +537,23 @@ begin
     Check(UnZipMemAll(refzip, WorkDir), 'process-unzip');
 end;
 
+type
+  TNullableFloats = array of TNullableFloat;
+
+  TNullableFloatObject = class(TSynPersistent)
+  protected
+    fPi: TNullableFloat;
+    procedure SetPi(const Value: TNullableFloat);
+  published
+    property Pi: TNullableFloat
+      read fPi write SetPi;
+  end;
+
+procedure TNullableFloatObject.SetPi(const Value: TNullableFloat);
+begin
+  fPi := Value;
+end;
+
 procedure TTestCoreProcess.Variants;
 var
   v: Variant;
@@ -553,6 +570,8 @@ var
   dt: TDateTime;
   ni: TNullableInteger;
   nt: TNullableUtf8Text;
+  nf: TNullableFloats;
+  no: TNullableFloatObject;
 begin
   CheckEqual(vd.VType, varEmpty);
   TextToVariant('1E629839-D230-4EEE-BA04-BE1258EB3AF6', {allowdouble=}true, v);
@@ -737,6 +756,22 @@ begin
   Check(ni = 10);
   Check(nt = 'toto');
   {$endif FPC}
+  Check(DynArrayLoadJson(nf, '[0.5,3.1415926535,1.5E-12,null]',
+    TypeInfo(TNullableFloats)));
+  if CheckEqual(length(nf), 4) then
+  begin
+    CheckSame(NullableFloatToValue(nf[0]), 0.5);
+    CheckSame(NullableFloatToValue(nf[1]), 3.1415926535);
+    CheckSame(NullableFloatToValue(nf[2]) * 1E12, 1.5);
+    Check(NullableFloatIsEmptyOrNull(nf[3]));
+  end;
+  no := TNullableFloatObject.Create;
+  try
+    Check(ObjectLoadJson(no, '{"Pi":3.1415926535}'));
+    CheckSame(NullableFloatToValue(no.Pi), 3.1415926535);
+  finally
+    no.Free;
+  end;
   info.Json := nil;
   JsonToAnyVariant(v, info, nil, false);
   CheckEqual(vd.VType, varEmpty);
