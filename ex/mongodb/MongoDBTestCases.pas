@@ -32,6 +32,7 @@ uses
   mormot.orm.core,
   {%H-}mormot.orm.rest,
   mormot.orm.mongodb,
+  mormot.rest.server,
   mormot.rest.sqlite3;
 
 const
@@ -478,6 +479,7 @@ begin
   Check(fDB <> nil);
   CheckEqual(fDB.Name, DB_NAME);
   Check(fMongoClient.ServerBuildInfoNumber <> 0);
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // requires remote ORM
   fModel := TSQLModel.Create([TOrmOdm]);
   fClient := TSQLRestClientDB.Create(fModel, nil, ':memory:', TSQLRestServerDB);
   fStorageMongoDB := OrmMapMongoDB(TOrmOdm, fClient.Server.OrmInstance, fDB, 'mORMot');
@@ -975,6 +977,8 @@ begin
 end;
 
 procedure TTestORM.Blobs;
+const
+  BIG_ID = Int64(1) shl 40 + 1; // e.g. from SetEngineAddComputeIdentifier()
 var
   R: TOrmOdm;
   i, n: integer;
@@ -1049,6 +1053,19 @@ begin
   CheckEqual(i64, 0, '{Data:null}');
   check(fClient.OneFieldValue(TOrmOdm, 'count(*)', 'Data is not null', [], [], i64));
   CheckEqual(i64, COLL_COUNT, '{Data:{$ne:null}}');
+  R := TOrmOdm.Create;
+  try
+    R.IDValue := BIG_ID;
+    CheckEqual(fClient.Add(R, True, {ForceID=}True), BIG_ID);
+    R.Data := 'big ID';
+    Check(fClient.Server.UpdateBlobFields(R));
+    R.Data := '';
+    Check(fClient.Server.RetrieveBlobFields(R));
+    CheckEqual(R.Data, 'big ID');
+    Check(fClient.Delete(TOrmOdm, BIG_ID));
+  finally
+    R.Free;
+  end;
 end;
 
 procedure TTestORM.Delete;
