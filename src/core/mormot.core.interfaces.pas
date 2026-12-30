@@ -5236,8 +5236,10 @@ begin
   result := Instance.FakeCall(Stack); // FakeCall uses SelfFromInterface
 end;
 
+// delphi-aarch64.s calls #fakecall on ARM64EC
 exports
-  DelphiAArch64FakeCall name 'fakecall';
+  DelphiAArch64FakeCall name
+    {$ifdef WINARMDELPHI} '#fakecall' {$else} 'fakecall' {$endif};
 
 const
   // the same code, one object per binary format and platform
