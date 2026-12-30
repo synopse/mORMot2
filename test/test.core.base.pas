@@ -15117,6 +15117,39 @@ procedure TTestCoreBase.Debugging;
     end;
   end;
 
+  procedure TestMergedProc;
+  const
+    ROW = '20260213 16410200  !  ';
+  var
+    log: TSynLogFile;
+    source: RawUtf8;
+  begin
+    source := 'test.exe 1.0.0 (2026-02-13 16:41:00)'#13#10 +
+      'Host=Test User=Test CPU=1 OS=0 Wow64=0 Freq=1000000'#13#10 +
+      'TSynLog 2.0 2026-02-13T16:41:00'#13#10#13#10 +
+      ROW + '+    Invoice'#13#10 +
+      ROW + '+    '#9'Line'#13#10 +
+      ROW + '+    '#9#9'Tax'#13#10 +
+      ROW + '-    '#9#9'00.001.000'#13#10 +
+      ROW + '-    '#9'00.003.000'#13#10 +
+      ROW + '+    '#9'Tax'#13#10 +
+      ROW + '-    '#9'00.002.000'#13#10 +
+      ROW + '-    00.009.000'#13#10;
+    log := TSynLogFile.Create(pointer(source), length(source));
+    try
+      CheckEqual(log.LogProcCount, 4);
+      log.LogProcMerged := true;
+      if CheckFailed(log.LogProcCount = 3) then
+        exit;
+      log.LogProcSort(soByName);
+      CheckEqual(log.LogProc[0].Time, 9000, 'Invoice');
+      CheckEqual(log.LogProc[1].Time, 3000, 'Line');
+      CheckEqual(log.LogProc[2].Time, 3000, 'Tax');
+    finally
+      log.Free;
+    end;
+  end;
+
   procedure TestZonedLayout;
   const
     HEADER = 'C:\mormot2tests.exe 1.0.0 (2025-02-13 16:41:00)'#13#10 +
@@ -15557,6 +15590,7 @@ begin
   TestPlainText;
   TestProperTime;
   TestNoProcNoEvent;
+  TestMergedProc;
   TestZonedLayout;
   TestSaveToExeSigned;
   Test('D:\Dev\lib\SQLite3\exe\TestSQL3.exe 1.2.3.4 (2011-04-07 11:09:06)'#13#10 +
