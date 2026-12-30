@@ -898,6 +898,7 @@ type
     fLastRequestTix: cardinal; // GetTickSec for RecreateConnectionAfterSecs
     fAuthDigestAlgo: TDigestAlgo;
     fAuthPurge: set of (apReferer, apAuthorization);
+    fRangeRestart: boolean; // set by WGet() if RangeStart could be ignored
     fReferer: RawUtf8;
     fAccept: RawUtf8;
     fProcessName: RawUtf8;
@@ -4603,6 +4604,14 @@ begin
            bodystream.InheritsFrom(TStreamRedirect) then
           if ctxt.Status in [HTTP_SUCCESS, HTTP_PARTIALCONTENT] then
           begin
+            if fRangeRestart and
+               (ctxt.Status = HTTP_SUCCESS) then
+            begin
+              // WGet() resume with no Range: support -> get the whole content
+              TStreamRedirect(bodystream).Restart;
+              ctxt.OutStreamInitialPos := 0; // as checked by DoRetry
+              RequestClear; // no Range: in any retry
+            end;
             if Http.ContentLength > 0 then
               TStreamRedirect(bodystream).ExpectedSize :=
                 fRangeStart + Http.ContentLength // we know the size
@@ -4712,6 +4721,7 @@ procedure THttpClientSocket.RequestClear;
 begin
   fRangeStart := 0;
   fRangeEnd := 0;
+  fRangeRestart := false;
 end;
 
 function THttpClientSocket.Request(const url, method: RawUtf8;
@@ -5174,11 +5184,13 @@ begin
     params.SetStep(wgsResume, [url]);
     // try to get expected target size with a HEAD request
     if GetExpectedSizeAndRedirection and
-       (size < expsize) then
+       (size < expsize) and
+       not Assigned(fOnProtocolRequest) then // e.g. file:// has no Range:
     begin // seems good enough
       NewStream(fmOpenReadWrite);
       stream.Append; // hash partial content
       fRangeStart := size;
+      fRangeRestart := true; // call stream.Restart if Range: is ignored
     end
     else
     begin
@@ -5251,6 +5263,7 @@ begin
     // set part='' to notify fully downloaded into result file name
     part := '';
   finally
+    RequestClear; // no Range: in the next request, even on error
     stream.Free;  // close .part file on unexpected error (if not already)
     if altdownloading <> 0 then
       AbortAlternateDownloading;

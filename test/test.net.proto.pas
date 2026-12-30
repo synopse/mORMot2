@@ -131,6 +131,8 @@ type
     outdata: RawByteString;
     outjson: TRawUtf8DynArray;
     outkept: TRawByteStringStream; // supplied with aOwned=false
+    outresume: RawByteString; // small content downloaded by WGet()
+    outdropped: boolean;
     // for BodyDownload
     bodyfile: TFileName;
     bodytype: RawUtf8;
@@ -181,8 +183,9 @@ type
     function OnPeerCacheRequest(Ctxt: THttpServerRequestAbstract): cardinal;
     // event used by FileRange
     function DoRangeRequest(Ctxt: THttpServerRequestAbstract): cardinal;
-    // event used by OutStream
+    // events used by OutStream
     function DoOutStreamRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+    procedure DoOutStreamProgress(Sender: TStreamRedirect);
     // both events used by BodyDownload
     function DoBodyDownload(const aUrl, aMethod, aInHeaders, aInContentType,
       aRemoteIP: RawUtf8; aContentLength: Int64): TStream;
@@ -11623,8 +11626,31 @@ begin
     outkept.Position := 1000;
     Ctxt.SetOutStream(outkept, [], BINARY_CONTENT_TYPE);
   end
+  else if (Ctxt.Url = '/resume') or
+          IsHead(Ctxt.Method) then
+    // WGet() does call HEAD first, then GET with a Range: header
+    Ctxt.SetOutStream(TRawByteStringStream.Create(outresume), [hosOwned],
+      BINARY_CONTENT_TYPE)
+  else if (Ctxt.Url = '/resume-dropped') and
+          not outdropped then
+  begin
+    // ignore Range:, and close the first connection before any content
+    outdropped := true;
+    Ctxt.SetOutStream(TRawByteStringStream.Create, [hosOwned, hosNoRange],
+      BINARY_CONTENT_TYPE, length(outresume));
+  end
+  else if (Ctxt.Url = '/resume-norange') or
+          (Ctxt.Url = '/resume-dropped') then
+    Ctxt.SetOutStream(TRawByteStringStream.Create(outresume),
+      [hosOwned, hosNoRange], BINARY_CONTENT_TYPE)
   else
     result := HTTP_NOTFOUND;
+end;
+
+procedure TNetworkProtocols.DoOutStreamProgress(Sender: TStreamRedirect);
+begin
+  if Sender.ExpectedSize <> 0 then // may be unknown with file://
+    CheckEqual(Sender.ExpectedSize, length(outresume), 'resume progress');
 end;
 
 procedure TNetworkProtocols.DoHttpOutStream(Sender: TObject);
@@ -11633,6 +11659,82 @@ var
   clt: THttpClientSocket;
   fam: integer;
   hosthead, ctr, jsonarray, jsonobject: RawUtf8;
+
+  procedure CheckRestart(aClass: TStreamRedirectClass;
+    dest: TRawByteStringStream; const hash: RawUtf8);
+  var
+    redirect: TStreamRedirect;
+  begin
+    redirect := aClass.Create(dest);
+    try
+      if dest <> nil then
+        redirect.Append;
+      redirect.WriteBuffer(pointer(outresume)^, 1000);
+      redirect.Restart;
+      redirect.WriteBuffer(pointer(outresume)^, 100);
+      CheckEqual(redirect.Size, 100, 'restart size');
+      CheckEqual(redirect.GetHash, hash, 'restart hash');
+      if dest <> nil then
+        CheckEqual(dest.DataString, copy(outresume, 1, 100), 'restart content');
+    finally
+      redirect.Free;
+    end;
+  end;
+
+  procedure CheckResume(const url: RawUtf8; received: Int64);
+  var
+    params: THttpClientSocketWGet;
+    dest, res: TFileName;
+  begin
+    dest := TempDir + 'wget-resume-test.bin';
+    FileFromString(copy(outresume, 1, 10000), dest + '.part');
+    params.Clear;
+    params.Resume := true;
+    params.KeepAlive := 5000;
+    params.Hasher := TStreamRedirectSha256;
+    params.Hash := Sha256(outresume);
+    params.OnProgress := DoOutStreamProgress;
+    outdropped := false;
+    try
+      if received = 0 then
+        res := params.WGet(url, dest) // e.g. file://
+      else
+        res := clt.WGet(url, dest, params);
+    except
+      on E: EHttpSocket do
+        res := '';
+    end;
+    Check(wgsResume in params.OutSteps, 'resume');
+    if received <> 0 then
+      CheckEqual(clt.RangeStart, 0, 'resume range');
+    if received < 0 then
+      Check(res = '', 'resume failed')
+    else if Check(res = dest, 'resume result') then
+    begin
+      Check(not (wgsDeleteFile in params.OutSteps), 'resume once');
+      Check(EqualBuf(StringFromFile(dest), outresume), 'resume content');
+      if received <> 0 then
+        CheckEqual(clt.Http.ContentLength, received, 'resume received');
+    end;
+    DeleteFile(dest);
+  end;
+
+  procedure CheckNoRestart;
+  var
+    redirect: TStreamRedirect;
+  begin
+    // only WGet() could truncate its own stream
+    redirect := TStreamRedirect.Create(TRawByteStringStream.Create('partial'));
+    try
+      redirect.Append;
+      clt.RangeStart := redirect.Position;
+      CheckEqual(clt.Request('/resume-norange', 'GET', 5000, '', '', '',
+        {retry=}false, {instream=}nil, redirect), HTTP_SUCCESS);
+      CheckEqual(redirect.Size, length(outresume) + 7, 'no restart');
+    finally
+      redirect.Free;
+    end;
+  end;
 
   function RawGet(const url, range: RawUtf8; out headers: RawUtf8;
     body: PRawByteString = nil; const accept: RawUtf8 = ''): RawUtf8;
@@ -11958,9 +12060,12 @@ var
   req: THttpServerRequest;
   ctx: THttpRequestContext;
   kept: TRawByteStringStream;
+  hex: RawUtf8;
+  fn: TFileName;
 begin
   // no logging e.g. of the expected '/raise' tests below
-  TSynLog.Family.ExceptionIgnore.AddSeveral([EHttpServer, EStreamError]);
+  TSynLog.Family.ExceptionIgnore.AddSeveral(
+    [EHttpServer, EHttpSocket, EStreamError]);
   outdata := RandomWinAnsi(3 shl 20); // 3MB, way above any socket buffer
   CheckEqual(length(outdata), 3 shl 20, 'outdata');
   CheckChunkBody(false, false);
@@ -12029,6 +12134,20 @@ begin
     ctx.ContentStream := nil;
     kept.Free;
   end;
+  // validate TStreamRedirect.Restart and WGet() resume without a server
+  outresume := copy(outdata, 1, 40000);
+  body := copy(outdata, 1, 100);
+  hex := CardinalToHexLower(crc32cHash(body));
+  CheckRestart(TStreamRedirect, TRawByteStringStream.Create(outresume), '');
+  CheckRestart(TStreamRedirectCrc32c,
+    TRawByteStringStream.Create(outresume), hex);
+  CheckRestart(TStreamRedirectCrc32c, nil, hex); // if we just want the hash
+  CheckRestart(TStreamRedirectSha256,
+    TRawByteStringStream.Create(outresume), Sha256(body));
+  fn := TempDir + 'wget-resume-source.bin';
+  FileFromString(outresume, fn);
+  CheckResume(Make(['file://', fn]), 0); // no Range: support
+  DeleteFile(fn);
   outkept := TRawByteStringStream.Create(outdata);
   try
     InitJson;
@@ -12114,6 +12233,12 @@ begin
           CheckEqual(length(clt.Content), length(outdata) - 1000, 'offset length');
           CheckEqual(clt.Content, copy(outdata, 1001, maxInt), 'offset content');
           CheckEqual(outstreamfreed, 7, 'offset not freed'); // aOwned=false
+          // WGet() after an interrupted download, with and without Range:
+          CheckResume('/resume', length(outresume) - 10000);
+          CheckResume('/resume-norange', length(outresume));
+          CheckResume('/resume-dropped', length(outresume));
+          CheckResume('/resume-missing', {failed=}-1);
+          CheckNoRestart;
         finally
           clt.Free;
         end;
@@ -12222,7 +12347,9 @@ begin
     FreeAndNil(outkept);
     outdata := '';
     outjson := nil;
-    TSynLog.Family.ExceptionIgnore.RemoveSeveral([EHttpServer, EStreamError]);
+    outresume := '';
+    TSynLog.Family.ExceptionIgnore.RemoveSeveral(
+      [EHttpServer, EHttpSocket, EStreamError]);
   end;
 end;
 
