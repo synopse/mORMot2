@@ -8293,6 +8293,10 @@ begin
     {$endif NOPOINTEROFFSET}
       MoveFast(fData[Row + FieldCount], fData[Row],
         (fRowCount * FieldCount - Row) * SizeOf(fData[Row]));
+    {$ifndef NOTORMTABLELEN}
+    MoveFast(fLen[Row + FieldCount], fLen[Row],
+      (fRowCount * FieldCount - Row) * SizeOf(fLen[Row]));
+    {$endif NOTORMTABLELEN}
   end;
   dec(fRowCount);
   result := true;
@@ -9985,41 +9989,52 @@ end;
 
 procedure TOrmTableAbstract.SortBitsFirst(var Bits);
 var
-  n, i, nset: PtrInt;
-  old:  array of TOrmTableData; // local copy
-  s, d: POrmTableData;
-  pass: boolean;
+  i, nset: PtrInt;
+  unset: TSynTempBuffer;
+
+  procedure MoveRows(s: PAnsiChar; n: PtrInt);
+  var
+    r: PtrInt;
+    d, u: PAnsiChar;
+  begin
+    // move the rows with bit set, then append the rows with bit unset
+    nset := 0;
+    d := s;
+    u := unset.buf;
+    for r := 0 to fRowCount - 1 do // first bit is for the first data row
+    begin
+      if GetBitPtr(@Bits, r) then
+      begin
+        MoveFast(s^, d^, n);
+        inc(d, n);
+        inc(nset);
+      end
+      else
+      begin
+        MoveFast(s^, u^, n);
+        inc(u, n);
+      end;
+      inc(s, n);
+    end;
+    MoveFast(unset.buf^, d^, u - PAnsiChar(unset.buf));
+  end;
+
 begin
   if (self = nil) or
      (fRowCount <= 1) or
      (FieldCount <= 0) then
     exit;
-  // move fData[] in two passes: rows with bit set, then rows with bit unset
   {$ifndef NOPOINTEROFFSET}
   if fDataSafe <> nil then
     EOrmTable.RaiseUtf8('%.SortBitsFirst after write', [self]);
   {$endif NOPOINTEROFFSET}
-  n := fRowCount * FieldCount;
-  SetLength(old, n);
-  d := @fData[FieldCount]; // ignore first row = header
-  MoveFast(d^, pointer(old)^, n * SizeOf(TOrmTableData));
-  n := FieldCount * SizeOf(TOrmTableData);
-  nset := 0;
-  for pass := true downto false do
-  begin
-    s := pointer(old);
-    for i := 1 to fRowCount do
-    begin
-      if GetBitPtr(@Bits, i) = pass then
-      begin
-        MoveFast(s^, d^, n);
-        inc(d, FieldCount);
-        if pass then
-          inc(nset);
-      end;
-      inc(s, FieldCount);
-    end;
-  end;
+  unset.Init(fRowCount * FieldCount * SizeOf(TOrmTableData));
+  // ignore first row = header
+  MoveRows(@fData[FieldCount], FieldCount * SizeOf(TOrmTableData));
+  {$ifndef NOTORMTABLELEN}
+  MoveRows(@fLen[FieldCount], FieldCount * SizeOf(integer));
+  {$endif NOTORMTABLELEN}
+  unset.Done;
   // recalcultate Bits[]
   FillCharFast(Bits, (fRowCount shr 3) + 1, 0);
   for i := 0 to nset - 1 do

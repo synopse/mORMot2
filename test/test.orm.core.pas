@@ -790,6 +790,27 @@ begin
 end;
 
 procedure TTestOrmCore._TOrm;
+
+  procedure MarkedRows;
+  var
+    t: TOrmTableJson;
+    bits: cardinal;
+  begin
+    t := TOrmTableJson.Create('',
+      '[{"ID":1,"Name":"a"},{"ID":2,"Name":"blue"},{"ID":3,"Name":"red"}]');
+    try
+      bits := 1 shl 2; // only the last row is marked
+      t.SortBitsFirst(bits);
+      CheckEqual(bits, 1);
+      CheckEqual(Join([t.GetU(1, 1), ' ', t.GetU(2, 1), ' ', t.GetU(3, 1)]),
+        'red a blue');
+      t.DeleteRow(1);
+      CheckEqual(Join([t.GetU(1, 1), ' ', t.GetU(2, 1)]), 'a blue');
+    finally
+      t.Free;
+    end;
+  end;
+
 const
   WITH_READ: array[0 .. 4] of RawUtf8 = (
     'with t as (select 1) select "last update",[a insert b],updated_at from t',
@@ -1143,6 +1164,7 @@ begin
     J.Free;
   end;
   NullableFloats;
+  MarkedRows;
 end;
 
 
