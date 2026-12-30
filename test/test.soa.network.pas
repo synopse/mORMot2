@@ -670,14 +670,22 @@ begin
     OtherSocket, {suspended=}false, {ManualWaitForAndFree=}true);
   fOther[1] := TLoggedWorkThread.Create(TSynLog, 'other request', Sender,
     OtherRequest, {suspended=}false, {ManualWaitForAndFree=}true);
+  Check(fOtherDone.WaitFor(1000), 'local registration during upgrade');
   Check(not fOtherDone.WaitFor(50), 'upgrade still pending');
 end;
 
 procedure TTestBidirectionalRemoteConnection.OtherSocket(Sender: TObject);
 var
   client: TRestHttpClientWebsockets absolute Sender;
+  factory: TServiceFactory;
+  method: PInterfaceMethod;
 begin
-  // e.g. as any SOA method with a callback parameter does
+  // even a nil callback parameter used to wait for the pending upgrade
+  factory := client.Services.Info(TypeInfo(IBidirService));
+  method := factory.InterfaceFactory.FindMethod('TestCallback');
+  if client.FakeCallbackRegister(factory, method^,
+      method^.Args[method^.ArgsInLast], nil) = 0 then
+    fOtherDone.SetEvent;
   if client.IsOpen then
     fOtherState := client.WebSockets.WebSockets.State;
   fOtherDone.SetEvent;

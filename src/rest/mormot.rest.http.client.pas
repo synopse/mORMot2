@@ -337,6 +337,7 @@ type
     fUpgradeCount: integer;
     fRestoredCallbacks: integer;
     fCallbackSession: cardinal;
+    fCallbackGeneration: integer;
     fCallbackConnectionID: THttpServerConnectionID;
     fWebSocketUp: boolean;
     fWebSocketAutoUpgradeParams: record
@@ -1025,12 +1026,30 @@ end;
 
 function TRestHttpClientWebsockets.InternalRequest(const url, method: RawUtf8;
   var Header, Data, DataType: RawUtf8): Int64Rec;
+var
+  generation: integer;
 begin
-  // carry this REST/SOA preference inside the request, not the WS handshake
-  if fWebSocketProcessSettings.ClientRestoreCallbacks and
-     (fSocket is THttpClientWebSockets) and
+  if (fSocket is THttpClientWebSockets) and
      (THttpClientWebSockets(fSocket).WebSockets <> nil) then
-    AppendLine(Header, [REST_HEADER_RESTORE_CALLBACKS, ': 1']);
+  begin
+    // fSafe is held here, unlike during SOA argument serialization
+    if (fFakeCallbacks <> nil) and
+       (fFakeCallbacks.Count <> 0) and
+       (fFakeCallbacks.RegistrationSession = fSession.ID) then
+    begin
+      generation := fFakeCallbacks.RegistrationGeneration;
+      if generation <> fCallbackGeneration then
+      begin
+        fCallbackGeneration := generation;
+        fCallbackSession := fSession.ID;
+        fCallbackConnectionID :=
+          THttpClientWebSockets(fSocket).WebSockets.ConnectionID;
+      end;
+    end;
+    // carry this REST/SOA preference inside the request, not the WS handshake
+    if fWebSocketProcessSettings.ClientRestoreCallbacks then
+      AppendLine(Header, [REST_HEADER_RESTORE_CALLBACKS, ': 1']);
+  end;
   result := inherited InternalRequest(url, method, Header, Data, DataType);
 end;
 
@@ -1080,13 +1099,9 @@ end;
 function TRestHttpClientWebsockets.FakeCallbackRegister(Sender: TServiceFactory;
   const Method: TInterfaceMethod; const ParamInfo: TInterfaceMethodArgument;
   ParamValue: pointer): TRestClientCallbackID;
-var
-  sockets: THttpClientWebSockets;
 begin
-  sockets := nil;
-  if IsOpen then // wait for any upgrade still pending in another thread
-    sockets := WebSockets;
-  if sockets = nil then
+  // register locally: Uri() will reconnect on the OnIdle worker if needed
+  if not fSafeProcess then // WebSocketsUpgrade() has never succeeded
     EServiceException.RaiseUtf8('Missing %.WebSocketsUpgrade() call ' +
       'to enable interface parameter callbacks for %.%(%: %)',
       [self, Sender.InterfaceTypeInfo^.RawName, Method.Uri,
@@ -1094,18 +1109,8 @@ begin
   if ParamValue = nil then
     result := 0
   else
-  begin
-    // the first registration after a fresh login starts its own history
-    if ((fCallbackSession <> fSession.ID) or
-        (fFakeCallbacks.Count = 0)) and
-       (sockets.WebSockets <> nil) then
-    begin
-      fCallbackSession := fSession.ID;
-      fCallbackConnectionID := sockets.WebSockets.ConnectionID;
-    end;
     result := fFakeCallbacks.DoRegister(ParamValue,
       TInterfaceFactory.Get(ParamInfo.ArgRtti.Info));
-  end;
 end;
 
 function TRestHttpClientWebsockets.FakeCallbackUnregister(
@@ -1282,7 +1287,8 @@ begin
      not fWebSocketProcessSettings.ClientRestoreCallbacks or
      (fSession.ID <= CONST_AUTHENTICATION_NOT_USED) or
      (fFakeCallbacks = nil) or
-     (fFakeCallbacks.Count = 0) then
+     (fFakeCallbacks.Count = 0) or
+     (fFakeCallbacks.RegistrationGeneration <> fCallbackGeneration) then
     exit;
   // keep the last confirmed ID if this connection drops during the move
   fRestoredCallbacks := -1;

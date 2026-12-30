@@ -534,6 +534,8 @@ type
   TRestClientCallbacks = class(TObjectLightLock)
   protected
     fCurrentID: integer; // thread-safe TRestClientCallbackID sequence generator
+    fRegistrationSession: cardinal;
+    fRegistrationGeneration: integer;
     function UnRegisterByIndex(index: integer): boolean;
   public
     /// how many callbacks are registered
@@ -544,6 +546,12 @@ type
     List: array of TRestClientCallbackItem;
     /// initialize the storage list
     constructor Create(aOwner: TRestClientUri); reintroduce;
+    /// session of the latest local callback registration
+    property RegistrationSession: cardinal
+      read fRegistrationSession;
+    /// changes on the first registration in an empty list or a new session
+    property RegistrationGeneration: integer
+      read fRegistrationGeneration;
     /// register a callback event interface instance from a new computed ID
     function DoRegister(aInstance: pointer;
       aFactory: TInterfaceFactory): TRestClientCallbackID; overload;
@@ -1965,6 +1973,8 @@ end;
 
 procedure TRestClientCallbacks.DoRegister(aID: TRestClientCallbackID;
   aInstance: pointer; aFactory: TInterfaceFactory);
+var
+  session: cardinal;
 begin
   if aID <= 0 then
     exit;
@@ -1977,6 +1987,16 @@ begin
       ID := aID;
       Instance := aInstance;
       Factory := aFactory;
+    end;
+    if Owner = nil then
+      session := 0
+    else
+      session := Owner.SessionID;
+    if (Count = 0) or
+       (fRegistrationSession <> session) then
+    begin
+      fRegistrationSession := session;
+      InterlockedIncrement(fRegistrationGeneration);
     end;
     inc(Count);
   finally
