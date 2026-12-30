@@ -311,4 +311,4 @@ compilD2010.bat
 
 **Last Updated**: 2025-10-10
 **Framework**: mORMot 2 (Open Source, MPL/GPL/LGPL)
-**Compatibility**: Delphi 7-12, FPC 3.2.3, Lazarus 2.2.5
+**Compatibility**: Delphi 7-12, FPC 3.2.4 stable (trunk for native Windows ARM64), Lazarus compatible with the selected FPC version

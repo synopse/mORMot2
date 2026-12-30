@@ -6,7 +6,7 @@ A source code example of the mORMot2 [*Recommended Patterns*](https://github.com
 
 This sample ships inside the [mORMot2](https://github.com/synopse/mORMot2) tree, so the framework sources are already at hand: the enclosing repository at `../../` (relative to this project). No installation is needed beyond your usual toolchain setup:
 
-- A Pascal toolchain: Free Pascal (FPC) 3.2.2 or later, [Lazarus](https://www.lazarus-ide.org/), or Delphi
+- A Pascal toolchain: Free Pascal (FPC) 3.2.4 stable (trunk for native Windows ARM64), optionally with [Lazarus](https://www.lazarus-ide.org/), or Delphi
 - The pre-compiled mORMot2 static libraries, extracted from [mormot2static.tgz](https://synopse.info/files/mormot2static.tgz) / [mormot2static.7z](https://synopse.info/files/mormot2static.7z) into `../../static/` — see the [main repository README](../../README.md#quick-start) if you have not done this yet
 
 ### Compile the server — pick your toolchain

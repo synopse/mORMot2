@@ -26,7 +26,7 @@ The hard rule: `app/*/implementation/*_impl.pas` depends on `dom/*_repository.pa
 
 ### Required Software
 
-1. **Free Pascal Compiler (FPC)** version 3.2.2 or later
+1. **Free Pascal Compiler (FPC)** version 3.2.4 stable (trunk for native Windows ARM64)
    ```bash
    fpc -version
    ```

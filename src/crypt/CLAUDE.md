@@ -255,7 +255,7 @@ As stated in LICENSE.md: **Ensure compliance with cryptographic software restric
 
 - **mORMot 2**: Current version (2025)
 - **Delphi**: 7 to 12.2 Athenes (Windows only for crypto units)
-- **FPC**: 3.2.2 fixes branch (3.2.2 stable has variant regression)
+- **FPC**: 3.2.4 stable; native Windows ARM64 requires FPC trunk (3.2.2 stable had a variant regression)
 - **OpenSSL**: 1.1.x and 3.x supported
 
 ---
