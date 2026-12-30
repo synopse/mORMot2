@@ -7065,6 +7065,9 @@ begin
 end;
 
 procedure TTestCoreProcess._TDocVariantArrayDataSet;
+const
+  FLOATS = '[{"f":12.625},{"f":0.25},{"f":-120.75},{"f":3.1415926},{"f":null}]';
+  FLOATS6 = '[{"f":12.625},{"f":0.25},{"f":-120.75},{"f":3.14159},{"f":null}]';
 var
   rows: TVariantDynArray;
   ds: TDocVariantArrayDataSet;
@@ -7183,6 +7186,14 @@ begin
     Check(ds.Fields[0].IsNull);
     Check(ds.Locate('Id', 3, []));
     CheckEqual(ds.Fields[0].AsInteger, 3);
+  finally
+    ds.Free;
+  end;
+  ds := DocVariantToDataSet(nil, _JsonFastFloat(FLOATS));
+  try
+    CheckEqual(DataSetToJson(ds), FLOATS);
+    Check(SetValueObject(ds.Fields[0], 'Precision', 6));
+    CheckEqual(DataSetToJson(ds), FLOATS6, 'precision');
   finally
     ds.Free;
   end;
