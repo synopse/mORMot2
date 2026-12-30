@@ -770,6 +770,16 @@ end;
 
 procedure TSqlDBSQLite3Statement.ReleaseRows;
 begin
+  if (fDB <> nil) and
+     (fStatement.Request <> 0) then
+  begin
+    fDB.Lock;
+    try
+      fStatement.Reset; // a pending SELECT would block e.g. any DROP TABLE
+    finally
+      fDB.UnLock;
+    end;
+  end;
   if fShouldLogSQL then
     VariantDynArrayClear(fLogSQLValues);
   inherited ReleaseRows; // fSqlWithInlinedParams := ''
