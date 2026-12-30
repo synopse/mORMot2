@@ -793,7 +793,7 @@ begin
   MoveFast(pointer(tmp)^, A^, result);
 end;
 
-{$else}
+{$else} // Delphi for POSIX branch
 
 procedure FileClose(F: THandle);
 var
