@@ -499,7 +499,13 @@ begin
       // Mach OS has its own ICU set of libraries
       icu := LibraryOpen('libicuuc.dylib');
       if icu <> 0 then
-        icui18n := LibraryOpen('libicui18n.dylib');
+        icui18n := LibraryOpen('libicui18n.dylib')
+      else
+      begin
+        icu := LibraryOpen('libicucore.dylib'); // system ICU
+        if icu <> 0 then
+          icui18n := LibraryOpen('libicucore.dylib');
+      end;
       {$else}
       // libicudata should be loaded first because other two depend on it
       icudata := LibraryOpen('libicudata.so');
@@ -827,13 +833,13 @@ end;
 function AnsiToWideRTL(CodePage: cardinal; A: PAnsiChar; W: PWideChar;
   AL, WL: PtrInt): PtrInt;
 begin
-  result := 0;
+  result := UnicodeFromLocaleChars(CodePage, 0, A, AL, W, WL); // Delphi RTL
 end;
 
 function WideToAnsiRTL(CodePage: cardinal; W: PWideChar; A: PAnsiChar;
   WL, AL: PtrInt): PtrInt;
 begin
-  result := 0;
+  result := LocaleCharsFromUnicode(CodePage, 0, W, WL, A, AL, nil, nil);
 end;
 
 {$endif FPC}
@@ -4719,14 +4725,16 @@ type
   fsid_t = record
     val: array[0..1] of cint;
   end;
-{$if defined(cpuarm) or defined(cpuaarch64) or defined(iphonesim)}
+{$if defined(cpuarm) or defined(ABIA64) or defined(iphonesim)}
+// not CPUAARCH64: NOASMBLOCK undefines it on Delphi
 const // FPC RTL defined wrong field lengths for TStatfs in darwin/ptypes.inc
   MFSTYPENAMELEN = 16;
+  MAXPATHLEN = 1024; // = PATH_MAX, which is not defined on Delphi
 
 type // see https://keith.github.io/xcode-man-pages/statfs.2.html
   TStatfs = record
     bsize: cuint32;
-    iosize: cint32;
+    iosize: cint;
     blocks: cuint64;
     bfree: cuint64;
     bavail: cuint64;
@@ -4738,8 +4746,8 @@ type // see https://keith.github.io/xcode-man-pages/statfs.2.html
     fflags: cuint32;
     fssubtype: cuint32;
     fstypename:  array[0 .. MFSTYPENAMELEN - 1] of AnsiChar;
-    mountpoint:  array[0 .. PATH_MAX - 1]       of AnsiChar;
-    mntfromname: array[0 .. PATH_MAX - 1]       of AnsiChar;
+    mountpoint:  array[0 .. MAXPATHLEN - 1]     of AnsiChar;
+    mntfromname: array[0 .. MAXPATHLEN - 1]     of AnsiChar;
     reserved:    array[0 .. 7] of cuint32;
   end;
   {$else}
