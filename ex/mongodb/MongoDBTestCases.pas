@@ -32,6 +32,7 @@ uses
   mormot.orm.core,
   {%H-}mormot.orm.rest,
   mormot.orm.mongodb,
+  mormot.rest.server,
   mormot.rest.sqlite3;
 
 const
@@ -69,6 +70,7 @@ type
     fInts: TIntegerDynArray;
     fCreateTime: TCreateTime;
     fData: RawBlob;
+    fThumb: RawBlob;
     fFP: double;
   published
     property Name: RawUTF8
@@ -83,6 +85,8 @@ type
       read fInts write fInts;
     property Data: RawBlob
       read fData write fData;
+    property Thumb: RawBlob
+      read fThumb write fThumb;
     property CreateTime: TCreateTime
       read fCreateTime write fCreateTime;
     property FP: double
@@ -478,6 +482,7 @@ begin
   Check(fDB <> nil);
   CheckEqual(fDB.Name, DB_NAME);
   Check(fMongoClient.ServerBuildInfoNumber <> 0);
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // requires remote ORM
   fModel := TSQLModel.Create([TOrmOdm]);
   fClient := TSQLRestClientDB.Create(fModel, nil, ':memory:', TSQLRestServerDB);
   fStorageMongoDB := OrmMapMongoDB(TOrmOdm, fClient.Server.OrmInstance, fDB, 'mORMot');
@@ -981,6 +986,14 @@ var
   blob, blobRead: RawBlob;
   bytes, i64: Int64;
 begin
+  R := TOrmOdm.Create(fClient.Orm, 1);
+  try
+    R.Data := 'previous';
+    Check(fClient.Server.RetrieveBlobFields(R), 'no blob stored yet');
+    CheckEqual(R.Data, '');
+  finally
+    R.Free;
+  end;
   SetLength(blob, 8);
   bytes := fMongoClient.BytesTransmitted;
   for i := 1 to COLL_COUNT do
@@ -1039,6 +1052,7 @@ begin
       PIntegerArray(blob)[0] := n * 2;
       PIntegerArray(blob)[1] := n * $02030405;
       CheckEqual(R.Data, blob);
+      CheckEqual(R.Thumb, '');
       R.Data := '';
     end;
     CheckEqual(n, COLL_COUNT);
