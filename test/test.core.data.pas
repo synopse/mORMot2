@@ -7079,8 +7079,12 @@ var
   begin
     try
       moved.Fields[0].Index := 1; // e.g. from a column moved in a TDBGrid
-      CheckEqual(moved.FieldByName('id').AsInteger, 1);
-      Check(moved.FieldByName('name').AsString = 'a');
+      CheckEqual(moved.FieldByName('id').Index, 1);
+      CheckEqual(moved.FieldByName('id').FieldNo, 1);
+      CheckEqual(moved.FieldByName('name').Index, 0);
+      CheckEqual(moved.FieldByName('name').FieldNo, 2);
+      CheckEqual(moved.Fields[1].AsInteger, 1);
+      Check(moved.Fields[0].AsString = 'a');
       CheckEqual(DataSetToJson(moved), '[{"name":"a","id":1}]');
     finally
       moved.Free;
@@ -7184,6 +7188,7 @@ begin
     ds.Free;
   end;
   rows[1] := _JsonFast('{"id":2,"n":"none"}');  // not a number
+  rows[3] := _JsonFast('{"n":""}'); // empty text
   rows[6] := _JsonFast('{"n":3.14159,"id":7}'); // stored as text
   for ft := mormot.db.core.ftDouble to mormot.db.core.ftCurrency do
   begin
@@ -7197,6 +7202,9 @@ begin
       CheckSame(ds.Fields[0].AsFloat, 6.5);
       ds.Next;
       CheckSame(ds.Fields[0].AsFloat, 3.14159);
+      CheckEqual(DataSetToJson(ds),
+        '[{"n":10},{"n":null},{"n":30},{"n":null},{"n":null},' +
+        '{"n":6.5},{"n":3.14159}]');
     finally
       ds.Free;
     end;

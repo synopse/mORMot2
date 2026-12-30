@@ -1485,7 +1485,10 @@ var
             CheckSame(ds.Fields[1].AsFloat, 12.5);
             Check(ds.Fields[2].AsString = '-');
             ds.Fields[0].Index := 1; // e.g. from a column moved in a TDBGrid
-            CheckSame(ds.FieldByName('Price').AsFloat, 19.95);
+            CheckEqual(ds.FieldByName('Price').Index, 1);
+            CheckEqual(ds.FieldByName('Price').FieldNo, 1);
+            CheckSame(ds.Fields[0].AsFloat, 12.5);
+            CheckSame(ds.Fields[1].AsFloat, 19.95);
           finally
             ds.Free;
           end;
@@ -2321,13 +2324,21 @@ begin
         '"POST",{"RowID":%},"POST",{"RowID":%}]}', [6, 7]); // parsed in-place
       TSynLog.Family.ExceptionIgnoreCurrentThread := true;
       try
-        server.Orm.BatchSend(TOrmPeopleExt, json, res, 2);
-        Check(false, 'duplicated ID');
-      except
-        on E: Exception do
-          CheckEqual(ClassNameShort(E)^, 'ESqlite3Exception');
+        try
+          server.Orm.BatchSend(TOrmPeopleExt, json, res, 2);
+          Check(false, 'duplicated ID');
+        except
+          on E: Exception do
+            CheckEqual(ClassNameShort(E)^, 'ESqlite3Exception');
+        end;
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := false;
       end;
-      TSynLog.Family.ExceptionIgnoreCurrentThread := false;
+      json := FormatUtf8('{"PeopleExt":["automaticTransactionPerRow",9,' +
+        '"POST",{"RowID":%}]}', [8]);
+      CheckEqual(server.Orm.BatchSend(TOrmPeopleExt, json, res, 1), HTTP_SUCCESS);
+      if CheckEqual(length(res), 1) then
+        CheckEqual(res[0], 8);
     finally
       server.Free;
     end;

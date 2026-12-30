@@ -1052,7 +1052,9 @@ begin
       BsonVariant(['_id', aID]), fBsonProjectionBlobFields, 1);
     docv := _Safe(doc);
     if (docv^.Kind <> dvObject) or
-       docv^.Exists('errmsg') then
+       (docv^.GetVarData('errmsg', blob) and
+        (blob.VType = varString) and
+        docv^.Exists('ok')) then
       exit; // not found, or {ok:0,errmsg:...} from the server
     for f := 0 to high(fStoredClassRecordProps.BlobFields) do
     begin

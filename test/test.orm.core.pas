@@ -490,8 +490,8 @@ procedure TTestOrmCore.DoReloadBinary;
     finally
       rec.Free;
       model.Free;
+      DeleteFile(fn);
     end;
-    DeleteFile(fn);
   end;
 
 var
@@ -874,9 +874,12 @@ procedure TTestOrmCore._TOrm;
       bits := 1 shl 2; // only the last row is marked
       t.SortBitsFirst(bits);
       CheckEqual(bits, 1);
+      CheckEqual(Join([t.GetU(1, 0), ' ', t.GetU(2, 0), ' ', t.GetU(3, 0)]),
+        '3 1 2');
       CheckEqual(Join([t.GetU(1, 1), ' ', t.GetU(2, 1), ' ', t.GetU(3, 1)]),
         'red a blue');
-      t.DeleteRow(1);
+      Check(t.DeleteRow(1));
+      CheckEqual(Join([t.GetU(1, 0), ' ', t.GetU(2, 0)]), '1 2');
       CheckEqual(Join([t.GetU(1, 1), ' ', t.GetU(2, 1)]), 'a blue');
     finally
       t.Free;

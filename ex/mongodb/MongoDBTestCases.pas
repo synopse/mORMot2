@@ -478,6 +478,8 @@ end;
 { TTestORM }
 
 procedure TTestORM.ConnectToLocalServer;
+var
+  options: TRestServerOptions;
 begin
   fMongoClient := TMongoClient.Create(MONGOSERVER, MONGOPORT);
   {$ifdef MONGO_OLDPROTOCOL}
@@ -496,14 +498,19 @@ begin
   Check(fDB <> nil);
   CheckEqual(fDB.Name, DB_NAME);
   Check(fMongoClient.ServerBuildInfoNumber <> 0);
-  exclude(RestServerOptionsDefault, rsoNoTableURI); // requires remote ORM
   fModel := TSQLModel.Create([TOrmOdm]);
-  fClient := TSQLRestClientDB.Create(fModel, nil, ':memory:', TSQLRestServerDB);
+  options := RestServerOptionsDefault;
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // requires remote ORM
+  try
+    fClient := TSQLRestClientDB.Create(fModel, nil, ':memory:', TSQLRestServerDB);
+  finally
+    RestServerOptionsDefault := options;
+  end;
   fStorageMongoDB := OrmMapMongoDB(TOrmOdm, fClient.Server.OrmInstance, fDB, 'mORMot');
   check(fStorageMongoDB <> nil);
   // run all those tests with renamed fields
   fClient.Server.Model.Props[TOrmOdm].ExternalDB.MapFields([
-    'Name', 'n', 'Age', 'a', 'Value', 'v', 'Data', 'd']);
+    'Name', 'n', 'Age', 'a', 'Value', 'v', 'Data', 'd', 'Thumb', 'errmsg']);
   fClient.Server.CreateMissingTables;
   fStorageMongoDB.Drop;
   Check(fClient.Server.CreateSqlIndex(TOrmOdm, 'Name', {unique=}true));
@@ -523,9 +530,10 @@ end;
 procedure TTestORM.Insert;
 var
   R: TOrmOdm;
-  i: integer;
+  i, n: integer;
   bytes: Int64;
   IDs: TIDDynArray;
+  mode, compute: TRestStorageMongoDBEngineAddComputeID;
 begin
   CheckEqual(fClient.TableRowCount(TOrmOdm), 0);
   bytes := fMongoClient.BytesTransmitted;
@@ -546,20 +554,27 @@ begin
   end;
   NotifyTestSpeed('rows inserted', COLL_COUNT, fMongoClient.BytesTransmitted - bytes);
   CheckEqual(fClient.TableRowCount(TOrmOdm), COLL_COUNT);
-  fStorageMongoDB.EngineAddCompute := eacLastIDEachTime;
+  mode := fStorageMongoDB.EngineAddCompute;
   R := TOrmOdm.Create;
   try
-    fClient.BatchStart(TOrmOdm);
-    for i := 1 to 2 do
-    begin
-      R.Name := UInt32ToUTF8(i);
-      fClient.BatchAdd(R, True);
-    end;
-    CheckEqual(fClient.BatchSend(IDs), HTTP_SUCCESS, 'eacLastIDEachTime');
-    CheckEqual(Int64DynArrayToCsv(TInt64DynArray(IDs)),
-      FormatUtf8('%,%', [COLL_COUNT + 1, COLL_COUNT + 2]));
+    n := COLL_COUNT;
+    for compute := eacLastIDEachTime to eacMaxIDEachTime do
+      if compute <> eacMaxIDOnce then
+      begin
+        fStorageMongoDB.EngineAddCompute := compute;
+        fClient.BatchStart(TOrmOdm);
+        for i := 1 to 2 do
+        begin
+          R.Name := UInt32ToUtf8(n + i);
+          fClient.BatchAdd(R, True);
+        end;
+        CheckEqual(fClient.BatchSend(IDs), HTTP_SUCCESS);
+        CheckEqual(Int64DynArrayToCsv(TInt64DynArray(IDs)),
+          FormatUtf8('%,%', [n + 1, n + 2]), ToText(compute)^);
+        inc(n, 2);
+      end;
   finally
-    fStorageMongoDB.EngineAddCompute := eacLastIDOnce;
+    fStorageMongoDB.EngineAddCompute := mode;
     R.Free;
   end;
   fStorageMongoDB.Drop;
@@ -1105,10 +1120,13 @@ begin
     R.IDValue := BIG_ID;
     CheckEqual(fClient.Add(R, True, {ForceID=}True), BIG_ID);
     R.Data := 'big ID';
+    R.Thumb := 'thumbnail';
     Check(fClient.Server.UpdateBlobFields(R));
     R.Data := '';
+    R.Thumb := '';
     Check(fClient.Server.RetrieveBlobFields(R));
     CheckEqual(R.Data, 'big ID');
+    CheckEqual(R.Thumb, 'thumbnail');
     Check(fClient.Delete(TOrmOdm, BIG_ID));
   finally
     R.Free;

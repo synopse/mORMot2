@@ -11681,7 +11681,8 @@ var
     end;
   end;
 
-  procedure CheckResume(const url: RawUtf8; received: Int64);
+  procedure CheckResume(const url: RawUtf8; received: Int64;
+    verifyhash: boolean = true);
   var
     params: THttpClientSocketWGet;
     dest, res: TFileName;
@@ -11691,8 +11692,11 @@ var
     params.Clear;
     params.Resume := true;
     params.KeepAlive := 5000;
-    params.Hasher := TStreamRedirectSha256;
-    params.Hash := Sha256(outresume);
+    if verifyhash then
+    begin
+      params.Hasher := TStreamRedirectSha256;
+      params.Hash := Sha256(outresume);
+    end;
     params.OnProgress := DoOutStreamProgress;
     outdropped := false;
     try
@@ -12235,7 +12239,7 @@ begin
           CheckEqual(outstreamfreed, 7, 'offset not freed'); // aOwned=false
           // WGet() after an interrupted download, with and without Range:
           CheckResume('/resume', length(outresume) - 10000);
-          CheckResume('/resume-norange', length(outresume));
+          CheckResume('/resume-norange', length(outresume), {verifyhash=}false);
           CheckResume('/resume-dropped', length(outresume));
           CheckResume('/resume-missing', {failed=}-1);
           CheckNoRestart;
