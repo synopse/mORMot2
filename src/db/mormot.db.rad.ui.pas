@@ -749,7 +749,10 @@ begin
               W.Add(TLargeIntField(f).AsLargeInt);
             ftFloat,
             ftCurrency: // TCurrencyField is sadly a TFloatField (even on FPC)
-              W.Add(f.AsFloat, TFloatField(f).Precision);
+              if TFloatField(f).Precision > 0 then
+                W.Add(f.AsFloat, TFloatField(f).Precision)
+              else
+                W.AddDouble(f.AsFloat); // FPC sets -1 if not specified
             ftBcd:
               W.AddCurr(f.AsCurrency);
             ftFMTBcd:
