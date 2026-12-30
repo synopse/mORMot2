@@ -2271,6 +2271,7 @@ var
   link: TOrmTestJoin;
   batch: TRestBatch;
   res: TIDDynArray;
+  json: RawUtf8;
   i: integer;
 begin
   props := TSqlDBSQLite3ConnectionPropertiesLost.Create(
@@ -2312,6 +2313,19 @@ begin
       finally
         link.Free;
       end;
+      // the client should receive the error of the database
+      TSqlDBConnectionPropertiesHook(props).fBatchSendingAbilities := [cCreate];
+      json := FormatUtf8('{"PeopleExt":["automaticTransactionPerRow",9,' +
+        '"POST",{"RowID":%},"POST",{"RowID":%}]}', [6, 7]); // parsed in-place
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        server.Orm.BatchSend(TOrmPeopleExt, json, res, 2);
+        Check(false, 'duplicated ID');
+      except
+        on E: Exception do
+          CheckEqual(ClassNameShort(E)^, 'ESqlite3Exception');
+      end;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := false;
     finally
       server.Free;
     end;
