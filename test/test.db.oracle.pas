@@ -96,8 +96,6 @@ end;
 function TTestOracleCharset.Prepare: boolean;
 begin
   result := Executable.Command.Has(['oraclesb', 'oraclemb']);
-  if not result then
-    NotifyProgress(['no --oraclesb or --oraclemb supplied - tests skipped']);
 end;
 
 procedure TTestOracleCharset.SingleByteDatabase;

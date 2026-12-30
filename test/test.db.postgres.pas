@@ -70,8 +70,6 @@ implementation
 function TTestPostgres.Prepare: boolean;
 begin
   result := Executable.Command.Get('postgres', fConnInfo);
-  if not result then
-    NotifyProgress(['no --postgres supplied - tests skipped']);
 end;
 
 procedure TTestPostgres.Setup;

@@ -22444,6 +22444,9 @@ var
   connected: boolean;
   log: ISynLog;
   chain: Pstack_st_X509;
+  castore: TWinCertStore;
+  cacert: mormot.core.os.security.PCCERT_CONTEXT;
+  found: boolean;
 begin
   TSynLog.EnterLocal(log, 'Execute %', [Port], self);
   cafile := '';
@@ -22584,6 +22587,33 @@ begin
       Test.Check(fEachInvalid > 0, 'EachInvalid');
   finally
     http.Free;
+    if SChannelWow64TempCA and
+       (wsWow64 in WindowsSpecs) and
+       (Intermediate <> nil) and
+       not (stfOpenSslServer in Flags) then
+    begin
+      // freshly generated intermediate must be gone after credential release
+      der := Intermediate.Save(cccCertOnly, '', ccfBinary);
+      castore := TWinCertStore.Create(scsCA);
+      try
+        Test.Check(castore.Handle <> nil, 'open CurrentUser CA after shutdown');
+        found := false;
+        while castore.Next do
+        begin
+          cacert := castore.Context;
+          if (cacert^.cbCertEncoded = cardinal(length(der))) and
+             mormot.core.base.CompareMem(cacert^.pbCertEncoded,
+               pointer(der), length(der)) then
+          begin
+            found := true;
+            break;
+          end;
+        end;
+        Test.Check(not found, 'temporary intermediate left in CA');
+      finally
+        castore.Free;
+      end;
+    end;
     if raw <> nil then
       CertFreeCertificateContext(raw);
     if cafile <> '' then
@@ -22625,6 +22655,7 @@ var
 
 var
   previous: TNewNetTls;
+  previousTempCA: boolean;
   algo: TCryptCertAlgo;
   store: TWinCertStore;
   ca, unknownca, intermediate, chained, intermediate13, chained13: ICryptCert;
@@ -22671,6 +22702,8 @@ begin
   expectedHash := crc32cHash(body);
   // -------- first pass using SChannel on server side
   previous := NewNetTls;
+  previousTempCA := SChannelWow64TempCA;
+  SChannelWow64TempCA := wsWow64 in WindowsSpecs;
   NewNetTls := NewSChannelNetTls; // server under test; client is explicit OpenSSL
   try
     // accept a valid client certificate from the configured CA
@@ -22814,6 +22847,7 @@ begin
     RunWait;
   finally
     NewNetTls := previous;
+    SChannelWow64TempCA := previousTempCA;
   end;
   {$endif SCHANNEL_VERIFY}
 end;

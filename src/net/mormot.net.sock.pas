@@ -1121,12 +1121,17 @@ type
     // or a leaf-first PEM certificate chain if PrivateKeyFile is supplied
     // - PEM needs Windows 7+ and a writable current-user CNG key store;
     // supplied chain certificates are kept in a private memory store
+    // - under WOW64 (observed on Windows 10 x64), SChannel may omit private
+    // store intermediates from the TLS handshake: use Win64, OpenSSL, or
+    // provision the intermediate CA in CurrentUser\CA for the service account;
+    // see also the opt-in SChannelWow64TempCA workaround
     CertificateFile: RawUtf8;
     /// input: PEM/PFX content of a certificate to be loaded
     // - on OpenSSL client or server, calls SSL_CTX_use_certificate() API
     // - not used on SChannel client
     // - on SChannel server, accepts PFX binary or a leaf-first PEM chain
     // with a separate PrivateKeyFile; takes precedence over CertificateFile
+    // - see CertificateFile for the SChannel WOW64 chain limitation
     CertificateBin: RawByteString;
     /// input: opaque pointer containing a certificate to be used
     // - on OpenSSL client or server, calls SSL_CTX_use_certificate() API
@@ -1441,6 +1446,19 @@ var
   // if you find it unstable on your own side - and don't forget to report any
   // issue ASAP to our forum/github for proper investigation
   SChannelEnableTls13: boolean = true;
+
+  /// opt-in workaround for missing PEM/PFX intermediates under WOW64
+  // - observed on Windows 10 x64 with 32-bit SChannel servers, even with
+  // SCH_CRED_MEMORY_STORE_CERT: the TLS handshake may run outside the process
+  // - temporarily adds supplied outgoing intermediates (not roots or private
+  // keys) to CurrentUser\CA until the last owning server credential is freed
+  // - pre-existing certificates are never removed; concurrent credentials in
+  // this process share entries, but other processes are not coordinated
+  // - a crash or failed store deletion may leave entries: use Win64 or OpenSSL
+  // if any modification of the Windows certificate store is unacceptable
+  // - set once before creating any server; disabled by default
+  // - see https://learn.microsoft.com/dotnet/core/extensions/sslstream-troubleshooting
+  SChannelWow64TempCA: boolean;
 
 /// SChannel TLS layer communication factory - as expected by this unit
 // - can be used at runtime to override another implementation e.g.

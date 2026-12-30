@@ -2582,6 +2582,14 @@ end;
 type
   ESChannel = class(ExceptionWithProps);
 
+  // one lease per temporary intermediate added by this process
+  TSChannelCaCert = mormot.core.os.security.PCCERT_CONTEXT;
+  TSChannelCaLease = record
+    Cert: TSChannelCaCert;
+    Store: mormot.core.os.security.HCERTSTORE;
+    RefCount: integer;
+  end;
+
   // reference-counted management of shared credentials for the HTTPS server
   // - SSPI requires all CtxtHandles to be deleted before freeing their CredHandle
   TSChannelServerContext = class(TInterfacedObject)
@@ -2595,7 +2603,12 @@ type
     fCredAcquired: boolean;
     fPfxImported: boolean;
     fClientCACount: integer;
+    fWow64Ca: array of TSChannelCaCert;
     fParameters: TSChannelCred;
+    function AcquireWow64Ca(Cert: TSChannelCaCert;
+      var Context: TNetTlsContext): TSChannelCaCert;
+    procedure LoadWow64Ca(var Context: TNetTlsContext);
+    procedure ReleaseWow64Ca;
     procedure CheckRes(const api: ShortString; res: integer;
       var Context: TNetTlsContext);
     procedure CheckBool(const api: ShortString; success: BOOL;
@@ -2699,6 +2712,160 @@ type
 
 
 { TSChannelServerContext }
+
+var
+  SChannelCaSafe: TOSLightLock;
+  SChannelCaLeases: array of TSChannelCaLease;
+
+function SChannelDeleteCertificateFromStore(Cert: TSChannelCaCert): BOOL;
+  stdcall; external 'crypt32.dll' name 'CertDeleteCertificateFromStore';
+
+function SChannelSameCert(A, B: TSChannelCaCert): boolean;
+begin
+  result := (A^.cbCertEncoded = B^.cbCertEncoded) and
+    mormot.core.base.CompareMem(A^.pbCertEncoded, B^.pbCertEncoded,
+      A^.cbCertEncoded);
+end;
+
+function TSChannelServerContext.AcquireWow64Ca(Cert: TSChannelCaCert;
+  var Context: TNetTlsContext): TSChannelCaCert;
+const
+  CERT_STORE_ADD_NEW = 1;
+  CRYPT_E_EXISTS = cardinal($80092005);
+var
+  i, n: integer;
+  store: mormot.core.os.security.HCERTSTORE;
+  err: cardinal;
+begin
+  result := nil;
+  SChannelCaSafe.Lock;
+  try
+    n := length(SChannelCaLeases);
+    for i := 0 to n - 1 do
+      if SChannelSameCert(SChannelCaLeases[i].Cert, Cert) then
+      begin
+        inc(SChannelCaLeases[i].RefCount);
+        result := SChannelCaLeases[i].Cert;
+        exit;
+      end;
+    store := mormot.core.os.security.CertOpenStore(
+      PAnsiChar(PtrUInt(CERT_STORE_PROV_SYSTEM_W)), 0, nil,
+      CERT_SYSTEM_STORE_CURRENT_USER or CERT_STORE_OPEN_EXISTING_FLAG,
+      PWideChar(SynUnicode('CA')));
+    CheckBool('AfterBind: open CurrentUser CA', store <> nil, Context);
+    try
+      SetLength(SChannelCaLeases, n + 1);
+      // DER only: do not copy any key provider properties from the PFX store
+      if mormot.core.os.security.CertAddEncodedCertificateToStore(
+           store, X509_ASN_ENCODING, Cert^.pbCertEncoded, Cert^.cbCertEncoded,
+           CERT_STORE_ADD_NEW, @result) then
+      begin
+        SChannelCaLeases[n].Cert := result;
+        SChannelCaLeases[n].Store := store;
+        SChannelCaLeases[n].RefCount := 1;
+        store := nil; // lease owns the store handle
+      end
+      else
+      begin
+        err := GetLastError;
+        result := nil;
+        SetLength(SChannelCaLeases, n);
+        if err <> CRYPT_E_EXISTS then
+          CheckRes('AfterBind: add CurrentUser CA', err, Context);
+        // an existing entry belongs to Windows/the user: never delete it
+      end;
+    finally
+      if store <> nil then
+        mormot.core.os.security.CertCloseStore(store, 0);
+    end;
+  finally
+    SChannelCaSafe.UnLock;
+  end;
+end;
+
+procedure TSChannelServerContext.LoadWow64Ca(var Context: TNetTlsContext);
+const
+  CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL = 4;
+  CERT_TRUST_IS_SELF_SIGNED = 8;
+  CERT_FIND_EXISTING = 13 shl 16;
+var
+  leaf, cert, supplied: TSChannelCaCert;
+  para: CERT_CHAIN_PARA;
+  chain: PCERT_CHAIN_CONTEXT;
+  simple: PCERT_SIMPLE_CHAIN;
+  element: PCERT_CHAIN_ELEMENT;
+  i: integer;
+begin
+  leaf := TSChannelCaCert(fCertificate);
+  if leaf^.hCertStore = nil then
+    exit;
+  FillCharFast(para, SizeOf(para), 0);
+  para.cbSize := SizeOf(para);
+  chain := nil;
+  // select the actual outgoing chain, without downloading further issuers
+  CheckBool('AfterBind: CertGetCertificateChain',
+    CertGetCertificateChain(nil, leaf, nil, leaf^.hCertStore, para,
+      CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, nil, chain), Context);
+  try
+    if (chain = nil) or (chain^.cChain = 0) then
+      exit;
+    simple := chain^.rgpChain^[0];
+    SetLength(fWow64Ca, simple^.cElement);
+    for i := 1 to integer(simple^.cElement) - 1 do // no leaf
+    begin
+      element := simple^.rgpElement^[i];
+      if (element^.TrustStatus.dwInfoStatus and CERT_TRUST_IS_SELF_SIGNED) <> 0 then
+        continue; // no self-signed root
+      cert := element^.pCertContext;
+      // only publish certificates actually supplied in the PEM/PFX store
+      supplied := mormot.lib.sspi.CertFindCertificateInStore(
+        leaf^.hCertStore, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, cert, nil);
+      if supplied = nil then
+        continue;
+      try
+        if SChannelSameCert(supplied, cert) then
+          fWow64Ca[i] := AcquireWow64Ca(supplied, Context);
+      finally
+        mormot.core.os.security.CertFreeCertificateContext(supplied);
+      end;
+    end;
+  finally
+    if chain <> nil then
+      CertFreeCertificateChain(chain);
+  end;
+end;
+
+procedure TSChannelServerContext.ReleaseWow64Ca;
+var
+  i, j, last: integer;
+begin
+  if fWow64Ca = nil then
+    exit;
+  SChannelCaSafe.Lock;
+  try
+    for i := 0 to high(fWow64Ca) do
+      if fWow64Ca[i] <> nil then
+        for j := 0 to high(SChannelCaLeases) do
+          if SChannelCaLeases[j].Cert = fWow64Ca[i] then
+          begin
+            dec(SChannelCaLeases[j].RefCount);
+            if SChannelCaLeases[j].RefCount = 0 then
+            begin
+              // deletion also frees the certificate context, even on failure
+              if not SChannelDeleteCertificateFromStore(SChannelCaLeases[j].Cert) then
+                OutputDebugString('SChannel: failed to remove temporary CurrentUser CA');
+              mormot.core.os.security.CertCloseStore(SChannelCaLeases[j].Store, 0);
+              last := high(SChannelCaLeases);
+              SChannelCaLeases[j] := SChannelCaLeases[last];
+              SetLength(SChannelCaLeases, last);
+            end;
+            break;
+          end;
+    fWow64Ca := nil;
+  finally
+    SChannelCaSafe.UnLock;
+  end;
+end;
 
 procedure TSChannelServerContext.CheckRes(const api: ShortString; res: integer;
   var Context: TNetTlsContext);
@@ -3145,8 +3312,13 @@ begin
   flags := SCH_CRED_CACHE_ONLY_URL_RETRIEVAL_ON_CREATE; // no blocking OS calls
   if (fPemIdentity <> nil) or
      fPfxImported then
+  begin
     // issue #964: send the PEM/PFX memory store chain with either credential API
     flags := flags or SCH_CRED_MEMORY_STORE_CERT;
+    if SChannelWow64TempCA and
+       (wsWow64 in WindowsSpecs) then
+      LoadWow64Ca(Context);
+  end;
   if Context.VirtualHostCredential then
     flags := flags or SCH_CRED_DISABLE_RECONNECTS; // no stale host credentials
   if clientauth then
@@ -3163,6 +3335,7 @@ begin
   // all accepted CtxtHandles have already been deleted by their owners
   if fCredAcquired then
     FreeCredentialsHandle(@fCred);
+  ReleaseWow64Ca;
   if fChainEngine <> nil then
     CertFreeCertificateChainEngine(fChainEngine);
   if fClientRootStore <> nil then
@@ -4471,12 +4644,23 @@ begin
   connectex := GetExtensionFunc(sock, WSAID_CONNECTEX);
   //transmitfile := GetExtensionFunc(sock, WSAID_TRANSMITFILE);
   closesocket(sock);
+  SChannelCaSafe.Init;
   // we can use SChannel for TLS support (including TLS 1.3 on Windows 11)
   NewNetTls := NewSChannelNetTls;
 end;
 
 procedure FinalizeUnit;
+var
+  i: integer;
 begin
+  // best effort if an application did not release all server credentials
+  for i := 0 to high(SChannelCaLeases) do
+  begin
+    SChannelDeleteCertificateFromStore(SChannelCaLeases[i].Cert);
+    mormot.core.os.security.CertCloseStore(SChannelCaLeases[i].Store, 0);
+  end;
+  SChannelCaLeases := nil;
+  SChannelCaSafe.Done;
   // the Windows Sockets API (WSA) needs explicit finalization
   WSACleanup;
 end;
