@@ -113,12 +113,14 @@ type
     fOther: array[0..1] of TLoggedWorkThread;
     fOtherDone: TSynEvent;
     fOtherState: TWebSocketProcessState;
-    fOtherCount: integer;
+    fOtherCount, fOtherStatus: integer;
     procedure DoIdle(Sender: TSynBackgroundThreadAbstract; ElapsedMS: integer);
     procedure OtherUpgrade(Sender: TRestClientUri);
     procedure OtherSocket(Sender: TObject);
     procedure OtherRequest(Sender: TObject);
     function OtherBeforeCall(Sender: TRestClientUri;
+      var Call: TRestUriParams): boolean;
+    function CloseBeforeRestore(Sender: TRestClientUri;
       var Call: TRestUriParams): boolean;
     procedure AfterMove(Ctxt: TRestServerUriContext);
     function BeforeMove(Ctxt: TRestServerUriContext): boolean;
@@ -668,7 +670,7 @@ begin
     OtherSocket, {suspended=}false, {ManualWaitForAndFree=}true);
   fOther[1] := TLoggedWorkThread.Create(TSynLog, 'other request', Sender,
     OtherRequest, {suspended=}false, {ManualWaitForAndFree=}true);
-  fOtherDone.WaitFor(50); // should not be signaled before the upgrade
+  Check(not fOtherDone.WaitFor(50), 'upgrade still pending');
 end;
 
 procedure TTestBidirectionalRemoteConnection.OtherSocket(Sender: TObject);
@@ -685,7 +687,8 @@ procedure TTestBidirectionalRemoteConnection.OtherRequest(Sender: TObject);
 var
   resp: RawUtf8;
 begin
-  TRestHttpClientWebsockets(Sender).CallBackGet('timestamp', [], resp);
+  fOtherStatus := TRestHttpClientWebsockets(Sender).CallBackGet(
+    'timestamp', [], resp);
 end;
 
 function TTestBidirectionalRemoteConnection.OtherBeforeCall(
@@ -693,6 +696,18 @@ function TTestBidirectionalRemoteConnection.OtherBeforeCall(
 begin
   fOtherCount := TRestHttpClientWebsockets(Sender).UpgradeCount;
   result := true;
+end;
+
+function TTestBidirectionalRemoteConnection.CloseBeforeRestore(
+  Sender: TRestClientUri; var Call: TRestUriParams): boolean;
+begin
+  result := PosEx('_replaceconn_', Call.Url) = 0;
+  if not result then
+  begin
+    with TRestHttpClientWebsockets(Sender) do
+      KeepAliveMS := KeepAliveMS; // lose the socket before sending the move
+    Call.OutStatus := HTTP_CLIENTERROR;
+  end;
 end;
 
 type
@@ -738,6 +753,8 @@ procedure TTestBidirectionalRemoteConnection.DoWebSocketsReconnect(Sender: TObje
       i: PtrInt;
     begin
       fOtherState := wpsCreate;
+      fOtherCount := 0;
+      fOtherStatus := 0;
       fOtherDone := TSynEvent.Create;
       try
         client.OnIdle := DoIdle;
@@ -745,15 +762,17 @@ procedure TTestBidirectionalRemoteConnection.DoWebSocketsReconnect(Sender: TObje
         client.OnWebSocketsUpgrade := OtherUpgrade;
         client.KeepAliveMS := client.KeepAliveMS; // close this connection
         Check(client.IsOpen);
-        for i := 0 to high(fOther) do
-        begin
-          fOther[i].WaitFor;
-          fOther[i].Free;
-        end;
       finally
-        fOtherDone.Free;
+        for i := 0 to high(fOther) do
+          if fOther[i] <> nil then
+          begin
+            fOther[i].WaitFor;
+            FreeAndNil(fOther[i]);
+          end;
+        FreeAndNil(fOtherDone);
       end;
       Check(fOtherState = wpsRun, 'other socket');
+      CheckEqual(fOtherStatus, HTTP_SUCCESS, 'other request status');
       CheckEqual(fOtherCount, 3, 'other request');
       CheckEqual(client.UpgradeCount, 3, 'upgraded once');
       CheckEqual(fRestored, 1, 'nested request');
@@ -849,6 +868,22 @@ procedure TTestBidirectionalRemoteConnection.DoWebSocketsReconnect(Sender: TObje
           if not proactive then
           begin
             CheckOtherThreads;
+            // a connection lost while restoring callbacks is a failed upgrade
+            client.OnBeforeCall := CloseBeforeRestore;
+            try
+              client.KeepAliveMS := client.KeepAliveMS;
+              try
+                client.IsOpen;
+                Check(false, 'lost during callback restoration');
+              except
+                on E: ERestHttpClient do
+                  CheckUtf8(PosEx('WebSocket closed during callback restoration',
+                    StringToUtf8(E.Message)) <> 0, StringToUtf8(E.Message));
+              end;
+            finally
+              client.OnBeforeCall := nil;
+            end;
+            Check(not client.WebSocketsConnected);
             // a refused upgrade should not leave a plain HTTP connection
             client.WebSocketsUrl := 'offline';
             client.KeepAliveMS := client.KeepAliveMS; // close this connection
@@ -857,6 +892,7 @@ procedure TTestBidirectionalRemoteConnection.DoWebSocketsReconnect(Sender: TObje
             client.WebSocketsUrl := '';
             CheckEqual(client.CallBackGet('timestamp', [], resp), HTTP_SUCCESS);
             Check(client.WebSocketsConnected, 'upgraded again');
+            CheckEqual(service.LaunchSynchCallback, 944);
             client.SessionClose;
             CheckEqual(service.fReleased, 1, 'session closed');
             exit;

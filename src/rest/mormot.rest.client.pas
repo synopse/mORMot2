@@ -591,11 +591,11 @@ type
     fServiceRoutingSupports: TRestClientSideInvoke;
     fInternalState: set of (
       isDestroying, isInAuth, isClientError, needsBearer, hasSoa);
+    fSafeProcess: boolean; // fSafe also protects any close/retry sequence
     fLastErrorCode: integer;
     fLastErrorMessage: RawUtf8;
     fLastErrorException: ExceptClass;
     fSafe: IAutoLocker; // to make the Uri() method thread-safe
-    fSafeProcess: boolean; // fSafe also protects any close/retry sequence
     fConnectThreadID: TThreadID; // <> 0 if IsOpen calls events within fSafe
     fRemoteLogClass: TSynLog;
     fRemoteLogThread: TObject; // private TRemoteLogThread

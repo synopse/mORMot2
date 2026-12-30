@@ -1348,9 +1348,16 @@ var
       exit;
     end;
     RestoreCallbacks(sockets);
-    if (sockets <> fSocket) or
-       (sockets.WebSockets.State <> wpsRun) then
-      exit; // the REST error handler already closed or replaced this socket
+    if (fSocket = nil) or
+       (THttpClientWebSockets(fSocket).WebSockets = nil) or
+       (THttpClientWebSockets(fSocket).WebSockets.State <> wpsRun) then
+    begin
+      fWebSocketUp := false;
+      result := 'WebSocket closed during callback restoration';
+      exit;
+    end;
+    if sockets <> fSocket then
+      exit; // a nested retry already upgraded the replacement socket
     if Assigned(fOnWebSocketsUpgraded) then
       fOnWebSocketsUpgraded(self);
     inc(fUpgradeCount);
