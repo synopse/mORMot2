@@ -90,6 +90,7 @@ type
     fEngineLastID: TID;
     fEngineGenerator: TSynUniqueIdentifierGenerator;
     fEngineAddCompute: TRestStorageMongoDBEngineAddComputeID;
+    fBsonProjectionVersion: cardinal;
     fBsonProjectionSimpleFields: variant;
     fBsonProjectionBlobFields: variant;
     fBsonProjectionBlobFieldsNames: TRawUtf8DynArray;
@@ -102,6 +103,7 @@ type
     function DocFromJson(const Json: RawUtf8; Occasion: TOrmOccasion;
       var Doc: TDocVariantData): TID;
     procedure JsonFromDoc(var doc: TDocVariantData; var result: RawUtf8);
+    procedure ComputeBsonProjections;
     function BsonProjectionSet(var Projection: variant; WithID: boolean;
       const Fields: TFieldBits; BsonFieldNames: PRawUtf8DynArray;
       const SubFields: TRawUtf8DynArray): integer;
@@ -297,11 +299,23 @@ begin
   // ConnectionProperties should have been set in OrmMapMongoDB()
   fCollection := fStoredClassMapping^.ConnectionProperties as TMongoCollection;
   fRest.InternalLog('will store % using %', [aClass, Collection], sllInfo);
-  BsonProjectionSet(fBsonProjectionSimpleFields, true,
-    fStoredClassRecordProps.SimpleFieldsBits[ooSelect], nil, nil);
-  BsonProjectionSet(fBsonProjectionBlobFields, false,
-    fStoredClassRecordProps.FieldBits[oftBlob],
-    @fBsonProjectionBlobFieldsNames, nil);
+end;
+
+procedure TRestStorageMongoDB.ComputeBsonProjections;
+begin
+  fStorageSafe.Lock;
+  try
+    if fBsonProjectionVersion = fStoredClassMapping^.MappingVersion then
+      exit; // already done by another thread
+    BsonProjectionSet(fBsonProjectionSimpleFields, true,
+      fStoredClassRecordProps.SimpleFieldsBits[ooSelect], nil, nil);
+    BsonProjectionSet(fBsonProjectionBlobFields, false,
+      fStoredClassRecordProps.FieldBits[oftBlob],
+      @fBsonProjectionBlobFieldsNames, nil);
+    fBsonProjectionVersion := fStoredClassMapping^.MappingVersion;
+  finally
+    fStorageSafe.UnLock;
+  end;
 end;
 
 function TRestStorageMongoDB.BsonProjectionSet(var Projection: variant;
@@ -362,6 +376,8 @@ end;
 function TRestStorageMongoDB.CreateSqlMultiIndex(Table: TOrmClass;
   const FieldNames: array of RawUtf8; Unique: boolean;
   IndexName: RawUtf8): boolean;
+var
+  ext: TRawUtf8DynArray;
 begin
   if (self = nil) or
      (fCollection = nil) or
@@ -375,7 +391,8 @@ begin
      IsRowID(pointer(FieldNames[0])) then
     exit; // ID primary key is always indexed by MongoDB
   try
-    fCollection.EnsureIndex(FieldNames, {ascending=}true, Unique);
+    fStoredClassMapping^.InternalToExternalDynArray(FieldNames, ext);
+    fCollection.EnsureIndex(ext, {ascending=}true, Unique);
   except
     result := false;
   end;
@@ -973,6 +990,8 @@ begin
   if (fCollection = nil) or
      (ID <= 0) then
     exit;
+  if fBsonProjectionVersion <> fStoredClassMapping^.MappingVersion then
+    ComputeBsonProjections; // first call, or after ExternalDB.MapField()
   doc := fCollection.FindDoc(
     BsonVariant(['_id', ID]), fBsonProjectionSimpleFields, 1);
   JsonFromDoc(_Safe(doc)^, result);
@@ -1021,6 +1040,8 @@ begin
   if aID <= 0 then
     exit;
   try
+    if fBsonProjectionVersion <> fStoredClassMapping^.MappingVersion then
+      ComputeBsonProjections; // first call, or after ExternalDB.MapField()
     doc := fCollection.FindDoc(
       BsonVariant(['_id', aID]), fBsonProjectionBlobFields, 1);
     docv := _Safe(doc);
@@ -1288,8 +1309,7 @@ var
             if (OrmFieldType in [oftAnsiText, oftUtf8Text]) and
                not (aBinaryCollation in Attributes) then
           // $orderby is case sensitive (binary) with MongoDB -> client-side sort
-          TextOrderByFirstField := fStoredClassMapping^.FieldNameByIndex(
-            Stmt.OrderByField[0] - 1);
+          TextOrderByFirstField := Name; // as in the returned JSON
         if (TextOrderByFirstField = '') and
            (n >= 0) then
         begin
