@@ -1,11 +1,21 @@
-# mORMot ARMV8 Static
+# mORMot ARMv8 Static
 
-This folder contains optimized C code which compiles into SIMD ARMV8 assembly, using hardware accelerated opcodes for crc32, crc32c, aes encryption/decryption, gcm multiplication and sha-256 process.
+This folder contains the AArch64 hardware-accelerated CRC32/CRC32C, AES,
+PMULL/GHASH and SHA-256 sources used by mORMot.
 
-On supported hardware, it reaches high performance.
+For normal use, download the precompiled static package from the latest
+[mORMot release](https://github.com/synopse/mORMot2/releases) or
+https://synopse.info/files/mormot2static.7z.
 
-# Compilation Notice
+Maintainers can build the Linux AArch64 objects from `res/static`:
 
-We used external C code and static linking because the FPC internal asm is very limited, and don't include even the whole AARCH64 standard opcodes. So it is impossible to include those asm into the mORMot source code tree, as we do for Intel/AMD.
+```sh
+./compile-static.sh aarch64-linux armv8
+./install-static.sh
+```
 
-This source code is included as reference. Please don't try to compile the static files by yourself, but download them from the latest https://github.com/synopse/mORMot2/releases or https://synopse.info/files/mormot2static.7z
+This stages and installs `armv8.o` and `sha256armv8.o` in
+`static/aarch64-linux`. The Windows ARM64/ARM64EC builds are handled
+by `compile-winarm.sh all armv8`, as described in
+the [main compilation reference](../README.md); SHA-256 is not part
+of the Windows ARMv8 object.

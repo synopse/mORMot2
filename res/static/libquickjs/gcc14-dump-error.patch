@@ -1,0 +1,11 @@
+--- quickjs.c
++++ quickjs.c
+@@ -2274,6 +2274,8 @@
+     return 0;
+ }
+ 
++extern void js_std_dump_error(JSContext *ctx);
++
+ void js_std_eval_binary(JSContext *ctx, const uint8_t *buf, size_t buf_len,
+                         int load_only)
+ {

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # mORMot 2.5 — Windows ARM64 / ARM64EC static libraries.
 # Install beside res/static/compile-static.sh.
-# ./compile-winarm.sh [all|aarch64-win64|arm64ec-win64] [all|sqlite3|zlib|armv8]
-# ./compile-winarm.sh install [all|sqlite3|zlib|armv8]
+# ./compile-winarm.sh [all|aarch64-win64|arm64ec-win64] [all|sqlite3|zlib|armv8|delphillvm]
+# ./compile-winarm.sh install [all|sqlite3|zlib|armv8|delphillvm]
 set -euo pipefail
 cd "$(dirname "$0")"
 STATIC=$PWD
@@ -19,9 +19,9 @@ install_static() {
   for target in aarch64-win64 arm64ec-win64; do
     dir="$OUT/$target"
     [[ -d "$dir" && ! -L "$dir" ]] || continue
-    for lib in sqlite3 zlib armv8; do
+    for lib in sqlite3 zlib armv8 delphillvm; do
       [[ "$only" == all || "$only" == "$lib" ]] || continue
-      if [[ "$lib" != armv8 ]]; then
+      if [[ "$lib" == sqlite3 || "$lib" == zlib ]]; then
         [[ -s "$dir/$lib.sha256" ]] || continue
       fi
       case "$target/$lib" in
@@ -32,8 +32,10 @@ install_static() {
         */zlib) files=(libz.a);;
         aarch64-win64/armv8) files=(armv8.o);;
         arm64ec-win64/armv8) files=(libarmv8.a);;
+        arm64ec-win64/delphillvm) files=(libdelphillvm.a);;
+        *) continue;;
       esac
-      if [[ "$lib" == armv8 ]]; then
+      if [[ "$lib" == armv8 || "$lib" == delphillvm ]]; then
         [[ -s "$dir/${files[0]}" ]] || continue
       else
         (cd "$dir"; sha256sum -c "$lib.sha256")
@@ -53,9 +55,9 @@ install_static() {
 }
 
 if [[ "${1:-}" == install ]]; then
-  [[ $# -le 2 ]] || { echo "Usage: $0 install [all|sqlite3|zlib|armv8]" >&2; exit 1; }
+  [[ $# -le 2 ]] || { echo "Usage: $0 install [all|sqlite3|zlib|armv8|delphillvm]" >&2; exit 1; }
   case "${2:-all}" in
-    all|sqlite3|zlib|armv8) install_static "${2:-all}";;
+    all|sqlite3|zlib|armv8|delphillvm) install_static "${2:-all}";;
     *) echo "Unknown WinARM library: $2" >&2; exit 1;;
   esac
   exit 0
@@ -67,11 +69,15 @@ case "${1:-all}" in
   *) echo "Unknown WinARM target: $1" >&2; exit 1;;
 esac
 case "${2:-all}" in
-  all) libraries=(sqlite3 zlib armv8);;
-  sqlite3|zlib|armv8) libraries=("$2");;
+  all) libraries=(sqlite3 zlib armv8 delphillvm);;
+  sqlite3|zlib|armv8|delphillvm) libraries=("$2");;
   *) echo "Unknown WinARM library: $2" >&2; exit 1;;
 esac
 [[ $# -le 2 ]] || { echo "Too many arguments" >&2; exit 1; }
+if [[ "${1:-all}" == aarch64-win64 && "${2:-all}" == delphillvm ]]; then
+  echo "delphillvm is for arm64ec-win64 (Delphi), not native FPC" >&2
+  exit 1
+fi
 mkdir -p "$CACHE"
 
 download() {
@@ -181,6 +187,17 @@ build_armv8() (
   fi
 )
 
+# The Delphi native ARM64EC interface invocation stubs (preliminary).
+build_delphillvm() (
+  cd "$DST"
+  rm -f delphi-winarm64ec.o libdelphillvm.a
+  "$CC" -x assembler-with-cpp \
+    -c "$STATIC/delphillvm/delphi-aarch64.s" -o delphi-winarm64ec.o
+  llvm-readobj --file-headers --sections --symbols --relocations --unwind \
+    delphi-winarm64ec.o > delphillvm-coff.txt
+  llvm-ar rcs libdelphillvm.a delphi-winarm64ec.o
+)
+
 # Same flags as the successful Stage B/C builds; retain ARM unwind metadata.
 FLAGS=(-O2 -march=armv8-a -DNDEBUG -fno-common -fno-lto
   -fno-stack-protector -fno-ident -D__USE_MINGW_ANSI_STDIO=0)
@@ -190,6 +207,7 @@ for target in "${targets[@]}"; do
   mkdir -p "$DST"
   "$CC" --version | tee "$DST/compiler.txt"
   for lib in "${libraries[@]}"; do
+    [[ "$lib" != delphillvm || "$target" == arm64ec-win64 ]] || continue
     "build_$lib"
     echo "Built $target/$lib"
   done

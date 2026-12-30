@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # mORMot 2.5 - Windows and FPC cross-target static libraries.
 # Install in ~/dev/lib2/res/static.
-# ./compile-static.sh [all|windows|posix|linux|bsd|darwin|android|TARGET] [LIB...] [NOPIC]
+# ./compile-static.sh [all|windows|posix|linux|bsd|darwin|android|ios|TARGET] [LIB...] [NOPIC]
 # ./compile-static.sh list | install | clean
-# Libraries: all, sqlite3, quickjs, zlib, libdeflate
+# Libraries: all, sqlite3, quickjs, zlib, libdeflate, delphillvm, armv8
+# delphillvm includes assembly-only iOS/iOS simulator targets; armv8 is Linux AArch64.
 # POSIX uses -fPIC by default; NOPIC requests -fno-pic -fno-pie.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -13,6 +14,9 @@ OUT=$(realpath -m "${OUT:-$STATIC/build-static}")
 CACHE=$(realpath -m "${CACHE:-$OUT/sources}")
 OBJCONV=$(realpath -m "${OBJCONV:-$STATIC/objconv-delphi/objconv}")
 FPCUP=${FPCUP:-~/fpcup}
+# Use the same modern LLVM toolchain as compile-winarm.sh for Delphi .s files.
+LLVM="$HOME/toolchains/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64/bin"
+CLANG=${CLANG:-"$LLVM/clang"}
 ZLIB_VERSION=1.4
 LIBDEFLATE_VERSION=1.27
 SQLITE_VERSION=3.55.0
@@ -23,6 +27,7 @@ linux=(x86_64-linux i386-linux arm-linux aarch64-linux)
 bsd=(i386-freebsd x86_64-freebsd i386-openbsd x86_64-openbsd)
 darwin=(i386-darwin x86_64-darwin aarch64-darwin)
 android=(i386-android x86_64-android arm-android aarch64-android)
+ios=(aarch64-ios aarch64-iossim)
 posix=("${linux[@]}" "${bsd[@]}" "${darwin[@]}" "${android[@]}")
 
 # Stage the matching GCC runtime for ARM Linux and BSD.
@@ -59,7 +64,7 @@ install_static() {
   done
 
   # Install platform-specific static archives and objects.
-  for target in i386-win32 x86_64-win64 "${posix[@]}" delphi; do
+  for target in i386-win32 x86_64-win64 "${posix[@]}" "${ios[@]}" delphi; do
     [[ -d "$OUT/$target" && ! -L "$OUT/$target" ]] || continue
     if [[ "$target" == delphi ]]; then
       files=(sqlite3.obj sqlite3.o sqlite3legacyxp.obj quickjs.obj quickjs.o
@@ -67,9 +72,20 @@ install_static() {
     elif [[ "$target" == *-win* ]]; then
       files=(libsqlite3.a libsqlite3legacyxp.a libquickjs.a libz.a
         libdeflatepas.a libgcc.a)
+    elif [[ "$target" == aarch64-ios* ]]; then
+      files=() # Delphi assembly only
     else
       files=(sqlite3.o quickjs.o zlib.o libdeflatepas.a libgcc.a)
     fi
+    case "$target" in
+      x86_64-linux) files+=(delphi-linux-x64.o);;
+      aarch64-linux) files+=(armv8.o sha256armv8.o);;
+      arm-android) files+=(delphi-android-arm.o);;
+      aarch64-android) files+=(delphi-android-arm64.o);;
+      aarch64-darwin) files+=(delphi-macos-arm64.o);;
+      aarch64-ios) files+=(delphi-ios-arm64.o);;
+      aarch64-iossim) files+=(delphi-iossim-arm64.o);;
+    esac
     for lib in "${files[@]}"; do
       rel="$target/$lib"
       [[ -s "$OUT/$rel" ]] || continue
@@ -112,17 +128,18 @@ clean_static() {
 case "$ARCH" in
   install) install_static; exit 0;;
   clean) clean_static; exit 0;;
-  all) arches=(win32 win64 "${posix[@]}");;
+  all) arches=(win32 win64 "${posix[@]}" "${ios[@]}");;
   windows) arches=(win32 win64);;
-  posix) arches=("${posix[@]}");;
+  posix) arches=("${posix[@]}" "${ios[@]}");;
   linux) arches=("${linux[@]}");;
   bsd) arches=("${bsd[@]}");;
-  darwin) arches=("${darwin[@]}");;
+  darwin) arches=("${darwin[@]}" "${ios[@]}");;
   android) arches=("${android[@]}");;
-  list) printf '%s\n' win32 win64 "${posix[@]}"; exit 0;;
+  ios) arches=("${ios[@]}");;
+  list) printf '%s\n' win32 win64 "${posix[@]}" "${ios[@]}"; exit 0;;
   win32|i386-win32) arches=(win32);;
   win64|x86_64-win64) arches=(win64);;
-  *) if [[ " ${posix[*]} " == *" $ARCH "* ]]; then arches=("$ARCH");
+  *) if [[ " ${posix[*]} ${ios[*]} " == *" $ARCH "* ]]; then arches=("$ARCH");
      else echo "Unknown target: $ARCH (use $0 list)" >&2; exit 1; fi;;
 esac
 PIC=(-fPIC)
@@ -130,12 +147,12 @@ libraries=()
 for lib in "$@"; do
   case "$lib" in
     NOPIC) PIC=(-fno-pic -fno-pie);;
-    all) libraries+=(sqlite3 quickjs zlib libdeflate);;
-    sqlite3|quickjs|zlib|libdeflate) libraries+=("$lib");;
+    all) libraries+=(sqlite3 quickjs zlib libdeflate delphillvm armv8);;
+    sqlite3|quickjs|zlib|libdeflate|delphillvm|armv8) libraries+=("$lib");;
     *) echo "Unknown library: $lib" >&2; exit 1;;
   esac
 done
-[[ ${#libraries[@]} != 0 ]] || libraries=(sqlite3 quickjs zlib libdeflate)
+[[ ${#libraries[@]} != 0 ]] || libraries=(sqlite3 quickjs zlib libdeflate delphillvm armv8)
 mkdir -p "$OUT"/{delphi,i386-win32,x86_64-win64,logs} "$CACHE"
 
 download() {
@@ -601,9 +618,91 @@ setup_windows() {
     -D__USE_MINGW_ANSI_STDIO=0)
 }
 
-for arch in "${arches[@]}"; do
-  case "$arch" in win32|win64) setup_windows "$arch";; *) setup_posix "$arch";; esac
-  echo "=== $FPCARCH: $("$CC" --version | sed -n '1p') ==="
-  for lib in "${libraries[@]}"; do "build_$lib"; done
+# Delphi LLVM interface stubs. Preserve the original target triples
+# (especially the Mach-O platform/version load commands and ARM32 hard-float).
+build_delphillvm() {
+  local target=$1 compiler="$CLANG" source=delphi-aarch64.s object
+  local -a args=(-x assembler-with-cpp)
+  case "$target" in
+    x86_64-linux)
+      compiler=${CC_X86_64_LINUX:-gcc}
+      source=delphi-linux-x64.s; object=delphi-linux-x64.o
+      args=(-m64);;
+    arm-android)
+      source=delphi-arm.s; object=delphi-android-arm.o
+      args=(--target=armv7a-linux-androideabi23);;
+    aarch64-android)
+      object=delphi-android-arm64.o
+      args+=(--target=aarch64-linux-android23);;
+    aarch64-darwin)
+      object=delphi-macos-arm64.o
+      args+=(--target=arm64-apple-macos11.0);;
+    aarch64-ios)
+      object=delphi-ios-arm64.o
+      args+=(--target=arm64-apple-ios15.0);;
+    aarch64-iossim)
+      object=delphi-iossim-arm64.o
+      args+=(--target=arm64-apple-ios15.0-simulator);;
+    *) return 1;;
+  esac
+  mkdir -p "$OUT/$target"
+  echo "=== $target: $object ==="
+  rm -f "$OUT/$target/$object" "$OUT/$target/$object.tmp"
+  "$compiler" "${args[@]}" -c "$STATIC/delphillvm/$source" \
+    -o "$OUT/$target/$object.tmp"
+  mv "$OUT/$target/$object.tmp" "$OUT/$target/$object"
+}
+
+# Existing Linux AArch64 crypto objects, used by FPC on Linux/Android.
+# Compile the extensions only in these files, not in the baseline C libraries.
+build_armv8() {
+  local target=aarch64-linux
+  local compiler="$FPCUP/cross/bin/$target/$target-gcc"
+  local dir="$OUT/$target"
+  mkdir -p "$dir"
+  echo "=== $target: armv8.o / sha256armv8.o ==="
+  rm -f "$dir/armv8.o" "$dir/sha256armv8.o" \
+    "$dir/armv8.o.tmp" "$dir/sha256armv8.o.tmp"
+  "$compiler" -c -O3 -mcpu=generic+crc+crypto "${PIC[@]}" \
+    -fno-lto -fno-stack-protector \
+    "$STATIC/armv8/armv8.c" -o "$dir/armv8.o.tmp"
+  "$compiler" -c -O3 -mcpu=generic+crypto "${PIC[@]}" \
+    "$STATIC/armv8/sha256-armv8-aarch64.S" -o "$dir/sha256armv8.o.tmp"
+  mv "$dir/armv8.o.tmp" "$dir/armv8.o"
+  mv "$dir/sha256armv8.o.tmp" "$dir/sha256armv8.o"
+}
+
+# Only set up C-library cross-toolchains when building C libraries.
+# In particular, delphillvm-only builds need no target SDKs or objconv.
+c_libraries=()
+want_delphillvm=0
+want_armv8=0
+for lib in "${libraries[@]}"; do
+  case "$lib" in
+    delphillvm) want_delphillvm=1;;
+    armv8) want_armv8=1;;
+    *) c_libraries+=("$lib");;
+  esac
 done
+built=0
+for arch in "${arches[@]}"; do
+  if (( ${#c_libraries[@]} )) && [[ "$arch" != aarch64-ios* ]]; then
+    case "$arch" in win32|win64) setup_windows "$arch";; *) setup_posix "$arch";; esac
+    echo "=== $FPCARCH: $("$CC" --version | sed -n '1p') ==="
+    for lib in "${c_libraries[@]}"; do "build_$lib"; done
+    built=1
+  fi
+  if (( want_delphillvm )); then
+    case "$arch" in
+      x86_64-linux|arm-android|aarch64-android|aarch64-darwin|aarch64-ios|aarch64-iossim)
+        build_delphillvm "$arch"
+        built=1;;
+    esac
+  fi
+  if (( want_armv8 )) && [[ "$arch" == aarch64-linux ]]; then
+    build_armv8
+    built=1
+  fi
+done
+(( built )) || { echo "No selected libraries for $ARCH" >&2; exit 1; }
 echo "Static candidates: $OUT (live $ROOT/static is unchanged)"

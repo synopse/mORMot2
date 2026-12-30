@@ -1,0 +1,107 @@
+--- a/lib/utils.c
++++ b/lib/utils.c
+@@ -27,15 +27,25 @@
+ 
+ #include "lib_common.h"
+ 
+-#ifdef FREESTANDING
+-#  define malloc NULL
+-#  define free NULL
+-#else
+-#  include <stdlib.h>
+-#endif
++/* mORMot: default to the Pascal heap, without a C runtime dependency.
++ * Keep upstream's per-instance allocator and allocator setter semantics.
++ * Local wrappers keep these initialized function pointers intra-object.
++ */
++extern void *libdeflate_malloc(size_t size);
++extern void libdeflate_free(void *ptr);
+ 
+-malloc_func_t libdeflate_default_malloc_func = malloc;
+-free_func_t libdeflate_default_free_func = free;
++static void *mormot_malloc(size_t size)
++{
++	return libdeflate_malloc(size);
++}
++
++static void mormot_free(void *ptr)
++{
++	libdeflate_free(ptr);
++}
++
++malloc_func_t libdeflate_default_malloc_func = mormot_malloc;
++free_func_t libdeflate_default_free_func = mormot_free;
+ 
+ void *
+ libdeflate_aligned_malloc(malloc_func_t malloc_func,
+--- a/lib/x86/cpu_features.c
++++ b/lib/x86/cpu_features.c
+@@ -88,6 +88,16 @@
+ 
+ LIBDEFLATE_ATOMIC(u32) libdeflate_x86_cpu_features = 0;
+ 
++/* mORMot: call before the first libdeflate operation on legacy Windows.
++ * The KNOWN bit prevents runtime detection; all optional features are off.
++ */
++LIBDEFLATEAPI void
++libdeflate_mormot_force_scalar(void)
++{
++	LIBDEFLATE_ATOMIC_STORE_RELAXED(&libdeflate_x86_cpu_features,
++					X86_CPU_FEATURES_KNOWN);
++}
++
+ static inline bool
+ os_supports_avx512(u64 xcr0)
+ {
+@@ -139,6 +149,12 @@
+ /* Initialize libdeflate_x86_cpu_features. */
+ void libdeflate_init_x86_cpu_features(void)
+ {
++#ifdef MORMOT_LIBDEFLATE_SCALAR
++	/* Diagnostic build: use only the compiler's baseline ISA. */
++	LIBDEFLATE_ATOMIC_STORE_RELAXED(&libdeflate_x86_cpu_features,
++					X86_CPU_FEATURES_KNOWN);
++	return;
++#endif
+ 	u32 max_leaf;
+ 	u32 manufacturer[3];
+ 	u32 family, model;
+@@ -173,8 +189,10 @@
+ 	/* Check both SSE3 and SSSE3 bits, as target("ssse3") enables SSE3. */
+ 	if ((c & (1 << 0)) && (c & (1 << 9)))
+ 		have_ssse3 = true;
++#ifndef MORMOT_LIBDEFLATE_NO_AVX
+ 	if (c & (1 << 27))
+ 		xcr0 = read_xcr(0);
++#endif
+ 	if ((c & (1 << 28)) && ((xcr0 & 0x6) == 0x6))
+ 		features |= X86_CPU_FEATURE_AVX;
+ 
+--- a/lib/lib_common.h
++++ b/lib/lib_common.h
+@@ -103,6 +103,25 @@
+ #  endif
+ #endif
+ 
++/* mORMot: the Delphi static linker has no memcmp RTL shim.
++ * Keep this private and use it only in the Windows static build.
++ */
++#if defined(MORMOT_LIBDEFLATE_MEMCMP) && !defined(FREESTANDING)
++static inline int
++mormot_memcmp(const void *s1, const void *s2, size_t n)
++{
++	const u8 *p1 = s1;
++	const u8 *p2 = s2;
++
++	for (size_t i = 0; i < n; i++) {
++		if (p1[i] != p2[i])
++			return (int)p1[i] - (int)p2[i];
++	}
++	return 0;
++}
++#define memcmp mormot_memcmp
++#endif
++
+ /*
+  * Runtime assertion support.  Don't enable this in production builds; it may
+  * hurt performance significantly.

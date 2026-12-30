@@ -6,7 +6,7 @@
 // DELPHI_ARM32_STUBS is defined
 //
 // build with the clang of the NDK shipped with the RAD Studio Android SDK
-// (see compile.sh)
+// (see ../compile-static.sh)
 //
 // Delphi follows AAPCS with VFP hard-float: R0..R3 and D0..D7 carry the
 // parameters, but a by-ref result (string, dynarray, record...) is passed in

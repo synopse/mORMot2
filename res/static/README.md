@@ -18,12 +18,13 @@ contributors updating the official static packages.
 - [`libzlib`](libzlib): official zlib compression library;
 - [`liblizard`](liblizard): LZ5/Lizard compression library;
 - [`libspidermonkey`](libspidermonkey): SpiderMonkey JavaScript engine;
-- [`armv8`](armv8): AArch64 hardware-accelerated CRC32/CRC32C, AES and PMULL/GHASH;
+- [`armv8`](armv8): AArch64 hardware-accelerated CRC32/CRC32C, AES, PMULL/GHASH and SHA-256;
+- [`delphillvm`](delphillvm): Delphi LLVM interface invocation stubs;
 - [`objconv-delphi`](objconv-delphi): patched object file converter.
 
 ## Static Compilation since mORMot 2.5
 
-The Linux-hosted build scripts cover **19 architecture/OS/ABI targets**:
+The Linux-hosted C-library builds cover **19 architecture/OS/ABI targets**:
 
 | Platform | Targets | Count |
 | --- | --- | ---: |
@@ -37,9 +38,12 @@ The Linux-hosted build scripts cover **19 architecture/OS/ABI targets**:
 
 - [`compile-static.sh`](compile-static.sh) builds SQLite3, QuickJS, zlib and
   libdeflate for the 17 Intel Windows and POSIX targets, including Delphi
-  Win32/Win64 objects and the legacy XP SQLite3 build.
+  Win32/Win64 objects and the legacy XP SQLite3 build. It also builds the
+  Delphi LLVM interface stubs (including assembly-only iOS/iOS simulator
+  outputs) and the existing Linux AArch64 CRC/AES/GHASH and SHA-256 objects.
 - [`compile-winarm.sh`](compile-winarm.sh) builds SQLite3, zlib and ARMv8
-  acceleration for native Windows ARM64 (FPC) and ARM64EC (Delphi).
+  acceleration for native Windows ARM64 (FPC) and ARM64EC (Delphi), plus
+  preliminary Delphi ARM64EC interface stubs.
 
 Both scripts cache the configured upstream sources and use the mORMot patches
 and compilation options. QuickJS is built from the repository sources;
@@ -57,7 +61,9 @@ Adjust the paths and SDK versions in the scripts for your environment:
 - `FPCUP`: FPC cross-toolchain installation (default `~/fpcup`);
 - `CROSS32` / `CROSS64`: Intel Windows tool prefixes (defaults
   `i686-w64-mingw32` / `x86_64-w64-mingw32`);
-- `OBJCONV`: patched converter (default `res/static/objconv-delphi/objconv`).
+- `OBJCONV`: patched converter (default `res/static/objconv-delphi/objconv`);
+- `CLANG`: Clang for `delphillvm` (defaults to the same LLVM-MinGW
+  toolchain as `compile-winarm.sh`; adjust `LLVM` if installed elsewhere).
 
 #### Intel Delphi object conversion
 
@@ -134,16 +140,23 @@ bash compile-winarm.sh install
 Use `./compile-static.sh list` for its target names (`win32` and `win64`
 are aliases for `i386-win32` and `x86_64-win64`). It accepts individual
 targets or groups (`windows`, `posix`, `linux`, `bsd`, `darwin`, `android`)
-followed by optional library names. The ARM script accepts its two targets
+followed by optional library names. `delphillvm` and `armv8` also select
+only the applicable assembly/acceleration builds, with no C-library rebuild.
+The `ios` group (`aarch64-ios`, `aarch64-iossim`) is assembly-only; it is
+not part of the 19 C-library targets. The ARM script accepts its two targets
 or `all`, followed by one optional library name. Omitting library
 selection builds all libraries for that script.
 
 ```sh
 ./compile-static.sh windows sqlite3
 ./compile-static.sh aarch64-linux libdeflate
+./compile-static.sh all delphillvm
+./compile-static.sh aarch64-linux armv8
 bash compile-winarm.sh arm64ec-win64 sqlite3
 bash compile-winarm.sh all armv8
 bash compile-winarm.sh install armv8
+bash compile-winarm.sh arm64ec-win64 delphillvm
+bash compile-winarm.sh install delphillvm
 ```
 
 POSIX objects use `-fPIC` by default, allowing reuse in shared libraries
@@ -161,10 +174,25 @@ check. The install commands support partial builds and copy only completed
 static library groups/files into `static`. Review staged outputs first.
 
 For `compile-static.sh`, `OUT` and `CACHE` override staging/cache directories;
-use the same `OUT` when installing. `./compile-static.sh install` is an alias
-for the install script, and `./compile-static.sh clean` removes temporary
+use the same `OUT` when installing. `install-static.sh` delegates to
+`compile-static.sh install`, and `./compile-static.sh clean` removes temporary
 build directories and obsolete staged Intel Windows objects while keeping
 the final candidates, sources and logs.
+
+### Packaging the Static Release
+
+After validation, run [`pack-static.sh`](pack-static.sh) from this folder
+(requires 7-Zip, tar and gzip):
+
+```sh
+./pack-static.sh
+```
+
+It creates and verifies `mormot2static.7z` and `mormot2static.tgz` from
+`../../static`, together with individual `.sha256` files, in
+`~/dev/static-release` (or an output directory supplied as an argument).
+Upload these files to the download location; keep the Git repository's
+`static` folder free of generated binaries.
 
 ### Static File Layout
 
@@ -193,6 +221,25 @@ select SQLite3 and zlib static linking on `OSWINARM`, and select hardware
 acceleration at runtime according to CPU capabilities. Windows SHA
 acceleration is not part of the ARMv8 object. Existing POSIX AArch64
 acceleration objects are separate.
+
+The Delphi LLVM stubs are installed in the corresponding target directories:
+
+| Folder under `static/` | Additional objects |
+| --- | --- |
+| `x86_64-linux` | `delphi-linux-x64.o` |
+| `arm-android` | `delphi-android-arm.o` |
+| `aarch64-android` | `delphi-android-arm64.o` |
+| `aarch64-darwin` | `delphi-macos-arm64.o` |
+| `aarch64-ios` | `delphi-ios-arm64.o` |
+| `aarch64-iossim` | `delphi-iossim-arm64.o` |
+| `aarch64-linux` | `armv8.o`, `sha256armv8.o` |
+| `arm64ec-win64` | `libdelphillvm.a` (preliminary) |
+
+These objects are included in the static package, not in the source folders
+under `res/static`. The old per-directory assembly build scripts are no longer
+needed. The preliminary Delphi ARM64EC stubs support native interface methods
+only (no x64 emulation thunks or call checker). Passing an emulated x64
+method address is unsupported. Linking and runtime still need Delphi testing.
 
 The legacy XP SQLite3 build (`libsqlite3legacyxp.a` / `sqlite3legacyxp.obj`)
 is selected by `SQLITE3_LEGACYXP`. ARM Linux and BSD also require the
