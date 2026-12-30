@@ -552,7 +552,8 @@ end;
 
 procedure TUIComponentsPersist.LoadFromFile;
 begin
-  JsonFileToObject(FileName, fLoadedJson); // detect BOM and JSON5/HJson
+  // detect BOM and JSON5/HJson, in the same layout as SaveToFile
+  fLoadedJson := JsonNormalizeFromFile(FileName, jsonHumanReadable);
   LoadFromVariant(_JsonFast(fLoadedJson));
 end;
 
