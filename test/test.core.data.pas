@@ -116,6 +116,7 @@ uses
   fmtbcd,
   mormot.db.rad,
   mormot.db.rad.ui,
+  mormot.db.rad.ui.orm,
   {$endif TEST_DBRAD}
   mormot.orm.base,
   mormot.orm.core,
@@ -7070,6 +7071,18 @@ var
   ds: TDocVariantArrayDataSet;
   id: Int64;
 
+  procedure CheckMovedField(moved: TVirtualDataSet);
+  begin
+    try
+      moved.Fields[0].Index := 1; // e.g. from a column moved in a TDBGrid
+      CheckEqual(moved.FieldByName('id').AsInteger, 1);
+      Check(moved.FieldByName('name').AsString = 'a');
+      CheckEqual(DataSetToJson(moved), '[{"name":"a","id":1}]');
+    finally
+      moved.Free;
+    end;
+  end;
+
   procedure CheckInvalidCount(count: integer);
   var
     bad: TDocVariantArrayDataSet;
@@ -7200,6 +7213,9 @@ begin
   finally
     TSynLog.Family.ExceptionIgnoreCurrentThread := false;
   end;
+  CheckMovedField(DocVariantToDataSet(nil, _JsonFast('[{"id":1,"name":"a"}]')));
+  CheckMovedField(
+    TOrmTableDataSet.CreateFromJson(nil, '[{"id":1,"name":"a"}]'));
 end;
 {$endif TEST_DBRAD}
 

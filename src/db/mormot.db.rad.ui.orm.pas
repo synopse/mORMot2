@@ -283,7 +283,7 @@ var
 label
   txt;
 begin
-  f := Field.Index;
+  f := Field.FieldNo - 1; // Field.Index is changed e.g. by a moved column
   inc(RowIndex); // first TOrmTable row are field names
   result := fTable.GetWithLen(RowIndex, f, ResultLen);
   if OnlyCheckNull or

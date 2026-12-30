@@ -349,7 +349,7 @@ var
   f: PtrInt;
 begin
   result := nil;
-  f := Field.Index;
+  f := Field.FieldNo - 1; // Field.Index is changed e.g. by a moved column
   if (fDataAccess = nil) or
      not fDataAccess.GotoRow(RowIndex) then
     exit;

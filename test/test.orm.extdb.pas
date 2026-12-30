@@ -1484,6 +1484,8 @@ var
             CheckSame(ds.Fields[0].AsFloat, 19.95);
             CheckSame(ds.Fields[1].AsFloat, 12.5);
             Check(ds.Fields[2].AsString = '-');
+            ds.Fields[0].Index := 1; // e.g. from a column moved in a TDBGrid
+            CheckSame(ds.FieldByName('Price').AsFloat, 19.95);
           finally
             ds.Free;
           end;
