@@ -4080,8 +4080,13 @@ end;
 
 function TMongoCollection.AggregateCallFromJson(const pipelineJson: RawUtf8;
   var reply, res: variant): boolean;
+var
+  pipeline: RawUtf8;
 begin
-  result := AggregateCallFromVariant(BsonVariant(pipelineJson), reply, res);
+  pipeline := pipelineJson;
+  if GetFirstJsonToken(pointer(pipeline)) <> jtArrayStart then
+    pipeline := Join(['[', pipeline, ']']); // documented as without the [..]
+  result := AggregateCallFromVariant(BsonVariant(pipeline), reply, res);
 end;
 
 function TMongoCollection.AggregateDoc(const Operators: RawUtf8;

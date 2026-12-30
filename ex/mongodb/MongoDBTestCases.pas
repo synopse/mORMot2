@@ -32,6 +32,7 @@ uses
   mormot.orm.core,
   {%H-}mormot.orm.rest,
   mormot.orm.mongodb,
+  mormot.rest.server,
   mormot.rest.sqlite3;
 
 const
@@ -365,6 +366,12 @@ begin
   CheckEqual(JSONArrayCount(@jsonArray[2]), COLL_COUNT);
   CheckEqual(Hash32(jsonArray), HASH1, 'projection over a collection');
   NotifyTestSpeed('rows read at once', Coll.Count, fClient.BytesTransmitted - bytes);
+  docs := Coll.AggregateDoc('{$group:{_id:null,max:{$max:"$Number"}}}', []);
+  Check(docs.max = COLL_COUNT - 1, 'one operator');
+  jsonOne := '{$match:{Number:{$lt:9}}},{$group:{_id:null,n:{$sum:1}}}';
+  jsonArray := '[{"_id":null,"n":9}]';
+  CheckEqual(Coll.AggregateJson(jsonOne, []), jsonArray, 'two operators');
+  CheckEqual(Coll.AggregateJson('[' + jsonOne + ']', []), jsonArray, 'array');
   for i := 0 to COLL_COUNT - 1 do
   begin
     jsonOne := VariantSaveMongoJSON(fValues[i], modMongoStrict);
@@ -478,6 +485,7 @@ begin
   Check(fDB <> nil);
   CheckEqual(fDB.Name, DB_NAME);
   Check(fMongoClient.ServerBuildInfoNumber <> 0);
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // requires remote ORM
   fModel := TSQLModel.Create([TOrmOdm]);
   fClient := TSQLRestClientDB.Create(fModel, nil, ':memory:', TSQLRestServerDB);
   fStorageMongoDB := OrmMapMongoDB(TOrmOdm, fClient.Server.OrmInstance, fDB, 'mORMot');
