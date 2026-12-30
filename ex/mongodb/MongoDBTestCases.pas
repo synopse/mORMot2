@@ -518,6 +518,7 @@ var
   R: TOrmOdm;
   i: integer;
   bytes: Int64;
+  IDs: TIDDynArray;
 begin
   CheckEqual(fClient.TableRowCount(TOrmOdm), 0);
   bytes := fMongoClient.BytesTransmitted;
@@ -538,6 +539,22 @@ begin
   end;
   NotifyTestSpeed('rows inserted', COLL_COUNT, fMongoClient.BytesTransmitted - bytes);
   CheckEqual(fClient.TableRowCount(TOrmOdm), COLL_COUNT);
+  fStorageMongoDB.EngineAddCompute := eacLastIDEachTime;
+  R := TOrmOdm.Create;
+  try
+    fClient.BatchStart(TOrmOdm);
+    for i := 1 to 2 do
+    begin
+      R.Name := UInt32ToUTF8(i);
+      fClient.BatchAdd(R, True);
+    end;
+    CheckEqual(fClient.BatchSend(IDs), HTTP_SUCCESS, 'eacLastIDEachTime');
+    CheckEqual(Int64DynArrayToCsv(TInt64DynArray(IDs)),
+      FormatUtf8('%,%', [COLL_COUNT + 1, COLL_COUNT + 2]));
+  finally
+    fStorageMongoDB.EngineAddCompute := eacLastIDOnce;
+    R.Free;
+  end;
   fStorageMongoDB.Drop;
 end;
 
