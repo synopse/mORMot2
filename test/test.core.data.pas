@@ -7473,6 +7473,8 @@ begin
   ReadMongoBatch('{cursor:{id:5200000123,firstBatch:[{qty:2}]},ok:1}');
   CheckEqual(cursor.DocumentCount, 1);
   CheckEqual(cursor.CursorID, Int64(5200000123), 'getMore required');
+  Check(cursor.Next(bsonDat));
+  CheckEqualHex(bsonDat, '0e00000010717479000200000000', 'next bson');
   ReadMongoBatch('{cursor:{id:0,nextBatch:[{qty:3}]},ok:1}');
   CheckEqual(cursor.CursorID, 0, 'last batch');
   ReadMongoBatch('{cursor:{id:0,firstBatch:[{qty:7},{qty:12}]},ok:1}');

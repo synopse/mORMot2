@@ -2601,7 +2601,7 @@ var
 begin
   if Next(b) then
   begin
-    FastSetRawByteString(Bson, PAnsiChar(b) + 4, PInteger(b)^);
+    FastSetRawByteString(Bson, b, PInteger(b)^);
     result := true;
   end
   else
