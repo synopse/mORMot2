@@ -2072,6 +2072,7 @@ var
   bcast: TWebSocketBroadcastTask;
   csp: TCrtSocketPending;
   client: TCrtSocket;
+  sock: TNetSocket;
   rounds, i: PtrInt;
   endtix: cardinal;
   sent: integer; // not PtrInt
@@ -2171,7 +2172,10 @@ begin
             bcast.ConnHandle), @EMPTY_PONG, SizeOf(EMPTY_PONG), 1000), 'write pong');
         // Leave the WebSocket frame unread and force a RST. The next
         // WebSocketBroadcast() should survive an eventual failed Write().
-        client.Sock.SetLinger(0); // 0 = abortive close (TCP RST)
+        sock := client.Sock;
+        client.Sock := NO_SOCKET; // Free must not close a reused socket handle
+        sock.SetLinger(0); // 0 = abortive close (TCP RST)
+        sock.Close;
       finally
         client.Free;
       end;
@@ -2700,6 +2704,7 @@ var
   srv: THttpAsyncServer;
   ctx: THttpAsyncResponseRegression;
   raw: TCrtSocket;
+  sock: TNetSocket;
   rounds, i, tested: integer;
   wedged: boolean;
   csp: TCrtSocketPending;
@@ -2807,7 +2812,10 @@ begin
           wedged := true;
           break;
         end;
-        raw.Sock.SetLinger(0); // abortive close: send TCP RST
+        sock := raw.Sock;
+        raw.Sock := NO_SOCKET; // Free must not close a reused socket handle
+        sock.SetLinger(0); // abortive close: send TCP RST
+        sock.Close;
       finally
         raw.Free;
         ctx.ReleaseRead.SetEvent;
