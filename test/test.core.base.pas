@@ -1408,6 +1408,8 @@ end;
 procedure TTestCoreBase.Files;
 var
   src, dst, bak, lnk: TFileName;
+  h: THandle;
+  t: TUnixTime;
 begin
   src := TemporaryFileName(WorkDir, 'replace-file-test');
   dst := src + '.dst';
@@ -1430,6 +1432,15 @@ begin
     begin
       Check(not AppendToFile('lost', dst, 1));
       Check(StringFromFile(dst) = 'next'); // failed rotation must not truncate
+    end;
+    h := FileOpen(dst, fmOpenReadShared); // e.g. a progressive download
+    if not CheckFailed(ValidHandle(h)) then
+    try
+      t := UnixTimeUtc - SecsPerDay;
+      Check(FileSetDateFromUnixUtc(dst, t), 'date with a shared reader');
+      CheckEqual(FileAgeToUnixTimeUtc(dst), t);
+    finally
+      FileClose(h);
     end;
     Check(not FileIsSymLink(''));
     Check(not FileIsSymLink(lnk), 'missing');
@@ -5238,7 +5249,7 @@ begin
   Run('cat', '', 0, RUN_CMD + [roStdinNull]);
   Run('echo out; echo err >&2', 'out'#10'err'#10, 0, RUN_CMD + [roStderrMerge]);
   // env is supplied to the child process
-  Run('echo [$ZVB648]', '[bar]'#10, 0, RUN_CMD, 'ZVB648=bar'#0#0);
+  Run('echo "[$ZVB648]"', '[bar]'#10, 0, RUN_CMD, 'ZVB648=bar'#0#0);
   // wrkdir is applied to the child process only
   cwd := GetCurrentDir;
   dir := '/';

@@ -984,7 +984,7 @@ begin
   if (Dest = '') or
      (Time = 0) then
     exit;
-  h := FileOpen(Dest, fmOpenWrite);
+  h := FileOpen(Dest, fmOpenWriteShared); // may be read by another thread
   if not ValidHandle(h) then
     exit;
   UnixTimeToFileTime(Time, ft);

@@ -171,7 +171,7 @@ var
   /// direct efficient x87 / SSE2 FPU flags for rounding and exceptions
   _FPUFLAGS: array[TFpuFlags] of cardinal = (
     {$ifdef CPU64}
-      $1FA0, $1920);
+      $1F80, $1900);
     {$else}
       $137F, $1372);
     {$endif CPU64}
@@ -199,7 +199,7 @@ var
 /// mask/unmask all FPU exceptions, according to the running CPU
 // - returns the previous exception flags, for ResetFpuFlags() call
 // - x87 flags are $1372 for pascal, or $137F for library
-// - sse flags are $1920 for pascal, or $1FA0 for library
+// - sse flags are $1900 for pascal, or $1F80 for library
 // - on non Intel/AMD CPUs, will use TFPUExceptionMask from the RTL Math unit
 // - do nothing and return -1 if the supplied flags are the one already set
 function SetFpuFlags(flags: TFpuFlags = ffLibrary): cardinal;
@@ -2138,7 +2138,7 @@ function _GetFlags: cardinal;
 begin
   {$ifdef FPUMASK32}
     {$ifdef CPU64}
-    result := GetMXCSR;
+    result := GetMXCSR and $ffc0; // ignore the sticky exception status bits
     {$else}
     result := Get8087CW;
     {$endif CPU64}
