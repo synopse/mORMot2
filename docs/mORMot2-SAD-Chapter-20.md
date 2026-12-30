@@ -10,15 +10,9 @@ This chapter covers deployment patterns for mORMot 2 applications, from simple s
 
 ### 20.1.1. Operating Systems
 
-mORMot 2 natively supports:
+mORMot 2 provides native binaries for Windows (x86/x64, ARM64 and ARM64EC), Linux (x86/x64, ARM32/ARM64), macOS (Intel and Apple Silicon), FreeBSD, OpenBSD and Android. Linux and Windows remain the primary server platforms.
 
-| Platform | Compiler | Notes |
-|----------|----------|-------|
-| Windows (32/64-bit) | Delphi, FPC | Full support including http.sys |
-| Linux (x86_64, aarch64) | Delphi 12+, FPC | Recommended for servers |
-| macOS (x86_64, aarch64) | Delphi, FPC | Development and servers |
-| FreeBSD | FPC | Server deployments |
-| Android | Delphi, FPC | Client applications |
+Use stable FPC 3.2.4 (trunk for native Windows ARM64). Delphi 13.2 ARM64EC and recent Delphi LLVM POSIX targets are preliminary; do not assume every server feature or static library is available on every target. See the [compiler and target matrix](mORMot2-SAD-Chapter-26.md#264-expected-compilation-targets) for details.
 
 ### 20.1.2. Resource Requirements
 

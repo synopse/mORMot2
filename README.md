@@ -35,7 +35,7 @@ If you find it worth using, please consider [sponsoring mORMot 2 dev](https://gi
 
 ### mORMot What?
 
-Synopse *mORMot 2* is the ultimate Open Source ToolBox for modern Object Pascal. It is a fully featured optimized RTL, with Client-Server ORM SOA MVC framework for Delphi 7 up to the latest revision and FPC 3.2/trunk, targeting Windows/Linux/BSD/MacOS for servers, and any platform for clients (including mobile or AJAX).
+Synopse *mORMot 2* is the ultimate Open Source ToolBox for modern Object Pascal. It is a fully featured optimized RTL, with Client-Server ORM SOA MVC framework for Delphi 7 up to the latest revision and FPC 3.2.4/trunk, targeting Windows/Linux/BSD/MacOS for servers, and any platform for clients (including mobile or AJAX).
 
 ![mORMot map](doc/IamLost.png)
 
@@ -65,7 +65,7 @@ The *mORMOt 2* repository content is organized into the following sub-folders:
 
 - [`src`](src) is the main source code folder, where you should find the actual framework;
 - [`packages`](packages) contains IDE packages and tools to setup your dev environment;
-- [`static`](static) contains raw library `.o`/`.obj` files needed for FPC and Delphi static linking;
+- [`static`](static) holds the downloaded static libraries and assembly objects needed for FPC and Delphi linking;
 - [`test`](test) defines the regression tests of all framework features;
 - [`res`](res) to compile some resources used within `src` - e.g. the `static` third-party binaries;
 - [`doc`](doc) holds the documentation of the framework;
@@ -90,12 +90,14 @@ See [the full licensing terms](LICENCE.md).
 
 The framework source code:
 - Tries to stay compatible with FPC stable and Delphi 7 and up;
-- Is currently validated against FPC 3.2.3 (fixes-3_2), Delphi 7, 2007, 2009, 2010, XE4, XE7, XE8, 10.4, 11.1, 12.2, 12.3, 13.1 and 13.2;
-- Regression tests are built and run nightly from FPC fixes-3_2 to most versions of Windows 7-11, and several Linux and MacOS distributions on i386/x86_64/arm32/aarch64.
+- Is currently validated against FPC 3.2.4 (stable), Delphi 7, 2007, 2009, 2010, XE4, XE7, XE8, 10.4, 11.1, 12.2, 12.3, 13.1 and 13.2;
+- Regression tests are built and run nightly from FPC 3.2.4 to most versions of Windows 7-11, and several Linux and MacOS distributions on i386/x86_64/arm32/aarch64.
 
-Note that [FPC 3.2.2 has a regression with variant late binding](https://gitlab.com/freepascal.org/fpc/source/-/issues/39438) - **ensure you use the FPC *fixes-3_2* branch**.
+Use stable FPC 3.2.4, except for native Windows ARM64 (`aarch64-win64`), which requires FPC trunk - we used commit `413000c56d`.
 
-On Delphi, Windows is the primary target, but since *mORMot* 2.5, there is preliminary support of latest Delphi LLVM compilers: feedback is welcome.
+The static C libraries cover [19 architecture/OS/ABI targets](res/static/README.md): Windows (x86, x64, ARM64 and ARM64EC), Linux, macOS, FreeBSD, OpenBSD and Android. The FPC test suite compiles and links on 18 targets plus legacy Windows XP.
+
+On Delphi, Windows is the primary target. Since *mORMot* 2.5, Delphi 13.2 ARM64EC on Windows and recent Delphi LLVM POSIX targets (Linux x64, macOS ARM64, Android and iOS/iOS simulator) have preliminary support: feedback is welcome.
 
 Please submit pull requests for non-validated versions.
 
@@ -114,7 +116,8 @@ Please submit pull requests for non-validated versions.
     - and [`mormot2ui.lpk`](packages/lazarus/mormot2ui.lpk) if needed.
   - On Delphi: 
     - Create a new environment variable `mormot2` with full path to your *mORMot 2* `src` sub-folder (*Tools - Options - IDE - Environment Variables*), e.g. `c:\github\mORMot2\src` or `d:\mormot2\src` depending on step 1; 
-    - Add the following string to your IDE library paths (for all target platforms, i.e. Win32 and Win64):   `$(mormot2);$(mormot2)\core;$(mormot2)\lib;$(mormot2)\crypt;$(mormot2)\net;$(mormot2)\db;$(mormot2)\rest;$(mormot2)\orm;$(mormot2)\soa;$(mormot2)\app;$(mormot2)\script;$(mormot2)\ui;$(mormot2)\tools;$(mormot2)\misc`
+    - Add the following string to your IDE library paths (for each target platform):   `$(mormot2);$(mormot2)\core;$(mormot2)\lib;$(mormot2)\crypt;$(mormot2)\net;$(mormot2)\db;$(mormot2)\rest;$(mormot2)\orm;$(mormot2)\soa;$(mormot2)\app;$(mormot2)\script;$(mormot2)\ui;$(mormot2)\tools;$(mormot2)\misc`
+    - For Windows ARM64EC, add `static/arm64ec-win64` to the Delphi object search path (`-O`, letter O).
     - There is no IDE or UI package needed (yet).
 3. Discover and enjoy:
   - Open and compile [`test/mormot2tests.dpr`](test/mormot2tests.dpr) in the IDE, and run the regression tests on your machine.
@@ -122,7 +125,7 @@ Please submit pull requests for non-validated versions.
   - Start from an example, and follow the [documentation](https://synopse.info/files/doc/mORMot2.html).
   - Feel free to contribute by posting enhancements and patches to this quickly evolving project.
 
-For safety, the SHA-256 checksums of the current version of the downloaded binary files, as published in our https://synopse.info/files server, are available in [this repository `static/dev.sha256` file](static/dev.sha256).
+Verify the downloaded archive against its SHA-256 checksum: [`mormot2static.7z.sha256`](static/mormot2static.7z.sha256) or [`mormot2static.tgz.sha256`](static/mormot2static.tgz.sha256). See the [static files README](static/README.md) for details.
 
 ## Coming From Version 1.18
 

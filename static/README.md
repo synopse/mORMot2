@@ -6,11 +6,11 @@ package matching your mORMot sources from the
 development statics:
 
 - [mormot2static.7z](https://synopse.info/files/mormot2static.7z)
-  ([SHA-256](https://synopse.info/files/mormot2static.7z.sha256))
+  ([SHA-256](mormot2static.7z.sha256) · [server copy](https://synopse.info/files/mormot2static.7z.sha256))
 - [mormot2static.tgz](https://synopse.info/files/mormot2static.tgz)
-  ([SHA-256](https://synopse.info/files/mormot2static.tgz.sha256))
+  ([SHA-256](mormot2static.tgz.sha256) · [server copy](https://synopse.info/files/mormot2static.tgz.sha256))
 
-Verify the downloaded archive with its corresponding checksum file, then
+The package covers [19 C-library targets](../res/static/README.md), plus Delphi assembly objects. Verify the downloaded archive with its corresponding checksum file, then
 extract its contents directly into this folder (no additional `static`
 subdirectory). For example, from the repository root:
 

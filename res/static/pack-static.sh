@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Build the release archives from ../../static, without changing the source tree.
+# Build the release archives from ../../static and update its checksums.
 # Usage: ./pack-static.sh [output-directory]
 set -euo pipefail
 
 OUT=$(realpath -m "${1:-$HOME/dev/static-release}")
 cd "$(dirname "$0")/../../static"
+STATIC=$PWD
 case "$OUT/" in "$PWD/"*) echo "Output must be outside static/" >&2; exit 1;; esac
 
-# Only package target directories, not the repository's static/README.md.
+# Only package target directories, not README.md or archive checksums.
 shopt -s nullglob
 targets=(*/)
 (( ${#targets[@]} )) || { echo "No static target directories" >&2; exit 1; }
@@ -33,6 +34,7 @@ done
 
 # Replace the previous releases only after both archives pass validation.
 mv -f mormot2static.{7z,tgz}{,.sha256} "$OUT/"
+cp -f "$OUT"/mormot2static.{7z,tgz}.sha256 "$STATIC/"
 cd "$OUT"
 ls -lh mormot2static.{7z,tgz}
 cat mormot2static.{7z,tgz}.sha256

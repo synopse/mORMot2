@@ -4,7 +4,7 @@
 
 The mORMot 2 framework uses custom low-level types, classes, and functions instead of relying solely on the standard Delphi RTL. This design choice provides:
 
-- **Cross-platform and cross-compiler support** (Delphi 7 through 12.2, FPC 3.2+)
+- **Cross-platform and cross-compiler support** (Delphi 7 through 13.2, FPC 3.2.4 or trunk `413000c56d` for Windows ARM64)
 - **Unicode support** via native UTF-8 encoding for all versions
 - **Optimized performance** for speed, multi-threading, and memory efficiency
 - **Consistent KISS design** with shared common features

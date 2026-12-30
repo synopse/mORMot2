@@ -100,7 +100,7 @@ For a specific stable version (e.g., for use in a build script):
 
 ### 26.2.2. Static Libraries
 
-After obtaining the source code, you need to download the static libraries for SQLite3 and other compiled C code:
+After obtaining the source code, you need to download the static libraries for SQLite3 and other compiled C code, as well as assembly objects:
 
 **Download Options:**
 - https://synopse.info/files/mormot2static.7z (Windows-friendly, 7-Zip compressed)
@@ -111,7 +111,7 @@ After obtaining the source code, you need to download the static libraries for S
 
 For example, if you cloned to `c:\github\mORMot2`, the static files should be in `c:\github\mORMot2\static\`.
 
-For safety, the SHA-256 checksums of the current version of the downloaded binary files are available in the `static/dev.sha256` file.
+Verify the downloaded archive with its corresponding SHA-256 file: [`mormot2static.7z.sha256`](../static/mormot2static.7z.sha256) or [`mormot2static.tgz.sha256`](../static/mormot2static.tgz.sha256). See [static/README.md](../static/README.md).
 
 ### 26.2.3. Version Synchronization
 
@@ -127,7 +127,7 @@ The *mORMot 2* repository is organized into the following main folders:
 |--------|-------------|
 | `src/` | Main source code folder containing the framework units |
 | `packages/` | IDE packages and tools for development environment setup |
-| `static/` | Pre-compiled binary `.o`/`.obj` files for static linking |
+| `static/` | Downloaded `.a`, `.o` and `.obj` files for static linking |
 | `test/` | Regression tests for all framework features |
 | `res/` | Resources used within `src/`, including static third-party binaries source |
 | `doc/` | Framework documentation |
@@ -166,29 +166,7 @@ The `src/` folder contains important include files:
 
 ### 26.3.3. Static Libraries Structure
 
-The `static/` folder contains pre-compiled binaries organized by target platform:
-
-**For FPC (cross-platform):**
-```
-static/
-├── i386-win32/          # Windows 32-bit
-├── x86_64-win64/        # Windows 64-bit
-├── i386-linux/          # Linux 32-bit
-├── x86_64-linux/        # Linux 64-bit
-├── aarch64-linux/       # Linux ARM64
-├── arm-linux/           # Linux ARM32
-├── i386-darwin/         # macOS 32-bit (legacy)
-├── x86_64-darwin/       # macOS 64-bit Intel
-├── aarch64-darwin/      # macOS ARM64 (Apple Silicon)
-├── x86_64-freebsd/      # FreeBSD 64-bit
-└── x86_64-openbsd/      # OpenBSD 64-bit
-```
-
-**For Delphi:**
-```
-static/
-└── delphi/              # Win32 .obj and Win64 .o files
-```
+The downloaded `static/` package organizes binaries by architecture/OS/ABI (see the target matrix below). Intel Delphi shares `static/delphi/`; Delphi LLVM assembly objects are in the corresponding target directories, including `aarch64-ios/` and `aarch64-iossim/`. Native Windows ARM64 and Delphi ARM64EC objects are not interchangeable.
 
 ## 26.4. Expected Compilation Targets
 
@@ -197,31 +175,28 @@ static/
 The framework source code:
 - Tries to stay compatible with FPC stable and Delphi 7 and up
 - Is currently validated against:
-  - **FPC**: 3.2.3 (fixes-3_2 branch) and Lazarus 2.2.5 (fixes_2_2 branch)
-  - **Delphi**: 7, 2007, 2009, 2010, XE4, XE7, XE8, 10.4, 11.1, 12.2 Athens
+  - **FPC**: stable 3.2.4 with a compatible Lazarus release; FPC trunk for native Windows ARM64
+  - **Delphi**: 7, 2007, 2009, 2010, XE4, XE7, XE8, 10.4, 11.1, 12.2, 12.3, 13.1 and 13.2
 
-**Note:** FPC 3.2.2 has a regression with variant late binding. Use the FPC 3.2.3 fixes branch instead.
+Use the stable 3.2.4 release rather than an older 3.2.x compiler.
 
 ### 26.4.2. Platform Support
 
-**Server-Side (Full Framework):**
+The static C-library package covers **19 architecture/OS/ABI targets**:
 
-| Platform | FPC | Delphi |
-|----------|-----|--------|
-| Windows 32-bit | ✓ | ✓ |
-| Windows 64-bit | ✓ | ✓ (XE2+) |
-| Linux x86_64 | ✓ | - |
-| Linux i386 | ✓ | - |
-| Linux ARM64 | ✓ | - |
-| Linux ARM32 | ✓ | - |
-| macOS Intel | ✓ | - |
-| macOS Apple Silicon | ✓ | - |
-| FreeBSD | ✓ | - |
-| OpenBSD | ✓ | - |
+| Platform | Target directories | Count |
+|----------|--------------------|------:|
+| Windows | `i386-win32`, `x86_64-win64`, `aarch64-win64`, `arm64ec-win64` | 4 |
+| Linux | `i386-linux`, `x86_64-linux`, `arm-linux`, `aarch64-linux` | 4 |
+| macOS | `i386-darwin`, `x86_64-darwin`, `aarch64-darwin` | 3 |
+| FreeBSD | `i386-freebsd`, `x86_64-freebsd` | 2 |
+| OpenBSD | `i386-openbsd`, `x86_64-openbsd` | 2 |
+| Android | `i386-android`, `x86_64-android`, `arm-android`, `aarch64-android` | 4 |
+| **Total** | | **19** |
 
-**Client-Side (Cross-Platform Units):**
-- All Delphi targets (Windows, iOS, Android, macOS, Linux) can use the cross-platform client units
-- FPC provides full server and client support on all listed platforms
+FPC supports 18 of these targets, with native Windows ARM64 requiring trunk; the additional legacy XP configuration makes 19 compile/link test configurations. Delphi uses Win32/Win64 Intel objects or the distinct ARM64EC archives (13.2, preliminary). Recent Delphi LLVM Linux x64, macOS ARM64, Android ARM32/ARM64, and iOS/iOS simulator ARM64 support is also preliminary. The iOS directories contain assembly objects only and are not included in the 19 C-library targets.
+
+Not all static libraries or server features are available on every target (for example QuickJS and libdeflate are not built for Windows ARM). See the [static compilation reference](../res/static/README.md) for the exact library coverage.
 
 ### 26.4.3. Pure Pascal Fallbacks
 
@@ -262,11 +237,13 @@ In Delphi IDE:
 
 In Delphi IDE:
 1. Go to *Tools* → *Options* → *Language* → *Delphi Options* → *Library*
-2. Add the following to the **Library path** for each target platform (Win32, Win64):
+2. Add the following to the **Library path** for each target platform:
 
 ```
 $(mormot2);$(mormot2)\core;$(mormot2)\lib;$(mormot2)\crypt;$(mormot2)\net;$(mormot2)\db;$(mormot2)\rest;$(mormot2)\orm;$(mormot2)\soa;$(mormot2)\app;$(mormot2)\script;$(mormot2)\ui;$(mormot2)\tools;$(mormot2)\misc
 ```
+
+For Windows ARM64EC, add `static/arm64ec-win64` to the Delphi object search path (`-O`, letter O), using the full path to your checkout.
 
 **Step 5: Verify Installation**
 
@@ -286,14 +263,14 @@ $(mormot2);$(mormot2)\core;$(mormot2)\lib;$(mormot2)\crypt;$(mormot2)\net;$(morm
 
 Unlike some frameworks, *mORMot 2* does not require installing IDE packages for Delphi. Simply configure the library paths and you're ready to go.
 
-The framework uses relative paths in its source code to include the expected `.o`/`.obj` files from the `static\delphi` sub-folder automatically.
+The framework uses relative paths for Intel Delphi objects in `static/delphi` and POSIX assembly objects in their target folders. Windows ARM64EC uses archives from `static/arm64ec-win64`.
 
 ### 26.5.4. Testing Your Installation
 
 After setup, compile and run the test project:
 
 1. Open `test/mormot2tests.dpr`
-2. Select your target platform (Win32 or Win64)
+2. Select your target platform (Win32, Win64 or another supported target)
 3. Build and run
 4. Review the test results
 
@@ -303,26 +280,7 @@ The test suite covers all framework features and serves as both validation and u
 
 ### 26.6.1. Supported Targets
 
-You can use the *FreePascal Compiler* (FPC) to (cross-)compile *mORMot 2* for the following platforms:
-
-**Windows:**
-- i386-win32
-- x86_64-win64
-
-**Linux:**
-- i386-linux
-- x86_64-linux
-- arm-linux
-- aarch64-linux
-
-**macOS:**
-- x86_64-darwin
-- aarch64-darwin (Apple Silicon)
-
-**BSD:**
-- x86_64-freebsd
-- x86_64-openbsd
-- i386-freebsd
+FPC can (cross-)compile to the 18 FPC targets in [the matrix above](#2642-platform-support), including Android and native Windows ARM64 (trunk). ARM64EC is a Delphi target, not an FPC target. The test script [`test/build-static-tests.sh`](../test/build-static-tests.sh) covers these 18 targets plus legacy Windows XP.
 
 Linux is a premium target for efficient server hosting. Since *mORMot 2* has minimal dependencies, installing a new server is as simple as copying the executable to a blank Linux host. No runtime frameworks or virtual machines needed.
 
@@ -371,7 +329,7 @@ Add to *Include files (-Fi)*:
 /path/to/mORMot2/src
 ```
 
-Add to *Libraries (-Fl)*:
+Add to both *Libraries (-Fl)* and *Object files (-Fo)*:
 ```
 /path/to/mORMot2/static/$(TargetCPU)-$(TargetOS)
 ```
@@ -384,7 +342,7 @@ We recommend using *fpcupdeluxe* to set up a stable FPC/Lazarus environment:
 
 1. Download from https://github.com/LongDirtyAnimAlf/fpcupdeluxe/releases
 2. Run the executable
-3. Select FPC version `3.2` and Lazarus version matching your needs
+3. Select FPC version `3.2.4` and a compatible Lazarus release (use a separate trunk installation for native Windows ARM64)
 4. Click "Install/update FPC+Laz"
 
 **Cross-Compilation:**
@@ -399,11 +357,7 @@ This allows you to build Linux executables from Windows, or vice versa.
 
 ### 26.6.5. FPC Version Considerations
 
-**Recommended:** FPC 3.2.3 (fixes-3_2 branch)
-
-**Known Issues:**
-- FPC 3.2.2 has a regression with variant late binding - avoid using it
-- FPC trunk may have breaking changes; stick to stable branches for production
+**Recommended:** stable FPC 3.2.4. Use FPC trunk only where required, currently for native Windows ARM64. Older FPC 3.2.2 has a variant late-binding regression.
 
 ### 26.6.6. Minimal FPC Console Application
 

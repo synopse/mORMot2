@@ -142,9 +142,9 @@ mormot.ui.*     - VCL/LCL components
 - **QuickJS Engine** - Modern JavaScript scripting (replaces SpiderMonkey)
 
 ### Compiler Support
-- **Delphi**: 7 through 12.2 (RAD Studio 12 Athens)
-- **Free Pascal**: 3.2.2+ with fixes
-- **Platforms**: Windows (32/64-bit), Linux (x64/ARM64), macOS, FreeBSD
+- **Delphi**: 7 through 13.2 (Windows ARM64EC and recent LLVM POSIX targets are preliminary)
+- **Free Pascal**: stable 3.2.4; trunk (we used commit `413000c56d`) for native Windows ARM64
+- **Platforms**: 19 static-library targets across Windows, Linux, macOS, FreeBSD, OpenBSD and Android, plus Delphi iOS/iOS simulator assembly support (see [Chapter 26](mORMot2-SAD-Chapter-26.md#264-expected-compilation-targets)).
 
 ---
 

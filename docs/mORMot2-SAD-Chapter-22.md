@@ -193,19 +193,7 @@ QuickJS requires the `LIBQUICKJSSTATIC` conditional:
 {$define LIBQUICKJSSTATIC}
 ```
 
-Static object files are located under the `static/` folder, in platform-specific subdirectories:
-
-```
-static/
-  x86_64-linux/quickjs.o    // Linux 64-bit (FPC)
-  i386-linux/quickjs.o      // Linux 32-bit (FPC)
-  aarch64-linux/quickjs.o   // Linux ARM64 (FPC)
-  arm-linux/quickjs.o       // Linux ARM (FPC)
-  x86_64-win64/quickjs.o    // Windows 64-bit (FPC)
-  i386-win32/quickjs.o      // Windows 32-bit (FPC)
-  delphi/quickjs.obj        // Windows 32-bit (Delphi)
-  delphi/quickjs.o          // Windows 64-bit (Delphi)
-```
+The static package includes QuickJS for the 17 Intel Windows and POSIX C-library targets: `libquickjs.a` for FPC Windows x86/x64, `quickjs.o` for POSIX targets, and `static/delphi/quickjs.obj` / `quickjs.o` for Intel Delphi. Windows ARM64 and ARM64EC do not yet include a static QuickJS build. See the [static compilation reference](../res/static/README.md) for the target list.
 
 ---
 

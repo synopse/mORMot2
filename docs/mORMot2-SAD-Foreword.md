@@ -176,9 +176,9 @@ The following mORMot 1 features are not available in mORMot 2:
 ### Installation Summary
 
 1. **Clone repository**: `git clone https://github.com/synopse/mORMot2.git`
-2. **Download static files**: Extract `mormot2static.7z` to `static/` folder
+2. **Download static files**: Verify and extract the [matching static package](../static/README.md) (19 targets) to `static/`
 3. **Configure IDE**:
-   - **Lazarus**: Open `packages/lazarus/mormot2.lpk`
+   - **Lazarus**: Use stable FPC 3.2.4 (trunk `413000c56d` for Windows ARM64); open `packages/lazarus/mormot2.lpk`
    - **Delphi**: Add library paths via `$(mormot2)` environment variable
 4. **Verify**: Compile and run `test/mormot2tests.dpr`
 

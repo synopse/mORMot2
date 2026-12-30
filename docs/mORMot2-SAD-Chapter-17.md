@@ -2,7 +2,7 @@
 
 *Reaching Beyond Windows*
 
-mORMot 2 is designed from the ground up as a **cross-platform framework**. The core libraries compile natively on Windows, Linux, macOS, FreeBSD, and Android using either Delphi or Free Pascal. This chapter covers strategies for consuming mORMot services from various platforms and generating client code.
+mORMot 2 is designed from the ground up as a **cross-platform framework**. The core libraries compile natively on Windows, Linux, macOS, FreeBSD, OpenBSD and Android with Free Pascal, and on supported Delphi targets. This chapter covers strategies for consuming mORMot services from various platforms and generating client code.
 
 ---
 
@@ -10,20 +10,19 @@ mORMot 2 is designed from the ground up as a **cross-platform framework**. The c
 
 ### 17.1.1. mORMot 2 Platform Coverage
 
-mORMot 2's main units are inherently cross-platform, and currently supports:
+mORMot 2's main units are inherently cross-platform:
 
 | Platform | Delphi | Free Pascal |
 |----------|--------|-------------|
-| Windows (32/64-bit) | ✅ | ✅ |
-| Linux (x86_64) | ✅ | ✅ |
-| macOS (x86_64) | ✅ | ✅ |
-| Linux (aarch64) | — | ✅ |
-| macOS (aarch64) | — | ✅ |
-| FreeBSD | — | ✅ |
-| Android | — (FireMonkey) | ✅ |
-| iOS | — (FireMonkey) | — |
+| Windows x86/x64 | Yes | Yes |
+| Windows ARM | ARM64EC (13.2, preliminary) | Native ARM64 (trunk) |
+| Linux | x64 (preliminary) | x86/x64, ARM32/ARM64 |
+| macOS | ARM64 (preliminary) | x86/x64, ARM64 |
+| FreeBSD / OpenBSD | — | x86/x64 |
+| Android | ARM32/ARM64 (preliminary) | x86/x64, ARM32/ARM64 |
+| iOS / iOS simulator | ARM64 (preliminary) | — |
 
-You can create clients for unsupported Delphi platforms like mobile applications using Unlike mORMot 1 separate `SynCrossPlatform*` units.
+See [Chapter 26](mORMot2-SAD-Chapter-26.md#264-expected-compilation-targets) for the 19 static-library targets and compiler requirements. Library and feature availability varies by target. Other clients can consume mORMot services over HTTP/JSON without the native framework.
 
 ### 17.1.2. Core Cross-Platform Units
 

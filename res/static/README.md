@@ -179,8 +179,9 @@ From `res/static`, once validated:
 
 This uses 7-Zip, tar, gzip and sha256sum to create and verify
 `mormot2static.7z`, `mormot2static.tgz` and their individual `.sha256` files
-in `~/dev/static-release` (optional output directory argument).
-Upload those four files; do not commit generated binaries to the repository.
+in `~/dev/static-release` (optional output directory argument). Both `.sha256`
+files are also copied into `static/`. Upload the four release files and commit
+only the two checksum files, not the generated binaries.
 
 Follow the third-party licenses. Our patches follow the respective library
 licenses; compilation scripts are published under GPL v3.
