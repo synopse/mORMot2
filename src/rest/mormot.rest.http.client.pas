@@ -347,12 +347,14 @@ type
       Key: RawUtf8;
     end;
     fWebSocketsUrl, fWebSocketsBearer: RawUtf8;
+    function GetUpgradeCount: integer;
     procedure WebSocketsClosed(Sender: TObject);
     procedure RestoreCallbacks(sockets: THttpClientWebSockets);
     procedure Reconnect(Sender: TSynBackgroundThreadProcess);
     function CallbackRequest(
       Ctxt: THttpServerRequestAbstract): cardinal; virtual;
     procedure InternalOpen; override;
+    procedure InternalClose; override;
     function InternalIsOpen: boolean; override;
     function InternalRequest(const url, method: RawUtf8;
       var Header, Data, DataType: RawUtf8): Int64Rec; override;
@@ -474,7 +476,7 @@ type
     /// how many times the connection has been upgraded
     // - reconnections may occur on a weak link - see Settings^.ClientAutoUpgrade
     property UpgradeCount: integer
-      read fUpgradeCount;
+      read GetUpgradeCount;
   end;
 
 {$endif NOHTTPCLIENTWEBSOCKETS}
@@ -1015,6 +1017,12 @@ begin
   inherited InternalOpen;
 end;
 
+procedure TRestHttpClientWebsockets.InternalClose;
+begin
+  fWebSocketUp := false; // before waiting for the reader/close notification
+  inherited InternalClose;
+end;
+
 function TRestHttpClientWebsockets.InternalIsOpen: boolean;
 begin
   // let IsOpen wait for any connection still pending in another thread
@@ -1028,23 +1036,21 @@ function TRestHttpClientWebsockets.InternalRequest(const url, method: RawUtf8;
   var Header, Data, DataType: RawUtf8): Int64Rec;
 var
   generation: integer;
+  session: cardinal;
 begin
   if (fSocket is THttpClientWebSockets) and
      (THttpClientWebSockets(fSocket).WebSockets <> nil) then
   begin
     // fSafe is held here, unlike during SOA argument serialization
     if (fFakeCallbacks <> nil) and
-       (fFakeCallbacks.Count <> 0) and
-       (fFakeCallbacks.RegistrationSession = fSession.ID) then
+       (fFakeCallbacks.RegistrationSnapshot(session, generation) <> 0) and
+       (session = fSession.ID) and
+       (generation <> fCallbackGeneration) then
     begin
-      generation := fFakeCallbacks.RegistrationGeneration;
-      if generation <> fCallbackGeneration then
-      begin
-        fCallbackGeneration := generation;
-        fCallbackSession := fSession.ID;
-        fCallbackConnectionID :=
-          THttpClientWebSockets(fSocket).WebSockets.ConnectionID;
-      end;
+      fCallbackGeneration := generation;
+      fCallbackSession := session;
+      fCallbackConnectionID :=
+        THttpClientWebSockets(fSocket).WebSockets.ConnectionID;
     end;
     // carry this REST/SOA preference inside the request, not the WS handshake
     if fWebSocketProcessSettings.ClientRestoreCallbacks then
@@ -1125,8 +1131,7 @@ begin
     result := true; // nothing to notify
     exit;
   end;
-  if WebSockets = nil then
-    EServiceException.RaiseUtf8('Missing %.WebSocketsUpgrade() call', [self]);
+  // do not touch the socket here: Uri() uses the request thread
   FormatUtf8('{"%":%}', [Factory.InterfaceRtti.Name, FakeCallbackID], body);
   CallbackModeSetHeader(wscNonBlockWithoutAnswer, head); // frames gathering + no wait
   result := CallBack(
@@ -1177,6 +1182,11 @@ begin
   finally
     fReconnectThread.Free;
   end;
+end;
+
+function TRestHttpClientWebsockets.GetUpgradeCount: integer;
+begin
+  result := integer(LockedSet32(PCardinal(@fUpgradeCount)^, 0, 0));
 end;
 
 procedure TRestHttpClientWebsockets.WebSocketsClosed(Sender: TObject);
@@ -1233,15 +1243,8 @@ end;
 
 function TRestHttpClientWebsockets.WebSocketsConnected: boolean;
 begin
-  // InternalClose may hold fSafe waiting for the reader's close notification.
-  if (self <> nil) and
-     (fReconnectThread <> nil) then
-    result := fWebSocketUp
-  else
-    result := (self <> nil) and
-              (fSocket <> nil) and
-              fSocket.InheritsFrom(THttpClientWebSockets) and
-              (THttpClientWebSockets(fSocket).WebSockets.State = wpsRun);
+  // never dereference a socket which another thread may be freeing
+  result := (self <> nil) and fWebSocketUp;
 end;
 
 procedure TRestHttpClientWebsockets.CallbackModeSetHeader(
@@ -1267,18 +1270,16 @@ begin
   result := fSocket as THttpClientWebSockets;
   if not Assigned(result.OnCallbackRequestProcess) then
     result.OnCallbackRequestProcess := CallbackRequest;
-  if fWebSocketProcessSettings.ClientAutoReconnect or
-     (fReconnectThread <> nil) then
-    result.OnWebSocketsClosed := WebSocketsClosed
-  else if not Assigned(result.OnWebSocketsClosed) then
-    result.OnWebSocketsClosed := OnWebSocketsClosed;
+  // maintain fWebSocketUp even without a background reconnect thread
+  result.OnWebSocketsClosed := WebSocketsClosed;
   result.Settings^ := fWebSocketProcessSettings;
 end;
 
 procedure TRestHttpClientWebsockets.RestoreCallbacks(sockets: THttpClientWebSockets);
 var
   current: THttpServerConnectionID;
-  status: integer;
+  status, generation: integer;
+  session: cardinal;
   body, response: RawUtf8;
   values: array[0..1] of TValuePUtf8Char;
 begin
@@ -1287,12 +1288,13 @@ begin
      not fWebSocketProcessSettings.ClientRestoreCallbacks or
      (fSession.ID <= CONST_AUTHENTICATION_NOT_USED) or
      (fFakeCallbacks = nil) or
-     (fFakeCallbacks.Count = 0) or
-     (fFakeCallbacks.RegistrationGeneration <> fCallbackGeneration) then
+     (fFakeCallbacks.RegistrationSnapshot(session, generation) = 0) or
+     (generation <> fCallbackGeneration) then
     exit;
   // keep the last confirmed ID if this connection drops during the move
   fRestoredCallbacks := -1;
-  if (fCallbackSession <> fSession.ID) or
+  if (session <> fCallbackSession) or
+     (fCallbackSession <> fSession.ID) or
      (not fHttps and
       not (hsrSecured in sockets.WebSockets.Protocol.ConnectionFlags)) then
     exit;
@@ -1366,7 +1368,7 @@ var
       exit; // a nested retry already upgraded the replacement socket
     if Assigned(fOnWebSocketsUpgraded) then
       fOnWebSocketsUpgraded(self);
-    inc(fUpgradeCount);
+    InterlockedIncrement(fUpgradeCount);
   end;
 
 var

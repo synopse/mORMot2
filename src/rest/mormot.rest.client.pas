@@ -536,7 +536,6 @@ type
     fCurrentID: integer; // thread-safe TRestClientCallbackID sequence generator
     fRegistrationSession: cardinal;
     fRegistrationGeneration: integer;
-    function UnRegisterByIndex(index: integer): boolean;
   public
     /// how many callbacks are registered
     Count: integer;
@@ -546,12 +545,10 @@ type
     List: array of TRestClientCallbackItem;
     /// initialize the storage list
     constructor Create(aOwner: TRestClientUri); reintroduce;
-    /// session of the latest local callback registration
-    property RegistrationSession: cardinal
-      read fRegistrationSession;
-    /// changes on the first registration in an empty list or a new session
-    property RegistrationGeneration: integer
-      read fRegistrationGeneration;
+    /// atomically snapshot the count, session and registration generation
+    // - generation changes on the first registration in an empty list or a new session
+    function RegistrationSnapshot(out aSession: cardinal;
+      out aGeneration: integer): integer;
     /// register a callback event interface instance from a new computed ID
     function DoRegister(aInstance: pointer;
       aFactory: TInterfaceFactory): TRestClientCallbackID; overload;
@@ -1877,6 +1874,19 @@ begin
   Owner := aOwner;
 end;
 
+function TRestClientCallbacks.RegistrationSnapshot(out aSession: cardinal;
+  out aGeneration: integer): integer;
+begin
+  fSafe.Lock;
+  try
+    result := Count;
+    aSession := fRegistrationSession;
+    aGeneration := fRegistrationGeneration;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
 function TRestClientCallbacks.FindIndex(aID: TRestClientCallbackID): PtrInt;
 var
   P: PRestClientCallbackItem;
@@ -1904,7 +1914,8 @@ begin
   fSafe.Lock;
   try
     i := FindIndex(aItem.ID);
-    if i < 0 then
+    if (i < 0) or
+       (List[i].Instance = nil) then // being unregistered
       exit;
     result := true;
     aItem := List[i];
@@ -1932,42 +1943,59 @@ begin
   result := true;
 end;
 
-function TRestClientCallbacks.UnRegisterByIndex(index: integer): boolean;
-begin
-  result := false;
-  if cardinal(index) >= cardinal(Count) then
-    exit;
-  with List[index] do
-    if not ReleasedFromServer then
-    try
-      if Owner.FakeCallbackUnregister(Factory, ID, Instance) then
-        result := true;
-    except
-      // ignore errors at this point, and continue
-    end;
-  dec(Count);
-  if index < Count then
-    MoveFast(List[index + 1], List[index], (Count - index) * SizeOf(List[index]));
-end;
-
 function TRestClientCallbacks.UnRegister(aInstance: pointer): boolean;
 var
-  i: PtrInt;
+  pending: array of TRestClientCallbackItem;
+  i, n, j: PtrInt;
 begin
   result := false;
   if (self = nil) or
-     (Count = 0) then
+     (aInstance = nil) then
     exit;
+  n := 0;
   fSafe.Lock;
   try
     for i := Count - 1 downto 0 do
       if List[i].Instance = aInstance then
-        if UnRegisterByIndex(i) then
-          result := true
-        else
-          break;
+      begin
+        if pending = nil then
+          SetLength(pending, Count);
+        pending[n] := List[i];
+        inc(n);
+        List[i].Instance := nil; // no more dispatch; keep history until notified
+      end;
   finally
     fSafe.UnLock;
+  end;
+  if n = 0 then
+    exit;
+  try
+    // never hold the registry lock across Uri() / OnIdle / reconnection
+    for i := 0 to n - 1 do
+      with pending[i] do
+        if not ReleasedFromServer then
+        try
+          if Owner.FakeCallbackUnregister(Factory, ID, Instance) then
+            result := true;
+        except
+          // ignore errors at this point, and continue
+        end;
+  finally
+    fSafe.Lock;
+    try
+      for i := 0 to n - 1 do
+      begin
+        j := FindIndex(pending[i].ID);
+        if j >= 0 then
+        begin
+          dec(Count);
+          if j < Count then
+            MoveFast(List[j + 1], List[j], (Count - j) * SizeOf(List[j]));
+        end;
+      end;
+    finally
+      fSafe.UnLock;
+    end;
   end;
 end;
 
@@ -1987,6 +2015,7 @@ begin
       ID := aID;
       Instance := aInstance;
       Factory := aFactory;
+      ReleasedFromServer := false; // a previously removed slot may be reused
     end;
     if Owner = nil then
       session := 0

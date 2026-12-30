@@ -1875,7 +1875,7 @@ SYSV aarch64:
     // the hidden result pointer is the 1st integer register (RDI) and Self
     // is pushed to the 2nd (RSI). FPC and Delphi-Win64 do the opposite (Self
     // first), which is what the register layout in this unit assumes. This
-    // symbol enables the small fixups that bridge that ABI difference.
+    // symbol enables the small fixups that bridge that ABI difference
     {$define DELPHI_RESULT_FIRST}
   {$endif ABISYSVX64}
   {$ifdef ABIA32}
@@ -3619,7 +3619,7 @@ begin
   // hidden result pointer in the 1st integer register, so the shared stub
   // trampoline forwarded @Result (not the interface) to us as Self. A genuine
   // fake interface has fVTable = _FAKEVMT; if it does not, the real Self was
-  // pushed into the 2nd register (RSI/R1), saved on the stack: recover it there.
+  // pushed into the 2nd register (RSI/R1), saved on the stack: recover it there
   if (self = nil) or
      (me.fVTable <> pointer(_FAKEVMT)) then
     me := TInterfacedObjectFakeRaw(PAnsiChar(stack^.ParamRegs[PARAMREG_RESULT]) -
@@ -7454,7 +7454,7 @@ asm
    // if there is no stack content, do nothing
    cmp  a1, #0
    beq  load_regs
-   // point a2 to bottom of stack.
+   // point a2 to bottom of stack
    mov  a2, sp
    // load a3 with CallMethod stack address
    ldr  a3, [v2, #TCallMethodArgs.StackAddr]
@@ -7540,14 +7540,14 @@ asm
    .seh_stackalloc MAX_EXECSTACK
    .seh_endprologue
    {$endif OSWINDOWS}
-   //and  sp, sp, #-16   // Always align sp.
+   //and  sp, sp, #-16   // always align sp
    mov  x19, Args
    // prepare to copy (push) stack content (if any)
    ldr  x2, [x19, #TCallMethodArgs.StackSize]
    // if there is no stack content, do nothing
    cmp	x2, #0
    b.eq	load_regs
-   // point x3 to bottom of stack.
+   // point x3 to bottom of stack
    mov	x3, sp
    // load x4 with CallMethod stack address
    ldr	x4, [x19, #TCallMethodArgs.StackAddr]
@@ -7603,12 +7603,7 @@ asmcall_end:
 end;
 {$else}
 {$ifdef DELPHI_AARCH64_RESULT_X8}
-{$ifdef WINARMDELPHI}
-{$if MAX_EXECSTACK > 192}
-  {$message fatal 'delphi-aarch64.s: increase EXECSTACK'}
-{$ifend}
-// Only native ARM64EC method addresses may be passed to CallMethod.
-{$endif WINARMDELPHI}
+// note: only native ARM64EC method addresses may be passed to CallMethod
 procedure CallMethod(var Args: TCallMethodArgs); external
   AARCH64OBJ name 'aarch64callmethod';
 {$else}
@@ -7957,7 +7952,7 @@ begin
   {$ifdef DELPHI_RESULT_FIRST}
   // the FPC-shaped layout above placed a by-ref result pointer in RSI/R1
   // (PARAMREG_RESULT); Delphi's LLVM Linux x64 and ARM ABIs expect it in
-  // RDI/R0, so move it there once. Self is assigned to RSI/R1 per-instance.
+  // RDI/R0, so move it there once; self is assigned to RSI/R1 per-instance
   if (fMethod^.ArgsResultIndex >= 0) and
      (fMethod^.Args[fMethod^.ArgsResultIndex].ValueType in ARGS_RESULT_BY_REF) then
     call.ParamRegs[PARAMREG_FIRST] := call.ParamRegs[PARAMREG_RESULT];
