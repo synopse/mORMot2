@@ -13730,6 +13730,53 @@ var
       poll.Unsubscribe(peer, TAG);
       Check(not poll.GetOne(0, 'once', notif), 'canceled new registration');
       CheckEqual(poll.Count, 0, 'no canceled registration left');
+      // a closed socket number may be reused before the poll owner did apply
+      // its removal: the new registration and its tag should not be lost
+      Check(poll.Subscribe(peer, [pseWrite], TAG), 'first owner');
+      poll.Unsubscribe(peer, TAG);
+      Check(poll.Subscribe(peer, [pseWrite], TAG + 2), 'second owner');
+      if Check(poll.GetOne(1000, 'reuse', notif), 'reused before applied') then
+        CheckEqual(ResToTag(notif), TAG + 2, 'second tag');
+      poll.Unsubscribe(peer, TAG + 2);
+      Check(poll.Subscribe(peer, [pseWrite], TAG + 3), 'third owner');
+      if Check(poll.GetOne(1000, 'reuse', notif), 'reused after applied') then
+        CheckEqual(ResToTag(notif), TAG + 3, 'third tag');
+      CheckEqual(poll.Count, 1, 'single reused registration');
+      poll.Unsubscribe(peer, TAG + 3);
+      Check(not poll.GetOne(0, 'reuse', notif), 'removed reused registration');
+      CheckEqual(poll.Count, 0, 'no reused registration left');
+      // several owners could be queued before the poll owner applies anything
+      Check(poll.Subscribe(peer, [pseWrite], TAG), 'owner A');
+      poll.Unsubscribe(peer, TAG);
+      Check(poll.Subscribe(peer, [pseWrite], TAG + 2), 'owner B');
+      poll.Unsubscribe(peer, TAG + 2);
+      Check(poll.Subscribe(peer, [pseWrite], TAG + 3), 'owner C');
+      if Check(poll.GetOne(1000, 'order', notif), 'last owner') then
+        CheckEqual(ResToTag(notif), TAG + 3, 'last owner tag');
+      CheckEqual(poll.Count, 1, 'last owner count');
+      // a redundant Unsubscribe() should not cancel a later Subscribe()
+      poll.Unsubscribe(peer, TAG + 3);
+      poll.Unsubscribe(peer, TAG + 3);
+      Check(poll.Subscribe(peer, [pseRead], TAG + 4), 'owner D');
+      Check(poll.UpdateInterest(peer, [pseWrite], TAG + 4), 'queued update');
+      if Check(poll.GetOne(1000, 'order', notif), 'after redundant') then
+      begin
+        CheckEqual(ResToTag(notif), TAG + 4, 'updated owner tag');
+        Check(ResToEvents(notif) = [pseWrite], 'updated mask');
+      end;
+      CheckEqual(poll.Count, 1, 'updated owner count');
+      // an update queued before Unsubscribe() should not reach the next owner
+      Check(poll.UpdateInterest(peer, [pseRead], TAG + 4), 'obsolete update');
+      poll.Unsubscribe(peer, TAG + 4);
+      Check(poll.Subscribe(peer, [pseWrite], TAG + 5), 'owner E');
+      if Check(poll.GetOne(1000, 'order', notif), 'after obsolete update') then
+      begin
+        CheckEqual(ResToTag(notif), TAG + 5, 'final owner tag');
+        Check(ResToEvents(notif) = [pseWrite], 'final owner mask');
+      end;
+      poll.Unsubscribe(peer, TAG + 5);
+      Check(not poll.GetOne(0, 'order', notif), 'removed final owner');
+      CheckEqual(poll.Count, 0, 'no ordered registration left');
       // the opposite direction remains usable after read EOF and removal
       ch := 'x';
       Check(peer.SendAll(@ch, 1) = nrOk, 'reverse direction');
@@ -14550,6 +14597,12 @@ var
            not Check(addr.SocketBind(refused) = nrOk, 'bind without listening') or
            not Check(refused.GetName(addr) = nrOk, 'get refused upstream address') then
           exit;
+        {$ifdef OSDARWIN}
+        // a bound socket with no listen() would timeout on macOS: release the
+        // port just before dialing
+        refused.Close;
+        refused := nil;
+        {$endif OSDARWIN}
         status := server.DialTcpRelay(front, addr);
         Check(status in [nrOk, nrRefused], 'dial posted or refused immediately');
         Check(front = nil, 'failed upstream dial consumed the frontend');
@@ -16393,6 +16446,12 @@ begin
     env.First := Start('proxy-first');
     env.Second := Start('proxy-second', [hsoHeadersUnfiltered]);
     env.Front := Start('proxy-front', [hsoHeadersUnfiltered]);
+    {$ifdef OSDARWIN}
+    // a bound socket with no listen() would timeout on macOS: release the port
+    // once all servers did bind their own
+    refused.Close;
+    refused := nil;
+    {$endif OSDARWIN}
     client := THttpClientSocket.Open('127.0.0.1', env.Front.Async.Server.Port);
     if not Check(client <> nil) then
       exit;
@@ -21495,7 +21554,7 @@ var
     function ResumeAfterWantWrite: boolean;
     var
       conn: TAsyncConnection;
-      sent: integer;
+      sent, chunk, pos: integer;
       stop: Int64;
       state: TNetTlsAcceptState;
       r: TNetResult;
@@ -21511,22 +21570,42 @@ var
         conn.Socket.SendBufferSize := SizeOf(buf);
         FillCharFast(buf, SizeOf(buf), 0);
         padding := 0;
-        stop := mormot.core.os.GetTickCount64 + 1500;
+        chunk := SizeOf(buf);
+        pos := 5;
+        stop := mormot.core.os.GetTickCount64 + {$ifdef OSDARWIN} 5000 {$else} 1500 {$endif};
         repeat
-          sent := SizeOf(buf);
+          sent := chunk;
           r := conn.Socket.Send(@buf, sent);
           if r = nrOK then
             inc(padding, sent)
           else if not Check(r = nrRetry, 'fill TLS socket') then
             exit;
           if (r = nrRetry) and
-             not (neWrite in conn.Socket.WaitFor(50, [neWrite])) then
+             not (neWrite in conn.Socket.WaitFor(
+               {$ifdef OSDARWIN} 150 {$else} 50 {$endif}, [neWrite])) then
+          {$ifdef OSDARWIN}
+          begin
+            chunk := chunk shr 6; // a small TLS flight should not fit either
+            if chunk <> 0 then
+              continue;
+            if pos <> 5 then
+              break;
+            // on macOS, receiving client data makes room in a full socket:
+            // fill it again before the last ClientHello byte
+            pos := length(hello) - 1;
+            if not Check(stalled[0].SendAll(
+                @PByteArray(hello)[5], pos - 5) = nrOK) then
+              exit;
+            chunk := SizeOf(buf);
+          end;
+          {$else}
             break;
+          {$endif OSDARWIN}
           if not Check((padding < 4 shl 20) and
                (mormot.core.os.GetTickCount64 < stop), 'bounded TLS socket fill') then
             exit;
         until false;
-        if not Check(stalled[0].SendAll(@PByteArray(hello)[5], length(hello) - 5) = nrOK) then
+        if not Check(stalled[0].SendAll(@PByteArray(hello)[pos], length(hello) - pos) = nrOK) then
           exit;
       finally
         conn.UnLock(false);
