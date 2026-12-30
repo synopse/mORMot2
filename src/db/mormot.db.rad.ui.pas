@@ -725,7 +725,7 @@ begin
     // get col names and types
     SetLength(W.ColNames, Data.FieldCount);
     for c := 0 to high(W.ColNames) do
-      StringToUtf8(Data.FieldDefs[c].Name, W.ColNames[c]);
+      StringToUtf8(Data.Fields[c].FieldName, W.ColNames[c]);
     W.AddColumns;
     W.AddDirect('[');
     repeat
@@ -981,7 +981,7 @@ var
   v: PVariant;
 begin
   result := nil; // default is null on error
-  f := Field.Index;
+  f := Field.FieldNo - 1; // Field.Index is changed e.g. by a moved column
   if (cardinal(RowIndex) >= cardinal(fValuesCount)) or
      (PtrUInt(f) >= PtrUInt(length(fColumns))) then
     exit;
