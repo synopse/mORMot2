@@ -4235,7 +4235,7 @@ begin
         for i := 0 to n - 1 do
         begin
           rec := NewOrmInstance; // faster Create
-          rec.IDValue := ID32[i];
+          rec.IDValue := cardinal(ID32[i]); // > MaxInt in some older files
           fValue[i] := rec;
         end;
       // read content, grouped by field (for better compression)
@@ -4287,33 +4287,45 @@ begin
   end;
 end;
 
-function SaveID32(v: POrmArray; ndx, id32: PIntegerArray; n: PtrInt): boolean;
+function SaveID32(v: POrmArray; ndx, id32: PIntegerArray;
+  n: PtrInt): TBufferWriterKind;
 var
-  i: PtrInt;
-  id: TID;
+  i, gaps: PtrInt;
+  id, last: TID;
 begin
-  result := false;
+  result := wkFakeMarker; // need to call SaveID64()
   i := 0;
+  gaps := 0;
+  last := MAX_INT64; // the first ID is not a gap
   if n <> 0 then
     if ndx = nil then
       repeat
         id := v[i].IDValue;
         id32[i] := id;
         inc(i);
-        id := id shr 32; // optimized for FPC 64-bit
+        if id - last > 65535 then
+          inc(gaps); // each one would need its own chunk with wkSorted
+        last := id;
+        id := id shr 31; // optimized for FPC 64-bit
         if id <> 0 then
-          exit;          // need to call SaveID64()
+          exit;          // some ID > MaxInt
       until i = n
     else
       repeat
         id := v[ndx[i]].IDValue; // version following ndx[] order
         id32[i] := id;
         inc(i);
-        id := id shr 32;
+        if id - last > 65535 then
+          inc(gaps);
+        last := id;
+        id := id shr 31;
         if id <> 0 then
           exit;
       until i = n;
-  result := true; // perfect match for wkSorted
+  if gaps > n shr 3 then
+    result := wkOffsetU
+  else
+    result := wkSorted; // perfect match
 end;
 
 procedure SaveID64(v: POrmArray; ndx: PIntegerArray; W: TBufferWriter; n: PtrInt);
@@ -4366,6 +4378,7 @@ var
   MS: TMemoryStream;
   f: PtrInt;
   ndx, id32: TIntegerDynArray;
+  kind: TBufferWriterKind;
   nfo: TOrmPropInfo;
 begin
   result := 0;
@@ -4384,12 +4397,13 @@ begin
       if fUnSortedID then
         fValues.CreateOrderedIndex(ndx, nil);
       SetLength(id32, fCount);
-      if SaveID32(pointer(fValue), pointer(ndx), pointer(id32), fCount) then
-        // we can use the efficient wkSorted algorithm on id32[] values
-        W.WriteVarUInt32Values(pointer(id32), fCount, wkSorted)
+      kind := SaveID32(pointer(fValue), pointer(ndx), pointer(id32), fCount);
+      if kind <> wkFakeMarker then
+        // we can use the efficient wkSorted/wkOffsetU algorithms on id32[]
+        W.WriteVarUInt32Values(pointer(id32), fCount, kind)
       else
       begin
-        // some IDs are 64-bit -> manual store difference as WriteVarUInt64
+        // some IDs are > MaxInt -> manual store difference as WriteVarUInt64
         W.WriteVarUInt32(fCount);
         W.Write1(ord(wkFakeMarker)); // notify not real WriteVarUInt32Values()
         SaveID64(pointer(fValue), pointer(ndx), W, fCount);

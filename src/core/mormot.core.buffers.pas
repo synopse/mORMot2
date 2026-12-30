@@ -4110,76 +4110,71 @@ begin
     result := false;
 end;
 
-function CleverReadInteger(p, e: PAnsiChar; V: PInteger): PtrUInt;
+function CleverReadInteger(p, e: PAnsiChar; V, VEnd: PInteger): PtrUInt;
 // Clever = decode Values[i+1]-Values[i] storage (with special diff=1 count)
+// - returns 0 if p..e is truncated, or contains more values than V..VEnd
 var
   i, n: PtrUInt;
+  first: PInteger;
 begin
-  result := PtrUInt(V);
+  result := 0;
+  if PtrUInt(e) - PtrUInt(p) < 4 then
+    exit;
+  first := V;
   i := PInteger(p)^;
   inc(p, 4); // integer: firstValue
   V^ := i;
   inc(V);
-  if PtrUInt(p) < PtrUInt(e) then
-    repeat
-      case p^ of
-        #0:
-          begin
-            // B:0 W:difference with previous
-            inc(i, PWord(p + 1)^);
-            inc(p, 3);
-            V^ := i;
-            inc(V);
-            if PtrUInt(p) < PtrUInt(e) then
-              continue
-            else
-              break;
-          end;
-        #254:
-          begin
-            // B:254 W:byOne
-            for n := 1 to PWord(p + 1)^ do
-            begin
-              inc(i);
-              V^ := i;
-              inc(V);
-            end;
-            inc(p, 3);
-            if PtrUInt(p) < PtrUInt(e) then
-              continue
-            else
-              break;
-          end;
-        #255:
-          begin
-            // B:255 B:byOne
-            for n := 1 to PByte(p + 1)^ do
-            begin
-              inc(i);
-              V^ := i;
-              inc(V);
-            end;
-            inc(p, 2);
-            if PtrUInt(p) < PtrUInt(e) then
-              continue
-            else
-              break;
-          end
+  while PtrUInt(p) < PtrUInt(e) do
+  begin
+    n := ord(p^);
+    inc(p);
+    if n < 254 then
+    begin
+      if n = 0 then
+      begin
+        // B:0 W:difference with previous
+        if PtrUInt(e) - PtrUInt(p) < 2 then
+          exit;
+        n := PWord(p)^;
+        inc(p, 2);
+      end; // or B:1..253 = difference with previous
+      if PtrUInt(V) >= PtrUInt(VEnd) then
+        exit;
+      inc(i, n);
+      V^ := i;
+      inc(V);
+    end
+    else
+    begin
+      if n = 254 then
+      begin
+        // B:254 W:byOne
+        if PtrUInt(e) - PtrUInt(p) < 2 then
+          exit;
+        n := PWord(p)^;
+        inc(p, 2);
+      end
       else
-        begin
-          // B:1..253 = difference with previous
-          inc(i, ord(p^));
-          inc(p);
-          V^ := i;
-          inc(V);
-          if PtrUInt(p) < PtrUInt(e) then
-            continue
-          else
-            break;
-        end;
-      end; // case p^ of
-    until false;
-  result := (PtrUInt(V) - result) shr 2; // returns count of stored integers
+      begin
+        // B:255 B:byOne
+        if PtrUInt(p) >= PtrUInt(e) then
+          exit;
+        n := ord(p^);
+        inc(p);
+      end;
+      if n > (PtrUInt(VEnd) - PtrUInt(V)) shr 2 then
+        exit;
+      while n > 0 do
+      begin
+        inc(i);
+        V^ := i;
+        inc(V);
+        dec(n);
+      end;
+    end;
+  end;
+  result := (PtrUInt(V) - PtrUInt(first)) shr 2; // count of stored integers
 end;
 
 function TFastReader.ReadVarUInt32Array(var Values: TIntegerDynArray): PtrInt;
@@ -4251,7 +4246,10 @@ begin
         until chunk >= chunkend;
       wkSorted:
         begin
-          diff := CleverReadInteger(pointer(chunk), pointer(chunkend), pi);
+          diff := CleverReadInteger(pointer(chunk), pointer(chunkend),
+            pi, @PIntegerArray(pi)[n]);
+          if diff = 0 then
+            ErrorData('ReadVarUInt32Array: invalid wkSorted content');
           dec(n, diff);
           inc(pi, diff);
         end;
@@ -4888,7 +4886,8 @@ begin
       d := p^ - i;
       i := p^;
       inc(p);
-      if d = 1 then
+      if (d = 1) and
+         (byOne < 65535) then // up to 16-bit, then check VEnd below
       begin
         dec(pCount);
         inc(byOne);
@@ -4916,12 +4915,6 @@ begin
         else
           if byOne > 255 then
           begin
-            while byOne > 65535 do
-            begin
-              PInteger(V)^ := $fffffe;
-              inc(V, 3); // store as many len=$ffff as necessary
-              dec(byOne, $ffff);
-            end;
             PInteger(V)^ := byOne shl 8 + $fe;
             inc(V, 3); // B:254 W:byOne
           end
@@ -4938,12 +4931,8 @@ begin
       if (d = 0) or
          (d > 253) then
       begin
-        while cardinal(d) > 65535 do
-        begin
-          PInteger(V)^ := $ffff00;
-          inc(V, 3); // store as many len=$ffff as necessary
-          dec(cardinal(d), $ffff);
-        end;
+        if d > 65535 then
+          break; // this value will start a new chunk
         dec(pCount);
         PInteger(V)^ := d shl 8;
         inc(V, 3); // B:0 W:difference with previous
@@ -5075,8 +5064,9 @@ begin
       dec(ValuesCount, n);
       if ValuesCount = 0 then
         break;
-    end;
-    InternalFlush;
+    end
+    else
+      InternalFlush;
   until false;
 end;
 
