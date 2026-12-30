@@ -1455,7 +1455,7 @@ begin
   {$endif FPC}
     Dest.ColCount := Source.FieldCount;
     Dest.RowCount := Source.RowCount + 1;
-    for row := 0 to Source.RowCount + 1 do
+    for row := 0 to Source.RowCount do
       for col := 0 to Source.FieldCount-1 do
       begin
         Source.ExpandAsString(row, col, Model, s); // will do all the magic
