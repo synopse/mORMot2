@@ -441,8 +441,10 @@ function TRestStorageMongoDB.EngineNextID: TID;
   var
     res: variant;
     start: Int64;
+    last: TID;
   begin
     QueryPerformanceMicroSeconds(start);
+    last := fEngineLastID;
     case fEngineAddCompute of
       eacLastIDOnce,
       eacLastIDEachTime:
@@ -464,6 +466,9 @@ function TRestStorageMongoDB.EngineNextID: TID;
       EOrmMongoDB.RaiseUtf8(
         'Unexpected %.EngineNextID with %', [self, ToText(fEngineAddCompute)^]);
     end;
+    if (fBatchIDsCount <> 0) and
+       (last > fEngineLastID) then
+      fEngineLastID := last; // the rows of this BATCH are not stored yet
     if sllInfo in fRest.LogLevel then
       fRest.InternalLog('ComputeMax_ID=% in % using %',
         [fEngineLastID, MicroSecFrom(start), ToText(fEngineAddCompute)^], sllInfo);
