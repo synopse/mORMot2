@@ -4549,9 +4549,12 @@ var
   W: TBsonWriter;
   cmd, res: variant;
   errors: PDocVariantData;
+  errmsg: RawUtf8;
   tmp: TTextWriterStackBuffer;
 begin
   result := 0;
+  if length(Docs) <= 5 then
+    exit; // the server refuses a command with no document
   W := TBsonWriter.Create(tmp{%H-});
   try
     W.BsonDocumentBegin;
@@ -4568,7 +4571,10 @@ begin
   finally
     W.Free;
   end;
-  Database.RunCommand(cmd, res);
+  errmsg := Database.RunCommand(cmd, res);
+  if errmsg <> '' then // "ok":0 = the whole command failed
+    EMongoException.RaiseUtf8('%.% on % failed as %',
+      [self, Command, fFullCollectionName, errmsg]);
   with _Safe(res)^ do
     // we can have "ok":1 with some "writeErrors":[..]
     if GetAsArray('writeErrors', errors) then
@@ -4724,11 +4730,12 @@ begin
   if result then
     Insert([Document])
   else
-  begin
-    Update(BsonVariant(['_id', oid]), Document, [mufUpsert]);
-    if deleteIndex >= 0 then // restore _id in place
-      _Safe(Document)^.AddValue('_id', oid, false, deleteIndex);
-  end;
+    try
+      Update(BsonVariant(['_id', oid]), Document, [mufUpsert]);
+    finally
+      if deleteIndex >= 0 then // restore _id in place
+        _Safe(Document)^.AddValue('_id', oid, false, deleteIndex);
+    end;
 end;
 
 procedure TMongoCollection.Save(const Document: RawUtf8;
