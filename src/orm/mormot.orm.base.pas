@@ -2346,14 +2346,16 @@ type
     // - RowFirst and RowLast can be used to ask for a specified row extent
     // of the returned data (by default, all rows are retrieved)
     // - IDBinarySize will force the ID field to be stored as hexadecimal text
+    // - SkipField optionally omits one column from the JSON output
     procedure GetJsonValues(W: TResultsWriter; RowFirst: PtrInt = 0;
-      RowLast: PtrInt = 0; IDBinarySize: integer = 0); overload;
+      RowLast: PtrInt = 0; IDBinarySize: integer = 0;
+      SkipField: integer = -1); overload;
     /// same as the overloaded method, but appending an array to a TStream
     procedure GetJsonValues(Json: TStream; Expand: boolean; RowFirst: PtrInt = 0;
       RowLast: PtrInt = 0; IDBinarySize: integer = 0); overload;
     /// same as the overloaded method, but returning result into a RawUtf8
     function GetJsonValues(Expand: boolean; IDBinarySize: integer = 0;
-      BufferSize: integer = 0): RawUtf8; overload;
+      BufferSize: integer = 0; SkipField: integer = -1): RawUtf8; overload;
     /// save the table as CSV format, into a stream
     // - if Tab=TRUE, will use TAB instead of ',' between columns
     // - you can customize the ',' separator - use e.g. the global ListSeparator
@@ -9028,10 +9030,10 @@ begin
 end;
 
 procedure TOrmTableAbstract.GetJsonValues(
-  W: TResultsWriter; RowFirst, RowLast: PtrInt; IDBinarySize: integer);
+  W: TResultsWriter; RowFirst, RowLast: PtrInt; IDBinarySize, SkipField: integer);
 var
   U: PUtf8Char;
-  f, r, o: PtrInt;
+  f, r, o, c: PtrInt;
   i64: Int64;
 label
   str;
@@ -9053,15 +9055,20 @@ begin
   // get col names and types
   if fFieldType = nil then
     InitFieldTypes;
-  SetLength(W.ColNames, FieldCount);
+  if PtrUInt(SkipField) >= PtrUInt(FieldCount) then
+    SkipField := -1;
+  SetLength(W.ColNames, FieldCount - ord(SkipField >= 0));
+  c := 0;
   for f := 0 to FieldCount - 1 do
-  begin
-    W.ColNames[f] := GetU(0, f); // first Row is field Names
-    if not Assigned(OnExportValue) then
-      if (f = fFieldIndexID) and
-         (IDBinarySize > 0) then
-        W.ColNames[f] := 'id'; // ajax-friendly
-  end;
+    if f <> SkipField then
+    begin
+      W.ColNames[c] := GetU(0, f); // first Row is field Names
+      if not Assigned(OnExportValue) then
+        if (f = fFieldIndexID) and
+           (IDBinarySize > 0) then
+          W.ColNames[c] := 'id'; // ajax-friendly
+      inc(c);
+    end;
   W.AddColumns(RowLast - RowFirst + 1); // write or init field names (see JSON Expand)
   if W.Expand then
     W.AddDirect('[');
@@ -9071,11 +9078,18 @@ begin
   begin
     if W.Expand then
       W.AddDirect('{');
+    c := 0;
     for f := 0 to FieldCount - 1 do
     begin
+      if f = SkipField then
+      begin
+        inc(o);
+        continue;
+      end;
       U := GetResults(o);
       if W.Expand then
-        W.AddString(W.ColNames[f]); // '"' + ColNames[] + '":'
+        W.AddString(W.ColNames[c]); // '"' + ColNames[] + '":'
+      inc(c);
       if Assigned(OnExportValue) then
         W.AddString(OnExportValue(self, r, f, false))
       else if (IDBinarySize > 0) and
@@ -9138,7 +9152,7 @@ begin
 end;
 
 function TOrmTableAbstract.GetJsonValues(Expand: boolean;
-  IDBinarySize, BufferSize: integer): RawUtf8;
+  IDBinarySize, BufferSize, SkipField: integer): RawUtf8;
 var
   W: TResultsWriter;
   tmp: TTextWriterStackBuffer;
@@ -9149,7 +9163,7 @@ begin
     W := TResultsWriter.CreateOwnedStream(BufferSize);
   try
     W.Expand := Expand;
-    GetJsonValues(W, 0, 0, IDBinarySize); // create JSON data in MS
+    GetJsonValues(W, 0, 0, IDBinarySize, SkipField); // create JSON data in MS
     W.SetText(result);
   finally
     W.Free;

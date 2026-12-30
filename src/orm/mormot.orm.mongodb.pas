@@ -1492,8 +1492,8 @@ var
   Res: TBsonDocument;
   limit, f: PtrInt;
   extFieldNames, subFields: TRawUtf8DynArray;
-  bits: TFieldBits;
-  withID: boolean;
+  bits, selectedBits: TFieldBits;
+  withID, addedSortField, expanded: boolean;
   Projection: variant;
 begin
   // same logic as in TRestStorageInMemory.EngineList()
@@ -1553,12 +1553,29 @@ begin
           if Stmt.HasSelectSubFields then
             SetLength(subFields, fStoredClassRecordProps.Fields.Count + 1);
           Stmt.SelectFieldBits(bits, withID, pointer(subFields));
+          addedSortField := false;
+          if TextOrderByFirstField <> '' then
+          begin
+            f := Stmt.OrderByField[0] - 1;
+            if not FieldBitGet(bits, f) then
+            begin
+              addedSortField := true;
+              selectedBits := bits;
+              FieldBitSet(bits, f); // needed for the client-side collation
+            end;
+          end;
           BsonProjectionSet(Projection, withID, bits, @extFieldNames, subFields);
           if Stmt.Limit = 0 then
             limit := maxInt
           else
             limit := Stmt.Limit;
           Res := fCollection.FindBson(Query, Projection, limit, Stmt.Offset);
+          if addedSortField and
+             (length(Res) <= 5) then // empty BSON array: keep selected column names
+          begin
+            bits := selectedBits;
+            BsonProjectionSet(Projection, withID, bits, @extFieldNames, subFields);
+          end;
           MS := TRawByteStringStream.Create;
           try
             W := fStoredClassRecordProps.CreateJsonWriter(MS,
@@ -1566,6 +1583,7 @@ begin
               withID, bits, {rowcounts=}0, 0, fTempBuffer);
             try
               ResCount := GetJsonValues(Res, extFieldNames, W);
+              expanded := W.Expand;
               result := MS.DataString;
             finally
               W.Free;
@@ -1573,7 +1591,8 @@ begin
           finally
             MS.Free;
           end;
-          if TextOrderByFirstField <> '' then
+          if (TextOrderByFirstField <> '') and
+             (ResCount > 0) then
           begin
             // $orderby is case sensitive with MongoDB -> client-side sort
             T := TOrmTableJson.CreateFromTables([fStoredClass], SQL,
@@ -1581,7 +1600,9 @@ begin
             try
               f := T.FieldIndex(TextOrderByFirstField);
               T.SortFields(f, not(0 in Stmt.OrderByFieldDesc), nil, oftUtf8Text);
-              result := T.GetJsonValues(W.Expand);
+              if not addedSortField then
+                f := -1;
+              result := T.GetJsonValues(expanded, 0, 0, f);
             finally
               T.Free;
             end;

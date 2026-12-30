@@ -565,7 +565,10 @@ begin
         fClient.BatchStart(TOrmOdm);
         for i := 1 to 2 do
         begin
-          R.Name := UInt32ToUtf8(n + i);
+          if i = 1 then
+            R.Name := Make(['Z', n + i])
+          else
+            R.Name := Make(['a', n + i]); // case-sensitive value
           fClient.BatchAdd(R, True);
         end;
         CheckEqual(fClient.BatchSend(IDs), HTTP_SUCCESS);
@@ -573,6 +576,10 @@ begin
           FormatUtf8('%,%', [n + 1, n + 2]), ToText(compute)^);
         inc(n, 2);
       end;
+    // ORDER BY a non-selected field should still be case insensitive
+    CheckEqual(fClient.Orm.OneFieldValues(TOrmOdm, 'RowID',
+      FormatUtf8('RowID>% order by Name', [n - 2])),
+      FormatUtf8('%,%', [n, n - 1]));
   finally
     fStorageMongoDB.EngineAddCompute := mode;
     R.Free;
