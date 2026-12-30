@@ -4022,15 +4022,6 @@ var
   Log: TRestServerDB;
   c: TRestClientDBNamed absolute Sender;
 begin
-  {$ifdef OSDARWIN}
-  {$ifdef NOSQLITE3STATIC}
-  // due to a very strange error during prepare_v2, this does not (yet) work on Darwin.
-  // at least on Darwin with system sqlite 3.7.13
-  // however, mORMots own static works perfect
-  Check(1 = 0, 'Not (yet) supported on Darwin !!');
-  exit;
-  {$endif NOSQLITE3STATIC}
-  {$endif OSDARWIN}
   DeleteFile(WorkDir + 'servicelog.db');
   Log := TRestServerDB.CreateWithOwnModel([TOrmServiceLog], WorkDir + 'servicelog.db');
   try
