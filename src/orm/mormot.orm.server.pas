@@ -526,6 +526,7 @@ type
     fDeleteRunSkipUntil: PUtf8Char; // failed lookahead: avoid rescanning the run
     procedure AutomaticTransactionBegin;
     procedure AutomaticCommit;
+    procedure RunningBatchStop;
     procedure ExecuteValueCheckIfRestChange;
     function IsNotAllowed: boolean;
       {$ifdef FPC} inline; {$endif}
@@ -1995,16 +1996,23 @@ begin
         (fOrm.Owner.ShutdownRequested);
 end;
 
+procedure TRestOrmServerBatchSend.RunningBatchStop;
+var
+  rest: TRestOrm;
+begin
+  rest := fRunningBatchRest;
+  if rest = nil then
+    exit;
+  fRunningBatchRest := nil; // not to be called again from HandleCleanup
+  fRunningBatchTable := nil;
+  rest.InternalBatchStop; // raise an exception if the DB refused the rows
+end;
+
 procedure TRestOrmServerBatchSend.AutomaticCommit;
 var
   i: PtrInt;
 begin
-  if fRunningBatchRest <> nil then
-  begin
-    fRunningBatchRest.InternalBatchStop; // send pending rows before commit
-    fRunningBatchRest := nil;
-    fRunningBatchTable := nil;
-  end;
+  RunningBatchStop; // send pending rows before commit
   for i := 0 to high(fRunTableTrans) do
     if fRunTableTrans[i] <> nil then
     begin
@@ -2021,11 +2029,7 @@ begin
   if (fRunningBatchRest <> nil) and
      ((fRunTable <> fRunningBatchTable) or
       (fRunningBatchEncoding <> fEncoding)) then
-  begin
-    fRunningBatchRest.InternalBatchStop; // send pending statements
-    fRunningBatchRest := nil;
-    fRunningBatchTable := nil;
-  end;
+    RunningBatchStop; // send pending statements
   if (fRunStatic <> nil) and
      (fRunStatic <> fRunningBatchRest) and
      fRunStatic.InternalBatchStart(fEncoding, fBatchOptions) then
@@ -2554,8 +2558,7 @@ procedure TRestOrmServerBatchSend.ParseAndExecute;
   procedure HandleCleanup; // sub-function for FPC Win64-aarch64 compilation
   begin
     try
-      if fRunningBatchRest <> nil then
-        fRunningBatchRest.InternalBatchStop;
+      RunningBatchStop;
     finally
       if fAcquiredExecutionWrite in fFlags then
         fOrm.Owner.AcquireExecution[execOrmWrite].Safe.UnLock;
