@@ -32,6 +32,7 @@ uses
   mormot.orm.core,
   {%H-}mormot.orm.rest,
   mormot.orm.mongodb,
+  mormot.rest.server,
   mormot.rest.sqlite3;
 
 const
@@ -478,6 +479,7 @@ begin
   Check(fDB <> nil);
   CheckEqual(fDB.Name, DB_NAME);
   Check(fMongoClient.ServerBuildInfoNumber <> 0);
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // requires remote ORM
   fModel := TSQLModel.Create([TOrmOdm]);
   fClient := TSQLRestClientDB.Create(fModel, nil, ':memory:', TSQLRestServerDB);
   fStorageMongoDB := OrmMapMongoDB(TOrmOdm, fClient.Server.OrmInstance, fDB, 'mORMot');
@@ -645,6 +647,7 @@ var
   i64: Int64;
   ages: TIntegerDynArray;
   prev: RawUTF8;
+  ids: TRawUtf8DynArray;
   doc: variant;
   T: TSQLTable;
   bytes: Int64;
@@ -750,6 +753,11 @@ begin
     R.Free;
   end;
   inc(stat, n);
+  Check(fClient.Orm.OneFieldValues(TOrmOdm, 'RowID', 'order by Name', ids));
+  CheckEqual(length(ids), COLL_COUNT, 'server side sort of a text field');
+  for n := 1 to high(ids) do // R.Name = 'Name ' + R.ID
+    Check(StrComp(pointer(ids[n - 1]), pointer(ids[n])) < 0, 'ID by name');
+  inc(stat, length(ids));
   R := TOrmOdm.CreateAndFillPrepare(fClient.Orm, 'Age in (1,10,20)', []);
   try
     n := 0;

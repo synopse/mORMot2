@@ -1195,6 +1195,7 @@ var
   Stmt: TSelectStatement;
   Query: variant;
   TextOrderByFirstField: RawUtf8;
+  bits: TFieldBits; // selected fields
 
   procedure AddWhereClause(B: TBsonWriter);
   var
@@ -1283,7 +1284,8 @@ var
         if (n = 0) and
            (Stmt.OrderByField[0] > 0) and
            (Stmt.Limit = 0) and
-           (Stmt.Offset = 0) then
+           (Stmt.Offset = 0) and
+           FieldBitGet(bits, Stmt.OrderByField[0] - 1) then
           with fStoredClassRecordProps.Fields.List[Stmt.OrderByField[0] - 1] do
             if (OrmFieldType in [oftAnsiText, oftUtf8Text]) and
                not (aBinaryCollation in Attributes) then
@@ -1293,7 +1295,7 @@ var
         if (TextOrderByFirstField = '') and
            (n >= 0) then
         begin
-          // non textual or multiple fields -> server-side sort
+          // non textual, not selected or multiple fields -> server-side sort
           B.BsonDocumentBegin('$orderby');
           for i := 0 to n do
             B.BsonWrite(fStoredClassMapping^.FieldNameByIndex(
@@ -1466,7 +1468,6 @@ var
   Res: TBsonDocument;
   limit, f: PtrInt;
   extFieldNames, subFields: TRawUtf8DynArray;
-  bits: TFieldBits;
   withID: boolean;
   Projection: variant;
 begin
@@ -1504,6 +1505,9 @@ begin
           not PropNameEquals(Stmt.TableName, fStoredClassRecordProps.SqlTableName) then
           // invalid request -> return '' to mark error
           exit;
+        if Stmt.HasSelectSubFields then
+          SetLength(subFields, fStoredClassRecordProps.Fields.Count + 1);
+        Stmt.SelectFieldBits(bits, withID, pointer(subFields));
         if Stmt.SelectFunctionCount <> 0 then
           if (length(Stmt.Select) = 1) and
              (Stmt.Select[0].Alias = '') and
@@ -1524,9 +1528,6 @@ begin
         // save rows as JSON from returned BSON
         if ComputeQuery then
         begin
-          if Stmt.HasSelectSubFields then
-            SetLength(subFields, fStoredClassRecordProps.Fields.Count + 1);
-          Stmt.SelectFieldBits(bits, withID, pointer(subFields));
           BsonProjectionSet(Projection, withID, bits, @extFieldNames, subFields);
           if Stmt.Limit = 0 then
             limit := maxInt
