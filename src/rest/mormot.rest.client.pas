@@ -595,7 +595,8 @@ type
     fLastErrorMessage: RawUtf8;
     fLastErrorException: ExceptClass;
     fSafe: IAutoLocker; // to make the Uri() method thread-safe
-    fReconnectThread: TSynBackgroundThreadProcess; // optional for WebSockets
+    fSafeProcess: boolean; // fSafe also protects any close/retry sequence
+    fConnectThreadID: TThreadID; // <> 0 if IsOpen calls events within fSafe
     fRemoteLogClass: TSynLog;
     fRemoteLogThread: TObject; // private TRemoteLogThread
     fRemoteLogOwnedByFamily: boolean;
@@ -2114,12 +2115,13 @@ procedure TRestClientUri.OnBackgroundProcess(
   Sender: TSynBackgroundThreadEvent; ProcessOpaqueParam: pointer);
 var
   Call: ^TRestUriParams absolute ProcessOpaqueParam;
-  retry: boolean;
+  retry, safe: boolean;
 begin
   if Call = nil then
     exit;
-  if fReconnectThread <> nil then
-    // serialize the entire close/retry sequence with background reconnection
+  safe := fSafeProcess; // may be set by an event during this call
+  if safe then
+    // serialize the entire close/retry sequence, e.g. with reconnection
     fSafe.Enter;
   try
     if Assigned(fOnBeforeCall) then
@@ -2152,7 +2154,7 @@ begin
       if not fOnAfterCall(self, Call^) then
         InternalClose;
   finally
-    if fReconnectThread <> nil then
+    if safe then
       fSafe.Leave;
   end;
 end;
@@ -2699,11 +2701,10 @@ var
       AppendLine(Call.InHead, [fSession.HttpHeader]);
     if SendData <> nil then
       Call.InBody := SendData^;
-    // a nested call from the reconnect thread or the OnIdle worker
+    // a nested call from the connecting thread or the OnIdle worker
     // already owns the connection. Do not queue it on another thread
     if Assigned(fOnIdle) and
-       ((fReconnectThread = nil) or
-        (GetCurrentThreadId <> fReconnectThread.ThreadID)) and
+       (GetCurrentThreadId <> fConnectThreadID) and
        ((fBackgroundThread = nil) or
         (GetCurrentThreadId <> fBackgroundThread.ThreadID)) then
     begin
