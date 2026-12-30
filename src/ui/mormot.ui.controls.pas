@@ -409,6 +409,7 @@ begin
   if RangeChecking and
      (result < MinValue) then
   begin
+    result := MinValue;
     Text := MinValue;
     if RaiseExceptionOnError then
       raise ESynLabeledEdit.CreateFmt(SErrorFieldTooSmall,
@@ -417,6 +418,7 @@ begin
   if RangeChecking and
      (result > MaxValue) then
   begin
+    result := MaxValue;
     Text := MaxValue;
     if RaiseExceptionOnError then
       raise ESynLabeledEdit.CreateFmt(SErrorFieldTooLarge,
