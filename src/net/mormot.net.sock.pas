@@ -6054,29 +6054,6 @@ begin
         (sub.UnsubscribeCount <> 0))then
       fOnLog(sllTrace, 'PollForPendingEvents sub=% unsub=%',
         [sub.SubscribeCount, sub.UnsubscribeCount], self);
-    // cancel pending subscribe + unsubscribe pairs before polling
-    if sub.SubscribeCount <> 0 then
-      for u := 0 to sub.UnsubscribeCount - 1 do
-      begin
-        sock := sub.Unsubscribe[u];
-        if sock = nil then
-          continue;
-        for s := 0 to sub.SubscribeCount - 1 do
-          if sub.Subscribe[s].socket = sock then
-          begin
-            if Assigned(fOnLog) then
-              fOnLog(sllTrace, 'PollForPendingEvents sub+unsub sock=%',
-                [pointer(sock)], self);
-            // a pause/rearm/update refers to an existing registration: remove
-            // it below, instead of treating it as never added
-            if sub.Subscribe[s].mode in [psmContinuous, psmReadOnce] then
-              sub.Unsubscribe[u] := nil;
-            sub.Subscribe[s].socket := nil;
-          end;
-        if (sub.Unsubscribe[u] = nil) and
-           fUnsubscribeShutdownSocket then
-          sock.ShutdownAndClose({rdwr=}false);
-      end;
     // use fPoll[] to retrieve any pending notifications
     fPollLock.Lock;
     try
@@ -6084,23 +6061,36 @@ begin
       for u := 0 to sub.UnsubscribeCount - 1 do
       begin
         sock := sub.Unsubscribe[u];
-        if sock <> nil then
-          for p := 0 to length(fPoll) - 1 do
-            if fPoll[p].Unsubscribe(sock) then
-            begin
-              dec(fCount);
-              if fUnsubscribeShutdownSocket then
-                sock.ShutdownAndClose({rdwr=}false);
-              {if Assigned(fOnLog) then
-                fOnLog(sllTrace, 'PollForPendingEvents Unsubscribe(%) count=%',
-                  [pointer(sock), fCount], self);}
-              sock := nil;
-              break;
-            end;
-        if sock <> nil then
-          if Assigned(fOnLog) then
-            fOnLog(sllTrace, 'PollForPendingEvents Unsubscribe(%) failed count=%',
-              [pointer(sock), fCount], self);
+        if sock = nil then
+          continue;
+        ok := false;
+        for p := 0 to length(fPoll) - 1 do
+          if fPoll[p].Unsubscribe(sock) then
+          begin
+            dec(fCount);
+            ok := true;
+            break;
+          end;
+        // a pending Subscribe() is cancelled only if there was no registration:
+        // it may be a new connection reusing the same socket with another tag
+        for s := 0 to sub.SubscribeCount - 1 do
+          if sub.Subscribe[s].socket = sock then
+          begin
+            if sub.Subscribe[s].mode in [psmContinuous, psmReadOnce] then
+              if ok then
+                break // still needed
+              else
+                ok := true; // one Unsubscribe() cancels a single Subscribe()
+            sub.Subscribe[s].socket := nil; // also any pause/rearm/update
+          end;
+        if ok then
+        begin
+          if fUnsubscribeShutdownSocket then
+            sock.ShutdownAndClose({rdwr=}false);
+        end
+        else if Assigned(fOnLog) then
+          fOnLog(sllTrace, 'PollForPendingEvents Unsubscribe(%) failed count=%',
+            [pointer(sock), fCount], self);
       end;
       // then subscribe to the new connections
       for s := 0 to sub.SubscribeCount - 1 do
