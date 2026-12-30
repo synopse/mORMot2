@@ -3408,6 +3408,8 @@ begin
   if not SaveDB(ID.Value, fValues[Gran], Gran) then
     fLog.Add.Log(sllWarning, 'Save(ID=%=%,%) failed',
       [ID.Value, ID.Text(true), ToText(Gran)^], self);
+  if Gran <= Scope then
+    VarClear(fValues[Gran]); // the next period starts with no former value
 end;
 
 procedure TSynMonitorUsage.LoadTrack(var Track: TSynMonitorUsageTrack);
@@ -3502,7 +3504,7 @@ var
   now: TTimeLogBits;
 begin
   now.FromUtcTime;
-  From(now.Value);
+  FromTimeLog(now.Value);
 end;
 
 function TSynMonitorUsageID.GetTime(gran: TSynMonitorUsageGranularity;
@@ -3547,7 +3549,8 @@ end;
 procedure TSynMonitorUsageID.Truncate(gran: TSynMonitorUsageGranularity);
 begin
   if gran > mugHour then
-    Value := (Value and not USAGE_ID_MASK[mugHour]) or USAGE_ID_HOURMARKER[gran];
+    Value := (Value and not pred(1 shl USAGE_ID_SHIFT[gran])) or
+             USAGE_ID_HOURMARKER[gran];
 end;
 
 procedure TSynMonitorUsageID.SetTime(gran: TSynMonitorUsageGranularity;

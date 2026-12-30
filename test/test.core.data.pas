@@ -10673,6 +10673,31 @@ begin
   Stmt.Free;
 end;
 
+type
+  TTestMonitorUsage = class(TSynMonitorUsage)
+  protected
+    function SaveDB(ID: integer; const Track: variant;
+      Gran: TSynMonitorUsageGranularity): boolean; override;
+    function LoadDB(ID: integer; Gran: TSynMonitorUsageGranularity;
+      out Track: variant): boolean; override;
+  public
+    Db: PDocVariantData; // store the records as JSON, by ID
+  end;
+
+function TTestMonitorUsage.SaveDB(ID: integer; const Track: variant;
+  Gran: TSynMonitorUsageGranularity): boolean;
+begin
+  Db^.U[Int32ToUtf8(ID)] := VariantSaveJson(Track);
+  result := true;
+end;
+
+function TTestMonitorUsage.LoadDB(ID: integer;
+  Gran: TSynMonitorUsageGranularity; out Track: variant): boolean;
+begin
+  Track := _JsonFast(Db^.U[Int32ToUtf8(ID)]);
+  result := not VarIsVoid(Track);
+end;
+
 procedure TTestCoreProcess._TSynMonitorUsage;
 var
   id: TSynMonitorUsageID;
@@ -10680,9 +10705,95 @@ var
   n: TTimeLogBits absolute now;
   i: integer;
   s, s2: RawUtf8;
+
+  procedure CheckTruncate(gran: TSynMonitorUsageGranularity);
+  var
+    trunc: TSynMonitorUsageID;
+  begin
+    Check(id.Granularity = gran);
+    trunc.FromTimeLog(now);
+    trunc.Truncate(gran);
+    CheckEqual(trunc.Value, id.Value, 'truncate');
+  end;
+
+  procedure CheckRestart;
+  var
+    db: TDocVariantData;
+    usage: TTestMonitorUsage;
+    a, b: TSynMonitor;
+
+    procedure OneTask(mon: TSynMonitor; month, day: integer);
+    var
+      t: TTimeLogBits;
+    begin
+      mon.ProcessDoTask;
+      t.From(2026, month, day, 12, 0, 0);
+      usage.Modified(mon, [], t.Value);
+    end;
+
+    procedure CheckTasks(aID: integer; const name: RawUtf8; expected: Int64);
+    var
+      rec: variant;
+      v: PDocVariantData;
+      n: Int64;
+      i: PtrInt;
+    begin
+      rec := _JsonFast(db.U[Int32ToUtf8(aID)]);
+      v := _Safe(rec)^.O[name]^.A['TaskCount'];
+      n := 0;
+      for i := 0 to v^.Count - 1 do
+        inc(n, VariantToInt64Def(v^.Values[i], 0));
+      CheckEqual(n, expected, name);
+    end;
+
+  begin
+    db.InitFast(dvObject);
+    a := TSynMonitor.Create('a');
+    b := TSynMonitor.Create('b');
+    try
+      usage := TTestMonitorUsage.Create;
+      try
+        usage.Db := @db;
+        usage.Track([a, b]);
+        OneTask(a, 1, 30);
+        OneTask(b, 1, 30);
+      finally
+        usage.Free;
+      end;
+      // restart on another day, with b tracked only during the next month
+      usage := TTestMonitorUsage.Create;
+      try
+        usage.Db := @db;
+        usage.Track([a]);
+        OneTask(a, 1, 31);
+        OneTask(a, 2, 1);
+        usage.Track([b]);
+        OneTask(b, 2, 1);
+      finally
+        usage.Free;
+      end;
+      id.From(2026, 1);
+      CheckTasks(id.Value, 'a', 2);
+      CheckTasks(id.Value, 'b', 1);
+      id.From(2026, 2);
+      CheckTasks(id.Value, 'a', 1);
+      CheckTasks(id.Value, 'b', 1);
+      id.From(2026);
+      CheckTasks(id.Value, 'a', 3);
+      CheckTasks(id.Value, 'b', 2);
+    finally
+      b.Free;
+      a.Free;
+    end;
+  end;
+
 begin
+  CheckRestart;
   id.Value := 0;
   now := TimeLogNowUtc and not pred(1 shl 12); // truncate to hour resolution
+  id.FromNowUtc;
+  Check((id.ToTimeLog = now) or
+        (id.ToTimeLog = TimeLogNowUtc and not pred(1 shl 12)), 'FromNowUtc');
   id.FromTimeLog(now);
   s := n.Text(true);
   id2 := id.ToTimeLog;
@@ -10704,11 +10815,11 @@ begin
     CheckEqual(s2, s, 's#');
     Check(id.Granularity = mugHour);
     id.From(n.Year, n.Month, n.Day);
-    Check(id.Granularity = mugDay);
+    CheckTruncate(mugDay);
     id.From(n.Year, n.Month);
-    Check(id.Granularity = mugMonth);
+    CheckTruncate(mugMonth);
     id.From(n.Year);
-    Check(id.Granularity = mugYear);
+    CheckTruncate(mugYear);
   end;
 end;
 
