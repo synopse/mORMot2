@@ -498,8 +498,12 @@ begin
   fClient := TSQLRestClientDB.Create(fModel, nil, ':memory:', TSQLRestServerDB);
   fStorageMongoDB := OrmMapMongoDB(TOrmOdm, fClient.Server.OrmInstance, fDB, 'mORMot');
   check(fStorageMongoDB <> nil);
+  // run all those tests with renamed fields
+  fClient.Server.Model.Props[TOrmOdm].ExternalDB.MapFields([
+    'Name', 'n', 'Age', 'a', 'Value', 'v', 'Data', 'd']);
   fClient.Server.CreateMissingTables;
   fStorageMongoDB.Drop;
+  Check(fClient.Server.CreateSqlIndex(TOrmOdm, 'Name', {unique=}true));
   CheckEqual(fClient.TableRowCount(TOrmOdm), 0);
   fStartTimeStamp := fClient.Server.Server.GetServerTimeStamp;
   Check(fStartTimeStamp > 10000);
