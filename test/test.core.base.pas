@@ -5249,7 +5249,7 @@ begin
   Run('cat', '', 0, RUN_CMD + [roStdinNull]);
   Run('echo out; echo err >&2', 'out'#10'err'#10, 0, RUN_CMD + [roStderrMerge]);
   // env is supplied to the child process
-  Run('echo [$ZVB648]', '[bar]'#10, 0, RUN_CMD, 'ZVB648=bar'#0#0);
+  Run('echo "[$ZVB648]"', '[bar]'#10, 0, RUN_CMD, 'ZVB648=bar'#0#0);
   // wrkdir is applied to the child process only
   cwd := GetCurrentDir;
   dir := '/';
