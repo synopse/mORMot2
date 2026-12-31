@@ -992,6 +992,22 @@ end;
 
 procedure TTestCoreBase.FastStringCompare;
 
+  procedure CheckUtf8LengthCompare(const a, b: array of byte; expected: integer);
+  var
+    buf: array[0..7] of byte;
+  begin
+    // separate buffers: the identical-pointer shortcut would hide the bug
+    MoveFast(b[0], buf[0], length(b));
+    CheckEqual(ComparePtrInt(Utf8ILComp(pointer(@a[0]), pointer(@buf),
+      length(a), length(b)), 0), expected, 'SYSTEMNOCASE #1074');
+    CheckEqual(ComparePtrInt(Utf8ILComp(pointer(@buf), pointer(@a[0]),
+      length(b), length(a)), 0), -expected);
+    CheckEqual(ComparePtrInt(Utf8ILCompReference(pointer(@a[0]), pointer(@buf),
+      length(a), length(b)), 0), expected, 'UNICODENOCASE #1074');
+    CheckEqual(ComparePtrInt(Utf8ILCompReference(pointer(@buf), pointer(@a[0]),
+      length(b), length(a)), 0), -expected);
+  end;
+
   procedure _HasAnyChar(const text, forbidden: RawUtf8; expected: boolean = true);
   var
     any: TSynAnsicharSet;
@@ -1011,7 +1027,24 @@ procedure TTestCoreBase.FastStringCompare;
 
 var
   fn: TFileName;
+  same: RawUtf8;
 begin
+  CheckUtf8LengthCompare([$ff, ord('a')], [$ff, ord('a')], 0);
+  CheckUtf8LengthCompare([$ff, ord('a')], [$ff, ord('A')], 0);
+  CheckUtf8LengthCompare([$e2, $82], [$e2, $82], 0);
+  CheckUtf8LengthCompare([$c2, ord('a')], [$c2, ord('A')], 0);
+  CheckUtf8LengthCompare([$fe], [$ff], -1);
+  CheckUtf8LengthCompare([$ff], [ord('a')], -1);
+  CheckUtf8LengthCompare([$c0, $80], [0], -1); // overlong encoding
+  CheckUtf8LengthCompare([$c3, $a9], [$c3, $89], 0); // valid folding
+  CheckUtf8LengthCompare([$fe], [ord('a')], -1); // transitivity
+  CheckUtf8LengthCompare([$ff], [$ff, ord('a')], -1);
+  CheckUtf8LengthCompare([$fd, $bf, $bf, $bf, $bf, $bf],
+    [$fd, $bf, $bf, $bf, $bf, $bf], 0); // legacy UCS-4 maximum
+  CheckUtf8LengthCompare([$ff], [$fd, $bf, $bf, $bf, $bf, $bf], -1);
+  same := 'abc';
+  Check(Utf8ILComp(pointer(same), pointer(same), 2, 3) < 0);
+  Check(Utf8ILCompReference(pointer(same), pointer(same), 2, 3) < 0);
   CheckEqual(CompareText('', ''), 0);
   Check(CompareText('abcd', '') > 0);
   Check(CompareText('', 'abcd') < 0);

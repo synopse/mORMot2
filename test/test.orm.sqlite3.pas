@@ -300,6 +300,30 @@ var
 
 procedure TTestSQLite3Engine.DatabaseDirectAccess;
 
+  procedure InvalidUtf8Index(const collation: RawUtf8);
+  var
+    req: TSqlRequest;
+  begin
+    Demo.Execute('create table badutf8(id integer primary key, name text collate ' +
+      collation + ')');
+    try
+      Demo.Execute('create index badutf8name on badutf8(name)');
+      Demo.Execute('insert into badutf8 values(1,''guenter'')');
+      Demo.Execute('insert into badutf8 values(2,cast(x''FF6D61726961'' as text))');
+      CheckEqual(TrimU(req.ExecuteJson(Demo.DB,
+        'select count(*) as n from badutf8 where name=cast(x''FF6D61726961'' as text)',
+        true)), '[{"n":1}]', collation);
+      req.Close;
+      CheckEqual(TrimU(req.ExecuteJson(Demo.DB, 'pragma integrity_check', true)),
+        '[{"integrity_check":"ok"}]', collation);
+      req.Close;
+      Demo.Execute('delete from badutf8 where id=2');
+    finally
+      req.Close;
+      Demo.Execute('drop table badutf8');
+    end;
+  end;
+
   procedure InsertData(n: integer);
   var
     i: integer;
@@ -404,6 +428,11 @@ begin
     CheckEqual(i1, 0, 'STMT_SCANSTATUS');
   Demo.Synchronous := smOff;
   Demo.LockingMode := lmExclusive;
+  if ClassType = TTestSqliteMemory then
+  begin
+    InvalidUtf8Index('SYSTEMNOCASE');
+    InvalidUtf8Index('UNICODENOCASE');
+  end;
   if ClassType = TTestSqliteFileMemoryMap then
     Demo.MemoryMappedMB := 256; // will do nothing for SQLite3 < 3.7.17
   R.Prepare(Demo.DB, 'select mod(?,?)');

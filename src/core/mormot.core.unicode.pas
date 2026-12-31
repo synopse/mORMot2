@@ -1881,6 +1881,7 @@ function Utf8IComp(u1, u2: PUtf8Char): PtrInt;
 // uses L1 and L2 as length for u1 and u2 respectively
 // - decode the UTF-8 content before using NormToUpper[] lookup table,
 // and will remove WinAnsi (Code Page 1252) accents during its comparison
+// - malformed UTF-8 bytes are ordered before decoded values, by byte value
 // - consider Utf8ILCompReference() for Unicode 10.0 support
 function Utf8ILComp(u1, u2: PUtf8Char; L1, L2: cardinal): PtrInt;
 
@@ -3013,6 +3014,7 @@ function Utf8ICompReference(u1, u2: PUtf8Char): PtrInt;
 // - won't call the Operating System, so is consistent on all platforms, and
 // don't require any temporary UTF-16 decoding
 // - has a branchless optimized process of 7-bit ASCII charset [a..z] -> [A..Z]
+// - malformed UTF-8 bytes are ordered before decoded values, by byte value
 function Utf8ILCompReference(u1, u2: PUtf8Char; L1, L2: PtrInt): PtrInt;
 
 /// compare two UCS-4 strings
@@ -7794,16 +7796,46 @@ c2low:          if c2 = 0 then
     result := 0;    // u1=u2
 end;
 
+function Utf8ILDecodeHigh(U: PUtf8Char; L: PtrUInt; c: PtrInt;
+  var extra: PtrInt): PtrInt; {$ifdef HASINLINE}inline;{$endif}
+var
+  i: PtrInt;
+  v, b: cardinal;
+begin
+  extra := UTF8_TABLE.Lookup[c];
+  if (extra <> UTF8_INVALID) and
+     (PtrUInt(extra) <= L) then
+  begin
+    v := cardinal(c) and ($7f shr (extra + 1));
+    for i := 0 to extra - 1 do
+    begin
+      b := byte(U[i]);
+      if b and $c0 <> $80 then
+      begin
+        extra := 0; // handle invalid UTF-8 as raw byte
+        result := c - 256; // return negative comparable value
+        exit;
+      end;
+      v := (v shl 6) or (b and $3f);
+    end;
+    if v >= UTF8_TABLE.Extra[extra].minimum then
+    begin
+      result := v; // also supports the original UCS-4 range
+      exit;
+    end;
+  end;
+  extra := 0;
+  result := c - 256;
+end;
+
 function Utf8ILComp(u1, u2: PUtf8Char; L1, L2: cardinal): PtrInt;
 var
   c2: PtrInt;
-  extra, i: integer;
+  extra: PtrInt;
   {$ifdef CPUX86NOTPIC}
   table: TNormTableByte absolute NormToUpperByte;
-  utf8: TUtf8Table absolute UTF8_TABLE;
   {$else}
   table: PByteArray;
-  utf8: PUtf8Table;
   {$endif CPUX86NOTPIC}
 label
   neg, pos;
@@ -7811,9 +7843,9 @@ begin
   // fast UTF-8 comparison using the NormToUpper[] array for all 8-bit values
   {$ifndef CPUX86NOTPIC}
   table := @NormToUpperByte;
-  utf8 := @UTF8_TABLE;
   {$endif CPUX86NOTPIC}
-  if u1 <> u2 then
+  if (u1 <> u2) or
+     (L1 <> L2) then
     if (u1 <> nil) and
        (L1 <> 0) then
       if (u2 <> nil) and
@@ -7847,55 +7879,31 @@ begin
           end
           else
           begin // Win-1252 case insensitive comparison
-            extra := utf8.Lookup[result];
-            if extra = UTF8_INVALID then
-              goto neg; // invalid leading byte (allow full UTF-8/UCS-4 range)
+            result := Utf8ILDecodeHigh(u1, L1, result, extra);
             dec(L1, extra);
-            if integer(L1) < 0 then
-              goto neg;
-            i := 0;
-            repeat
-              result := result shl 6;
-              inc(result, ord(u1[i]));
-              inc(i);
-            until i = extra;
             inc(u1, extra);
-            dec(result, utf8.Extra[extra].offset);
-            if result and $ffffff00 = 0 then // 8-bit to 32-bit upper conversion
+            if PtrUInt(result) <= 255 then
               result := table[result];
           end;
           // here result=NormToUpper[u1^]
           inc(u2);
           dec(L2);
           if c2 <= $7f then
-          begin
-            dec(result, table[c2]);
-            if result <> 0 then
-              exit; // found unmatching char
-          end
+            c2 := table[c2]
           else
           begin
-            extra := utf8.Lookup[c2];
-            if extra = UTF8_INVALID then
-              goto pos; // invalid leading byte (allow full UTF-8/UCS-4 range)
+            c2 := Utf8ILDecodeHigh(u2, L2, c2, extra);
             dec(L2, extra);
-            if integer(L2) < 0 then
-              goto pos;
-            i := 0;
-            repeat
-              c2 := c2 shl 6;
-              inc(c2, ord(u2[i]));
-              inc(i);
-            until i = extra;
             inc(u2, extra);
-            dec(c2, utf8.Extra[extra].offset);
-            if c2 and $ffffff00 = 0 then
-              dec(result, table[c2])  // 8-bit to upper
-            else
-              dec(result, c2);        // returns 32-bit diff
-            if result <> 0 then
-              exit;                   // found unmatching char
+            if PtrUInt(c2) <= 255 then
+              c2 := table[c2];
           end;
+          if (result or c2) < 0 then // avoid signed overflow on malformed bytes
+            result := ComparePtrInt(result, c2)
+          else
+            dec(result, c2);
+          if result <> 0 then
+            exit;
           // here we have result=NormToUpper[u2^]-NormToUpper[u1^]=0
           if L1 = 0 then // test if we reached end of u1 or end of u2
             if L2 = 0 then
@@ -12484,13 +12492,11 @@ end;
 
 function Utf8ILCompReference(u1, u2: PUtf8Char; L1, L2: PtrInt): PtrInt;
 var
-  c2, extra, i: PtrUInt;
+  c2, extra: PtrInt;
   {$ifdef CPUX86NOTPIC}
   tab: TUnicodeUpperTable absolute UU;
-  utf8: TUtf8Table absolute UTF8_TABLE;
   {$else}
   tab: PUnicodeUpperTable;
-  utf8: PUtf8Table;
   {$endif CPUX86NOTPIC}
 label
   neg, pos;
@@ -12501,9 +12507,9 @@ begin
   {$endif UU_COMPRESSED}
   {$ifndef CPUX86NOTPIC}
   tab := @UU;
-  utf8 := @UTF8_TABLE;
   {$endif CPUX86NOTPIC}
-  if u1 <> u2 then
+  if (u1 <> u2) or
+     (L1 <> L2) then
     if (u1 <> nil) and
        (L1 <> 0) then
       if (u2 <> nil) and
@@ -12539,55 +12545,31 @@ begin
           else
           begin
             // fast Unicode 10.0 uppercase conversion
-            extra := utf8.Lookup[result];
-            if extra = UTF8_INVALID then
-              goto neg; // invalid leading byte (allow full UTF-8/UCS-4 range)
+            result := Utf8ILDecodeHigh(u1, L1, result, extra);
             dec(L1, extra);
-            if L1 < 0 then
-              goto neg;
-            i := 0;
-            repeat
-              result := result shl 6;
-              if (byte(u1[i]) and $c0) <> $80 then
-                goto neg; // invalid input content
-              inc(result, PtrUInt(u1[i]));
-              inc(i);
-            until i = extra;
             inc(u1, extra);
-            result := tab.UnicodeUpper(PtrUInt(result) - utf8.Extra[extra].offset);
+            if PtrUInt(result) <= UNICODE_MAX then
+              result := tab.UnicodeUpper(result);
           end;
           // here result=NormToUpper[u1^]
           inc(u2);
           dec(L2);
           if c2 <= $7f then
-          begin
-            inc(c2, tab.Block[0, c2]);
-            dec(result, c2);
-            if result <> 0 then
-              exit; // found unmatching codepoint
-          end
+            inc(c2, tab.Block[0, c2])
           else
           begin
-            extra := utf8.Lookup[c2];
-            if extra = UTF8_INVALID then
-              goto pos; // invalid leading byte (allow full UTF-8/UCS-4 range)
+            c2 := Utf8ILDecodeHigh(u2, L2, c2, extra);
             dec(L2, extra);
-            if L2 < 0 then
-              goto pos;
-            i := 0;
-            repeat
-              c2 := c2 shl 6;
-              if (byte(u2[i]) and $c0) <> $80 then
-                goto pos; // invalid input content
-              inc(c2, PtrUInt(u2[i]));
-              inc(i);
-            until i = extra;
             inc(u2, extra);
-            c2 := tab.UnicodeUpper(c2 - utf8.Extra[extra].offset);
-            dec(result, PtrInt(c2));
-            if result <> 0 then
-              exit; // found unmatching codepoint
+            if PtrUInt(c2) <= UNICODE_MAX then
+              c2 := tab.UnicodeUpper(c2);
           end;
+          if (result or c2) < 0 then // avoid signed overflow on malformed bytes
+            result := ComparePtrInt(result, c2)
+          else
+            dec(result, c2);
+          if result <> 0 then
+            exit;
           // here we have result=0
           if L1 = 0 then // test if we reached end of u1 or end of u2
             if L2 = 0 then
