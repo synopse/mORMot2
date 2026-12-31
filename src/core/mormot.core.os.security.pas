@@ -3598,9 +3598,9 @@ function CurrentUserHasAnyGroup(const sid: RawSidDynArray;
 function CurrentUserHasGroup(const name, domain, server: RawUtf8;
   wtt: TWinTokenType = wttProcessUnLock): boolean; overload;
 
-/// just a wrapper around CurrentUserHasGroup(wksBuiltinAdministrators)
+/// check enabled Administrators membership in the current process token
+// - unlike CurrentUserHasGroup(), excludes deny-only or disabled groups
 function CurrentUserIsAdmin: boolean;
-  {$ifdef HASINLINE} inline; {$endif}
 
 /// retrieve the name and domain of a given SID
 // - returns stUndefined if the SID could not be resolved by LookupAccountSid()
@@ -9587,6 +9587,13 @@ function LookupAccountNameW(lpSystemName, lpAccountName: PWideChar; Sid: PSID;
   var peUse: DWord): BOOL;
     stdcall; external advapi32;
 
+function CheckTokenMembership(tok: THandle; sid: pointer; var member: BOOL): BOOL;
+    stdcall; external advapi32;
+
+function DuplicateToken(ExistingTokenHandle: THandle;
+  ImpersonationLevel: DWord; var DuplicateTokenHandle: THandle): BOOL;
+    stdcall; external advapi32;
+
 function GetComputerNameExW(NameType: DWord; lpbuffer: PWideChar; var nSize: DWord): BOOL;
     stdcall; external kernel32;
 
@@ -10291,8 +10298,25 @@ begin
 end;
 
 function CurrentUserIsAdmin: boolean;
+var
+  tok: TOpenToken;
+  imp: THandle;
+  member: BOOL;
 begin
-  result := CurrentUserHasGroup(wksBuiltinAdministrators);
+  result := false;
+  tok.Open(wttProcessUnLock, TOKEN_QUERY or TOKEN_DUPLICATE);
+  try
+    if DuplicateToken(tok.Handle, ord(SecurityIdentification), imp) then
+    try
+      if CheckTokenMembership(imp,
+          pointer(KnownRawSid(wksBuiltinAdministrators)), member) then
+        result := member;
+    finally
+      CloseHandle(imp);
+    end;
+  finally
+    tok.Close;
+  end;
 end;
 
 function LookupSid(sid: PSid; out name, domain: RawUtf8;
