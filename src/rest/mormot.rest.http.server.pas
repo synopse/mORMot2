@@ -1228,7 +1228,10 @@ begin
   call.LowLevelConnectionOpaque := pointer(Ctxt.ConnectionOpaque);
   call.LowLevelConnectionFlags := TRestUriParamsLowLevelFlags(Ctxt.ConnectionFlags);
   call.LowLevelRemoteIP := Ctxt.RemoteIP;
-  call.LowLevelBearerToken := Ctxt.AuthBearer;
+  if hsrAuthorized in Ctxt.ConnectionFlags then
+    call.LowLevelBearerToken := Ctxt.AuthenticatedUser // as with http.sys
+  else
+    call.LowLevelBearerToken := Ctxt.AuthBearer;
   call.LowLevelUserAgent := Ctxt.UserAgent;
   if fHosts.Count > 0 then // handle any virtual host domain
     ComputeHostUrl(Ctxt, call.Url)

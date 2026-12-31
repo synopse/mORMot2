@@ -1185,7 +1185,8 @@ type
   // - llfWebsockets if communication was made using WebSockets
   // - llfInProcess when run from the same process, i.e. on server side
   // - llfConnectionUpgrade when "connection: upgrade" is within headers
-  // - llfAuthorized when a valid "authorization:" header is set
+  // - llfAuthorized when authentication succeeded at the HTTP server level
+  // (LowLevelBearerToken then contains the verified user name)
   // - llfHttp10 if the connection is of old HTTP/1.0 level
   // - should exactly match THttpServerRequestFlag from mormot.net.http.pas
   TRestUriParamsLowLevelFlag = (
@@ -1261,7 +1262,13 @@ type
     /// pre-parsed Remote IP of the current connection
     // - may equal '' if remote IP is the 127.0.0.1 loopback
     LowLevelRemoteIP: RawUtf8;
-    /// pre-parsed "Bearer" HTTP header value
+    /// pre-parsed "Bearer" HTTP header value or verified HTTP user name
+    // - if llfAuthorized is set, contains the HTTP server authenticated user
+    // (e.g. Basic, Digest or Negotiate), not a REST bearer token
+    // - otherwise untrusted bearer data: use GetAuthenticationBearerToken()
+    // to retrieve the actual token independently of HTTP authentication
+    // - like the other RawUtf8 fields, must be set or cleared when reusing
+    // this record: Init only initializes non RawUtf8 fields
     LowLevelBearerToken: RawUtf8;
     /// pre-parsed "User-Agent" HTTP header value
     LowLevelUserAgent: RawUtf8;
@@ -1300,6 +1307,7 @@ type
     procedure GetUserAgent(var Dest: RawUtf8);
       {$ifdef HASINLINE}inline;{$endif}
     /// retrieve the "Authorization: Bearer <token>" Dest from incoming HTTP headers
+    // - if llfAuthorized is set, never return or overwrite the verified user
     procedure GetAuthenticationBearerToken(var Dest: RawUtf8);
       {$ifdef HASINLINE}inline;{$endif}
   end;
@@ -1450,6 +1458,7 @@ type
     /// retrieve the "Authorization: Bearer <token>" value from incoming HTTP headers
     // - typically returns a JWT for statelesss self-contained authentication,
     // as expected by TJwtAbstract.Verify method
+    // - independent of the HTTP user stored in LowLevelBearerToken with llfAuthorized
     function AuthenticationBearerToken: RawUtf8; virtual;
     /// validate "Authorization: Bearer <JWT>" content from incoming HTTP headers
     // - returns true on success, storing the payload in JwtContent^ field
@@ -3917,16 +3926,20 @@ end;
 procedure TRestUriParams.GetAuthenticationBearerToken(var Dest: RawUtf8);
 var
   p: PUtf8Char;
+  authorized: boolean;
 begin
-  if (LowLevelBearerToken = '') and
+  authorized := llfAuthorized in LowLevelConnectionFlags;
+  if (authorized or
+      (LowLevelBearerToken = '')) and
      (@self <> nil) then
   begin
     p := FindNameValuePrefix(pointer(InHead), 'AUTHORIZATION:', 'BEARER ');
     Dest := GetNextLine(p, p, {andtrim=}true);
-    if Dest = '' then
-      LowLevelBearerToken := NULL_STR_VAR
-    else
-      LowLevelBearerToken := Dest;
+    if not authorized then // keep the verified HTTP user if present
+      if Dest = '' then
+        LowLevelBearerToken := NULL_STR_VAR
+      else
+        LowLevelBearerToken := Dest;
   end
   else if pointer(LowLevelBearerToken) = pointer(NULL_STR_VAR) then
     Dest := ''

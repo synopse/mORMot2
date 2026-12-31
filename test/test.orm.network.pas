@@ -590,7 +590,22 @@ end;
 
 procedure TTestClientServerAccess.TestAuth(Ctxt: TRestServerUriContext);
 begin
-  Check(llfAuthorized in Ctxt.Call^.LowLevelConnectionFlags);
+  if Ctxt.UriMethodPath = 'bearer' then
+  begin
+    Check(not (llfAuthorized in Ctxt.Call^.LowLevelConnectionFlags));
+    CheckEqual(Ctxt.Call^.LowLevelBearerToken, 'usr');
+    CheckEqual(Ctxt.AuthenticationBearerToken, 'usr');
+  end
+  else
+  begin
+    Check(llfAuthorized in Ctxt.Call^.LowLevelConnectionFlags);
+    CheckEqual(Ctxt.Call^.LowLevelBearerToken, 'usr');
+    if Ctxt.UriMethodPath = '2' then
+      CheckEqual(Ctxt.AuthenticationBearerToken, 'rest-token')
+    else
+      CheckEqual(Ctxt.AuthenticationBearerToken, '');
+    CheckEqual(Ctxt.Call^.LowLevelBearerToken, 'usr'); // not overwritten
+  end;
   Ctxt.Returns(['url', Ctxt.UriMethodPath]);
 end;
 
@@ -609,7 +624,20 @@ procedure TTestClientServerAccess._TRestHttpsServer;
 var
   tls: TNetTlsContext;
   cli: THttpClientSocket;
+  call: TRestUriParams;
+  token: RawUtf8;
 begin
+  // the verified HTTP user and an actual bearer header may coexist
+  call.Init('', '', 'Authorization: Bearer rest-token'#13#10, '');
+  call.LowLevelConnectionFlags := [llfAuthorized];
+  call.LowLevelBearerToken := 'usr';
+  call.GetAuthenticationBearerToken(token);
+  CheckEqual(token, 'rest-token');
+  CheckEqual(call.LowLevelBearerToken, 'usr');
+  call.InHead := '';
+  call.GetAuthenticationBearerToken(token);
+  CheckEqual(token, '');
+  CheckEqual(call.LowLevelBearerToken, 'usr');
   CleanUp;
   fHttps := true;
   _TRestHttpServer;
@@ -622,6 +650,9 @@ begin
   try
     with Server.HttpServer as THttpServerSocketGeneric do
     begin
+      // a raw Bearer token is not a verified HTTP identity
+      CheckEqual(cli.GetAuth('/root/testauth/bearer', 'usr', 10000), HTTP_SUCCESS);
+      CheckEqual(cli.Content, '{"url":"bearer"}');
       OnBeforeBody := TestAuthBeforeBody;
       CheckEqual(cli.Get('/root/timestamp', 10000), HTTP_SUCCESS);
       // validate BASIC auth
@@ -634,7 +665,8 @@ begin
       cli.AuthorizeBasic('usr', 'pwd');
       CheckEqual(cli.Get('root/testauth/1', 10000), HTTP_SUCCESS);
       CheckEqual(cli.Content, '{"url":"1"}');
-      CheckEqual(cli.Get('/root/testauth/2', 10000), HTTP_SUCCESS);
+      CheckEqual(cli.Get('/root/testauth/2?authenticationbearer=rest-token',
+        10000), HTTP_SUCCESS);
       CheckEqual(cli.Content, '{"url":"2"}');
       SetAuthorizeNone;
       cli.Free;

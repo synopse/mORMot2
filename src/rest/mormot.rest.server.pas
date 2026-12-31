@@ -1643,8 +1643,9 @@ type
   // "proxy_set_header X-Conn-ID $connection" configuration behind nginx proxy
   // with the corresponding THttpServerGeneric.RemoteConnIDHeader := 'X-Conn-ID'
   // - rsoAuthenticationBearerHeader let /auth return a "bearer":"xxx" value to
-  // be sent with each request as 'Authentication: Bearer xxx' in addition to
-  // the regular URI-signing feature - using safe and efficient TAesSignature
+  // be sent with each request as 'Authorization: Bearer xxx' in addition to
+  // the regular URI-signing feature - using safe and efficient TAesSignature;
+  // HTTP-level authenticated requests (llfAuthorized) are not accepted here
   // - rsoDebugError will include detailed exception JSON in error responses
   // for debugging purposes - may disclose sensitive information to clients
   TRestServerOption = (
@@ -3076,8 +3077,10 @@ begin
     if (rsoAuthenticationBearerHeader in Server.Options) and
        (Call^.LowLevelConnectionFlags * [llfWebsockets, llfInProcess] = []) then
     begin
-      bearerid := Server.AuthenticationBearerHeader^.
-                    ValidateCookie(Call^.LowLevelBearerToken); // safe and fast
+      // a verified HTTP user name is not a signed REST bearer token
+      if not (llfAuthorized in Call^.LowLevelConnectionFlags) then
+        bearerid := Server.AuthenticationBearerHeader^.
+                      ValidateCookie(Call^.LowLevelBearerToken); // safe and fast
       if bearerid = 0 then
       begin
         // reject ASAP in case of missing or invalid bearer (no RetrieveSession)
@@ -4703,7 +4706,8 @@ begin
      (rsoAuthenticationUriDisable in Server.Options) then
     exit;
   RetrieveInputUtf8OrVoid('authenticationbearer', result);
-  if result <> '' then
+  if (result <> '') and
+     not (llfAuthorized in fCall^.LowLevelConnectionFlags) then
     fCall^.LowLevelBearerToken := result;
 end;
 

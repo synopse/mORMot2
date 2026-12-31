@@ -609,6 +609,7 @@ type
     procedure CleanUp; override;
     procedure Test(const Inst: TTestServiceInstances; Iterations: Cardinal = 700);
     procedure TestHttp(aClient: TRestClientDBNamed; const port: RawUtf8);
+    function TestHttpAuthorizedBearer(var Call: TRestUriParams): boolean;
     procedure ClientTest(aClient: TRestClientDBNamed; aRouting: TRestServerUriContextClass;
       aAsJsonObject: boolean; aRunInOtherThread: boolean = false;
       aOptions: TInterfaceMethodOptions = []);
@@ -4090,6 +4091,19 @@ begin
   c.Free;
 end;
 
+function TTestServiceOrientedArchitecture.TestHttpAuthorizedBearer(
+  var Call: TRestUriParams): boolean;
+begin
+  result := false; // still process the REST request
+  if PosEx('findservice=without-bearer', Call.Url) <> 0 then
+  begin
+    Check(Call.LowLevelBearerToken <> '', 'expected signed bearer');
+    include(Call.LowLevelConnectionFlags, llfAuthorized);
+    // simulate a verified user name equal to the valid signed bearer
+    Call.InHead := ''; // no actual Bearer header
+  end;
+end;
+
 procedure TTestServiceOrientedArchitecture.TestHttp(
   aClient: TRestClientDBNamed; const port: RawUtf8);
 var
@@ -4172,6 +4186,16 @@ begin
         [clt.SessionUser.LogonName], clt.SessionUser);
       Inst.ExpectedUserID := clt.SessionUser.ID;
       Inst.ExpectedGroupID := clt.SessionUser.GroupRights.ID;
+      if aClient.ClientSide = csHttpBearer then
+      begin
+        srv.OnCustomRequest := TestHttpAuthorizedBearer;
+        try
+          CheckEqual(clt.CallBackGet('stat', ['findservice', 'without-bearer'],
+            Json), HTTP_FORBIDDEN);
+        finally
+          srv.OnCustomRequest := nil;
+        end;
+      end;
       CheckEqual(
         clt.CallBackGet('stat', ['findservice', 'toto'], Json),
         HTTP_SUCCESS);
