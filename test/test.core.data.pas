@@ -2388,6 +2388,11 @@ type
   TSimpleEnum = (enTest, enTest2);
   TEnumSet = set of TSimpleEnum;
 
+  TEnumJsonTest = packed record
+    Kind: TSimpleEnum;
+    Count: integer;
+  end;
+
   // validate enums and sets with setter methods
   TSimpleExample = class(TSynPersistent)
   private
@@ -3032,8 +3037,26 @@ var
   var
     x1, x2: TSimpleExample;
     j: RawUtf8;
+    rec: TEnumJsonTest;
+    doc: TDocVariantData;
+    kind: PDocVariantData;
     ok: boolean;
   begin
+    Rtti.RegisterType(TypeInfo(TSimpleEnum));
+    Rtti.RegisterFromText(TypeInfo(TEnumJsonTest), 'Kind:TSimpleEnum Count:integer');
+    rec.Kind := enTest2;
+    rec.Count := 7;
+    SaveJson(rec, TypeInfo(TEnumJsonTest), TEXTWRITEROPTIONS_MUSTACHE, j);
+    CheckEqual(j, '{Kind:{"Test2":true},Count:7}', 'issue #1076');
+    if Check(doc.InitJsonInPlace(pointer(j), JSON_FAST_FLOAT) <> nil) then
+    begin
+      CheckEqual(doc.Count, 2);
+      if Check(doc.GetValueIndex('Count') >= 0) then
+        CheckEqual(doc.I['Count'], 7);
+      if Check(doc.GetDocVariantByPath('Kind', kind)) then
+        Check(kind^.B['Test2']);
+    end;
+    Rtti.RegisterFromText(TypeInfo(TEnumJsonTest), '');
     x1 := TSimpleExample.Create;
     x2 := TSimpleExample.Create;
     try

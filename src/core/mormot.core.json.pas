@@ -5868,7 +5868,11 @@ begin
   begin
     PS := c^.EnumInfo^.GetEnumNameOrd(Data^);
     if twoEnumSetsAsBooleanInRecord in Ctxt.W.CustomOptions then
-      Ctxt.AddShortBoolean(PS, true)
+    begin
+      Ctxt.W.BlockBegin('{', Ctxt.Options);
+      Ctxt.AddShortBoolean(PS, true);
+      Ctxt.W.BlockEnd('}', Ctxt.Options);
+    end
     else
       Ctxt.AddShortEnum(PS); // may trim left
     if woHumanReadableEnumSetAsComment in Ctxt.Options then
