@@ -5492,6 +5492,9 @@ begin
     Check(p.Start('sleep 30 & echo $!; sleep 30'), 'terminate');
     bg := ReadFirstLinePid(p);
     Check(ProcessExists(bg), 'terminate probe'); // validate ProcessExists()
+    // a shell (e.g. Android mksh) and its forked children may catch and lose a
+    // SIGTERM received before execve() of both sleep commands: let them start
+    SleepHiRes(100);
     start := GetTickCount64;
     Check(p.Terminate(5000), 'terminate');
     CheckUtf8(GetTickCount64 - start < 3000, 'terminate delay');
