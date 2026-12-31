@@ -97,7 +97,7 @@ libssl.so
 ```
 
 `test/android/mormot2tests.deployproj` packages both files into the APK
-`lib/arm64-v8a` folder, next to `libsqlite.so`. The build script
+`lib/arm64-v8a` folder. The build script
 `test/android/build.cmd` checks that they exist before invoking MSBuild. See
 [`ANDROID-README.md`](../test/android/ANDROID-README.md) for all native library
 requirements.
