@@ -106,6 +106,8 @@ type
     procedure SharedTransactionCommitFailure;
     /// NewStatementPrepared() cache after a connection lost without Disconnect
     procedure StatementCacheLostConnection;
+    /// never retry a statement on a lost transaction
+    procedure StatementLostTransaction;
     /// ReleaseRows should close the SQLite3 cursor of a cached statement
     procedure ReleaseRows;
     /// split an external BATCH DELETE and clear the associated references
@@ -240,7 +242,7 @@ type
   protected
     procedure CacheChanged(Sender: TObject);
   public
-    Lost: boolean;
+    Lost, LoseOnNewStatement: boolean;
     Created, Destroyed, PublishedRefCount, BoundIDs: integer;
     procedure WatchCachePublication;
     function IsConnected: boolean; override;
@@ -318,6 +320,12 @@ end;
 
 function TSqlDBSQLite3ConnectionLost.NewStatement: TSqlDBStatement;
 begin
+  if LoseOnNewStatement then
+  begin
+    LoseOnNewStatement := false;
+    Lost := true;
+    raise ESynLogSilent.Create('forced connection loss');
+  end;
   Lost := false; // as TSqlDBZeosConnection.NewStatement reconnects
   inc(Created);
   result := TSqlDBSQLite3StatementCounted.Create(self);
@@ -2307,6 +2315,69 @@ begin
     end;
   finally
     props.Free;
+  end;
+end;
+
+procedure TTestExternalDatabase.StatementLostTransaction;
+var
+  props: TSqlDBSQLite3ConnectionProperties;
+  conn: TSqlDBSQLite3ConnectionLost;
+  stmt: ISqlDBStatement;
+  raised: TClass;
+
+  procedure Reconnect;
+  begin
+    stmt := conn.NewStatementPrepared('select 1', true, true);
+    Check(stmt <> nil, 'next independent statement reconnects');
+    stmt := nil;
+  end;
+
+begin
+  props := TSqlDBSQLite3ConnectionPropertiesLost.Create(
+    SQLITE_MEMORY_DATABASE_NAME, '', '', '');
+  TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+  try
+    props.ReconnectAfterConnectionError := true;
+    conn := props.NewConnection as TSqlDBSQLite3ConnectionLost;
+    try
+      conn.Connect;
+      conn.StartTransaction;
+      conn.LoseOnNewStatement := true;
+      raised := nil;
+      try
+        stmt := conn.NewStatementPrepared('select 1', true, true);
+      except
+        on E: Exception do
+          raised := E.ClassType;
+      end;
+      Check(raised = ESynLogSilent, 'issue #1010: original error');
+      Check(stmt = nil, 'no retry');
+      stmt := nil;
+      CheckEqual(conn.TransactionCount, 0, 'lost transaction reset');
+      Check(not conn.IsConnected);
+      Reconnect;
+      conn.StartTransaction;
+      conn.LoseOnNewStatement := true;
+      stmt := conn.NewStatementPrepared('select 2', true, false);
+      Check(stmt = nil, 'non-raising path');
+      stmt := nil;
+      Check(conn.LastErrorException = ESynLogSilent);
+      Check(not conn.IsConnected);
+      Reconnect;
+      conn.StartTransaction;
+      conn.Lost := true; // already lost before entering NewStatementPrepared
+      stmt := conn.NewStatementPrepared('select 3', true, false);
+      Check(stmt = nil, 'no implicit reconnect');
+      stmt := nil;
+      CheckEqual(conn.TransactionCount, 0);
+      Reconnect;
+    finally
+      stmt := nil;
+      conn.Free;
+    end;
+  finally
+    props.Free;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := false;
   end;
 end;
 

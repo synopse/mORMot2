@@ -1530,6 +1530,7 @@ type
     /// intercept connection errors at statement preparation and try to reconnect
     // - i.e. detect TSqlDBConnection.LastErrorWasAboutConnection in
     // TSqlDBConnection.NewStatementPrepared
+    // - never retry a statement belonging to a lost transaction
     // - warning: no connection shall still be used on the background (e.g. in
     // multi-threaded applications), or some unexpected issues may occur - see
     // AcquireExecutionMode[] recommendations in ConnectionTimeOutMinutes
@@ -7296,7 +7297,12 @@ begin
     fExpectResults := ExpectResults;
     if (fConnection <> nil) and
        not fConnection.IsConnected then
+    begin
+      if fConnection.InTransaction then
+        ESqlDBException.RaiseUtf8('%: connection lost during transaction',
+          [fConnection]);
       fConnection.Connect;
+    end;
   finally
     Connection.InternalProcess(speNonActive);
   end;
@@ -7646,7 +7652,7 @@ function TSqlDBConnection.NewStatementPrepared(const aSql: RawUtf8;
   AllowReconnect: boolean): ISqlDBStatement;
 var
   stmt: TSqlDBStatement;
-  iscacheable, tocache: boolean;
+  iscacheable, tocache, wasintransaction: boolean;
   ndx, altern: integer;
   cachedsql: RawUtf8;
 
@@ -7659,6 +7665,9 @@ var
     try
       InternalProcess(speActive);
       try
+        if wasintransaction and
+           not IsConnected then // NewStatement/Prepare may reconnect implicitly
+          ESqlDBException.RaiseUtf8('%: connection lost during transaction', [self]);
         stmt := NewStatement;
         if iscacheable then
           include(stmt.fCache, scPossible);
@@ -7706,6 +7715,17 @@ var
         result := nil;
         ExceptionUtf8(E, fErrorMessage);
         fErrorException := PPointer(E)^;
+        if wasintransaction and
+           (LastErrorWasAboutConnection or
+            not IsConnected) then
+          // invalidate the lost transaction, never prepare on a new session
+          try
+            Disconnect;
+          except
+            on cleanup: Exception do
+              SynDBLog.Add.Log(sllWarning, 'NewStatementPrepared: disconnect failed %',
+                [cleanup], self);
+          end;
         if doraise then
           raise;
       end;
@@ -7716,6 +7736,7 @@ begin
   result := nil;
   fErrorMessage := '';
   fErrorException := nil;
+  wasintransaction := false;
   if length(aSql) < 5 then
     exit;
   // statements prepared on a lost connection are invalid: e.g. Zeos clears
@@ -7806,9 +7827,11 @@ begin
   if fProperties.ReconnectAfterConnectionError and
      AllowReconnect then
   begin
-    TryPrepare({doraise=}false);
-    if result <> nil then
-      exit; // success
+    wasintransaction := InTransaction;
+    TryPrepare({doraise=}wasintransaction and RaiseExceptionOnError);
+    if wasintransaction or
+       (result <> nil) then
+      exit; // never retry a statement belonging to a transaction
     if LastErrorWasAboutConnection then
     try
       SynDBLog.Add.Log(sllDB, 'NewStatementPrepared: reconnect after %',
