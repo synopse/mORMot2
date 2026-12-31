@@ -7150,15 +7150,13 @@ begin
     if (c = #0) or
        (c = '?') then
       break;
-    if (c = '''') and
-       (P[1] <> '''') then
+    if c = '''' then
     begin
-      repeat // ignore ? inside ' quotes
+      repeat // ignore ? inside ' quotes (doubled quotes = adjacent strings)
         inc(P);
         c := P^;
       until (c = #0) or
-            ((c = '''') and
-             (P[1] <> ''''));
+            (c = '''');
       if c = #0 then
         break;
     end;

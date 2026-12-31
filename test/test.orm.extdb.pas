@@ -98,6 +98,8 @@ type
     procedure DBPropertiesPersistence;
     /// NewStatementPrepared() when NewStatement itself raises an exception
     procedure NewStatementFailure;
+    /// handle doubled SQL quotes when inlining parameters
+    procedure SqlInlinedQuotes;
     /// EngineLockedNextID() when 'select max(ID)' fails (e.g. connection lost)
     procedure NextIDSelectMaxFailure;
     /// SharedTransaction() when the actual Commit fails
@@ -105,7 +107,7 @@ type
     /// NewStatementPrepared() cache after a connection lost without Disconnect
     procedure StatementCacheLostConnection;
     /// ReleaseRows should close the SQLite3 cursor of a cached statement
-    procedure SQLite3ReleaseRows;
+    procedure ReleaseRows;
     /// split an external BATCH DELETE and clear the associated references
     procedure BatchDelete;
     /// initialize needed RESTful client (and server) instances
@@ -1776,6 +1778,43 @@ begin
   end;
 end;
 
+procedure TTestExternalDatabase.SqlInlinedQuotes;
+var
+  props: TSqlDBSQLite3ConnectionProperties;
+  stmt: ISqlDBStatement;
+  level: TSynLogLevels;
+
+  procedure Test(const sql, expected: RawUtf8);
+  begin
+    stmt := props.NewThreadSafeStatementPrepared(sql, true);
+    if CheckFailed(stmt <> nil) then
+      exit;
+    stmt.BindTextU(1, 'first');
+    stmt.BindTextU(2, 'second');
+    CheckEqual(stmt.Instance.SqlWithInlinedParams, expected, 'issue #1003');
+    stmt := nil;
+  end;
+
+begin
+  level := SynDBLog.Family.Level;
+  SynDBLog.Family.Level := level + [sllSQL];
+  props := nil;
+  try
+    props := TSqlDBSQLite3ConnectionProperties.Create(
+      SQLITE_MEMORY_DATABASE_NAME, '', '', '');
+    Test('select '''' as e, ? as a, ? as b',
+      'select '''' as e, ''first'' as a, ''second'' as b');
+    Test('select ''it''''s ?'' as e, ?, ?',
+      'select ''it''''s ?'' as e, ''first'', ''second''');
+    Test('select '''' as e, ?, '''' as f, ?',
+      'select '''' as e, ''first'', '''' as f, ''second''');
+  finally
+    stmt := nil;
+    props.Free;
+    SynDBLog.Family.Level := level;
+  end;
+end;
+
 procedure TTestExternalDatabase.NewStatementFailure;
 var
   props: TSqlDBConnectionProperties;
@@ -1843,7 +1882,7 @@ begin
 end;
 {$endif USEIBX}
 
-procedure TTestExternalDatabase.SQLite3ReleaseRows;
+procedure TTestExternalDatabase.ReleaseRows;
 var
   props: TSqlDBSQLite3ConnectionProperties;
   rows: ISqlDBRows;
