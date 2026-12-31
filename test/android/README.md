@@ -9,7 +9,9 @@ these ARM64 files in `../../static/arm64-v8a`:
 
 - `libcrypto.so` (OpenSSL 3.x)
 - `libssl.so` (OpenSSL 3.x)
-- `libsqlite.so`
+
+SQLite3 is statically linked from `../../static/aarch64-android/sqlite3.o`, as
+included in the mORMot 2 static archive.
 
 Those native binaries are local dependencies in this repository's ignored
 `static` directory. See [ANDROID-README.md](ANDROID-README.md) for their

@@ -1,14 +1,6 @@
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
     <Import Condition="Exists('$(BDS)\bin\CodeGear.Deployment.targets')" Project="$(BDS)\bin\CodeGear.Deployment.targets"/>
     <ItemGroup Condition="'$(Platform)'=='Android64'">
-        <DeployFile Include="..\..\static\arm64-v8a\libsqlite.so">
-            <RemoteDir>$(MSBuildProjectName)\library\lib\arm64-v8a\</RemoteDir>
-            <RemoteName>libsqlite.so</RemoteName>
-            <DeployClass>File</DeployClass>
-            <Operation>1</Operation>
-            <Overwrite>True</Overwrite>
-            <Required>True</Required>
-        </DeployFile>
         <DeployFile Include="..\..\static\arm64-v8a\libcrypto.so">
             <RemoteDir>$(MSBuildProjectName)\library\lib\arm64-v8a\</RemoteDir>
             <RemoteName>libcrypto.so</RemoteName>
