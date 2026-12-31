@@ -3536,7 +3536,7 @@ type
   TFileStreamNoWriteError = class(TFileStreamEx)
   public
     /// open for writing, potentially with alternate unlocked file names
-    // - use fmCreate if aFileName does not exists, or fmOpenWrite otherwise
+    // - atomically open or create the file without truncating existing content
     // - on error, will try up to aAliases alternate '<filename>-locked<#>.<ext>'
     constructor CreateAndRenameIfLocked(
       var aFileName: TFileName; aAliases: integer = 3);
@@ -8463,7 +8463,7 @@ var
 
   function CanOpenWrite: boolean;
   begin
-    h := FileOpen(aFileName, fmOpenReadWrite or fmShareRead);
+    h := FileOpenOrCreateForLog(aFileName);
     result := ValidHandle(h);
     if not result then
       err := GetLastSystemError;
@@ -8473,27 +8473,24 @@ begin // used e.g. by TSynLog.CreateLogWriter
   h := INVALID_HANDLE_VALUE;
   err := seSuccess;
   if not CanOpenWrite then
-    if FileExists(aFileName) then
+  begin
+    fn := aFileName; // keep original file name for locked ChangeFileExt()
+    ext := ExtractExt(aFileName);
+    for retry := 1 to aAliases do
     begin
-      fn := aFileName; // keep original file name for locked ChangeFileExt()
-      ext := ExtractExt(aFileName);
-      for retry := 1 to aAliases do
+      if err = seBusy then
       begin
-        if err = seBusy then
-        begin
-          // file was locked: wait a little for a background process and retry
-          SleepHiRes(50);
-          if CanOpenWrite then
-            break;
-        end;
-        // file can't be opened: try '<filename>-locked<#>.<ext>' alternatives
-        aFileName := ChangeFileExt(fn, '-locked' + IntToStr(retry) + ext);
+        // file was locked: wait a little for a background process and retry
+        SleepHiRes(50);
         if CanOpenWrite then
           break;
       end;
-    end
-    else
-      h := FileCreate(aFileName, fmShareRead); // likely to raise EOSException
+      // try opening or creating '<filename>-locked<#>.<ext>'
+      aFileName := ChangeFileExt(fn, '-locked' + IntToStr(retry) + ext);
+      if CanOpenWrite then
+        break;
+    end;
+  end;
   CreateFromHandle(h, aFileName); // raise EOSException on invalid h
 end;
 

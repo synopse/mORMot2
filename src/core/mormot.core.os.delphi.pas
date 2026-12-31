@@ -148,6 +148,9 @@ const
   O_RDONLY          = O_RDONLY;
   O_WRONLY          = O_WRONLY;
   O_RDWR            = O_RDWR;
+  O_CREAT           = Posix.Fcntl.O_CREAT;
+  LOCK_EX           = 2;
+  LOCK_NB           = 4;
   O_NONBLOCK        = O_NONBLOCK;
   SEEK_CUR          = SEEK_CUR;
   FIONREAD          = FIONREAD;
@@ -229,7 +232,9 @@ function fprename(old, new: PAnsiChar): cint;
 function fpsymlink(old, new: PAnsiChar): cint;
 function fprmdir(path: PAnsiChar): cint;
 function fpchmod(path: PAnsiChar; mode: cint): cint;
-function fpopen(path: PAnsiChar; mode: cint): cint;
+function fpopen(path: PAnsiChar; mode: cint): cint; overload;
+function fpopen(path: PAnsiChar; flags, mode: cint): cint; overload;
+function fpflock(fd, operation: cint): cint; cdecl;
 function fpwrite(fd: cint; buf: pointer; n: PtrInt): PtrInt;
 function fpread(fd: cint; buf: pointer; n: PtrInt): PtrInt;
 function fpioctl(fd, ndx: cint; data: pointer): cint;
@@ -727,6 +732,14 @@ function fpopen(path: PAnsiChar; mode: cint): cint;
 begin
   result := __open(path, mode);
 end;
+
+function fpopen(path: PAnsiChar; flags, mode: cint): cint;
+begin
+  result := __open(path, flags, mode);
+end;
+
+function fpflock(fd, operation: cint): cint; cdecl;
+  external clib name 'flock';
 
 function fpwrite(fd: cint; buf: pointer; n: PtrInt): PtrInt;
 begin

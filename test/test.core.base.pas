@@ -1406,11 +1406,49 @@ begin
 end;
 
 procedure TTestCoreBase.Files;
+
+  procedure LogFileAliases;
+  var
+    fn, alias, expected: TFileName;
+    first, second: TFileStreamNoWriteError;
+    a, b: AnsiChar;
+  begin
+    fn := TemporaryFileName(WorkDir, 'log-lock-test', 'log');
+    expected := ChangeFileExt(fn, '-locked1.log');
+    first := nil;
+    second := nil;
+    a := 'a';
+    b := 'b';
+    try
+      alias := fn;
+      first := TFileStreamNoWriteError.CreateAndRenameIfLocked(alias);
+      Check(alias = fn);
+      first.WriteBuffer(a, 1);
+      alias := fn;
+      second := TFileStreamNoWriteError.CreateAndRenameIfLocked(alias, 1);
+      Check(alias = expected, 'issue #1032');
+      second.WriteBuffer(b, 1);
+      FreeAndNil(second);
+      FreeAndNil(first);
+      Check(StringFromFile(fn) = 'a');
+      Check(StringFromFile(expected) = 'b');
+      alias := fn;
+      first := TFileStreamNoWriteError.CreateAndRenameIfLocked(alias);
+      CheckEqual(first.Size, 1, 'no truncation');
+    finally
+      second.Free;
+      first.Free;
+      DeleteFile(expected);
+      DeleteFile(fn);
+    end;
+  end;
+
 var
   src, dst, bak, lnk: TFileName;
   h: THandle;
   t: TUnixTime;
 begin
+  LogFileAliases;
   src := TemporaryFileName(WorkDir, 'replace-file-test');
   dst := src + '.dst';
   bak := dst + '.bak';

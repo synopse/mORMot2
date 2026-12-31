@@ -1997,6 +1997,32 @@ begin
   end;
 end;
 
+// open/create without truncation, then take an exclusive non-blocking lock
+function FileOpenOrCreateForLog(const aFileName: TFileName): THandle;
+var
+  err: integer;
+  {$ifdef UNICODE}
+  tmp: TFNTemp;
+  {$endif UNICODE}
+begin
+  if aFileName = '' then
+  begin
+    result := INVALID_HANDLE_VALUE;
+    exit;
+  end;
+  result := FpOpen(
+    {$ifdef UNICODE}PosixFN(aFileName, tmp){$else}pointer(aFileName){$endif},
+    O_RDWR or O_CREAT, S_IRUSR or S_IWUSR or S_IRGRP or S_IROTH);
+  if ValidHandle(result) and
+     (FpFlock(result, LOCK_EX or LOCK_NB) <> 0) then
+  begin
+    err := fpgeterrno;
+    FpClose(result);
+    fpseterrno(err); // preserve the lock error
+    result := INVALID_HANDLE_VALUE;
+  end;
+end;
+
 procedure StatTimeMS(const st: TStat; out time: TUnixMSTime); inline;
 begin // no local conversion needed
   time := QWord(st.st_mtime) * MilliSecsPerSec +
