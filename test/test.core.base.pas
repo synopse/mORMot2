@@ -15360,20 +15360,40 @@ procedure TTestCoreBase.Debugging;
     info: TProcessInfo;
     idl, krn, usr: single;
     i, k, u: Int64;
+    {$ifdef OSWINDOWS}
+    i2, k2, u2, firstmax, secondmin: Int64;
+    valid: boolean;
+    {$endif OSWINDOWS}
   begin
     if not RetrieveSystemTimes(i, k, u) then
       exit; // no system monitoring API on this system
     info.Init;
     {$ifdef OSWINDOWS}
-    Check(info.Start, 'start1'); // PerSystem() needs two Start calls on Windows
-    SleepHiRes(50);
-    Check(info.Start, 'start2');
+    Check(info.Start, 'start1'); // first sample is since boot
+    Check(RetrieveSystemTimes(i2, k2, u2), 'after start1');
+    firstmax := k2 + u2;
     {$endif OSWINDOWS}
     Check(info.PerSystem(idl, krn, usr), 'persystem');
     CheckSame(idl + krn + usr, 100, 0.01, 'sum');
-    {$ifndef OSWINDOWS}
-    // on POSIX, returns the values since boot: KernelTime includes IdleTime
-    CheckSame(idl, (i * 100) / (k + u), 1, 'idle');
+    // values since boot: KernelTime includes IdleTime
+    CheckSame(idl, (i * 100.0) / (k + u), 1, 'idle');
+    {$ifdef OSWINDOWS}
+    CheckSame(krn, ((k - i) * 100.0) / (k + u), 1, 'kernel');
+    CheckSame(usr, (u * 100.0) / (k + u), 1, 'user');
+    Check(RetrieveSystemTimes(i2, k2, u2), 'before start2');
+    secondmin := k2 + u2;
+    Check(info.Start, 'start2'); // no wait: the counters may be unchanged
+    valid := info.PerSystem(idl, krn, usr);
+    Check(RetrieveSystemTimes(i2, k2, u2), 'system times2');
+    // independent snapshots bound the interval actually measured by Start
+    if secondmin > firstmax then
+      Check(valid, 'elapsed tick')
+    else if (i2 = i) and (k2 = k) and (u2 = u) then
+      Check(not valid, 'same tick');
+    if valid then
+      CheckSame(idl + krn + usr, 100, 0.01, 'sum2')
+    else
+      Check((idl = 0) and (krn = 0) and (usr = 0), 'no cpu tick');
     {$endif OSWINDOWS}
   end;
 
