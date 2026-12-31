@@ -1893,8 +1893,6 @@ end;
 procedure TTestExternalDatabase.ReleaseRows;
 var
   props: TSqlDBSQLite3ConnectionProperties;
-  rows: ISqlDBRows;
-  i: integer;
 
   procedure Exec(const sql: RawUtf8);
   var
@@ -1910,13 +1908,14 @@ var
     Check(msg = '', msg);
   end;
 
-begin
-  // a cached SELECT whose rows were not all retrieved was still pending after
-  // ReleaseRows, so DROP TABLE (and also ALTER TABLE DROP COLUMN since SQLite3
-  // 3.55) did fail as SQLITE_LOCKED, even on another table
-  props := TSqlDBSQLite3ConnectionProperties.Create(
-    SQLITE_MEMORY_DATABASE_NAME, '', '', '');
-  try
+  procedure DoTests;
+  var
+    rows: ISqlDBRows;
+    i: integer;
+  begin
+    // a cached SELECT whose rows were not all retrieved was still pending after
+    // ReleaseRows, so DROP TABLE (and also ALTER TABLE DROP COLUMN since SQLite3
+    // 3.55) did fail as SQLITE_LOCKED, even on another table
     Exec('CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT)');
     Exec('CREATE TABLE u(id INTEGER PRIMARY KEY)');
     Exec('INSERT INTO t VALUES (1,''a'',''b''),(2,''c'',''d'')');
@@ -1943,8 +1942,14 @@ begin
     finally
       TSynLog.Family.ExceptionIgnoreCurrentThread := false;
     end;
+  end;
+
+begin
+  props := TSqlDBSQLite3ConnectionProperties.Create(
+    SQLITE_MEMORY_DATABASE_NAME, '', '', '');
+  try
+    DoTests; // local sub-procedure to ensure all local interfaces are cleared
   finally
-    rows := nil;
     props.Free;
   end;
 end;
