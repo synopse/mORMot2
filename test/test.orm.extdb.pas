@@ -1884,7 +1884,8 @@ begin
         rows.ReleaseRows; // no-op
         rows := nil;
       end;
-      Exec('ALTER TABLE t DROP COLUMN b');
+      if sqlite3.VersionNumber >= 3035000000 then // DROP COLUMN since 3.35
+        Exec('ALTER TABLE t DROP COLUMN b');
       Exec('DROP TABLE u');
       rows := props.Execute('select count(*) from t', []);
       Check(rows.Step, 'count');
