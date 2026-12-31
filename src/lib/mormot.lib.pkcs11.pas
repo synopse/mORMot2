@@ -2244,9 +2244,12 @@ type
     function GetRandom(Len: PtrInt): RawByteString;
     /// digitally sign a memory buffer using a supplied Private Key
     // - you must supply a mechanism - method won't setup any default parameter
+    // - a non-empty pin enables re-authentication for CKA_ALWAYS_AUTHENTICATE
+    // keys; a protected authentication path will handle PIN entry itself
+    // - an empty pin preserves the default signing behavior
     // - return the signature as a binary blob
     function Sign(Data: pointer; Len: PtrInt; PrivKey: CK_OBJECT_HANDLE;
-      var Mechanism: CK_MECHANISM): RawByteString;
+      var Mechanism: CK_MECHANISM; const pin: RawUtf8 = ''): RawByteString;
     /// decapsulate a KEM ciphertext to a temporary extractable session secret
     // - requires the PKCS#11 v3.2 interface and a token allowing CKA_VALUE
     // - the temporary object is destroyed immediately, even on failure
@@ -4353,10 +4356,14 @@ begin
 end;
 
 function TPkcs11.Sign(Data: pointer; Len: PtrInt; PrivKey: CK_OBJECT_HANDLE;
-  var Mechanism: CK_MECHANISM): RawByteString;
+  var Mechanism: CK_MECHANISM; const pin: RawUtf8): RawByteString;
 var
   reslen: CK_ULONG;
-  empty: byte;
+  empty, auth: byte;
+  attr: CK_ATTRIBUTE;
+  rv: CK_RVULONG;
+  info: CK_TOKEN_INFO;
+  protectedpath: boolean;
 begin
   FastAssignNew(result);
   if (Len < 0) or
@@ -4368,7 +4375,37 @@ begin
   if Data = nil then
     Data := @empty; // pure ML-DSA can sign an empty message
   EnsureSession('Sign');
+  auth := 0;
+  protectedpath := false;
+  if pin <> '' then
+  begin
+    attr._type := ToULONG(CKA_ALWAYS_AUTHENTICATE);
+    attr.pValue := @auth;
+    attr.ulValueLen := SizeOf(auth);
+    rv := fC.GetAttributeValue(fSession, PrivKey, @attr, 1);
+    if rv = CKR_INVALID then
+      auth := 0 // older PKCS#11 libraries may not support this attribute
+    else
+    begin
+      Check(rv, 'GetAttributeValue');
+      if (attr.ulValueLen <> SizeOf(auth)) or
+         (auth > 1) then
+        Check(ToULONG(CKR_ATTRIBUTE_VALUE_INVALID), 'GetAttributeValue');
+      if auth <> 0 then
+      begin
+        Check(fC.GetTokenInfo(fSessionSlot, info), 'GetTokenInfo');
+        protectedpath := CKF_PROTECTED_AUTHENTICATION_PATH in
+          CKT_FLAGS(cardinal(info.flags));
+      end;
+    end;
+  end;
   Check(fC.SignInit(fSession, Mechanism, PrivKey), 'SignInit');
+  if auth <> 0 then
+    if protectedpath then
+      Check(fC.Login(fSession, CKU_CONTEXT_SPECIFIC, nil, 0), 'ContextLogin')
+    else
+      Check(fC.Login(fSession, CKU_CONTEXT_SPECIFIC,
+        pointer(pin), length(pin)), 'ContextLogin');
   Check(fC.Sign(fSession, Data, Len, nil, reslen), 'Sign');
   SetLength(result, reslen);
   Check(fC.Sign(fSession, Data, Len, pointer(result), reslen), 'Sign');
