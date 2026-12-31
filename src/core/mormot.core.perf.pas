@@ -3752,8 +3752,10 @@ var
 begin
   inherited Create; // may have been overriden
   fProcesses.Init(TypeInfo(TSystemUseProcessDynArray), fProcess);
-  if not RetrieveSystemTimes(it, kt, ut) and
-     not fProcessInfo.Init then // e.g. /proc/stat is denied on Android
+  if not RetrieveSystemTimes(it, kt, ut)
+     {$ifdef OSANDROID}
+     and not fProcessInfo.Init // /proc/stat may be denied
+     {$endif OSANDROID} then
     exit; // no system monitoring API, e.g. on oldest Windows
   if aHistoryDepth <= 0 then
     aHistoryDepth := 1;

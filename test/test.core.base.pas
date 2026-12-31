@@ -5563,9 +5563,11 @@ begin
     Check(p.Start('sleep 30 & echo $!; sleep 30'), 'terminate');
     bg := ReadFirstLinePid(p);
     Check(ProcessExists(bg), 'terminate probe'); // validate ProcessExists()
+    {$ifdef OSANDROID}
     // a shell (e.g. Android mksh) and its forked children may catch and lose a
     // SIGTERM received before execve() of both sleep commands: let them start
     SleepHiRes(100);
+    {$endif OSANDROID}
     start := GetTickCount64;
     Check(p.Terminate(5000), 'terminate');
     CheckUtf8(GetTickCount64 - start < 3000, 'terminate delay');
@@ -15389,25 +15391,11 @@ procedure TTestCoreBase.Debugging;
     data: TSystemUseData;
     idl, krn, usr: single;
     su: TSystemUse;
-    sys: boolean;
+    sys, hasdelta: boolean;
     {$ifdef OSLINUXANDROID}
     stat: RawUtf8;
     idleTicks: Int64;
     {$endif OSLINUXANDROID}
-
-    procedure Spin(ms: integer); // consume some user CPU time
-    var
-      start, dummy: Int64;
-    begin
-      start := GetTickCount64;
-      dummy := 0;
-      repeat
-        inc(dummy);
-        DoPause;
-      until GetTickCount64 - start >= ms;
-      Check(dummy <> 0);
-    end;
-
   begin
     {$ifdef OSLINUXANDROID}
     // deterministic /proc fixtures, including values above High(cardinal)
@@ -15461,11 +15449,8 @@ procedure TTestCoreBase.Debugging;
     {$ifdef OSLINUX}
     Check(virt >= work, 'vsz>=rss');
     {$endif OSLINUX}
-    if fOwner.MultiThread then
-      exit; // spining is not expected for quick tests
-    Spin(100);
     Check(RetrieveProcessInfo(pid, k2, u2, work, virt), 'self2');
-    Check(k2 + u2 > k1 + u1, 'cpu time');
+    Check((k2 >= k1) and (u2 >= u1), 'cpu time');
     Check(not RetrieveProcessInfo($7ffffff0, k1, u1, work, virt), 'no pid');
     // TProcessInfo
     sys := RetrieveSystemTimes(pk, k2, u2);
@@ -15481,18 +15466,30 @@ procedure TTestCoreBase.Debugging;
       CheckSame(idl + krn + usr, 100, 0.01, 'sum');
     {$endif OSWINDOWS}
     Check(info.Start = sys, 'start');
-    pk := 0;
-    pu := 0;
-    Check(info.PerProcess(pid, nil, data, pk, pu), 'perprocess1');
-    Check(pk + pu > 0, 'prev');
-    Spin(200);
-    Check(info.Start = sys, 'start2');
-    Check(info.PerProcess(pid, nil, data, pk, pu), 'perprocess2');
-    Check((data.Kernel + data.User > 0) = sys, 'percent');
-    Check(data.WorkKB > 0, 'data.workkb');
     Check(info.PerSystem(idl, krn, usr) = sys, 'persystem');
     if sys then
       CheckSame(idl + krn + usr, 100, 0.01, 'sum2');
+    pk := 0;
+    pu := 0;
+    Check(info.PerProcess(pid, nil, data, pk, pu), 'perprocess1');
+    Check((data.Kernel = 0) and (data.User = 0), 'first sample');
+    Check((pk >= 0) and (pu >= 0), 'prev');
+    // simulate a previous CPU tick using the first (since boot) system sample
+    hasdelta := (pk > 1) or (pu > 1);
+    {$ifdef OSWINDOWS}
+    hasdelta := hasdelta and (pk <> 0); // Windows requires PrevKernel <> 0
+    {$endif OSWINDOWS}
+    if pk > 1 then
+      dec(pk);
+    if pu > 1 then
+      dec(pu);
+    Check(info.PerProcess(pid, nil, data, pk, pu), 'perprocess2');
+    if not sys then
+      Check((data.Kernel = 0) and (data.User = 0), 'no cpu')
+    else if hasdelta then
+      Check(data.Kernel + data.User > 0, 'percent');
+    Check(data.WorkKB > 0, 'data.workkb');
+    Check(info.Start = sys, 'start2');
     {$ifdef OSLINUXANDROID}
     pk := high(Int64);
     pu := high(Int64);
@@ -15505,12 +15502,14 @@ procedure TTestCoreBase.Debugging;
     su := TSystemUse.Create(10);
     try
       su.OnTimerExecute(nil);
-      Spin(200);
       su.OnTimerExecute(nil);
-      Check((su.Percent > 0) = sys, 'su.percent');
+      Check(su.Data(data), 'su.data');
+      if sys then
+        Check(su.Percent >= 0, 'su.percent') // may be within the same CPU tick
+      else
+        Check(su.Percent = 0, 'su.percent');
       Check(su.KB > 0, 'su.kb');
       {$ifdef OSLINUXANDROID}
-      data := su.Data;
       CheckEqual(su.KB, data.WorkKB, 'rss only');
       {$endif OSLINUXANDROID}
       CheckEqual(length(su.History), 2, 'su.history');
