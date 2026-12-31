@@ -854,6 +854,7 @@ type
   // - you should execute BackgroundExecute on a regular pace (e.g. every second)
   // to gather low-level CPU and RAM information for the given set of processes
   // - is able to keep an history of latest sample values
+  // - on Android, CPU usage stays at 0 if /proc/stat access is denied by the OS
   // - use Current class function to access a process-wide instance
   TSystemUse = class(TObjectRWLightLock)
   protected
@@ -3713,9 +3714,14 @@ var
 begin
   if (self = nil) or
      (fProcess = nil) or
-     (fHistoryDepth = 0) or
-     not fProcessInfo.Start then
+     (fHistoryDepth = 0) then
     exit;
+  {$ifdef OSANDROID}
+  fProcessInfo.Start; // if /proc/stat is denied: CPU = 0 but RAM is available
+  {$else}
+  if not fProcessInfo.Start then
+    exit;
+  {$endif OSANDROID}
   fTimer := Sender;
   now := NowUtc;
   fSafe.WriteLock;
@@ -3746,8 +3752,9 @@ var
 begin
   inherited Create; // may have been overriden
   fProcesses.Init(TypeInfo(TSystemUseProcessDynArray), fProcess);
-  if not RetrieveSystemTimes(it, kt, ut) then
-    exit; // no system monitoring API on Linux or oldest Windows
+  if not RetrieveSystemTimes(it, kt, ut) and
+     not fProcessInfo.Init then // e.g. /proc/stat is denied on Android
+    exit; // no system monitoring API, e.g. on oldest Windows
   if aHistoryDepth <= 0 then
     aHistoryDepth := 1;
   fHistoryDepth := aHistoryDepth;

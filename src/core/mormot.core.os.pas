@@ -4119,6 +4119,7 @@ function RetrieveProcessInfo(PID: cardinal; out KernelTime, UserTime: Int64;
 /// return the system-wide time usage information
 // - under Windows, is a wrapper around GetSystemTimes() kernel API call
 // - will use /proc/stat on Linux, or kern.cp_time sysctl on BSD
+// - returns false on Android, if /proc/stat access is denied to applications
 // - returned KernelTime includes IdleTime, as with GetSystemTimes() WinAPI
 // - on Linux, IdleTime includes iowait and steal (CPU unavailable to the guest),
 // and KernelTime also accounts for irq and softirq; guest is already in user/nice
