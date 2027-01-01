@@ -3654,82 +3654,6 @@ begin
   result := StrToIntDef(tmp, GetACP);
 end;
 
-// GetTtcIndex() is used by TPdfFontTrueType.PrepareForSaving()
-
-function FindSynUnicode(const values: array of SynUnicode;
-  const value: SynUnicode): PtrInt;
-begin
-  for result := 0 to high(values) do
-    if values[result] = value then
-      exit;
-  result := -1;
-end;
-
-// Looks up ttcIndex from list of font names in known ttc font collections.
-// For some locales, the lookup may fail
-// result must not be greater than FontCount-1
-function GetTtcIndex(const FontName: RawUtf8; var TtcIndex: word;
-  FontCount: LongWord): boolean;
-const
-  // lowercased Font names for Simpl/Trad Chinese, Japanese, Korean locales
-  BATANG_KO       = #48148#53461;
-  BATANGCHE_KO    = BATANG_KO + #52404;
-  GUNGSUH_KO      = #44417#49436;
-  GUNGSUHCHE_KO   = GUNGSUH_KO + #52404;
-  GULIM_KO        = #44404#47548;
-  GULIMCHE_KO     = GULIM_KO + #52404;
-  DOTUM_KO        = #46027#50880;
-  DOTUMCHE_KO     = DOTUM_KO + #52404;
-  MINGLIU_CH      = #32048#26126#39636;
-  PMINGLIU_CH     = #26032 + MINGLIU_CH;
-  MINGLIU_HK_CH   = MINGLIU_CH  + '_hkscs';
-  MINGLIU_XB_CH   = MINGLIU_CH  + '-extb';
-  PMINGLIU_XB_CH  = PMINGLIU_CH + '-extb';
-  MINGLIU_XBHK_CH = MINGLIU_CH  + '-extb_hkscs';
-  MSGOTHIC_JA     = #65357#65363#32#12468#12471#12483#12463;
-  MSPGOTHIC_JA    = #65357#65363#32#65328#12468#12471#12483#12463;
-  MSMINCHO_JA     = #65357#65363#32#26126#26397;
-  MSPMINCHO_JA    = #65357#65363#32#65328#26126#26397;
-  SIMSUN_CHS      = #23435#20307;
-  NSIMSUN_CHS     = #26032#23435#20307;
-var
-  lcfn: SynUnicode;
-begin
-  result := true;
-  if FindPropName(['batang', 'cambria', 'gulim', 'mingliu', 'mingliu-extb',
-    'ms gothic', 'ms mincho', 'simsun'], FontName) >= 0 then
-    TtcIndex := 0
-  else if FindPropName(['batangche', 'cambria math', 'gulimche', 'pmingliu',
-    'pmingliu-extb', 'ms pgothic', 'ms pmincho', 'nsimsun'], FontName) >= 0 then
-    TtcIndex := 1
-  else if FindPropName(['gungsuh', 'dotum', 'mingliu_hkscs',
-    'mingliu_hkscs-extb', 'ms ui gothic'], FontName) >= 0 then
-    TtcIndex := 2
-  else if FindPropName(['gungsuhche', 'dotumche'], FontName) >= 0 then
-    TtcIndex := 3
-  else
-  begin
-    lcfn := LowerCaseSynUnicode(Utf8ToSynUnicode(FontName));
-    if FindSynUnicode([BATANG_KO, GULIM_KO, MINGLIU_CH, MINGLIU_XB_CH,
-       MSGOTHIC_JA, MSMINCHO_JA, SIMSUN_CHS], lcfn) >= 0 then
-      TtcIndex := 0
-    else if FindSynUnicode([BATANGCHE_KO, GULIMCHE_KO, MINGLIU_HK_CH,
-       PMINGLIU_XB_CH, MSPGOTHIC_JA, MSPMINCHO_JA, NSIMSUN_CHS], lcfn) >= 0 then
-      TtcIndex := 1
-    else if FindSynUnicode([GUNGSUH_KO, DOTUM_KO, MINGLIU_HK_CH,
-       MINGLIU_XBHK_CH], lcfn) >= 0 then
-      TtcIndex := 2
-    else if FindSynUnicode([GUNGSUHCHE_KO, DOTUMCHE_KO], lcfn) >= 0 then
-      TtcIndex := 3
-    else
-      result := false;
-  end;
-  if result and
-    (TtcIndex > (FontCount - 1)) then
-    result := false;
-end;
-
-
 type
   tcaRes = (
     caMoveto,
@@ -6738,6 +6662,24 @@ begin
   {%H-}PStrLen(PtrUInt(ttf) - _STRLEN)^ := PtrUInt(d) - PtrUInt(ttf); // resize
 end;
 
+// the index of the selected font in its .ttc collection, for CreateFontPackage
+// - table 0 of GetFontData() starts at this font, but TTCF_TABLE at the file
+// header: their sizes differ by the font offset, which is stored in the header
+function GetTtcIndex(DC: HDC; const Ttf: PdfString): word;
+var
+  p: PCardinalArray;
+  i: PtrInt;
+begin
+  result := 0;
+  p := pointer(Ttf);
+  if p[0] <> TTCF_TABLE then
+    exit; // a regular .ttf file
+  i := IntegerScanIndex(@p[3], MinPtrInt(bswap32(p[2]), length(Ttf) shr 2 - 3),
+    bswap32(cardinal(length(Ttf)) - windows.GetFontData(DC, 0, 0, nil, 0)));
+  if i > 0 then
+    result := i;
+end;
+
 procedure TPdfFontTrueType.PrepareForSaving;
 var
   c: AnsiChar;
@@ -6756,9 +6698,7 @@ var
   used: TSortedWordArray;
   uniflags: word;  // For CreateFontPackage
   {$endif USE_UNISCRIBE}
-  ttcIndex: word; // For CreateFontPackage
   tableTag: LongWord;
-  ttcNumFonts: LongWord;
 begin
   str := TMemoryStream.Create;
   WR := TPdfWrite.Create(fDoc, str);
@@ -6878,18 +6818,6 @@ begin
         if ttfSize <> GDI_ERROR then
         begin
           // Yes, the font is in a .ttc collection
-          // find out how many fonts are included in the collection
-          if windows.GetFontData(
-               fDoc.fDC, TTCF_TABLE, 8, @ttcNumFonts, 4) <> GDI_ERROR then
-            ttcNumFonts := bswap32(ttcNumFonts)
-          else
-            ttcNumFonts := 1;
-          // we need to find out the index of the font within the ttc collection
-          // (this is not easy, so GetTtcIndex uses lookup on known ttc fonts)
-          if (ttcNumFonts < 2) or
-             not GetTtcIndex(fDoc.fTrueTypeFonts[fTrueTypeFontsIndex - 1],
-               ttcIndex, ttcNumFonts) then
-            ttcIndex := 0;
           {$ifdef USE_UNISCRIBE}
           uniflags := TTFCFP_FLAGS_SUBSET or TTFCFP_FLAGS_TTC;
           {$endif USE_UNISCRIBE}
@@ -6901,7 +6829,6 @@ begin
           {$ifdef USE_UNISCRIBE}
           uniflags := TTFCFP_FLAGS_SUBSET;
           {$endif USE_UNISCRIBE}
-          ttcIndex := 0;
           tableTag := 0;
         end;
         if ttfSize <> GDI_ERROR then
@@ -6924,7 +6851,7 @@ begin
                 for i := 0 to count - 1 do
                   used.Add(Values[i]);
               if CreateFontPackage(pointer(ttf), ttfSize, subdata, submem,
-                subsize, uniflags, ttcIndex, TTFMFP_SUBSET, 0,
+                subsize, uniflags, GetTtcIndex(fDoc.fDC, ttf), TTFMFP_SUBSET, 0,
                 TTFCFP_MS_PLATFORMID, TTFCFP_DONT_CARE, pointer(used.Values),
                 used.Count, @lpfnAllocate, @lpfnReAllocate, @lpfnFree, nil) = 0 then
               begin

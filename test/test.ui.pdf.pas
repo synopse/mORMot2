@@ -2224,12 +2224,66 @@ end;
 
 procedure TTestUiPdf.ReducedFontSearchFields;
 {$ifndef NO_USE_UNISCRIBE}
+
+  procedure InCollection(const Name: RawUtf8); // from a .ttc file
+  const
+    TE: array[0..1] of WideChar = (WideChar($30c6), #0); // a katakana
+  var
+    pdf: TPdfDocumentAccess;
+    s: RawByteString;
+    font, loca, i: PtrInt;
+    glyph: word;
+
+    function Table(const Tag: RawByteString): PtrInt; // its position in s
+    begin
+      result := PosEx(Tag, s, font); // listed before any table content
+      if result > 0 then
+        result := font + PtrInt(bswap32(PCardinal(@s[result + 8])^));
+    end;
+
+  begin
+    pdf := TPdfDocumentAccess.Create(false, 1252);
+    try
+      if pdf.GetTrueTypeFontIndex(Name) < 0 then
+      begin
+        CheckUtf8(true, 'no %', [Name]);
+        exit;
+      end;
+      pdf.GeneratePdf15File := false;
+      pdf.CompressionMethod := cmNone;
+      pdf.EmbeddedTtf := true;
+      pdf.AddPage;
+      pdf.Canvas.SetFont(Name, 10, [], DEFAULT_CHARSET);
+      pdf.Canvas.TextOutW(20, 700, @TE);
+      s := SavedPdf(pdf);
+    finally
+      pdf.Free;
+    end;
+    // the embedded subset should have the outline of the glyph which is shown
+    i := PosEx('> Tj', s);
+    font := PosEx('stream'#10, s, PosEx('/Length1 ', s)) + 7;
+    loca := Table('loca');
+    if not Check((i > 4) and
+                 HexDisplayToBin(@s[i - 4], @glyph, SizeOf(glyph)) and
+                 (glyph <> 0) and
+                 (loca > 0), 'tables') then
+      exit;
+    i := 4;
+    if s[Table('head') + 51] = #0 then
+      i := 2; // indexToLocFormat of 16-bit offsets
+    inc(loca, glyph * i);
+    CheckUtf8(not CompareMem(@s[loca], @s[loca + i], i),
+      'outline in %', [Name]);
+  end;
+
 var
   pdf: TPdfDocument;
   s: RawByteString;
   hex: RawUtf8;
   p: integer;
 begin
+  InCollection('MS PGothic');
+  InCollection('Yu Gothic UI');
   { ReduceTTF wrote the binary search fields of ten tables whatever their
     number: Mongolian Baiti has no 'cvt ', its subset keeps nine tables }
   pdf := TPdfDocument.Create;
