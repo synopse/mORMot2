@@ -1153,7 +1153,11 @@
       {$define NOSQLITE3STATIC}
     {$ifend}
     {$define NOLIBDEFLATESTATIC}
-    {$define NOLIBQUICKJSSTATIC}
+    {$ifdef OSLINUXX64}
+      {$define LIBQUICKJSSTATIC}
+    {$else}
+      {$define NOLIBQUICKJSSTATIC}
+    {$endif OSLINUXX64}
   {$ifend}
 {$endif FPC}
 
