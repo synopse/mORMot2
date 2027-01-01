@@ -187,6 +187,10 @@ implementation
 uses
   Windows; // statically linked Delphi .obj requires the Windows API
 {$endif OSWINDOWS}
+{$ifdef OSLINUXX64}
+uses
+  Posix.Base; // for libpthread and libdl
+{$endif OSLINUXX64}
 {$endif ISDELPHI}
 
 
@@ -659,16 +663,21 @@ var
 }
 
 {$ifndef FPC}
-{$if defined(WINARMDELPHI) or defined(OSANDROIDARM64)}
+{$if defined(WINARMDELPHI) or defined(OSANDROIDARM64) or
+     defined(OSLINUXX64)}
   // Delphi LLVM compilers link the engine from explicit external clauses
   {$define SQLITE3_EXTERNAL}
 const
   SQLITE3_OBJ =
     {$ifdef WINARMDELPHI}
     'libsqlite3.a'; // native ARM64EC COFF
-    {$else}
-    '../../static/aarch64-android/sqlite3.o'; // ELF
     {$endif WINARMDELPHI}
+    {$ifdef OSANDROIDARM64}
+    '../../static/aarch64-android/sqlite3.o'; // ELF
+    {$endif OSANDROIDARM64}
+    {$ifdef OSLINUXX64}
+    '../../static/x86_64-linux/sqlite3.o'; // ELF
+    {$endif OSLINUXX64}
 {$ifend}
 {$endif FPC}
 
@@ -794,6 +803,57 @@ begin
 end;
 
 {$ifdef SQLITE3_EXTERNAL}
+{$ifdef OSLINUXX64}
+
+// compile-static.sh added a _ prefix to those symbols of x86_64-linux/sqlite3.o
+
+function _pthread_create(__thread, __attr, __start_routine,
+  __arg: pointer): integer;
+  cdecl; external libpthread name 'pthread_create';
+function _pthread_join(__th, __thread_return: pointer): integer;
+  cdecl; external libpthread name 'pthread_join';
+function _pthread_mutex_init(__mutex, __mutex_attr: pointer): integer;
+  cdecl; external libpthread name 'pthread_mutex_init';
+function _pthread_mutex_destroy(__mutex: pointer): integer;
+  cdecl; external libpthread name 'pthread_mutex_destroy';
+function _pthread_mutex_lock(__mutex: pointer): integer;
+  cdecl; external libpthread name 'pthread_mutex_lock';
+function _pthread_mutex_trylock(__mutex: pointer): integer;
+  cdecl; external libpthread name 'pthread_mutex_trylock';
+function _pthread_mutex_unlock(__mutex: pointer): integer;
+  cdecl; external libpthread name 'pthread_mutex_unlock';
+function _pthread_mutexattr_init(__attr: pointer): integer;
+  cdecl; external libpthread name 'pthread_mutexattr_init';
+function _pthread_mutexattr_destroy(__attr: pointer): integer;
+  cdecl; external libpthread name 'pthread_mutexattr_destroy';
+function _pthread_mutexattr_settype(__attr: pointer; Kind: integer): integer;
+  cdecl; external libpthread name 'pthread_mutexattr_settype';
+function _dlopen(Name: PAnsiChar; Flags: integer): pointer;
+  cdecl; external libdl name 'dlopen';
+function _dlsym(Lib: pointer; Name: PAnsiChar): pointer;
+  cdecl; external libdl name 'dlsym';
+function _dlclose(Lib: pointer): integer;
+  cdecl; external libdl name 'dlclose';
+function _dlerror: PAnsiChar;
+  cdecl; external libdl name 'dlerror';
+
+exports
+  _pthread_create,
+  _pthread_join,
+  _pthread_mutex_init,
+  _pthread_mutex_destroy,
+  _pthread_mutex_lock,
+  _pthread_mutex_trylock,
+  _pthread_mutex_unlock,
+  _pthread_mutexattr_init,
+  _pthread_mutexattr_destroy,
+  _pthread_mutexattr_settype,
+  _dlopen,
+  _dlsym,
+  _dlclose,
+  _dlerror;
+
+{$endif OSLINUXX64}
 exports
   CodecGenerateReadKey,
   CodecGenerateWriteKey,

@@ -1005,9 +1005,6 @@
     {$define NOPATCHVMT}
     // no static linking
     {$define NOLIBCSTATIC}
-    {$ifndef ANDROID64} // Delphi links static/aarch64-android/sqlite3.o
-      {$define NOSQLITE3STATIC}
-    {$endif ANDROID64}
     {$define NOLIBDEFLATESTATIC}
   {$endif NOASMBLOCK}
 
@@ -1148,8 +1145,9 @@
     {$define LIBDEFLATESTATIC}
     {$define LIBQUICKJSSTATIC}
   {$else}
-    // we provide our ARM64EC and Android ARM64 statics for Delphi
-    {$if not defined(OSWINARM) and not defined(OSANDROIDARM64)}
+    // we provide our ARM64EC, Android ARM64 and Linux x64 statics for Delphi
+    {$if not defined(OSWINARM) and not defined(OSANDROIDARM64) and
+         not defined(OSLINUXX64)}
       {$define NOSQLITE3STATIC}
     {$ifend}
     {$define NOLIBDEFLATESTATIC}

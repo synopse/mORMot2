@@ -263,7 +263,7 @@ $(mormot2);$(mormot2)\core;$(mormot2)\lib;$(mormot2)\crypt;$(mormot2)\net;$(morm
 
 Unlike some frameworks, *mORMot 2* does not require installing IDE packages for Delphi. Simply configure the library paths and you're ready to go.
 
-The framework uses relative paths for Intel Delphi objects in `static/delphi` and POSIX assembly objects in their target folders. Windows ARM64EC uses archives from `static/arm64ec-win64`.
+The framework uses relative paths for Intel Delphi objects in `static/delphi` and POSIX objects in their target folders. Windows ARM64EC uses archives from `static/arm64ec-win64`.
 
 ### 26.5.4. Testing Your Installation
 
