@@ -3995,6 +3995,8 @@ begin
       result := 949;
     GB2312_CHARSET:
       result := 936;
+    CHINESEBIG5_CHARSET:
+      result := 950;
     HEBREW_CHARSET:
       result := 1255;
     ARABIC_CHARSET:
@@ -4027,6 +4029,8 @@ begin
       result := HANGEUL_CHARSET;
     936:
       result := GB2312_CHARSET;
+    950:
+      result := CHINESEBIG5_CHARSET;
     1255:
       result := HEBREW_CHARSET;
     1256:

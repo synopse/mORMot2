@@ -28,6 +28,8 @@ uses
 type
   /// regression tests for mormot.ui.pdf
   TTestUiPdf = class(TSynTestCase)
+  protected
+    procedure FontHashes(CodePage: integer);
   published
     procedure FontEmbeddingAndHashValidation;
     procedure MetafileRenderingAndOrientation;
@@ -117,7 +119,7 @@ uses
 const
   FIXED_DATE = 40339.803675; // forced date to have the exact same Hash32 value
 
-procedure TTestUiPdf.FontEmbeddingAndHashValidation;
+procedure TTestUiPdf.FontHashes(CodePage: integer);
 var
   pdf: TPdfDocument;
   MS: TMemoryStream;
@@ -131,7 +133,7 @@ const
   Name: array[boolean] of PDFString = ('Arial', 'Helvetica');
 begin
   MS := TMemoryStream.Create;
-  pdf := TPdfDocument.Create;
+  pdf := TPdfDocument.Create(false, CodePage);
   try
     for embed := false to true do
     begin
@@ -167,6 +169,17 @@ begin
     pdf.Free;
     MS.Free;
   end;
+end;
+
+procedure TTestUiPdf.FontEmbeddingAndHashValidation;
+const
+  // system code page, western, and those where Arial has no such charset
+  CODEPAGES: array[0..6] of integer = (0, 1252, 874, 932, 936, 949, 950);
+var
+  i: PtrInt;
+begin
+  for i := 0 to high(CODEPAGES) do
+    FontHashes(CODEPAGES[i]);
 end;
 
 procedure TTestUiPdf.SimplePDFCreation;
@@ -700,6 +713,39 @@ end;
 {$endif NO_USE_PDFSECURITY}
 
 procedure TTestUiPdf.WinAnsiToUnicodeBlocks;
+
+  procedure SymbolFont(CodePage: integer; const Name: RawUtf8;
+    Symbol, AsText: word); // two code points of the same glyph
+  var
+    pdf: TPdfDocument;
+    w: array[0..1] of WideChar;
+    s, glyph: RawUtf8;
+    i, j: PtrInt;
+  begin
+    pdf := TPdfDocument.Create(false, CodePage);
+    try
+      pdf.AddPage;
+      if pdf.Canvas.SetFont(Name, 10, [], SYMBOL_CHARSET).Name <> Name then
+      begin
+        CheckUtf8(true, 'no %', [Name]);
+        exit;
+      end;
+      w[1] := #0;
+      w[0] := WideChar(Symbol);
+      pdf.Canvas.TextOutW(20, 700, @w);
+      w[0] := WideChar(AsText);
+      pdf.Canvas.TextOutW(40, 700, @w);
+      s := pdf.Canvas.Contents.Writer.ToPdfString;
+    finally
+      pdf.Free;
+    end;
+    i := PosEx('> Tj', s);
+    j := PosEx('> Tj', s, i + 1);
+    glyph := copy(s, i - 4, 4);
+    CheckUtf8((i > 4) and (j > 0) and (glyph <> '0000') and
+      (copy(s, j - 4, 4) = glyph), '% in %', [Name, CodePage]);
+  end;
+
 var
   pdf: TPdfDocument;
   txt: PdfString;
@@ -736,6 +782,11 @@ begin
     p := PosEx(' beginbfchar', s, p + 1);
   end;
   Check(blocks > 1, 'the WinAnsi /ToUnicode needs several blocks');
+  // not the first byte of a MBCS character
+  SymbolFont(936, 'Wingdings', $f0fc, $fc);
+  SymbolFont(950, 'Wingdings', $f0fc, $fc);
+  SymbolFont(932, 'Symbol', $f0b7, $ff77);
+  SymbolFont(1251, 'Wingdings', $f088, $20ac); // as in this code page
 end;
 
 procedure TTestUiPdf.OutlineBeforePage;
@@ -857,6 +908,66 @@ end;
 procedure TTestUiPdf.RasterFontCache;
 const
   UNKNOWN = 'No Such mORMot Font';
+  // a circle Arial and Tahoma have, then a character of both GBK and Big5
+  TXT: array[0..2] of WideChar = (WideChar($25cf), WideChar($4e2d), #0);
+
+  procedure ChineseFallBack;
+  const
+    NAMES: array[0..3] of RawUtf8 = ('Arial', 'Tahoma', 'Wingdings', UNKNOWN);
+    SIMSUN: array[0..1] of WideChar = (WideChar($5b8b), WideChar($4f53));
+  var
+    pdf: TPdfDocumentAccess;
+    s: RawByteString;
+    i: PtrInt;
+  begin
+    pdf := TPdfDocumentAccess.Create(false, 936);
+    try
+      if (pdf.GetTrueTypeFontIndex('SimSun') < 0) and
+         (pdf.GetTrueTypeFontIndex(RawUnicodeToUtf8(@SIMSUN, 2)) < 0) then
+      begin
+        Check(true, 'no SimSun');
+        exit;
+      end;
+      pdf.GeneratePdf15File := false;
+      pdf.CompressionMethod := cmNone;
+      pdf.AddPage;
+      for i := 0 to high(NAMES) do
+      begin
+        pdf.Canvas.SetFont(NAMES[i], 1000, []);
+        CheckEqual(round(pdf.Canvas.UnicodeTextWidth(@TXT[1])), 1000, NAMES[i]);
+        pdf.Canvas.TextOutW(20, 700, @TXT);
+      end;
+      s := SavedPdf(pdf);
+    finally
+      pdf.Free;
+    end;
+    // Arial shows the circle only, then another string is in the fallback font
+    i := PosEx(' Tf'#10, s, PosEx('> Tj', s));
+    Check((i > 0) and (s[i + 4] = '<'), 'string after Arial');
+    Check(PosEx('0000> Tj', s) = 0, 'missing glyph');
+  end;
+
+  procedure Big5;
+  var
+    pdf: TPdfDocument;
+    s: RawByteString;
+  begin
+    pdf := TPdfDocument.Create(false, 950);
+    try
+      CheckEqual(pdf.CharSet, CHINESEBIG5_CHARSET, 'Big5');
+      pdf.GeneratePdf15File := false;
+      pdf.CompressionMethod := cmNone;
+      pdf.AddPage;
+      pdf.Canvas.SetFont('Arial', 10, []);
+      pdf.Engine.UnicodeBufferToAnsiVar(@TXT[1], 1, s);
+      pdf.Canvas.TextOut(20, 700, s);
+      s := SavedPdf(pdf);
+    finally
+      pdf.Free;
+    end;
+    Check(PosEx('> Tj', s) > 0, 'PdfString is Big5, not WinAnsi');
+  end;
+
 var
   pdf: TPdfDocument;
   form: TPdfFormWithCanvas;
@@ -882,6 +993,8 @@ begin
   finally
     pdf.Free;
   end;
+  ChineseFallBack; // the default fallback should have Chinese characters
+  Big5;
 end;
 
 procedure TTestUiPdf.NewDocRenewsKey;
@@ -2075,9 +2188,12 @@ begin
     code page is not 1252, the code page everywhere }
   CheckEqual(StockFontCodePage(ANSI_VAR_FONT), 1252, 'ANSI_VAR_FONT');
   CheckEqual(StockFontCodePage(ANSI_FIXED_FONT), 1252, 'ANSI_FIXED_FONT');
-  CheckEqual(StockFontCodePage(OEM_FIXED_FONT), CP_OEMCP, 'OEM_FIXED_FONT');
+  // OEM_CHARSET, or the charset of an East Asian system
+  Check((StockFontCodePage(OEM_FIXED_FONT) = CP_OEMCP) or
+        (StockFontCodePage(OEM_FIXED_FONT) = GetOEMCP), 'OEM_FIXED_FONT');
   CheckEqual(FontCharSetCodePage(DEFAULT_CHARSET), CP_ACP, 'DEFAULT_CHARSET');
   CheckEqual(FontCharSetCodePage(GREEK_CHARSET), 1253, 'GREEK_CHARSET');
+  CheckEqual(FontCharSetCodePage(CHINESEBIG5_CHARSET), 950, 'BIG5');
   CheckEqual(StockFontCodePage(BLACK_BRUSH), CP_ACP, 'no font');
 end;
 

@@ -596,8 +596,8 @@ function FontCharSetCodePage(CharSet: integer): cardinal;
 /// the code page ExtTextOutA reads the bytes of a stock font in
 // - from the charset of GetStockObject(StockFont) on this system, CP_ACP if
 // it gives none or StockFont is no font: ANSI_FIXED_FONT and ANSI_VAR_FONT
-// are ANSI_CHARSET (1252), OEM_FIXED_FONT is OEM_CHARSET, the system fonts
-// follow the system charset
+// are ANSI_CHARSET (1252), OEM_FIXED_FONT is OEM_CHARSET - or the charset of
+// an East Asian system - and the system fonts follow the system charset
 function StockFontCodePage(StockFont: integer): cardinal;
 
 
@@ -1717,8 +1717,10 @@ type
       read fUseFontFallBack write fUseFontFallBack;
     /// set the font name to be used for missing characters
     // - used only if UseFontFallBack is true
-    // - default value is 'Lucida Sans Unicode' or 'Arial Unicode MS', if
-    // available - but you may also consider https://fonts.google.com/noto/fonts
+    // - default value is 'Arial Unicode MS' if available, or the font Windows
+    // uses for the CharSet of a Chinese, Japanese, Korean or Thai document, or
+    // 'Lucida Sans Unicode'
+    // - you may also consider https://fonts.google.com/noto/fonts
     // - here is a list of usual fallback fonts which could potentially work
     // based on the language (any additionnal feedback is welcome):
     // $ Arabic: "Tahoma" or "Amiri"
@@ -2224,7 +2226,9 @@ type
     // 'Arial','Courier New','Times New Roman'), either a UTF-8 encoded
     // true Type font name available on the system
     // - if no CharSet is specified (i.e. if it remains -1), the current document
-    // CharSet parameter is used
+    // CharSet parameter is used - or DEFAULT_CHARSET for a Chinese, Japanese,
+    // Korean or Thai document, since GDI would ignore the name of a font which
+    // does not support its CharSet
     function SetFont(const AName: RawUtf8; ASize: single; AStyle: TPdfFontStyles;
       ACharSet: integer = -1; AForceTtf: integer = -1;
       AIsFixedWidth: boolean = false): TPdfFont; overload;
@@ -3442,8 +3446,6 @@ begin
       result := CP_OEMCP;
     SYMBOL_CHARSET:
       result := 42; // CP_SYMBOL: $20..$FF as U+F020..U+F0FF, as GDI records them
-    CHINESEBIG5_CHARSET:
-      result := 950;
   else
     result := CharSetToCodePage(CharSet);
   end;
@@ -3644,6 +3646,35 @@ begin
         AddRawUtf8(List, u, true, true);
     end;
   result := 1;
+end;
+
+const
+  // charsets which most fonts do not support: GDI would then ignore the font
+  // name, and select the one returned by CharSetFontName()
+  ASIAN_CHARSETS = [SHIFTJIS_CHARSET, HANGEUL_CHARSET, GB2312_CHARSET,
+    CHINESEBIG5_CHARSET, THAI_CHARSET];
+
+function CharSetFontName(DC: HDC; CharSet: byte): RawUtf8;
+var
+  lf: TLogFontW;
+  font, old: HGDIOBJ;
+  name: array[0..LF_FACESIZE - 1] of WideChar;
+begin
+  // with no lfFaceName, GDI selects its own font for this charset
+  FillCharFast(lf, SizeOf(lf), 0);
+  lf.lfCharSet := CharSet;
+  lf.lfOutPrecision := OUT_TT_ONLY_PRECIS;
+  {$ifdef FPC}
+  font := CreateFontIndirectW(@lf);
+  {$else}
+  font := CreateFontIndirectW(lf);
+  {$endif FPC}
+  old := SelectObject(DC, font);
+  name[0] := #0;
+  GetTextFaceW(DC, LF_FACESIZE, @name);
+  SelectObject(DC, old);
+  DeleteObject(font);
+  result := RawUnicodeToUtf8(name, StrLenW(name));
 end;
 
 function LCIDToCodePage(ALcid: LCID): integer;
@@ -5504,7 +5535,10 @@ begin
             (fFontFallBackIndex >= 0) then
     begin
       if fAddGlyphFont = fMain then
+      begin
         AddGlyphFlush(Canvas, Ttf, NextLine);
+        changed := true;
+      end;
       fAddGlyphFont := fFallBack;
       fnt := Canvas.SetFont('', Canvas.fPage.FontSize, Ttf.fStyle, -1,
         fFontFallBackIndex) as TPdfFontTrueType;
@@ -6300,7 +6334,7 @@ type
 function TPdfFontTrueType.FindOrAddUsedWideChar(aWideChar: WideChar): integer;
 var
   n, i: integer;
-  aSymbolAnsiChar: AnsiChar;
+  ansi: array[0..3] of AnsiChar;
 begin
   if fUnicode then // we need fUsedWide[] to be the used glyphs
   begin
@@ -6327,9 +6361,15 @@ begin
   if (i < 0) and
      UnicodeFont.fIsSymbolFont then
   begin
-    fDoc.Engine.UnicodeBufferToAnsi(@aSymbolAnsiChar, @aWideChar, 1);
-    aWideChar := WideChar($f000 + ord(aSymbolAnsiChar));
-    i := UnicodeFont.fUsedWideChar.IndexOf(ord(aWideChar));
+    // the glyphs are at $f000 + the 8-bit char: a MBCS code page would encode
+    // most WinAnsi chars as two bytes
+    if not IsFixedWidthCodePage(fDoc.fCodePage) then
+      i := WideCharToWinAnsi(ord(aWideChar)); // or -1
+    if (i < 0) and
+       (fDoc.Engine.UnicodeBufferToAnsi(@ansi, @aWideChar, 1) = @ansi[1]) then
+      i := ord(ansi[0]);
+    if i >= 0 then
+      i := UnicodeFont.fUsedWideChar.IndexOf($f000 + i);
   end;
   if i < 0 then // if this glyph doesn't exist in this font -> set to zero
     i := 0
@@ -7273,6 +7313,9 @@ begin
   fUseOutlines := AUseOutlines;
   fUseFontFallBack := true;
   fFontFallBackIndex := GetTrueTypeFontIndex('Arial Unicode MS');
+  if (fFontFallBackIndex < 0) and
+     (fCharSet in ASIAN_CHARSETS) then // e.g. SimSun or MS PGothic
+    fFontFallBackIndex := GetTrueTypeFontIndex(CharSetFontName(fDC, fCharSet));
   if fFontFallBackIndex < 0 then // would handle at least greek/hebrew/cyrillic
     fFontFallBackIndex := GetTrueTypeFontIndex('Lucida Sans Unicode');
   if fFontFallBackIndex < 0 then
@@ -9109,7 +9152,10 @@ begin
     end;
   end;
   if ACharSet < 0 then
-    ACharSet := fDoc.CharSet; // force the current PDF Document charset
+    if fDoc.fCharSet in ASIAN_CHARSETS then
+      ACharSet := DEFAULT_CHARSET // so that GDI does select AName
+    else
+      ACharSet := fDoc.fCharSet; // force the current PDF Document charset
   result := fDoc.GetRegisteredTrueTypeFont(ndx + 1, AStyle, ACharSet);
   if result = nil then
   begin
