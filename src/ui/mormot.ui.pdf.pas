@@ -9232,7 +9232,22 @@ var
 
   procedure ShowTextClip(txt: PdfString; w: single);
   begin
-    ShowText(copy(txt, 1, MeasureText(txt, w))); // simple clipping
+    // simple clipping: MeasureText() is the index of the first char to remove
+    // - with no CharSpace after the last one, and 0.01 for the rounding errors
+    ShowText(copy(txt, 1, MeasureText(txt, w + fPage.CharSpace + 0.01) - 1));
+  end;
+
+  function TooWide(const line: PdfString): boolean;
+  var
+    n: PtrInt;
+  begin
+    // xp has no CharSpace after each word: measure the whole line, without its
+    // last space (or CRLF) which is not visible
+    n := Length(line);
+    while (n > 0) and
+          (line[n] <= ' ') do
+      dec(n);
+    result := TextWidth(copy(line, 1, n)) > ARect.Right - ARect.Left + 0.01;
   end;
 
 begin
@@ -9262,7 +9277,10 @@ begin
     s1 := GetNextWord(txt, i);
     w := TextWidth(s1);
     xp2 := xp + w;
-    if (WordWrap and (xp2 > ARect.Right)) or
+    if (WordWrap and
+        ((xp2 > ARect.Right) or
+         ((fPage.CharSpace > 0) and
+          TooWide(s2 + s1)))) or
        newline then
     begin
       if s2 <> '' then
