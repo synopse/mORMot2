@@ -1805,6 +1805,12 @@ type
       read GetGeneratePdf20File write SetGeneratePdf20File;
   end;
 
+  /// the text attributes of a TPdfPage, as part of the PDF graphics state
+  TPdfTextState = record
+    Font: TPdfFont;
+    FontSize, CharSpace, WordSpace, HorizontalScaling, Leading: single;
+  end;
+
   /// a PDF page
   TPdfPage = class(TPdfDictionary)
   protected
@@ -1816,6 +1822,11 @@ type
     fFont: TPdfFont;
     fLeading: single;
     fHorizontalScaling: single;
+    fSaved: array of TPdfTextState;
+    fSavedCount: integer;
+    // called by TPdfCanvas.GSave and GRestore
+    procedure SaveTextState;
+    procedure RestoreTextState;
     function GetPageLandscape: boolean;
     procedure SetPageLandscape(Value: boolean);
     procedure SetWordSpace(Value: single);
@@ -8694,6 +8705,39 @@ begin
   fSaveAtTheEnd := true;
 end;
 
+procedure TPdfPage.SaveTextState;
+begin
+  if fSavedCount = length(fSaved) then
+    SetLength(fSaved, NextGrow(fSavedCount));
+  with fSaved[fSavedCount] do
+  begin
+    Font := fFont;
+    FontSize := fFontSize;
+    CharSpace := fCharSpace;
+    WordSpace := fWordSpace;
+    HorizontalScaling := fHorizontalScaling;
+    Leading := fLeading;
+  end;
+  inc(fSavedCount);
+end;
+
+procedure TPdfPage.RestoreTextState;
+begin
+  if fSavedCount = 0 then
+    exit; // GRestore without GSave
+  dec(fSavedCount);
+  with fSaved[fSavedCount] do
+  begin
+    if Font <> nil then
+      fFont := Font; // no font yet: FontSize is 0, so SetPdfFont will set it
+    fFontSize := FontSize;
+    fCharSpace := CharSpace;
+    fWordSpace := WordSpace;
+    fHorizontalScaling := HorizontalScaling;
+    fLeading := Leading;
+  end;
+end;
+
 function TPdfPage.GetPageHeight: integer;
 begin
   result := TPdfNumber(fMediaBox.Items[3]).Value;
@@ -9390,14 +9434,18 @@ end;
 
 procedure TPdfCanvas.GSave;
 begin
-  if fContents <> nil then
-    fContents.Writer.Add('q'#10);
+  if fContents = nil then
+    exit;
+  fContents.Writer.Add('q'#10);
+  fPage.SaveTextState;
 end;
 
 procedure TPdfCanvas.GRestore;
 begin
-  if fContents <> nil then
-    fContents.Writer.Add('Q'#10);
+  if fContents = nil then
+    exit;
+  fContents.Writer.Add('Q'#10);
+  fPage.RestoreTextState;
 end;
 
 procedure TPdfCanvas.ConcatToCTM(a, b, c, d, e, f: single; Decimals: cardinal);
