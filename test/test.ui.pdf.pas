@@ -1046,6 +1046,39 @@ begin
 end;
 
 procedure TTestUiPdf.ZeroAdvanceMeasured;
+
+  procedure SameWidth(CodePage: integer; Standard: boolean;
+    const Chars: array of word; Expected: integer);
+  var
+    pdf: TPdfDocument;
+    u: SynUnicode;
+    s: PdfString;
+    w: single;
+    i: integer;
+  begin
+    SetString(u, PWideChar(@Chars[0]), length(Chars));
+    pdf := TPdfDocument.Create(false, CodePage);
+    try
+      pdf.StandardFontsReplace := Standard;
+      pdf.Engine.UnicodeBufferToAnsiVar(pointer(u), length(u), s);
+      pdf.AddPage;
+      pdf.Canvas.SetFont('Arial', 1000, [], DEFAULT_CHARSET);
+      for i := 1 to 2 do
+      begin
+        w := pdf.Canvas.UnicodeTextWidth(pointer(u));
+        if Expected <> 0 then
+          CheckEqual(round(w), Expected);
+        CheckSame(pdf.Canvas.TextWidth(s), w, 1E-3, 'as displayed');
+        CheckEqual(pdf.Canvas.MeasureText(s, w + 0.1), length(s) + 1);
+        CheckEqual(pdf.Canvas.MeasureText(s, w - 0.1),
+          length(s) - ord(CodePage = 936), 'index of the last character');
+        pdf.Canvas.TextOut(20, 700, s); // now with the associated Unicode font
+      end;
+    finally
+      pdf.Free;
+    end;
+  end;
+
 var
   pdf: TPdfDocument;
   w: array[0..2] of WideChar;
@@ -1062,9 +1095,22 @@ begin
     w[2] := #0;
     w2 := pdf.Canvas.UnicodeTextWidth(@w);
     CheckSame(w1, w2, 1E-6, 'a combining mark adds no width');
+    w[0] := WideChar($2200); // a math symbol Arial does not have
+    w[1] := #0;
+    w1 := pdf.Canvas.UnicodeTextWidth(@w);
+    pdf.UseFontFallBack := false;
+    CheckSame(pdf.Canvas.UnicodeTextWidth(@w), 6, 1E-6, 'default width');
+    pdf.Canvas.SetFont(StringToUtf8(pdf.FontFallBackName), 10, []);
+    w2 := pdf.Canvas.UnicodeTextWidth(@w);
+    CheckSame(w1, w2, 1E-6, 'width in the fallback font');
   finally
     pdf.Free;
   end;
+  // whatever the system code page is
+  SameWidth(1252, true, [$e9, ord('t'), $e9], 1390);
+  SameWidth(1252, false, [$e9, ord('t'), $e9], 1390);
+  SameWidth(1251, false, [ord('i'), $0416, $0438], 1704);
+  SameWidth(936, false, [ord('i'), $4e2d, $6587], 0);
 end;
 
 procedure TTestUiPdf.ReducedFontChecksum;
