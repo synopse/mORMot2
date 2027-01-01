@@ -620,6 +620,37 @@ begin
 end;
 
 procedure TTestUiPdf.UnicodeWidth;
+
+  procedure FallBackFont;
+  const
+    // two characters of Arial, then a math symbol it does not have
+    TXT: array[0..3] of WideChar = (
+      WideChar($0414), WideChar($0430), WideChar($2200), #0);
+  var
+    pdf: TPdfDocument;
+    s, font: RawUtf8;
+    i: PtrInt;
+  begin
+    pdf := TPdfDocument.Create(false, 1252);
+    try
+      pdf.AddPage;
+      font := pdf.Canvas.SetFont('Arial', 10, []).ShortCut;
+      pdf.Canvas.TextOutW(20, 700, @TXT);
+      pdf.Canvas.TextOut(20, 650, 'next');
+      s := pdf.Canvas.Contents.Writer.ToPdfString;
+    finally
+      pdf.Free;
+    end;
+    i := PosEx(' Tf'#10, s, PosEx('> Tj', s));
+    Check((i > 0) and (s[i + 4] = '<'), 'string in the fallback font');
+    i := PosEx('(next)', s);
+    while (i > 0) and
+          (s[i] <> '/') do
+      dec(i);
+    Check((i > 0) and (copy(s, i + 1, length(font) + 1) = font + ' '),
+      'the next text is in Arial');
+  end;
+
 var
   pdf: TPdfDocument;
   w: array[0..1] of WideChar;
@@ -638,6 +669,7 @@ begin
   finally
     pdf.Free;
   end;
+  FallBackFont;
 end;
 
 procedure TTestUiPdf.EscapeBackspace;
