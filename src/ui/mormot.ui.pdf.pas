@@ -1846,10 +1846,11 @@ type
     /// calculate width of specified text according to current attributes
     // - this function is compatible with MBCS strings
     function TextWidth(const Text: PdfString): single;
-    /// calculate the number of chars which can be displayed in the specified
-    // width, according to current attributes
-    // - this function is compatible with MBCS strings, and returns
-    // the index in Text, not the glyphs index
+    /// find the first char which does not fit in the specified width, according
+    // to current attributes
+    // - this function is compatible with MBCS strings, and returns the index of
+    // this char in Text, not the glyphs index: it is length(Text) + 1 if all
+    // chars fit, or 0 if the first one does not
     function MeasureText(const Text: PdfString; Width: single): integer;
   public
     /// retrieve or set the word Space attribute, in PDF coordinates of 1/72 inch
@@ -2260,8 +2261,6 @@ type
     /// show the text in the specified rectangle and alignment
     // - text can be multiline, separated by CR + LF (i.e. #13#10)
     // - text can optionaly word wrap
-    // - note: this method only work with embedded fonts by now, not true type
-    // fonts (because it use text width measuring)
     procedure MultilineTextRect(ARect: TPdfRect; const Text: PdfString;
       WordWrap: boolean);
     /// draw the specified object (typicaly an image) with stretching
@@ -2283,12 +2282,11 @@ type
     // - this function compute the raw width of the specified text, and won't
     // use HorizontalScaling, CharSpace nor WordSpace in its calculation
     function UnicodeTextWidth(PW: PWideChar): single;
-    /// calculate the number of chars which can be displayed in the specified
-    // width, according to current attributes
-    // - this function is compatible with MBCS strings, and returns
-    // the index in Text, not the glyphs index
-    // - note: this method only work with embedded fonts by now, not true type
-    // fonts (because text width measuring is not yet implemented for them)
+    /// find the first char which does not fit in the specified width, according
+    // to current attributes
+    // - this function is compatible with MBCS strings, and returns the index of
+    // this char in Text, not the glyphs index: it is length(Text) + 1 if all
+    // chars fit, or 0 if the first one does not
     function MeasureText(const Text: PdfString; AWidth: single): integer;
     /// get the index of the next word in the supplied text
     // - this function is compatible with MBCS strings, and returns
@@ -2451,6 +2449,10 @@ type
     /// contains a bit for every WinAnsi encoded char
     // - encoding in TPdfFont, even if used by TPdfFontWinAnsi descendent only
     fWinAnsiUsed: TSynAnsicharSet;
+    /// GetAnsiCharWidth() then move APos to the next character
+    // - of one byte by default, but TPdfFontTrueType is MBCS ready
+    function NextAnsiCharWidth(const AText: PdfString;
+      var APos: integer): integer; virtual;
   public
     /// create the PDF font object instance
     constructor Create(AXref: TPdfXref; const AName: PdfString);
@@ -2671,6 +2673,10 @@ type
     fM: TTextMetric;
     fOTM: TOutlineTextmetric;
     procedure CreateAssociatedUnicodeFont;
+    function NextAnsiCharWidth(const AText: PdfString;
+      var APos: integer): integer; override;
+    // GetWideCharWidth(), or in the fallback font if this face lacks the char
+    function GetShownCharWidth(aWideChar: WideChar): integer;
     // update font description from used chars
     procedure PrepareForSaving;
     // low level add glyph (returns the real glyph index found, aGlyph if none)
@@ -2687,6 +2693,11 @@ type
     // - this index is the one just added, or the existing one if the value
     // was found to be already in the fUserWideChar[] array
     function FindOrAddUsedWideChar(aWideChar: WideChar): integer;
+    /// retrieve the width of a specified character, as TPdfCanvas.ShowText()
+    // - AText is WinAnsi in an ANSI_CHARSET document, or is converted from the
+    // document code page into Unicode
+    function GetAnsiCharWidth(const AText: PdfString;
+      APos: integer): integer; override;
     /// retrieve the width of an UTF-16 codepoint
     // - WinAnsi characters are taken from fWinAnsiWidth[], unicode chars from
     // fUsedWide[].Width
@@ -3189,20 +3200,6 @@ end;
 {$endif FPC}
 
 // we define here basic MBCS low-level Ansi functions for FPC and Unicode Delphi
-
-function StrCharLength(P: PAnsiChar): PtrUInt;
-  {$ifdef HASINLINE} inline; {$endif}
-begin
-  result := PtrUInt(windows.CharNextA(P)) - PtrUInt(P);
-end;
-
-function NextCharIndex(const S: RawByteString; Index: cardinal): cardinal;
-begin
-  if S[Index] in LeadBytes then
-    result := Index + StrCharLength(PAnsiChar(pointer(S)) + Index - 1)
-  else
-    result := Index + 1;
-end;
 
 function ByteType(P: PAnsiChar; Index: PtrInt): TMbcsByteType;
 var
@@ -6036,6 +6033,13 @@ begin
   result := 0;
 end;
 
+function TPdfFont.NextAnsiCharWidth(const AText: PdfString;
+  var APos: integer): integer;
+begin
+  result := GetAnsiCharWidth(AText, APos);
+  inc(APos);
+end;
+
 constructor TPdfFont.Create(AXref: TPdfXref; const AName: PdfString);
 begin
   inherited Create;
@@ -6677,6 +6681,60 @@ begin
   begin
     i := FindOrAddUsedWideChar(aWideChar); // may reallocate fUsedWide[]
     result := fUsedWide[i].Glyph = 0;
+  end;
+end;
+
+function TPdfFontTrueType.GetShownCharWidth(aWideChar: WideChar): integer;
+var
+  fallback: TPdfFontTrueType;
+begin
+  result := GetWideCharWidth(aWideChar);
+  // 0 is also the advance of a combining mark: only a glyph the font
+  // lacks is measured in the fallback font, or as DEFAULT_PDF_WIDTH
+  if (result <> 0) or
+     not WideCharMissing(aWideChar) then
+    exit;
+  if fDoc.fUseFontFallBack and
+     (fDoc.fFontFallBackIndex >= 0) then
+  begin
+    fallback := fDoc.fCanvas.SetFont('', 0, fStyle, -1,
+      fDoc.fFontFallBackIndex) as TPdfFontTrueType;
+    result := fallback.GetWideCharWidth(aWideChar);
+    if (result <> 0) or
+       not fallback.WideCharMissing(aWideChar) then
+      exit;
+  end;
+  result := DEFAULT_PDF_WIDTH;
+end;
+
+function TPdfFontTrueType.GetAnsiCharWidth(const AText: PdfString;
+  APos: integer): integer;
+begin
+  result := NextAnsiCharWidth(AText, APos); // APos is a copy
+end;
+
+function TPdfFontTrueType.NextAnsiCharWidth(const AText: PdfString;
+  var APos: integer): integer;
+var
+  p: PAnsiChar;
+  n: integer;
+  w: array[0..3] of WideChar;
+begin
+  if fUnicode then // only the WinAnsi font has fWinAnsiWidth[]
+    result := WinAnsiFont.NextAnsiCharWidth(AText, APos)
+  else if (fDoc.fCharSet = ANSI_CHARSET) or
+          (AText[APos] < #128) then
+  begin
+    result := inherited GetAnsiCharWidth(AText, APos);
+    inc(APos);
+  end
+  else
+  begin
+    p := PAnsiChar(pointer(AText)) + APos - 1;
+    n := windows.CharNextExA(fDoc.fCodePage, p, 0) - p;
+    fDoc.Engine.AnsiBufferToUnicode(@w, p, n);
+    result := GetShownCharWidth(w[0]);
+    inc(APos, n);
   end;
 end;
 
@@ -8771,7 +8829,7 @@ begin
   while i <= Length(Text) do
   begin
     ch := Text[i];
-    w := fFont.GetAnsiCharWidth(Text, i) * fFontSize / 1000;
+    w := fFont.NextAnsiCharWidth(Text, i) * fFontSize / 1000;
     if (fHorizontalScaling <> 0) and
        (fHorizontalScaling <> 100) then
       w := w * fHorizontalScaling / 100;
@@ -8781,15 +8839,11 @@ begin
       w := 0;
     if (ch = ' ') and
        (fWordSpace > 0) and
-       (i <> Length(Text)) then
+       (i <= Length(Text)) then
       w := w + fWordSpace;
     tot := tot + w;
     if tot > Width then
       Break;
-    if SysLocale.FarEast then
-      i := NextCharIndex(Text, i)
-    else
-      inc(i);
     result := i;
   end;
 end;
@@ -8867,7 +8921,7 @@ begin
   while i <= Length(Text) do
   begin
     ch := Text[i];
-    w := fFont.GetAnsiCharWidth(Text, i) * fFontSize / 1000;
+    w := fFont.NextAnsiCharWidth(Text, i) * fFontSize / 1000;
     if (fHorizontalScaling <> 0) and
        (fHorizontalScaling <> 100) then
       w := w * fHorizontalScaling / 100;
@@ -8877,13 +8931,9 @@ begin
       w := 0;
     if (ch = ' ') and
        (fWordSpace > 0) and
-       (i <> Length(Text)) then
+       (i <= Length(Text)) then
       w := w + fWordSpace;
     result := result + w;
-    if SysLocale.FarEast then
-      i := NextCharIndex(Text, i)
-    else
-      inc(i);
   end;
   result := result - fCharSpace;
 end;
@@ -9794,48 +9844,22 @@ end;
 function TPdfCanvas.UnicodeTextWidth(PW: PWideChar): single;
 var
   s: PdfString;
-  i, w, w2: integer;
-  fallback: TPdfFontTrueType;
+  i, w: integer;
 begin
   w := 0;
   if PW <> nil then
     if fPage.fFont.FTrueTypeFontsIndex = 0 then
     begin
       fDoc.Engine.UnicodeBufferToAnsiVar(PW, StrLenW(PW), s);
-      i := 1;
-      while i <= length(s) do
-      begin // loop is MBCS ready
+      for i := 1 to length(s) do // the standard fonts are WinAnsi only
         inc(w, fPage.fFont.GetAnsiCharWidth(s, i));
-        if SysLocale.FarEast then
-          i := NextCharIndex(s, i)
-        else
-          inc(i);
-      end;
     end
     else
-      with TPdfFontTrueType(fPage.fFont).WinAnsiFont do
-        while PW^ <> #0 do
-        begin
-          w2 := GetWideCharWidth(PW^);
-          // 0 is also the advance of a combining mark: only a glyph the font
-          // lacks is measured in the fallback font, or as DEFAULT_PDF_WIDTH
-          if (w2 = 0) and
-             WideCharMissing(PW^) then
-            if (fDoc.fUseFontFallBack) and
-               (fDoc.fFontFallBackIndex >= 0) then
-            begin
-              fallback := SetFont('', fPage.FontSize, fStyle, -1,
-                fDoc.fFontFallBackIndex) as TPdfFontTrueType;
-              w2 := fallback.GetWideCharWidth(PW^);
-              if (w2 = 0) and
-                 fallback.WideCharMissing(PW^) then
-                w2 := DEFAULT_PDF_WIDTH;
-            end
-            else
-              w2 := DEFAULT_PDF_WIDTH;
-          inc(w, w2);
-          inc(PW);
-        end;
+      while PW^ <> #0 do
+      begin
+        inc(w, TPdfFontTrueType(fPage.fFont).GetShownCharWidth(PW^));
+        inc(PW);
+      end;
   result := (w * fPage.fFontSize) / 1000;
 end;
 
