@@ -6591,16 +6591,11 @@ begin
         GetCharABCWidthsA(fDoc.fDC, 32, 255, W[0]);
     with W[0] do
       fDefaultWidth := cardinal(abcA + integer(abcB) + abcC);
-    if fM.tmPitchAndFamily and TMPF_FIXED_PITCH = 0 then
-    begin
-      fFixedWidth := true;
-      for c := #32 to #255 do
-        fWinAnsiWidth[c] := fDefaultWidth;
-    end
-    else
-      for c := #32 to #255 do
-        with W[ord(c) - 32] do
-          fWinAnsiWidth[c] := integer(abcA + integer(abcB) + abcC);
+    // a fixed-width East Asian font also has full-width chars, e.g. #$d7
+    fFixedWidth := fM.tmPitchAndFamily and TMPF_FIXED_PITCH = 0;
+    for c := #32 to #255 do
+      with W[ord(c) - 32] do
+        fWinAnsiWidth[c] := integer(abcA + integer(abcB) + abcC);
     // create font descriptor (the WinAnsi one is used also for unicode)
     FFontDescriptor := TPdfDictionary.Create(ADoc.fXRef);
     FFontDescriptor.fSaveAtTheEnd := true;
@@ -6899,17 +6894,13 @@ begin
         fLastChar := WinAnsiFont.fUsedWide[n - 1].Glyph;
       end;
       font.AddItem('DW', WinAnsiFont.fDefaultWidth);
-      if (fDoc.fPdfA <> pdfaNone) or
-         not WinAnsiFont.fFixedWidth then
-      begin
-        WR.Add('['); // fixed width will use /DW value
-        // WinAnsiFont.fUsedWide[] contains glyphs used by ShowText
-        for i := 0 to n - 1 do
-          with WinAnsiFont.fUsedWide[i] do
-            if Used <> 0 then
-              WR.Add(Glyph).Add('[').Add(Width).Add(']');
-        font.AddItem('W', TPdfRawText.Create(WR.Add(']').ToPdfString));
-      end;
+      WR.Add('[');
+      // WinAnsiFont.fUsedWide[] contains glyphs used by ShowText
+      for i := 0 to n - 1 do
+        with WinAnsiFont.fUsedWide[i] do
+          if Used <> 0 then
+            WR.Add(Glyph).Add('[').Add(Width).Add(']');
+      font.AddItem('W', TPdfRawText.Create(WR.Add(']').ToPdfString));
       font.AddItem('FontDescriptor', WinAnsiFont.fFontDescriptor);
       fDoc.fXRef.AddObject(font);
       // create and associate DescendantFonts array

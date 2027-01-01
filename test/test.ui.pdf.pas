@@ -4911,6 +4911,35 @@ begin
 end;
 
 procedure TTestUiPdf.WinAnsiUnhintedWidths;
+
+  procedure FullWidth; // MS Gothic is fixed-width: 500, or 1000 for CJK chars
+  const
+    TXT: array[0..3] of WideChar = ('a', WideChar($d7), WideChar($30c6), #0);
+  var
+    pdf: TPdfDocumentAccess;
+    s: RawByteString;
+  begin
+    pdf := TPdfDocumentAccess.Create(false, 1252);
+    try
+      if pdf.GetTrueTypeFontIndex('MS Gothic') < 0 then
+      begin
+        Check(true, 'MS Gothic not installed');
+        exit;
+      end;
+      pdf.GeneratePdf15File := false;
+      pdf.CompressionMethod := cmNone;
+      pdf.AddPage;
+      pdf.Canvas.SetFont('MS Gothic', 1000, [], DEFAULT_CHARSET);
+      CheckEqual(round(pdf.Canvas.UnicodeTextWidth(@TXT)), 2500, 'measured');
+      pdf.Canvas.TextOutW(20, 700, @TXT);
+      s := SavedPdf(pdf);
+    finally
+      pdf.Free;
+    end;
+    Check(PosEx(' 1000 ]', s) > 0, 'WinAnsi /Widths');
+    Check(PosEx('[1000]', s) > 0, 'Unicode /W');
+  end;
+
 var
   pdf: TPdfDocumentAccess;
   s: RawByteString;
@@ -4947,6 +4976,7 @@ begin
   finally
     pdf.Free;
   end;
+  FullWidth;
 end;
 
 {$else}
