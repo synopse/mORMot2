@@ -203,6 +203,125 @@ begin
   result := HTTP_SUCCESS;
 end;
 
+type
+  // one client used by two threads, over a simulated connection
+  TRestHttpClientShared = class(TRestHttpClientGeneric)
+  protected
+    fTest: TSynTestCase;
+    fMainThread: TThreadID;
+    fChecked, fRequesting, fClosed: TSynEvent;
+    fOpened, fLost, fOtherRequest: boolean;
+    fOpenCount, fWrongCount, fOtherStatus: integer;
+    function InternalIsOpen: boolean; override;
+    procedure InternalOpen; override;
+    procedure InternalClose; override;
+    function InternalRequest(const url, method: RawUtf8;
+      var Header, Data, DataType: RawUtf8): Int64Rec; override;
+    function CanRetryOnClientError(
+      const Call: TRestUriParams): boolean; override;
+    function CloseAfterCall(Sender: TRestClientUri;
+      var Call: TRestUriParams): boolean;
+    procedure StartOther;
+    procedure ExecuteOther(Sender: TObject);
+  public
+    constructor CreateFor(Test: TSynTestCase);
+    destructor Destroy; override;
+  end;
+
+constructor TRestHttpClientShared.CreateFor(Test: TSynTestCase);
+begin
+  fTest := Test;
+  fMainThread := GetCurrentThreadId;
+  fChecked := TSynEvent.Create;
+  fRequesting := TSynEvent.Create;
+  fClosed := TSynEvent.Create;
+  CreateWithOwnModel('127.0.0.1', '', 'root');
+  SetServerTimestamp(TimeLogNowUtc); // there is no server
+end;
+
+destructor TRestHttpClientShared.Destroy;
+begin
+  inherited Destroy;
+  fClosed.Free;
+  fRequesting.Free;
+  fChecked.Free;
+end;
+
+function TRestHttpClientShared.InternalIsOpen: boolean;
+begin
+  result := fOpened;
+  if GetCurrentThreadId <> fMainThread then
+    fChecked.SetEvent;
+end;
+
+procedure TRestHttpClientShared.InternalOpen;
+begin
+  fOpened := true;
+  inc(fOpenCount);
+  CustomHeader := Make(['Connection-Count: ', fOpenCount]); // as OnConnected
+end;
+
+procedure TRestHttpClientShared.InternalClose;
+begin
+  if fOtherRequest then
+    inc(fWrongCount); // would free the connection used by the other thread
+  fOpened := false;
+  fClosed.SetEvent;
+end;
+
+function TRestHttpClientShared.InternalRequest(const url, method: RawUtf8;
+  var Header, Data, DataType: RawUtf8): Int64Rec;
+begin
+  if not fOpened then
+    inc(fWrongCount); // would use a connection freed by the main thread
+  if Header <> CustomHeader then
+    inc(fWrongCount); // would send the header of a previous connection
+  Int64(result) := HTTP_SUCCESS;
+  if GetCurrentThreadId <> fMainThread then
+  begin
+    fOtherRequest := true;
+    fRequesting.SetEvent;
+    fClosed.WaitFor(50); // let the main thread try to close the connection
+    fOtherRequest := false;
+  end
+  else if fLost then
+  begin
+    fLost := false; // only once
+    result.Lo := HTTP_CLIENTERROR;
+  end;
+end;
+
+function TRestHttpClientShared.CanRetryOnClientError(
+  const Call: TRestUriParams): boolean;
+begin
+  StartOther;
+  result := inherited CanRetryOnClientError(Call);
+end;
+
+function TRestHttpClientShared.CloseAfterCall(Sender: TRestClientUri;
+  var Call: TRestUriParams): boolean;
+begin
+  OnAfterCall := nil; // only once
+  StartOther;
+  result := false;
+end;
+
+procedure TRestHttpClientShared.StartOther;
+begin
+  fChecked.ResetEvent;
+  fRequesting.ResetEvent;
+  fClosed.ResetEvent;
+  fTest.Run(ExecuteOther, self, 'shared client', {threaded=}true,
+    {notify=}false, {forcedthreaded=}true);
+  fTest.Check(fChecked.WaitFor(5000), 'other thread started');
+  fRequesting.WaitFor(50); // will timeout if the main thread owns the lock
+end;
+
+procedure TRestHttpClientShared.ExecuteOther(Sender: TObject);
+begin
+  fOtherStatus := Uri('root/other', 'GET');
+end;
+
 procedure TTestClientServerAccess.HttpClientRetryOptions;
 var
   srv: THttpAsyncServer;
@@ -280,7 +399,42 @@ var
     end;
   end;
 
+  procedure RunShared(lost: boolean; options: THttpClientOptions;
+    expectedStatus: integer);
+  var
+    cli: TRestHttpClientShared;
+  begin
+    cli := TRestHttpClientShared.CreateFor(self);
+    try
+      cli.RequestOptions := options;
+      cli.fLost := lost;
+      if not lost then
+        cli.OnAfterCall := cli.CloseAfterCall;
+      CheckEqual(cli.Uri('root/main', 'GET'), expectedStatus, 'main thread');
+      RunWait({notify=}false, {timeoutsec=}5);
+      if fBackgroundRun.Waiting then
+        exit; // RunWait() notified this failure
+      CheckEqual(cli.fOtherStatus, HTTP_SUCCESS, 'other thread');
+      CheckEqual(cli.Uri('root/main', 'GET'), HTTP_SUCCESS, 'next request');
+      CheckEqual(cli.fOpenCount, 2, 'reconnected once');
+      if not lost then
+      begin
+        cli.StartOther;
+        cli.KeepAliveMS := cli.KeepAliveMS + 1; // also close the connection
+        RunWait({notify=}false, {timeoutsec=}5);
+      end;
+      CheckEqual(cli.fWrongCount, 0, 'wrong use of the connection');
+    finally
+      if not fBackgroundRun.Waiting then // still used by a blocked thread
+        cli.Free;
+    end;
+  end;
+
 begin
+  // a thread should not close the connection currently used by another thread
+  RunShared({lost=}true, [hcoNoRetry], HTTP_CLIENTERROR);
+  RunShared({lost=}true, [], HTTP_SUCCESS);
+  RunShared({lost=}false, [], HTTP_SUCCESS);
   // One worker registers the connection before dispatching its first request.
   srv := THttpAsyncServer.Create('127.0.0.1:0', nil, nil, 'restretry', 1);
   try

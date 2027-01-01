@@ -288,9 +288,8 @@ type
   /// HTTP/1.1 RESTful JSON mORMot Client class using mormot.net.client socket
   // - can use regular HTTP/HTTPS connection, or Unix Domain Sockets supplying
   // aServer='unix:/run/mormotapp.sock' to is Create() constructor
-  // - note that, in its current implementation, this class is not thread-safe:
-  // you need either to lock its access via a critical section, or initialize
-  // one client instance per thread
+  // - concurrent Uri() calls share a single connection and access it one at a
+  // time: use one instance per thread for parallel requests
   TRestHttpClientSocket = class(TRestHttpClientGeneric)
   protected
     /// internal HTTP/1.1 compatible client
@@ -780,18 +779,24 @@ begin
     end;
     if fUriPrefix <> '' then
       Call.Url := fUriPrefix + Call.Url;
-    if fCustomHeader <> '' then
-      AppendLine(Head, [fCustomHeader]);
     fSafe.Enter;
     try
-      res := InternalRequest(Call.Url, Call.Method, Head, Content, ContentType);
+      if IsOpen then // check again within lock
+      begin
+        if fCustomHeader <> '' then // may have been changed by OnConnected
+          AppendLine(Head, [fCustomHeader]);
+        res := InternalRequest(
+          Call.Url, Call.Method, Head, Content, ContentType);
+        Call.OutStatus := res.Lo;
+        Call.OutInternalState := res.Hi;
+        Call.OutHead := Head;
+        Call.OutBody := Content;
+      end
+      else
+        Call.OutStatus := HTTP_CLIENTERROR;
     finally
       fSafe.Leave;
     end;
-    Call.OutStatus := res.Lo;
-    Call.OutInternalState := res.Hi;
-    Call.OutHead := Head;
-    Call.OutBody := Content;
   end
   else
     Call.OutStatus := HTTP_CLIENTERROR; // indicates no socket
@@ -810,19 +815,19 @@ end;
 procedure TRestHttpClientGeneric.SetCompression(Value: TRestHttpCompressions);
 begin
   fCompression := Value;
-  InternalClose; // force re-create connection at next request
+  SafeClose; // force re-create connection at next request
 end;
 
 procedure TRestHttpClientGeneric.SetKeepAliveMS(Value: cardinal);
 begin
   fKeepAliveMS := Value;
-  InternalClose; // force re-create connection at next request
+  SafeClose; // force re-create connection at next request
 end;
 
 procedure TRestHttpClientGeneric.SetRequestOptions(Value: THttpClientOptions);
 begin
   fExtendedOptions.RequestOptions := Value;
-  InternalClose; // force re-create connection at next request
+  SafeClose; // force re-create connection at next request
 end;
 
 function TRestHttpClientGeneric.InternalRequestOptions: THttpClientOptions;

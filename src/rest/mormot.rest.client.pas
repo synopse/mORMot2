@@ -642,6 +642,9 @@ type
     /// overridden protected method shall force the connection to be closed,
     // - a next call to IsOpen method shall re-open the connection
     procedure InternalClose; virtual; abstract;
+    /// call InternalClose within the lock used by the requests
+    // - i.e. not during a request of another thread on the same connection
+    procedure SafeClose;
     /// whether a failed InternalUri() may be automatically replayed
     // - evaluated before InternalClose, while transport state is available
     function CanRetryOnClientError(const Call: TRestUriParams): boolean; virtual;
@@ -1002,6 +1005,7 @@ type
 
     {$endif OSWINDOWS}
     /// called by IsOpen when the raw connection is (re)established
+    // - may use this client, but should not wait for another thread using it
     property OnConnected: TOnClientNotify
       read fOnConnected write fOnConnected;
     /// called by IsOpen when it failed to connect
@@ -2160,6 +2164,16 @@ begin
   result := true; // preserve legacy behavior for non-HTTP clients
 end;
 
+procedure TRestClientUri.SafeClose;
+begin
+  fSafe.Enter;
+  try
+    InternalClose;
+  finally
+    fSafe.Leave;
+  end;
+end;
+
 procedure TRestClientUri.OnBackgroundProcess(
   Sender: TSynBackgroundThreadEvent; ProcessOpaqueParam: pointer);
 var
@@ -2183,8 +2197,13 @@ begin
       if (Call^.OutStatus = HTTP_CLIENTERROR) and // was client-side exception
          not (isClientError in fInternalState) then
       begin
-        retry := CanRetryOnClientError(Call^);
-        InternalClose;
+        fSafe.Enter; // other threads may be using this same connection
+        try
+          retry := CanRetryOnClientError(Call^);
+          InternalClose;
+        finally
+          fSafe.Leave;
+        end;
         if retry then
         begin
           InternalLog('OnBackgroundProcess: recreate connection', sllDebug);
@@ -2201,7 +2220,7 @@ begin
     end;
     if Assigned(fOnAfterCall) then
       if not fOnAfterCall(self, Call^) then
-        InternalClose;
+        SafeClose;
   finally
     if safe then
       fSafe.Leave;
