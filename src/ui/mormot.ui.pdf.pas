@@ -5646,6 +5646,10 @@ begin
     until ansi >= 0;
     AddGlyphFlush(Canvas, Ttf, @NextLine);
   end;
+  // the fallback font was only for the missing glyphs, not for the next text
+  if (Ttf <> nil) and
+     (TPdfFontTrueType(Canvas.fPage.Font).WinAnsiFont <> Ttf) then
+    Canvas.SetPdfFont(Ttf, Canvas.fPage.FontSize);
 end;
 
 function TPdfWrite.AddUnicodeHexText(PW: PWideChar; PWLen: integer; NextLine: boolean;
