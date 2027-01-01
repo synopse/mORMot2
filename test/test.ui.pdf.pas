@@ -214,6 +214,58 @@ end;
 procedure TTestUiPdf.TextInsertion;
 const
   EXPECTED_TEXT = 'Hello from mORMot PDF';
+
+  // the PDF strings of each line, in a rectangle as wide as Fit plus Delta
+  function Lines(const Text, Fit: RawUtf8; CharSpace, Delta: single): RawUtf8;
+  var
+    pdf: TPdfDocument;
+    s: RawUtf8;
+    i, j: PtrInt;
+  begin
+    result := '';
+    pdf := TPdfDocument.Create(false, 1252);
+    try
+      pdf.AddPage;
+      pdf.Canvas.SetFont('Arial', 10, []);
+      pdf.Canvas.SetCharSpace(CharSpace);
+      pdf.Canvas.MultilineTextRect(PdfRect(20, 700,
+        20 + pdf.Canvas.TextWidth(Fit) + Delta, 600), Text, true);
+      s := pdf.Canvas.Contents.Writer.ToPdfString;
+    finally
+      pdf.Free;
+    end;
+    i := PosEx('(', s);
+    while i > 0 do
+    begin
+      j := PosEx(')', s, i);
+      Append(result, copy(s, i, j - i + 1));
+      i := PosEx('(', s, j);
+    end;
+  end;
+
+  procedure Multiline(CharSpace: single);
+  const
+    CLIP: RawUtf8 = 'ABCDEFGH';
+    WRAP: RawUtf8 = 'IJ KL MN OP QR ST UV';
+  var
+    i: PtrInt;
+    first: RawUtf8;
+  begin
+    for i := 1 to length(CLIP) do
+    begin
+      first := copy(CLIP, 1, i);
+      CheckEqual(Lines(CLIP, first, CharSpace, 0), Join(['(', first, ')']));
+    end;
+    CheckEqual(Lines(WRAP, WRAP, CharSpace, -1), '(IJ KL MN OP QR ST )(UV)');
+    if CharSpace > 0 then
+      for i := 4 to 6 do // the space after the last word is not visible
+      begin
+        first := copy(WRAP, 1, i * 3 - 1);
+        CheckEqual(Lines(WRAP, first, CharSpace, 0),
+          Join(['(', first, ')(', copy(WRAP, i * 3 + 1, 20), ')']));
+      end;
+  end;
+
 var
   Pdf: TPdfDocumentGdi;
   PdfStream: TMemoryStream;
@@ -243,6 +295,8 @@ begin
   finally
     PdfStream.Free;
   end;
+  Multiline(0);
+  Multiline(2.8);
 end;
 
 const
