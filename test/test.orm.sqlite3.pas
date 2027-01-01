@@ -324,6 +324,25 @@ procedure TTestSQLite3Engine.DatabaseDirectAccess;
     end;
   end;
 
+  procedure CompareSnapshots;
+  var
+    i: PtrInt;
+    s: array[0..1] of PSqlite3Snapshot;
+  begin
+    for i := 0 to high(s) do
+    begin
+      Demo.user_version := 1 - i; // each snapshot follows its own transaction
+      Demo.TransactionBegin;
+      CheckEqual(sqlite3.snapshot_get(Demo.DB, 'main', s[i]), SQLITE_OK);
+      Demo.Commit;
+    end;
+    Check(sqlite3.snapshot_cmp(s[0], s[1]) < 0, 'older');
+    Check(sqlite3.snapshot_cmp(s[1], s[0]) > 0, 'newer');
+    Check(sqlite3.snapshot_cmp(s[1], s[1]) = 0, 'same');
+    for i := 0 to high(s) do
+      sqlite3.snapshot_free(s[i]);
+  end;
+
   procedure InsertData(n: integer);
   var
     i: integer;
@@ -511,6 +530,9 @@ begin
   Demo.UseCache := true; // use the cache for the JSON requests
   Demo.WALMode := InheritsFrom(TTestSqliteFileWAL); // test Write-Ahead Logging
   check(Demo.WALMode = InheritsFrom(TTestSqliteFileWAL));
+  if Demo.WALMode and
+     Assigned(sqlite3.snapshot_get) then // not in all external libraries
+    CompareSnapshots;
   Demo.Execute(' CREATE TABLE IF NOT EXISTS People (' +
     ' ID INTEGER PRIMARY KEY,' + ' FirstName TEXT COLLATE SYSTEMNOCASE,' +
     ' LastName TEXT,' + ' Data BLOB,' + ' YearOfBirth INTEGER,' +
