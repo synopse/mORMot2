@@ -9342,7 +9342,7 @@ begin
     if (WordWrap and
         ((xp2 > ARect.Right) or
          ((fPage.CharSpace > 0) and
-          TooWide(s2 + s1)))) or
+          TooWide(Join([s2, s1]))))) or
        newline then
     begin
       if s2 <> '' then
@@ -9358,7 +9358,7 @@ begin
     if (s1 <> '') and
        (s1[Length(s1)] = ' ') then
       xp := xp + fPage.WordSpace;
-    s2 := s2 + s1;
+    Append(s2, s1); // FPC RTL may convert s2 + s1 to UTF-8
   end;
   if s2 <> '' then
     ShowTextClip(s2, ARect.Right - ARect.Left);
