@@ -2598,6 +2598,42 @@ var
     DeleteObject(rgn);
   end;
 
+  procedure TextState; // Q restores the font and the spacing too
+  var
+    pdf: TPdfDocument;
+    page: TPdfPage;
+    arial: TPdfFont;
+    s: RawUtf8;
+    k: integer;
+  begin
+    pdf := TPdfDocument.Create(false, 1251);
+    try
+      pdf.AddPage;
+      page := pdf.Canvas.Page;
+      arial := pdf.Canvas.SetFont('Arial', 10, []);
+      pdf.Canvas.GSave;
+      pdf.Canvas.SetFont('Arial', 20, [pfsBold]);
+      pdf.Canvas.SetCharSpace(1);
+      pdf.Canvas.SetWordSpace(2);
+      pdf.Canvas.SetHorizontalScaling(90);
+      pdf.Canvas.SetLeading(30);
+      pdf.Canvas.GRestore;
+      Check((page.Font = arial) and
+            (page.FontSize = 10) and
+            (page.CharSpace = 0) and
+            (page.WordSpace = 0) and
+            (page.HorizontalScaling = 0) and
+            (page.Leading = 0), 'GRestore');
+      for k := 1 to 2 do // two Cyrillic letters, clipped
+        pdf.Canvas.TextRect(PdfRect(20, 700, 120, 680), BinaryOf([$c6, $e8]),
+          paLeftJustify, true);
+      s := pdf.Canvas.Contents.Writer.ToPdfString;
+    finally
+      pdf.Free;
+    end;
+    CheckEqual(CountOccurrences(' Tf'#10'<', s), 2, 'the Unicode font of each');
+  end;
+
 begin
   { EMR_RESTOREDC kept the clip of EMR_EXTSELECTCLIPRGN: the inner one stayed
     and its q was left open; the Q of a new clip kept the pen of before }
@@ -2818,6 +2854,8 @@ begin
     'the pen width after Q');
   Check(PosBefore(txt, '(Pen)', ' d'#10) > PosBefore(txt, '(Pen)', #10'Q'#10),
     'the pen dash after Q');
+  Check(PosBefore(txt, '(Pen)', ' Tf'#10) > PosBefore(txt, '(Pen)', #10'Q'#10),
+    'the font after Q');
   CheckEqual(CountOccurrences('q'#10, meta), CountOccurrences('Q'#10, meta),
     'q and Q balanced with SetMetaRgn');
   CheckEqual(OpenBefore(meta, '(Meta)'), 3, 'the meta region kept');
@@ -2845,6 +2883,7 @@ begin
   Check(PosBefore(meta, '(After)', ' re'#10) > PosBefore(meta, '(After)', ' l'#10),
     'a clip after SelectClipPath');
   Check(PosEx(' l'#10'S'#10, two) > 0, 'a line after a path never painted');
+  TextState;
 end;
 
 procedure TTestUiPdf.EmfUnderlineClipped;
