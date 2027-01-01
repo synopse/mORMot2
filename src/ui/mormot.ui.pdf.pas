@@ -8059,6 +8059,9 @@ begin
 end;
 
 function TPdfDocument.GetTrueTypeFontIndex(const AName: RawUtf8): integer;
+var
+  lf: TLogFontW;
+  names: TRawUtf8DynArray;
 begin
   if StrIEqual(pointer(fTrueTypeFontLastName), pointer(AName)) then
   begin
@@ -8067,6 +8070,20 @@ begin
   end;
   result := FastFindPUtf8CharSorted(
     pointer(fTrueTypeFonts), high(fTrueTypeFonts), pointer(AName), @StrIComp);
+  if (result < 0) and
+     (AName <> '') then
+  begin
+    // fTrueTypeFonts[] has a single name per font, in the language of Windows:
+    // GDI returns it from any other one, e.g. 'Microsoft YaHei' or 'MS Gothic'
+    FillCharFast(lf, SizeOf(lf), 0);
+    lf.lfCharSet := DEFAULT_CHARSET;
+    Utf8ToWideChar(lf.lfFaceName, pointer(AName),
+      LF_FACESIZE - 1, length(AName));
+    EnumFontFamiliesExW(fDC, lf, @EnumFontsProcW, PtrUInt(@names), 0);
+    if names <> nil then
+      result := FastFindPUtf8CharSorted(pointer(fTrueTypeFonts),
+        high(fTrueTypeFonts), pointer(names[0]), @StrIComp);
+  end;
   if result >= 0 then
   begin
     fTrueTypeFontLastName := AName;

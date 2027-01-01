@@ -1054,6 +1054,28 @@ const
     Check(PosEx('> Tj', s) > 0, 'PdfString is Big5, not WinAnsi');
   end;
 
+  procedure TranslatedName; // Windows lists each font with a single name
+  const
+    GOTHIC: array[0..6] of WideChar = ( // 'MS Gothic' in Japanese
+      WideChar($ff2d), WideChar($ff33), ' ', WideChar($30b4), WideChar($30b7),
+      WideChar($30c3), WideChar($30af));
+  var
+    pdf: TPdfDocument;
+    font: TPdfFont;
+  begin
+    pdf := TPdfDocument.Create;
+    try
+      pdf.AddPage;
+      font := pdf.Canvas.SetFont('MS Gothic', 10, [pfsBold]);
+      Check(pdf.Canvas.SetFont(RawUnicodeToUtf8(@GOTHIC, length(GOTHIC)),
+        10, [pfsBold]) = font, 'font name in another language');
+      Check(pdf.Canvas.SetFont('', 10, []) =
+            pdf.Canvas.SetFont(UNKNOWN, 10, []), 'no font name');
+    finally
+      pdf.Free;
+    end;
+  end;
+
 var
   pdf: TPdfDocument;
   form: TPdfFormWithCanvas;
@@ -1081,6 +1103,7 @@ begin
   end;
   ChineseFallBack; // the default fallback should have Chinese characters
   Big5;
+  TranslatedName;
 end;
 
 procedure TTestUiPdf.NewDocRenewsKey;
