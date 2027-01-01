@@ -3048,6 +3048,15 @@ function UpperCaseUcs4Reference(const S: RawUtf8): RawUcs4;
 // don't require any temporary UTF-16 decoding
 function StrPosIReference(U: PUtf8Char; const Up: RawUcs4): PUtf8Char;
 
+/// check if a new line may start between two chars of Chinese or Japanese text
+// - those languages put no space between their words: a line may end after any
+// ideograph or kana, but closing punctuation can not start a line, and opening
+// punctuation can not end it, from the character classes of Unicode UAX #14
+// - returns false between western letters or Korean Hangul syllables: a line
+// should then end after a space
+// - accept UCS-4 or UTF-16 input, and never split two UTF-16 surrogates
+function Ucs4CanWrap(Previous, Next: Ucs4CodePoint): boolean;
+
 
 implementation
 
@@ -12755,6 +12764,53 @@ const
     241, 241, 241, 241, 241, 241, 241, 241, 241, 241, 241, 241, 241, 241, 241);
 var
   _LANG_ISO: array[TLanguage] of TStrRecConst;
+
+function IsIdeograph(c: Ucs4CodePoint): boolean;
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  case c of
+    $2e80 .. $a4cf,   // ideographs, kana, and their punctuation
+    $d800 .. $dfff,   // UTF-16 surrogates
+    $f900 .. $faff,   // compatibility ideographs
+    $ff01 .. $ffef,   // fullwidth and halfwidth forms
+    $1f000 .. $3ffff: // emojis and supplementary ideographs
+      result := true;
+  else
+    result := false;
+  end;
+end;
+
+function Ucs4CanWrap(Previous, Next: Ucs4CodePoint): boolean;
+begin
+  result := false;
+  if IsIdeograph(Previous) or
+     IsIdeograph(Next) then
+  begin
+    case Next of
+      // spaces, closing punctuation and units stay with the previous char
+      0 .. $22, $25, $27, $29, $2c .. $2f, $3a, $3b, $3f, $5d, $7c, $7d, $a0,
+      $a2, $b0, $b7, $bb, $200b .. $2013, $2019, $201d, $2024 .. $2037, $203a,
+      $203c, $203d, $2047 .. $2049, $2103, $2109,
+      $3000 .. $3002, $3005, $3009, $300b, $300d, $300f, $3011, $3015, $3017,
+      $3019, $301b, $301c, $301e, $301f, $302a .. $302f, $3035, $303b, $303c,
+      $3099 .. $309e, $30a0, $30fb, $30fd, $30fe, $a015,
+      $dc00 .. $dfff, // second UTF-16 surrogate
+      $fe00 .. $fe0f, // variation selectors
+      $ff01, $ff05, $ff09, $ff0c, $ff0e, $ff1a, $ff1b, $ff1f, $ff3d, $ff5d,
+      $ff60, $ff61, $ff63 .. $ff65, $ff9e, $ff9f, $ffe0:
+        exit;
+    end;
+    case Previous of
+      // opening punctuation and currencies stay with the next char
+      $22, $24, $27, $28, $2b, $5b, $5c, $7b, $a0, $a3, $a5, $ab, $b1,
+      $200d, $2018, $201c, $2039, $20a0 .. $20bf, $2116,
+      $3008, $300a, $300c, $300e, $3010, $3014, $3016, $3018, $301a, $301d,
+      $ff04, $ff08, $ff3b, $ff5b, $ff5f, $ff62, $ffe1, $ffe5, $ffe6:
+        exit;
+    end;
+    result := true;
+  end;
+end;
 
 procedure InitializeUnit;
 var

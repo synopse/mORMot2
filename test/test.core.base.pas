@@ -9637,6 +9637,18 @@ procedure TTestCoreBase.Utf8Slow(Context: TObject);
     end;
   end;
 
+  // Expected are the indexes of the chars which may start a new line
+  procedure CanWrap(const Text: array of cardinal; const Expected: RawUtf8);
+  var
+    i: PtrInt;
+    s: RawUtf8;
+  begin
+    for i := 1 to high(Text) do
+      if Ucs4CanWrap(Text[i - 1], Text[i]) then
+        Append(s, [i, ' ']);
+    CheckEqual(s, Expected, 'Ucs4CanWrap');
+  end;
+
   procedure Test(CP: cardinal; const W: WinAnsiString);
   var
     C: TSynAnsiConvert;
@@ -10014,6 +10026,29 @@ begin
   CheckEqual(U, '/var/');
   {$endif OSWINDOWS}
   CaseFoldingTest;
+  // Chinese: may wrap after any ideograph, but not before a comma, a full stop
+  // or the middle dot of a foreign name
+  CanWrap([$4e2d, $6587, $ff0c, $4e2d, $6587, $3002], '1 3 4 ');
+  CanWrap([$9a6c, $514b, $b7, $5410, $6e29], '1 3 4 ');
+  // opening and closing marks stay with the text they surround
+  CanWrap([$4e2d, $300a, $50, $44, $46, $300b, $6587], '1 6 ');
+  CanWrap([$6587, $ff08, $6587, $6587, $ff09, $3002, $201c, $6587, $201d,
+    $6587], '1 3 6 9 ');
+  // Japanese kana, and a voiced mark as stored in macOS file names
+  CanWrap([$304b, $3099, $306f, $30ab, $30ca, $3001, $306f], '2 3 4 6 ');
+  // numbers with their currency or unit
+  CanWrap([$5143, $ffe5, $31, $30, $25, $4e2d, $4e2d, $25], '1 5 6 ');
+  // spaces end a line, they never start it
+  CanWrap([$4e2d, $20, $41, $42, $20, $6587], '5 ');
+  // the caller should search for a space in western and Korean text
+  CanWrap([$41, $42, $2c, $20, $e9, $416, $3b1], '');
+  CanWrap([$d55c, $ad6d, $c5b4, $20, $d55c], '');
+  // other ranges, and an emoji sequence
+  CanWrap([$41, $fa0e, $41, $ff21, $41, $1f468, $200d, $1f469, $fe0f],
+    '1 2 3 4 5 ');
+  // supplementary ideographs, as UTF-16 surrogates or UCS-4
+  CanWrap([$d842, $dfb7, $d842, $dfb7, $3002], '2 ');
+  CanWrap([$20bb7, $20bb7, $3002], '1 ');
   {$ifdef OSPOSIX}
   IcuCaseMappingTest;
   {$endif OSPOSIX}
