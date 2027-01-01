@@ -8173,7 +8173,7 @@ function TrueTypeFontName(const aFontName: RawUtf8; AStyle: TPdfFontStyles): Pdf
 var
   i: PtrInt;
 begin // from PDF 1.3 #5.5.2
-  FastSetRawByteString(result, pointer(aFontName), length(aFontName));
+  result := aFontName; // FPC RTL would lose a CP_RAWBYTESTRING text below
   for i := length(result) downto 1 do
     if (result[i] <= ' ') or
        (result[i] >= #127) then
