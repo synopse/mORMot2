@@ -172,6 +172,30 @@ begin
 end;
 
 procedure TTestUiPdf.FontEmbeddingAndHashValidation;
+
+  procedure FontName(Style: TPdfFontStyles; Embedded: boolean;
+    const Expected: RawUtf8);
+  var
+    pdf: TPdfDocument;
+    ms: TMemoryStream;
+    txt: RawUtf8;
+  begin
+    ms := TMemoryStream.Create;
+    pdf := TPdfDocument.Create(false, 1252);
+    try
+      pdf.EmbeddedTtf := Embedded; // with the random prefix of its subset
+      pdf.AddPage;
+      pdf.Canvas.SetFont('Tahoma', 10, Style);
+      pdf.Canvas.TextOut(20, 700, 'text');
+      pdf.SaveToStream(ms);
+      FastSetString(txt, ms.Memory, ms.Position);
+    finally
+      pdf.Free;
+      ms.Free;
+    end;
+    Check(PosEx(Expected, txt) > 0, 'BaseFont');
+  end;
+
 const
   // system code page, western, and those where Arial has no such charset
   CODEPAGES: array[0..6] of integer = (0, 1252, 874, 932, 936, 949, 950);
@@ -180,6 +204,14 @@ var
 begin
   for i := 0 to high(CODEPAGES) do
     FontHashes(CODEPAGES[i]);
+  FontName([], false, '/BaseFont/Tahoma/');
+  FontName([pfsBold], false, '/BaseFont/Tahoma,Bold/');
+  FontName([pfsItalic], false, '/BaseFont/Tahoma,Italic/');
+  FontName([pfsBold, pfsItalic], false, '/BaseFont/Tahoma,BoldItalic/');
+  {$ifndef NO_USE_UNISCRIBE} // needed to create a subset
+  FontName([], true, '+Tahoma/');
+  FontName([pfsBold], true, '+Tahoma,Bold/');
+  {$endif NO_USE_UNISCRIBE}
 end;
 
 procedure TTestUiPdf.SimplePDFCreation;
