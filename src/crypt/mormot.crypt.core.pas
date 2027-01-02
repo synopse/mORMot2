@@ -95,7 +95,7 @@ type
 
 {$ifdef CPUAARCH64}
   {$ifdef ARMV8STATIC}
-    // AARCH64 armv8.o arm/gcm opcode on Linux/Android/WinArm
+    // AARCH64 armv8.o AES/GCM opcodes on Linux/Android/macOS/WinArm
     {$define USEARMCRYPTO}
     {$define USEAESCTRHW}   // 4x interleaved ARMv8 AES
   {$endif ARMV8STATIC}
@@ -4021,23 +4021,31 @@ var
 {$ifdef CPUAARCH64}
 
 // armv8.o is already linked by mormot.core.os on FPC
+// - keep the Pascal callback ABI: FPC only adds the Mach-O C prefix for cdecl
 procedure aesencryptarm128(const Ctxt, Source, Dest);
-  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesencryptarm128'{$endif};
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesencryptarm128'{$endif}
+    {$ifdef FPCDARWIN}name '_aesencryptarm128'{$endif};
 procedure aesencryptarm192(const Ctxt, Source, Dest);
-  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesencryptarm192'{$endif};
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesencryptarm192'{$endif}
+    {$ifdef FPCDARWIN}name '_aesencryptarm192'{$endif};
 procedure aesencryptarm256(const Ctxt, Source, Dest);
-  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesencryptarm256'{$endif};
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesencryptarm256'{$endif}
+    {$ifdef FPCDARWIN}name '_aesencryptarm256'{$endif};
 procedure aesdecryptarm128(const Ctxt, Source, Dest);
-  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesdecryptarm128'{$endif};
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesdecryptarm128'{$endif}
+    {$ifdef FPCDARWIN}name '_aesdecryptarm128'{$endif};
 procedure aesdecryptarm192(const Ctxt, Source, Dest);
-  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesdecryptarm192'{$endif};
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesdecryptarm192'{$endif}
+    {$ifdef FPCDARWIN}name '_aesdecryptarm192'{$endif};
 procedure aesdecryptarm256(const Ctxt, Source, Dest);
-  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesdecryptarm256'{$endif};
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesdecryptarm256'{$endif}
+    {$ifdef FPCDARWIN}name '_aesdecryptarm256'{$endif};
 procedure aesctrarm32(src, dst: pointer; blocks: PtrUInt;
   keys, iv: pointer; rounds: cardinal); cdecl;
   external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesctrarm32'{$endif};
 procedure gf_mul_h_arm(a, b: pointer);
-  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'gf_mul_h_arm'{$endif};
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'gf_mul_h_arm'{$endif}
+    {$ifdef FPCDARWIN}name '_gf_mul_h_arm'{$endif};
 procedure ghasharm_init(powers, h: pointer); cdecl;
   external {$ifdef WINARMDELPHI}'libarmv8.a' name 'ghasharm_init'{$endif};
 procedure ghasharm4(ghv, src: pointer; blocks: PtrUInt; powers: pointer); cdecl;
@@ -11070,6 +11078,10 @@ begin
   end;
   {$endif USEARMSHA}
   {$endif USEARMCRYPTO}
+  {$ifdef WINARMDELPHI}
+  // ARM64EC has only 16 SIMD registers: avoid fused GCM register spilling
+  include(DisabledAsm, daAesGcmArmFused);
+  {$endif WINARMDELPHI}
   assert(SizeOf(TMd5Buf) = SizeOf(TMd5Digest));
   assert(SizeOf(TAes) <= 300); // lib/static/libsqlite3/sqlite3mc.c KEYLENGTH
   assert(SizeOf(TSha3Context) = SizeOf(TSha3));

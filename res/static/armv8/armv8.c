@@ -56,21 +56,21 @@ uint32_t crc32arm64(uint32_t crc, const uint8_t *p, unsigned int len)
   if (length >= 32)
   {
     // align reads to 8 bytes
-    if ((uint64_t)p & sizeof(uint32_t)) {
-      CRC32W(crc, load32(p));
-      p += sizeof(uint32_t);
-      length -= sizeof(uint32_t);
-    }
-    if ((uint64_t)p & sizeof(uint16_t)) {
-      CRC32H(crc, load16(p));
-      p += sizeof(uint16_t);
-      length -= sizeof(uint16_t);
-    }
-    if ((uint64_t)p & sizeof(uint8_t))
+    if ((uintptr_t)p & sizeof(uint8_t))
     {
       CRC32B(crc, *p);
       p++;
       length--;
+    }
+    if ((uintptr_t)p & sizeof(uint16_t)) {
+      CRC32H(crc, load16(p));
+      p += sizeof(uint16_t);
+      length -= sizeof(uint16_t);
+    }
+    if ((uintptr_t)p & sizeof(uint32_t)) {
+      CRC32W(crc, load32(p));
+      p += sizeof(uint32_t);
+      length -= sizeof(uint32_t);
     }
     // handle 32 bytes per loop
     while ((length -= 32) >= 0) {
@@ -119,21 +119,21 @@ uint32_t crc32carm64(uint32_t crc, const uint8_t *p, unsigned int len)
   if (length >= 32)
   {
     // align reads to 8 bytes
-    if ((uint64_t)p & sizeof(uint32_t)) {
-      CRC32CW(crc, load32(p));
-      p += sizeof(uint32_t);
-      length -= sizeof(uint32_t);
-    }
-    if ((uint64_t)p & sizeof(uint16_t)) {
-      CRC32CH(crc, load16(p));
-      p += sizeof(uint16_t);
-      length -= sizeof(uint16_t);
-    }
-    if ((uint64_t)p & sizeof(uint8_t))
+    if ((uintptr_t)p & sizeof(uint8_t))
     {
       CRC32CB(crc, *p);
       p++;
       length--;
+    }
+    if ((uintptr_t)p & sizeof(uint16_t)) {
+      CRC32CH(crc, load16(p));
+      p += sizeof(uint16_t);
+      length -= sizeof(uint16_t);
+    }
+    if ((uintptr_t)p & sizeof(uint32_t)) {
+      CRC32CW(crc, load32(p));
+      p += sizeof(uint32_t);
+      length -= sizeof(uint32_t);
     }
     // handle 32 bytes per loop
     while ((length -= 32) >= 0) {

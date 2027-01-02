@@ -11932,7 +11932,13 @@ end;
 
 procedure TestCpuFeatures;
 begin
+  {$if defined(FPCDARWIN) and defined(CPUAARCH64) and defined(ARMV8STATIC)}
+  // Apple Silicon baseline, as in Go: macOS 11 has no AES/PMULL sysctl flags
+  // mormot.core.os / mormot.crypt.core still probe the actual instructions
+  CpuFeatures := CpuFeatures + [ahcAES, ahcPMULL, ahcSHA1, ahcSHA2, ahcCRC32];
+  {$else}
   // perhaps system.envp would work somewhat, but the HWCAP items don't match
+  {$ifend}
 end;
 
 {$endif OSWINDOWS}

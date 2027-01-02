@@ -21,8 +21,9 @@ The Linux-hosted C-library builds cover **19 architecture/OS/ABI targets**:
   [QuickJS](libquickjs/README.md), [zlib](libzlib/README.md) and
   [libdeflate](libdeflate/README.md) for the 17 Intel Windows and POSIX
   targets, including Intel Delphi objects and legacy XP SQLite3. It also
-  builds [ARMv8](armv8/README.md) acceleration on Linux AArch64 and the
-  [Delphi LLVM](delphillvm) stubs, including assembly-only iOS/iOS simulator.
+  builds [ARMv8](armv8/README.md) acceleration on AArch64 Linux/Android and
+  macOS, and [Delphi LLVM](delphillvm) stubs, including assembly-only iOS/iOS
+  simulator.
 - [`compile-winarm.sh`](compile-winarm.sh) builds SQLite3, zlib and ARMv8
   acceleration for Windows ARM64 (FPC) and ARM64EC (Delphi), plus
   preliminary ARM64EC interface invocation stubs.
@@ -47,8 +48,9 @@ Adjust paths in the scripts for your environment:
 - `OBJCONV`: build our [patched Objconv 2.57](objconv-delphi/README.md)
   before Intel Windows builds or x86_64 Linux SQLite3. The default executable
   is `res/static/objconv-delphi/objconv`.
-- `CLANG`: Delphi LLVM assembly compiler, defaulting to the modern LLVM-MinGW
-  toolchain below. Adjust `LLVM` in both scripts if installed elsewhere.
+- `CLANG`: Delphi LLVM assembly and macOS ARMv8 C compiler, defaulting to the
+  modern LLVM-MinGW toolchain below. Adjust `LLVM` in both scripts if installed
+  elsewhere.
 
 ### Windows ARM toolchains
 
@@ -140,10 +142,10 @@ Additional assembly files:
 | `x86_64-linux` | `delphi-linux-x64.o` |
 | `arm-android` | `delphi-android-arm.o` |
 | `aarch64-android` | `delphi-android-arm64.o` |
-| `aarch64-darwin` | `delphi-macos-arm64.o` |
+| `aarch64-darwin` | `delphi-macos-arm64.o`, `armv8.o` |
 | `aarch64-ios` | `delphi-ios-arm64.o` |
 | `aarch64-iossim` | `delphi-iossim-arm64.o` |
-| `aarch64-linux` | `armv8.o`, `sha256armv8.o` |
+| `aarch64-linux` | `armv8.o`, `sha256armv8.o` (shared with FPC Android) |
 | `aarch64-win64` | `armv8.o` |
 | `arm64ec-win64` | `libarmv8.a`, `libdelphillvm.a` (preliminary) |
 

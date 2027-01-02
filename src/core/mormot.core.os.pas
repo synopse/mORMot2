@@ -6882,21 +6882,31 @@ implementation
   {$ifdef OSLINUXANDROID}
     {$L ..\..\static\aarch64-linux\armv8.o}
   {$else}
-    {$L ..\..\static\aarch64-win64\armv8.o}
+    {$ifdef OSDARWIN}
+      {$L ..\..\static\aarch64-darwin\armv8.o}
+    {$else}
+      {$L ..\..\static\aarch64-win64\armv8.o}
+    {$endif OSDARWIN}
   {$endif OSLINUXANDROID}
   // Delphi links the EC archive as per-function external 'lib.a' name 'func'
 {$endif FPC}
 
+// keep the Pascal callback ABI: FPC only adds the Mach-O C prefix for cdecl
 function crc32carm64(crc: cardinal; buf: PAnsiChar; len: cardinal): cardinal;
-  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32carm64'{$endif};
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32carm64'{$endif}
+    {$ifdef FPCDARWIN}name '_crc32carm64'{$endif};
 function crc32arm64(crc: cardinal; buf: PAnsiChar; len: cardinal): cardinal;
-  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32arm64'{$endif};
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32arm64'{$endif}
+    {$ifdef FPCDARWIN}name '_crc32arm64'{$endif};
 function crc32cby4arm64(crc, value: cardinal): cardinal;
-  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32cby4arm64'{$endif};
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32cby4arm64'{$endif}
+    {$ifdef FPCDARWIN}name '_crc32cby4arm64'{$endif};
 procedure crc32blockarm64(crc128, data128: PBlock128);
-  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32blockarm64'{$endif};
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32blockarm64'{$endif}
+    {$ifdef FPCDARWIN}name '_crc32blockarm64'{$endif};
 procedure crc32blocksarm64(crc128, data128: PBlock128; count: integer);
-  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32blocksarm64'{$endif};
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'crc32blocksarm64'{$endif}
+    {$ifdef FPCDARWIN}name '_crc32blocksarm64'{$endif};
 
 procedure InitArmV8Crc;
 const

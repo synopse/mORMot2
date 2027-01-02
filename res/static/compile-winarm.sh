@@ -168,7 +168,7 @@ build_armv8() (
   # Do not let a failed build leave an old candidate ready to install.
   rm -f armv8.o libarmv8.a armv8.sha256 armv8.tmp.o libarmv8.tmp.a
   "$CC" -O3 -march=armv8-a+crc+crypto -fno-common -fno-lto \
-    -fno-stack-protector -fno-ident -ffreestanding \
+    -fno-stack-protector -fno-ident -ffreestanding -funwind-tables \
     -c "$STATIC/armv8/armv8.c" -o armv8.tmp.o 2>&1 | tee armv8-compile.txt
   llvm-readobj --file-headers --sections --symbols --relocations --unwind \
     armv8.tmp.o > armv8-coff.txt

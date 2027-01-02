@@ -4,7 +4,7 @@
 # ./compile-static.sh [all|windows|posix|linux|bsd|darwin|android|ios|TARGET] [LIB...] [NOPIC]
 # ./compile-static.sh list | install | clean
 # Libraries: all, sqlite3, quickjs, zlib, libdeflate, delphillvm, armv8
-# delphillvm includes assembly-only iOS/iOS simulator targets; armv8 is Linux AArch64.
+# delphillvm includes assembly-only iOS/iOS simulator targets; armv8 is Linux/macOS AArch64.
 # POSIX uses -fPIC by default; NOPIC requests -fno-pic -fno-pie.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -14,7 +14,7 @@ OUT=$(realpath -m "${OUT:-$STATIC/build-static}")
 CACHE=$(realpath -m "${CACHE:-$OUT/sources}")
 OBJCONV=$(realpath -m "${OBJCONV:-$STATIC/objconv-delphi/objconv}")
 FPCUP=${FPCUP:-~/fpcup}
-# Use the same modern LLVM toolchain as compile-winarm.sh for Delphi .s files.
+# Use the same modern LLVM toolchain as compile-winarm.sh for Delphi .s files and macOS ARMv8.
 LLVM="$HOME/toolchains/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64/bin"
 CLANG=${CLANG:-"$LLVM/clang"}
 ZLIB_VERSION=1.4
@@ -82,7 +82,7 @@ install_static() {
       aarch64-linux) files+=(armv8.o sha256armv8.o);;
       arm-android) files+=(delphi-android-arm.o);;
       aarch64-android) files+=(delphi-android-arm64.o);;
-      aarch64-darwin) files+=(delphi-macos-arm64.o);;
+      aarch64-darwin) files+=(delphi-macos-arm64.o armv8.o);;
       aarch64-ios) files+=(delphi-ios-arm64.o);;
       aarch64-iossim) files+=(delphi-iossim-arm64.o);;
     esac
@@ -677,7 +677,7 @@ build_delphillvm() {
   mv "$OUT/$target/$object.tmp" "$OUT/$target/$object"
 }
 
-# Existing Linux AArch64 crypto objects, used by FPC on Linux/Android.
+# Linux AArch64 crypto objects, shared by FPC on Linux/Android.
 # Compile the extensions only in these files, not in the baseline C libraries.
 build_armv8() {
   local target=aarch64-linux
@@ -687,13 +687,28 @@ build_armv8() {
   echo "=== $target: armv8.o / sha256armv8.o ==="
   rm -f "$dir/armv8.o" "$dir/sha256armv8.o" \
     "$dir/armv8.o.tmp" "$dir/sha256armv8.o.tmp"
+  # Android reserves x18 for ShadowCallStack; generic Linux GCC does not.
   "$compiler" -c -O3 -mcpu=generic+crc+crypto "${PIC[@]}" \
-    -fno-lto -fno-stack-protector \
+    -fno-lto -fno-stack-protector -ffixed-x18 \
     "$STATIC/armv8/armv8.c" -o "$dir/armv8.o.tmp"
   "$compiler" -c -O3 -mcpu=generic+crypto "${PIC[@]}" \
     "$STATIC/armv8/sha256-armv8-aarch64.S" -o "$dir/sha256armv8.o.tmp"
   mv "$dir/armv8.o.tmp" "$dir/armv8.o"
   mv "$dir/sha256armv8.o.tmp" "$dir/sha256armv8.o"
+}
+
+# Native Apple arm64 Mach-O, not the Linux ELF or iOS object.
+# This C source needs only the LLVM resource headers (no macOS SDK).
+build_armv8_darwin() {
+  local target=aarch64-darwin
+  local dir="$OUT/$target"
+  mkdir -p "$dir"
+  echo "=== $target: armv8.o ==="
+  rm -f "$dir/armv8.o" "$dir/armv8.o.tmp"
+  "$CLANG" --target=arm64-apple-macos11.0 -c -O3 -march=armv8-a+crc+crypto \
+    "${PIC[@]}" -ffreestanding -fno-lto -fno-stack-protector \
+    "$STATIC/armv8/armv8.c" -o "$dir/armv8.o.tmp"
+  mv "$dir/armv8.o.tmp" "$dir/armv8.o"
 }
 
 # Only set up C-library cross-toolchains when building C libraries.
@@ -723,9 +738,11 @@ for arch in "${arches[@]}"; do
         built=1;;
     esac
   fi
-  if (( want_armv8 )) && [[ "$arch" == aarch64-linux ]]; then
-    build_armv8
-    built=1
+  if (( want_armv8 )); then
+    case "$arch" in
+      aarch64-linux) build_armv8; built=1;;
+      aarch64-darwin) build_armv8_darwin; built=1;;
+    esac
   fi
 done
 (( built )) || { echo "No selected libraries for $ARCH" >&2; exit 1; }

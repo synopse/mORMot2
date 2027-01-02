@@ -968,6 +968,9 @@
       {$ifdef FPCLINUXANDROID}
         {$define ARMV8STATIC}  // link static\aarch64-linux\armv8.o
       {$endif FPCLINUXANDROID}
+      {$if defined(FPCDARWIN) and not defined(IOS) and not defined(IPHONESIM)}
+        {$define ARMV8STATIC}  // link static\aarch64-darwin\armv8.o
+      {$ifend}
       {$ifdef OSWINDOWS}
         {$define ABIWINA64}    // win64-aarch64 target
         {$define NOLIBCSTATIC} // ease linking until stabilized
