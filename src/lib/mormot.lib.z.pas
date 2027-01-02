@@ -812,7 +812,7 @@ end;
 
 {$endif ZLIBPAS}
 
-{$ifdef ZLIBRTL}
+{$if defined(ZLIBRTL) and not defined(LIBDEFLATESTATIC)}
 
 function crc32(crc: TZCRC; buf: pointer; len: cardinal): TZCRC;
 begin
@@ -824,7 +824,7 @@ begin
   result := zlib.adler32(adler, buf, len);
 end;
 
-{$endif ZLIBRTL}
+{$ifend}
 
 
 { TZLib }
@@ -1005,22 +1005,28 @@ end;
 
 {$ifdef LIBDEFLATESTATIC}
 
-function libdeflate_alloc_compressor;       external;
-function libdeflate_deflate_compress;       external;
-function libdeflate_deflate_compress_bound; external;
-function libdeflate_zlib_compress;          external;
-function libdeflate_zlib_compress_bound;    external;
-procedure libdeflate_free_compressor;       external;
+{$if defined(ISDELPHI) and defined(OSLINUXX64)}
+  {$define LIBDEFLATE_EXTERNAL}
+const
+  LIBDEFLATE_OBJ = '../../static/x86_64-linux/deflate.o';
+{$ifend}
 
-function libdeflate_alloc_decompressor;     external;
-function libdeflate_deflate_decompress;     external;
-function libdeflate_deflate_decompress_ex;  external;
-function libdeflate_zlib_decompress;        external;
-function libdeflate_zlib_decompress_ex;     external;
-procedure libdeflate_free_decompressor;     external;
+function libdeflate_alloc_compressor;       external {$ifdef LIBDEFLATE_EXTERNAL}LIBDEFLATE_OBJ{$endif};
+function libdeflate_deflate_compress;       external {$ifdef LIBDEFLATE_EXTERNAL}LIBDEFLATE_OBJ{$endif};
+function libdeflate_deflate_compress_bound; external {$ifdef LIBDEFLATE_EXTERNAL}LIBDEFLATE_OBJ{$endif};
+function libdeflate_zlib_compress;          external {$ifdef LIBDEFLATE_EXTERNAL}LIBDEFLATE_OBJ{$endif};
+function libdeflate_zlib_compress_bound;    external {$ifdef LIBDEFLATE_EXTERNAL}LIBDEFLATE_OBJ{$endif};
+procedure libdeflate_free_compressor;       external {$ifdef LIBDEFLATE_EXTERNAL}LIBDEFLATE_OBJ{$endif};
 
-function libdeflate_adler32;                external;
-function libdeflate_crc32;                  external;
+function libdeflate_alloc_decompressor;     external {$ifdef LIBDEFLATE_EXTERNAL}LIBDEFLATE_OBJ{$endif};
+function libdeflate_deflate_decompress;     external {$ifdef LIBDEFLATE_EXTERNAL}LIBDEFLATE_OBJ{$endif};
+function libdeflate_deflate_decompress_ex;  external {$ifdef LIBDEFLATE_EXTERNAL}LIBDEFLATE_OBJ{$endif};
+function libdeflate_zlib_decompress;        external {$ifdef LIBDEFLATE_EXTERNAL}LIBDEFLATE_OBJ{$endif};
+function libdeflate_zlib_decompress_ex;     external {$ifdef LIBDEFLATE_EXTERNAL}LIBDEFLATE_OBJ{$endif};
+procedure libdeflate_free_decompressor;     external {$ifdef LIBDEFLATE_EXTERNAL}LIBDEFLATE_OBJ{$endif};
+
+function libdeflate_adler32;                external {$ifdef LIBDEFLATE_EXTERNAL}LIBDEFLATE_OBJ{$endif};
+function libdeflate_crc32;                  external {$ifdef LIBDEFLATE_EXTERNAL}LIBDEFLATE_OBJ{$endif};
 
 {$ifdef OSWINX86}
 procedure libdeflate_mormot_force_scalar; cdecl; external;
@@ -1127,8 +1133,13 @@ begin
   FreeMem(P);
 end;
 
-{$if not defined(ZLIBPAS) and not defined(ZLIBRTL) and
-     not defined(ZLIBDELPHISTATIC)}
+{$ifdef LIBDEFLATE_EXTERNAL}
+exports
+  libdeflate_malloc,
+  libdeflate_free;
+{$endif LIBDEFLATE_EXTERNAL}
+
+{$if not defined(ZLIBPAS) and not defined(ZLIBDELPHISTATIC)}
 function crc32(crc: TZCRC; buf: pointer; len: cardinal): TZCRC;
 begin
   result := libdeflate_crc32(crc, buf, len);

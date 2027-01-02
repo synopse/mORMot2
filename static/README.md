@@ -28,7 +28,9 @@ Keep the static package and framework sources in sync.
   `static/<TargetCPU>-<TargetOS>` directory for library (`-Fl`) and object
   (`-Fo`) searches.
 - **Delphi:** Win32/Win64 objects are in `static/delphi`; POSIX objects are
-  in their target folders. For Windows ARM64EC, add
+  in their target folders. Delphi Linux x64 uses `sqlite3.o`, `quickjs.o`
+  and `deflate.o` from `static/x86_64-linux`, keeping RTL zlib for streaming.
+  For Windows ARM64EC, add
   `static/arm64ec-win64` to the object search path (`-O`, letter O).
   Do not mix ARM64 and ARM64EC objects.
 

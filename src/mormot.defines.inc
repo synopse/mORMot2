@@ -1006,9 +1006,8 @@
     {$undef FPC_CPUAARCH64}
     // the vmtAutoTable tricks seems to fail - TODO: check again
     {$define NOPATCHVMT}
-    // no static linking
+    // no static libc linking
     {$define NOLIBCSTATIC}
-    {$define NOLIBDEFLATESTATIC}
   {$endif NOASMBLOCK}
 
 // -----------
@@ -1153,10 +1152,11 @@
          not defined(OSLINUXX64)}
       {$define NOSQLITE3STATIC}
     {$ifend}
-    {$define NOLIBDEFLATESTATIC}
     {$ifdef OSLINUXX64}
+      {$define LIBDEFLATESTATIC}
       {$define LIBQUICKJSSTATIC}
     {$else}
+      {$define NOLIBDEFLATESTATIC}
       {$define NOLIBQUICKJSSTATIC}
     {$endif OSLINUXX64}
   {$ifend}

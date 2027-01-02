@@ -22,4 +22,7 @@ From `res/static`:
 
 See the [main compilation reference](../README.md) for toolchains and target
 selection. FPC uses `libdeflatepas.a`; Delphi Intel Windows uses converted
-objects. Windows ARM64/ARM64EC builds are not currently provided.
+objects. Delphi Linux x64 uses `static/x86_64-linux/deflate.o`, partially
+linked from the same modules as the FPC archive, and keeps RTL zlib for
+streaming. No extra library search path is needed. Use the default PIC build
+for shared libraries. Windows ARM64/ARM64EC builds are not currently provided.

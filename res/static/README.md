@@ -127,6 +127,7 @@ zlib partial-linking probe.
 | FPC Intel Windows | `libsqlite3.a` | `libquickjs.a` | `libz.a` | `libdeflatepas.a` |
 | Delphi Win32 | `sqlite3.obj` | `quickjs.obj` | `zlib.obj` | `libdeflate.obj` |
 | Delphi Win64 (x86_64) | `sqlite3.o` | `quickjs.o` | `zlib.o` | `libdeflate.o` |
+| Delphi Linux x64 | `sqlite3.o` | `quickjs.o` | RTL (system zlib) | `deflate.o` |
 | FPC Windows ARM64 | `sqlite3-winarm.o`, `chkstk.S.obj`, `libkernel32-fpc.a`, `libucrt-fpc.a` | — | `libz.a` | — |
 | Delphi Windows ARM64EC | `libsqlite3.a`, `libsqlite3-kernel32.a`, `libsqlite3-ucrt.a` | — | `libz.a` | — |
 

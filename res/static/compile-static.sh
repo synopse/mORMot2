@@ -78,7 +78,7 @@ install_static() {
       files=(sqlite3.o quickjs.o zlib.o libdeflatepas.a libgcc.a)
     fi
     case "$target" in
-      x86_64-linux) files+=(delphi-linux-x64.o);;
+      x86_64-linux) files+=(delphi-linux-x64.o deflate.o);;
       aarch64-linux) files+=(armv8.o sha256armv8.o);;
       arm-android) files+=(delphi-android-arm.o);;
       aarch64-android) files+=(delphi-android-arm64.o);;
@@ -164,7 +164,7 @@ download() {
   fi
 }
 
-# POSIX: single native objects, except libdeflate stays an archive.
+# POSIX: single native objects; libdeflate also keeps an archive for FPC.
 finish_posix() {
   local name=$1 archive input output
   shift
@@ -219,6 +219,15 @@ finish_posix() {
     [[ "$FPCARCH" != *-darwin ]] || arflags=(--format=darwin rcs)
     "$AR" "${arflags[@]}" "$output" "${objects[@]}"
     "$AR" t "$output" > "$OUT/logs/$FPCARCH-$name-members.txt"
+    if [[ "$FPCARCH" == x86_64-linux ]]; then
+      # Delphi Linux needs a named ELF object, not a -l archive search.
+      # Reuse the same PIC modules as the FPC archive.
+      "$CC" "${MACHINE[@]}" -r -nostdlib -no-pie -o deflate.o "${objects[@]}"
+      [[ -s deflate.o ]] || { echo "Missing output: deflate.o" >&2; return 1; }
+      "$NM" -u deflate.o > "$OUT/logs/$FPCARCH-deflate-undefined.txt"
+      file deflate.o > "$OUT/logs/$FPCARCH-deflate-format.txt"
+      grep -q 'relocatable' "$OUT/logs/$FPCARCH-deflate-format.txt"
+    fi
   else
     output="$name.o"
     if [[ "$name" == zlib ]]; then
@@ -246,6 +255,10 @@ finish_posix() {
     grep -Eq 'relocatable|Mach-O .* object' "$OUT/logs/$FPCARCH-$name-format.txt"
   fi
   cp "$output" "$OUT/$FPCARCH/"
+  if [[ "$name" == libdeflate && "$FPCARCH" == x86_64-linux ]]; then
+    cp deflate.o "$OUT/$FPCARCH/"
+    echo "Built $FPCARCH/deflate.o"
+  fi
   if [[ "$name" != libdeflate ]]; then
     rm -f "$OUT/$FPCARCH/$archive" "$OUT/logs/$FPCARCH-$name-members.txt"
   fi
