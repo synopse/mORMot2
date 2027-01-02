@@ -193,7 +193,7 @@ QuickJS requires the `LIBQUICKJSSTATIC` conditional:
 {$define LIBQUICKJSSTATIC}
 ```
 
-The static package includes QuickJS for the 17 Intel Windows and POSIX C-library targets: `libquickjs.a` for FPC Windows x86/x64, `quickjs.o` for POSIX targets, and `static/delphi/quickjs.obj` / `quickjs.o` for Intel Delphi. Windows ARM64 and ARM64EC do not yet include a static QuickJS build. See the [static compilation reference](../res/static/README.md) for the target list.
+The static package includes QuickJS for the 17 Intel Windows and POSIX C-library targets: `libquickjs.a` for FPC Windows x86/x64, `quickjs.o` for POSIX targets (including Delphi for Linux x64), and `static/delphi/quickjs.obj` / `quickjs.o` for Delphi Win32/Win64. Windows ARM64 and ARM64EC do not yet include a static QuickJS build. See the [static compilation reference](../res/static/README.md) for the target list.
 
 ---
 

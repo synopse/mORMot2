@@ -910,7 +910,14 @@ type
 {$ifdef LIBQUICKJSSTATIC}
 
   {$define QUICKJSDEBUGGER}
-  {$undef QJSDLL}
+  {$ifdef POSIXDELPHI}
+    // QJSDLL selects named external clauses, also for this static object
+    {$define QJSDLL}
+const
+  QJ = '../../static/x86_64-linux/quickjs.o';
+  {$else}
+    {$undef QJSDLL}
+  {$endif POSIXDELPHI}
 
 {$else}
 
@@ -1583,7 +1590,7 @@ procedure js_std_eval_binary(ctx: JSContext; buf: pointer; buf_len: PtrUInt;
 
 // moved from quickjs-libc.c to this unit for custom error logging
 procedure js_std_dump_error(ctx: JSContext); cdecl;
-   {$ifdef QJSDLL} external QJ; {$endif}
+   {$ifndef LIBQUICKJSSTATIC} external QJ; {$endif}
 
 
 {$ifdef QUICKJSDEBUGGER}
@@ -1721,6 +1728,9 @@ implementation
 {$ifdef LIBQUICKJSSTATIC}
 
 uses
+  {$ifdef POSIXDELPHI}
+  Posix.Locale, // for setlocale()
+  {$endif POSIXDELPHI}
   mormot.lib.static;
 
 {$ifdef FPC}
@@ -1791,6 +1801,7 @@ uses
 
 {$else}
 
+{$ifdef OSWINDOWS}
   // Win32/Win64 static files from mingw  \o/
   {$ifdef CPUX86}
     {$L ..\..\static\delphi\quickjs.obj}
@@ -1798,6 +1809,7 @@ uses
   {$ifdef CPUX64}
     {$L ..\..\static\delphi\quickjs.o}
   {$endif CPUX64}
+{$endif OSWINDOWS}
 
 // note: Delphi expects the dependencies to be in the very same unit
 //  -> we either implement them here, or asm jmp to mormot.lib.static code
@@ -1853,6 +1865,8 @@ procedure pas_assertfailed(cond, fn: PAnsiChar; line: integer); cdecl;
 begin
   raise EExternal.CreateFmt('Panic in %s:%d: %s', [fn, line, cond]);
 end;
+
+{$ifdef OSWINDOWS}
 
 procedure memcmp;
 asm
@@ -2243,6 +2257,8 @@ begin
   result := system.exp(x);
 end;
 
+{$endif OSWINDOWS}
+
 {$endif FPC}
 
 procedure js_std_dump_error1(ctx: JSContext; exc: JSValueRaw);
@@ -2258,6 +2274,16 @@ procedure js_std_dump_error(ctx: JSContext);
 begin
   ctx.ErrorDump({stacktrace=}true, nil);
 end;
+
+{$ifdef POSIXDELPHI}
+exports // quickjs.o finds its other functions in the system libraries
+  pas_malloc,
+  pas_free,
+  pas_realloc,
+  pas_malloc_usable_size,
+  pas_assertfailed,
+  js_std_dump_error;
+{$endif POSIXDELPHI}
 
 {$endif LIBQUICKJSSTATIC}
 
@@ -3648,6 +3674,9 @@ initialization
   {$ifndef NOLIBCSTATIC}
   SetLibcNumericLocale; // required for quickjs parsing :(
   {$endif NOLIBCSTATIC}
+  {$ifdef POSIXDELPHI}
+  setlocale(LC_NUMERIC, 'C'); // the Delphi RTL has set the user locale
+  {$endif POSIXDELPHI}
   assert(SizeOf(JSValueRaw) = SizeOf(JSValue));
   {$ifdef JS_ANY_NAN_BOXING}
   assert(SizeOf(JSValueRaw) = SizeOf(double));
