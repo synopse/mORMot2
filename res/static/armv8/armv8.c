@@ -427,26 +427,39 @@ static inline poly128_t vmull_low_p64(poly64x2_t a, poly64x2_t b)
 // Keep the pre-existing little-little-endian GHASH representation: RBIT in
 // each byte maps GCM's bit ordering to the PMULL polynomial ordering. Split
 // multiplication and reduction so multiple unreduced products can be XORed.
-// The separate low/cross/high accumulators also avoid merging each product.
+// Accumulate the three Karatsuba products separately: the middle cross
+// term can be reconstructed just once before the common reduction.
 // As in the original implementation, see [GCM-WP] algorithms 3 and 5.
 typedef struct {
   uint8x16_t lo, mid, hi;
 } gf128prod;
 
-static inline gf128prod gf_product(uint8x16_t a, uint8x16_t b)
+// Both 64-bit lanes contain the XOR of the low and high halves.
+static inline uint8x16_t gf_xor_halves(uint8x16_t a)
+{
+  return veorq_u8(a, vextq_u8(a, a, 8));
+}
+
+// bx contains the precomputed XOR of b's halves in the selected lane.
+// The constant high parameter lets the compiler choose PMULL or PMULL2
+// without extracting the upper lane into a separate register.
+static inline gf128prod gf_product(uint8x16_t a, uint8x16_t b,
+                                  uint8x16_t bx, int high)
 {
   gf128prod p;
-  uint8x16_t swap = vextq_u8(b, b, 8);
+  uint8x16_t ax = gf_xor_halves(a);
   p.lo = (uint8x16_t)vmull_low_p64((poly64x2_t)a, (poly64x2_t)b);
   p.hi = (uint8x16_t)vmull_high_p64((poly64x2_t)a, (poly64x2_t)b);
-  p.mid = veorq_u8((uint8x16_t)vmull_low_p64((poly64x2_t)a, (poly64x2_t)swap),
-                   (uint8x16_t)vmull_high_p64((poly64x2_t)a, (poly64x2_t)swap));
+  p.mid = high ?
+    (uint8x16_t)vmull_high_p64((poly64x2_t)ax, (poly64x2_t)bx) :
+    (uint8x16_t)vmull_low_p64((poly64x2_t)ax, (poly64x2_t)bx);
   return p;
 }
 
-static inline void gf_accumulate(gf128prod* acc, uint8x16_t a, uint8x16_t b)
+static inline void gf_accumulate(gf128prod* acc, uint8x16_t a, uint8x16_t b,
+                                 uint8x16_t bx, int high)
 {
-  gf128prod p = gf_product(a, b);
+  gf128prod p = gf_product(a, b, bx, high);
   acc->lo = veorq_u8(acc->lo, p.lo);
   acc->mid = veorq_u8(acc->mid, p.mid);
   acc->hi = veorq_u8(acc->hi, p.hi);
@@ -467,9 +480,17 @@ static inline uint8x16_t gf_reduce(gf128prod p)
   return veorq_u8(lo, t);
 }
 
+// Karatsuba: (a.lo xor a.hi)*(b.lo xor b.hi) xor lo xor hi.
+// XORing the three product sums first preserves this identity.
+static inline uint8x16_t gf_reduce_karatsuba(gf128prod p)
+{
+  p.mid = veorq_u8(p.mid, veorq_u8(p.lo, p.hi));
+  return gf_reduce(p);
+}
+
 static inline uint8x16_t gf_mul_reflected(uint8x16_t a, uint8x16_t b)
 {
-  return gf_reduce(gf_product(a, b));
+  return gf_reduce_karatsuba(gf_product(a, b, gf_xor_halves(b), 0));
 }
 
 static inline uint8x16_t gf_square_reflected(uint8x16_t a)
@@ -490,7 +511,14 @@ void gf_mul_h_arm(unsigned char* a, const unsigned char* b)
   vst1q_u8(a, vrbitq_u8(gf_mul_reflected(x, h)));
 }
 
-// Precompute reflected H, H^2, H^3, H^4 into the first 64 bytes of gf_t4k.
+// First 96 bytes of gf_t4k: reflected H, H^2, H^3, H^4, then their
+// XORed 64-bit halves packed in two vectors (H/H^2 and H^3/H^4).
+typedef struct {
+  aesblocks4 p;
+  uint8x16_t x01, x23;
+} ghashpowers4;
+
+// Precompute all powers and Karatsuba cross-product factors.
 // The original H in TAesGcmEngine.state remains in normal GCM byte order.
 void ghasharm_init(uint8_t* powers, const uint8_t* h)
 {
@@ -500,6 +528,8 @@ void ghasharm_init(uint8_t* powers, const uint8_t* h)
   p.b2 = gf_mul_reflected(p.b1, p.b0);
   p.b3 = gf_square_reflected(p.b1);
   store4(powers, p);
+  vst1q_u8(powers + 64, vextq_u8(gf_xor_halves(p.b0), gf_xor_halves(p.b1), 8));
+  vst1q_u8(powers + 80, vextq_u8(gf_xor_halves(p.b2), gf_xor_halves(p.b3), 8));
 }
 
 // mORMot's accumulator D has its last multiplication deferred. Four calls
@@ -507,13 +537,13 @@ void ghasharm_init(uint8_t* powers, const uint8_t* h)
 // D' = D*H^4 xor C0*H^3 xor C1*H^2 xor C2*H xor C3.
 // XOR four unreduced 256-bit products and perform just one reduction.
 // D and powers are reflected; input ciphertext remains in normal byte order.
-static inline uint8x16_t ghash4(uint8x16_t d, aesblocks4 c, aesblocks4 h)
+static inline uint8x16_t ghash4(uint8x16_t d, aesblocks4 c, ghashpowers4 h)
 {
-  gf128prod p = gf_product(d, h.b3);
-  gf_accumulate(&p, vrbitq_u8(c.b0), h.b2);
-  gf_accumulate(&p, vrbitq_u8(c.b1), h.b1);
-  gf_accumulate(&p, vrbitq_u8(c.b2), h.b0);
-  return veorq_u8(gf_reduce(p), vrbitq_u8(c.b3));
+  gf128prod p = gf_product(d, h.p.b3, h.x23, 1);
+  gf_accumulate(&p, vrbitq_u8(c.b0), h.p.b2, h.x23, 0);
+  gf_accumulate(&p, vrbitq_u8(c.b1), h.p.b1, h.x01, 1);
+  gf_accumulate(&p, vrbitq_u8(c.b2), h.p.b0, h.x01, 0);
+  return veorq_u8(gf_reduce_karatsuba(p), vrbitq_u8(c.b3));
 }
 
 // Authenticate full blocks, retaining the deferred GHASH state expected by
@@ -523,16 +553,18 @@ void ghasharm4(uint8_t* ghv, const uint8_t* src, uintptr_t blocks,
                const uint8_t* powers)
 {
   uint8x16_t d;
-  aesblocks4 h;
+  ghashpowers4 h;
   if (!blocks)
     return;
   d = vrbitq_u8(vld1q_u8(ghv));
-  h.b0 = vld1q_u8(powers);
+  h.p.b0 = vld1q_u8(powers);
+  h.x01 = vld1q_u8(powers + 64);
   if (blocks >= 4)
   {
-    h.b1 = vld1q_u8(powers + 16);
-    h.b2 = vld1q_u8(powers + 32);
-    h.b3 = vld1q_u8(powers + 48);
+    h.p.b1 = vld1q_u8(powers + 16);
+    h.p.b2 = vld1q_u8(powers + 32);
+    h.p.b3 = vld1q_u8(powers + 48);
+    h.x23 = vld1q_u8(powers + 80);
     do
     {
       d = ghash4(d, load4(src), h);
@@ -542,7 +574,8 @@ void ghasharm4(uint8_t* ghv, const uint8_t* src, uintptr_t blocks,
   }
   while (blocks)
   {
-    d = veorq_u8(gf_mul_reflected(d, h.b0), vrbitq_u8(vld1q_u8(src)));
+    d = gf_reduce_karatsuba(gf_product(d, h.p.b0, h.x01, 0));
+    d = veorq_u8(d, vrbitq_u8(vld1q_u8(src)));
     src += 16;
     blocks--;
   }
@@ -555,20 +588,20 @@ void ghasharm4(uint8_t* ghv, const uint8_t* src, uintptr_t blocks,
 // Reuse the standalone CTR and GHASH arithmetic; only scheduling differs.
 static inline aesblocks4 aesctr4_ghash(const uint8_t* keys, uint32_t rounds,
                                      uint32x4_t iv, uint32_t ctr,
-                                     uint8x16_t* d, aesblocks4 c, aesblocks4 h)
+                                     uint8x16_t* d, aesblocks4 c, ghashpowers4 h)
 {
   aesblocks4 b = aesctr4_start(iv, ctr);
   gf128prod p;
   aes_round4(&b, vld1q_u8(keys));
-  p = gf_product(*d, h.b3);
+  p = gf_product(*d, h.p.b3, h.x23, 1);
   aes_round4(&b, vld1q_u8(keys + 16));
-  gf_accumulate(&p, vrbitq_u8(c.b0), h.b2);
+  gf_accumulate(&p, vrbitq_u8(c.b0), h.p.b2, h.x23, 0);
   aes_round4(&b, vld1q_u8(keys + 32));
-  gf_accumulate(&p, vrbitq_u8(c.b1), h.b1);
+  gf_accumulate(&p, vrbitq_u8(c.b1), h.p.b1, h.x01, 1);
   aes_round4(&b, vld1q_u8(keys + 48));
-  gf_accumulate(&p, vrbitq_u8(c.b2), h.b0);
+  gf_accumulate(&p, vrbitq_u8(c.b2), h.p.b0, h.x01, 0);
   aes_round4(&b, vld1q_u8(keys + 64));
-  *d = veorq_u8(gf_reduce(p), vrbitq_u8(c.b3));
+  *d = veorq_u8(gf_reduce_karatsuba(p), vrbitq_u8(c.b3));
   return aesctr4_finish(keys + 80, rounds - 5, b);
 }
 
@@ -581,13 +614,16 @@ void aesgcmarm4(const uint8_t* src, uint8_t* dst, uintptr_t groups,
                 const uint8_t* keys, const uint8_t* iv, uint32_t rounds,
                 uint8_t* ghv, const uint8_t* powers, uint32_t encrypt)
 {
-  aesblocks4 h, c, in, b;
+  ghashpowers4 h;
+  aesblocks4 c, in, b;
   uint8x16_t d;
   uint32x4_t prefix;
   uint32_t ctr;
   if (!groups)
     return;
-  h = load4(powers);
+  h.p = load4(powers);
+  h.x01 = vld1q_u8(powers + 64);
+  h.x23 = vld1q_u8(powers + 80);
   d = vrbitq_u8(vld1q_u8(ghv));
   prefix = vreinterpretq_u32_u8(vld1q_u8(iv));
   ctr = __builtin_bswap32(load32(iv + 12));

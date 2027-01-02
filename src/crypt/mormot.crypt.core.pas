@@ -502,7 +502,8 @@ type
     /// 4KB lookup table for fast Galois Finite Field multiplication
     // - is defined as last field of the object for better code generation
     // - only first 256 bytes and last 32 bytes are used in flagAVX mode
-    // - ARM PMULL uses the first 64 bytes for reflected H, H^2, H^3, H^4
+    // - ARM PMULL uses the first 96 bytes for reflected H, H^2, H^3, H^4
+    //   and their XORed 64-bit halves for Karatsuba multiplication
     gf_t4k: array[byte] of THash128Rec;
     /// build the gf_t4k[] internal table from current state.ghash_h
     procedure Make4K_Table;
@@ -4818,6 +4819,7 @@ end;
 
 {$ifdef USEARMCRYPTO}
 const
+  ARM_GHASH_TABLE_BLOCKS = 6; // armv8.c: four H powers + two packed XOR vectors
   ARM_GCM_FUSED_MIN = 8 * SizeOf(TAesBlock); // prime + at least one overlap
 
 function AesGcmArmFused: boolean;
@@ -5115,8 +5117,9 @@ begin // only copy what is really needed
   else
   {$endif USEGCMAVX}
   if flagCLMUL in state.flags then
-    {$ifdef USEARMCRYPTO} // copy the four precomputed PMULL powers
-    MoveFast(self, another^, PtrInt(@PAesGcmEngine(nil)^.gf_t4k[4]))
+    {$ifdef USEARMCRYPTO} // copy the PMULL powers and Karatsuba factors
+    MoveFast(self, another^,
+      PtrInt(@PAesGcmEngine(nil)^.gf_t4k[ARM_GHASH_TABLE_BLOCKS]))
     {$else} // USECLMUL: no gf_t4k[] use
     MoveFast(self, another^, PtrInt(@PAesGcmEngine(nil)^.gf_t4k))
     {$endif USEARMCRYPTO}
@@ -5379,7 +5382,7 @@ begin
   aes.Done;
   {$ifdef USEARMCRYPTO}
   if flagCLMUL in state.flags then
-    FillCharFast(gf_t4k[0], 4 * SizeOf(THash128Rec), 0);
+    FillCharFast(gf_t4k[0], ARM_GHASH_TABLE_BLOCKS * SizeOf(THash128Rec), 0);
   {$endif USEARMCRYPTO}
   include(state.flags, flagFlushed);
 end;

@@ -4354,6 +4354,8 @@ const
         Check(g.Add_AAD(@aad, 7));
         Check(g.Add_AAD(@aad[7], SizeOf(aad) - 7));
         Check(g.Encrypt(@pt, @ct, 3));
+        // Poison destination to catch incomplete copies of the ARM H table.
+        FillCharFast(cloned, SizeOf(cloned), $a5);
         g.Clone(@cloned); // copies precomputed H powers and deferred state
         Check(g.Encrypt(@pt[3], @ct[3], SizeOf(pt) - 3));
         Check(g.Final(tag));
