@@ -1033,6 +1033,26 @@ const
     Check(PosEx('0000> Tj', s) = 0, 'missing glyph');
   end;
 
+  procedure DefaultFallBack(CodePage: integer; const Font: RawUtf8;
+    Text: WideChar);
+  var
+    pdf: TPdfDocumentAccess;
+    w: array[0..1] of WideChar;
+  begin
+    pdf := TPdfDocumentAccess.Create(false, CodePage);
+    try
+      pdf.AddPage;
+      pdf.Canvas.SetFont('Arial', 10, []);
+      w[0] := Text;
+      w[1] := #0;
+      pdf.Canvas.TextOutW(20, 700, @w);
+      Check((PosEx('0000> Tj', pdf.Canvas.Contents.Writer.ToPdfString) = 0) or
+            (pdf.GetTrueTypeFontIndex(Font) < 0), Utf8ToString(Font));
+    finally
+      pdf.Free;
+    end;
+  end;
+
   procedure Big5;
   var
     pdf: TPdfDocument;
@@ -1079,6 +1099,8 @@ begin
   finally
     pdf.Free;
   end;
+  DefaultFallBack(949, 'Malgun Gothic', WideChar($d55c));
+  DefaultFallBack(950, 'Microsoft JhengHei', WideChar($8e29));
   ChineseFallBack; // the default fallback should have Chinese characters
   Big5;
 end;

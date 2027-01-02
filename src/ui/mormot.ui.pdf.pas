@@ -3662,11 +3662,45 @@ const
   ASIAN_CHARSETS = [SHIFTJIS_CHARSET, HANGEUL_CHARSET, GB2312_CHARSET,
     CHINESEBIG5_CHARSET, THAI_CHARSET];
 
+function IsFontOfCharSet(fsCsb: cardinal; CharSet: byte): boolean;
+var
+  bits: cardinal;
+begin
+  case CharSet of // code page bits 16..20 of TFontSignature.fsCsb[0]
+    THAI_CHARSET:
+      bits := 1;
+    SHIFTJIS_CHARSET:
+      bits := 2;
+    GB2312_CHARSET:
+      bits := 4;
+    HANGEUL_CHARSET:
+      bits := 8;
+  else
+    bits := 16; // CHINESEBIG5_CHARSET
+  end;
+  result := (fsCsb shr 16) and 31 = bits; // made for this code page only
+end;
+
+function EnumCharSetFontW(var LogFont: TLogFontW;
+  var TextMetric: TNewTextMetricExW; FontType: integer;
+  var Found: TLogFontW): integer; stdcall;
+begin
+  result := 1;
+  if (FontType <> TRUETYPE_FONTTYPE) or
+     (LogFont.lfFaceName[0] = '@') or
+     not IsFontOfCharSet(TextMetric.
+       {$ifdef FPC} ntmeFontSignature {$else} ntmFontSig {$endif}.fsCsb[0],
+       LogFont.lfCharSet) then
+    exit;
+  Found := LogFont;
+  result := 0;
+end;
+
 function CharSetFontName(DC: HDC; CharSet: byte): RawUtf8;
 var
-  lf: TLogFontW;
+  lf, found: TLogFontW;
   font, old: HGDIOBJ;
-  name: array[0..LF_FACESIZE - 1] of WideChar;
+  sig: TFontSignature;
 begin
   // with no lfFaceName, GDI selects its own font for this charset
   FillCharFast(lf, SizeOf(lf), 0);
@@ -3678,11 +3712,16 @@ begin
   font := CreateFontIndirectW(lf);
   {$endif FPC}
   old := SelectObject(DC, font);
-  name[0] := #0;
-  GetTextFaceW(DC, LF_FACESIZE, @name);
+  FillCharFast(found, SizeOf(found), 0);
+  GetTextFaceW(DC, LF_FACESIZE, @found.lfFaceName);
+  FillCharFast(sig, SizeOf(sig), 0);
+  GetTextCharsetInfo(DC, @sig, 0);
   SelectObject(DC, old);
   DeleteObject(font);
-  result := RawUnicodeToUtf8(name, StrLenW(name));
+  // it may not have these characters, e.g. Ebrima for Korean on a German system
+  if not IsFontOfCharSet(sig.fsCsb[0], CharSet) then
+    EnumFontFamiliesExW(DC, lf, @EnumCharSetFontW, PtrUInt(@found), 0);
+  result := RawUnicodeToUtf8(found.lfFaceName, StrLenW(found.lfFaceName));
 end;
 
 function LCIDToCodePage(ALcid: LCID): integer;
