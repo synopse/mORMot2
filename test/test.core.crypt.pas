@@ -4293,7 +4293,7 @@ const
   T11: THash128 = ($61, $08, $dc, $41, $7b, $f3, $2f, $7f, $b7, $55,
     $4a, $e5, $2f, $08, $8f, $87);
 
-  procedure test(ptag: pointer; tlen: PtrInt; const key; kbits: PtrInt;
+  procedure TestRef(ptag: pointer; tlen: PtrInt; const key; kbits: PtrInt;
     pIV: pointer; IV_Len: PtrInt; pAAD: pointer; aLen: PtrInt;
     ctp: pointer; cLen: PtrInt; ptp: pointer; tn: integer);
   var
@@ -4315,6 +4315,129 @@ const
       CheckUtf8(CompareMem(@ct, ctp, cLen), 'Encoded #%', [tn]);
     end;
   end;
+
+  procedure TestAggregated;
+  const
+    // Independent OpenSSL AES-GCM tags for the deterministic data below
+    tags: array[0..1, 0..2] of RawUtf8 = (
+      ('b3b5de7bcb4aa484faf117f6e44f548a',
+       'a87dfd813b86054768ca9d78f83f36e9',
+       'c224a4a0b598ded1a8efcd1345d6d5db'),
+      ('79a55db28965074c0e816b530ac50c9f',
+       'f8bd9c882bb41ab865cfcd8c212895fb',
+       '43fbbb0385f81b89f806ef1b78af5802'));
+  var
+    g, cloned: TAesGcmEngine;
+    key: THash256;
+    nonce: array[0..19] of byte;
+    aad: array[0..130] of byte;
+    pt, ct, ct2: array[0..256] of byte;
+    tag, tag2: TAesBlock;
+    i, k, v, ivlen, bits: integer;
+  begin
+    for i := 0 to high(key) do
+      key[i] := byte(i);
+    for i := 0 to high(nonce) do
+      nonce[i] := byte(i * 2 + 1);
+    for i := 0 to high(aad) do
+      aad[i] := byte(i * 3 + 5);
+    for i := 0 to high(pt) do
+      pt[i] := byte(i * 7 + 11);
+    for v := 0 to 1 do
+      for k := 0 to 2 do
+      begin
+        ivlen := 12 + v * 8;
+        bits := 128 + k * 64;
+        // Split AAD and ciphertext across a partial head, bulk and tail
+        Check(g.Init(key, bits, false));
+        Check(g.Reset(@nonce, ivlen));
+        Check(g.Add_AAD(@aad, 7));
+        Check(g.Add_AAD(@aad[7], SizeOf(aad) - 7));
+        Check(g.Encrypt(@pt, @ct, 3));
+        g.Clone(@cloned); // copies precomputed H powers and deferred state
+        Check(g.Encrypt(@pt[3], @ct[3], SizeOf(pt) - 3));
+        Check(g.Final(tag));
+        CheckEqual(Md5DigestToString(tag), tags[v, k]);
+        MoveFast(ct, ct2, 3);
+        Check(cloned.Encrypt(@pt[3], @ct2[3], 13));
+        Check(cloned.Encrypt(@pt[16], @ct2[16], 64));
+        Check(cloned.Encrypt(@pt[80], @ct2[80], SizeOf(pt) - 80));
+        Check(cloned.Final(tag2));
+        Check(CompareMem(@ct, @ct2, SizeOf(ct)));
+        Check(CompareMem(@tag, @tag2, SizeOf(tag)));
+        // Authentication-only GHASH must use the same deferred state
+        Check(g.Init(key, bits, false));
+        Check(g.Reset(@nonce, ivlen));
+        Check(g.Add_AAD(@aad, SizeOf(aad)));
+        Check(g.Auth(@ct, 5));
+        Check(g.Auth(@ct[5], SizeOf(ct) - 5));
+        Check(g.Final(tag2));
+        Check(CompareMem(@tag, @tag2, SizeOf(tag)));
+        // In-place streamed decryption exercises the pipelined fused path
+        Check(g.Init(key, bits, false));
+        Check(g.Reset(@nonce, ivlen));
+        Check(g.Add_AAD(@aad, SizeOf(aad)));
+        MoveFast(ct, ct2, SizeOf(ct));
+        Check(g.Decrypt(@ct2, @ct2, 3, nil, 0));
+        Check(g.Decrypt(@ct2[3], @ct2[3], SizeOf(ct2) - 3, nil, 0));
+        Check(g.Final(tag2));
+        Check(CompareMem(@pt, @ct2, SizeOf(pt)));
+        Check(CompareMem(@tag, @tag2, SizeOf(tag)));
+        // Full tagged verification must take the authenticate-first route
+        Check(g.FullDecryptAndVerify(key, bits, @nonce, @aad, @ct, @ct2,
+          @tag, ivlen, SizeOf(aad), SizeOf(ct), SizeOf(tag), false));
+        Check(CompareMem(@pt, @ct2, SizeOf(pt)));
+        inc(tag[15]);
+        Check(not g.FullDecryptAndVerify(key, bits, @nonce, @aad, @ct, @ct2,
+          @tag, ivlen, SizeOf(aad), SizeOf(ct), SizeOf(tag), false));
+        {$ifdef ARMV8STATIC}
+        // Disabling bulk acceleration must not expose unauthenticated output
+        Check(g.FullEncryptAndAuthenticate(key, bits, @nonce, @aad, @pt, @ct,
+          ivlen, SizeOf(aad), 128, tag, false));
+        inc(tag[15]);
+        FillCharFast(ct2, SizeOf(ct2), $a5);
+        Check(not g.FullDecryptAndVerify(key, bits, @nonce, @aad, @ct, @ct2,
+          @tag, ivlen, SizeOf(aad), 128, SizeOf(tag), false));
+        for i := 0 to high(ct2) do
+          CheckEqual(ct2[i], $a5);
+        {$endif ARMV8STATIC}
+      end;
+  end;
+
+  {$ifdef CPUAARCH64}
+  procedure TestArmAggregated;
+  var
+    mode: integer;
+    wasctr, wasghash, wasfused: boolean;
+  begin
+    wasctr := daAesCtrArm in DisabledAsm;
+    wasghash := daAesGhashArm4 in DisabledAsm;
+    wasfused := daAesGcmArmFused in DisabledAsm;
+    try
+      for mode := 0 to 7 do
+      begin
+        DisabledAsm := DisabledAsm -
+          [daAesCtrArm, daAesGhashArm4, daAesGcmArmFused];
+        if mode and 1 <> 0 then
+          include(DisabledAsm, daAesCtrArm);
+        if mode and 2 <> 0 then
+          include(DisabledAsm, daAesGhashArm4);
+        if mode and 4 <> 0 then
+          include(DisabledAsm, daAesGcmArmFused);
+        TestAggregated;
+      end;
+    finally
+      DisabledAsm := DisabledAsm -
+        [daAesCtrArm, daAesGhashArm4, daAesGcmArmFused];
+      if wasctr then
+        include(DisabledAsm, daAesCtrArm);
+      if wasghash then
+        include(DisabledAsm, daAesGhashArm4);
+      if wasfused then
+        include(DisabledAsm, daAesGcmArmFused);
+    end;
+  end;
+  {$endif CPUAARCH64}
 
 var
   ctxt: TAesGcmEngine;
@@ -4345,26 +4468,31 @@ begin
   end;
   Check(CompareMem(@buf32, @buf, SizeOf(buf32)));
   Check(CompareMem(@tag32, @tag, SizeOf(tag32)));
-  test(@T01, 16, K01, 8 * SizeOf(K01), @I01, SizeOf(I01), nil, 0,
-       @C01, SizeOf(C01), @P01, 01);
-  test(@T02, 16, K02, 8 * SizeOf(K02), @I02, SizeOf(I02), @H02, SizeOf(H02),
-       nil, 0, nil, 02);
-  test(@T03, 16, K03, 8 * SizeOf(K03), @I03, SizeOf(I03), @H03, SizeOf(H03),
-       @C03, SizeOf(C03), @P03, 03);
-  test(@T04, 16, K04, 8 * SizeOf(K04), @I04, SizeOf(I04), nil, 0,
-       @C04, SizeOf(C04), @P04, 04);
-  test(@T05, 16, K05, 8 * SizeOf(K05), @I05, SizeOf(I05), @H05, SizeOf(H05),
-       @C05, SizeOf(C05), @P05, 05);
-  test(@T07, 16, K07, 8 * SizeOf(K07), @I07, SizeOf(I07), @H07, SizeOf(H07),
-       @C07, SizeOf(C07), @P07, 07);
-  test(@T08, 16, K08, 8 * SizeOf(K08), @I08, SizeOf(I08), @H08, SizeOf(H08),
-       @C08, SizeOf(C08), @P08, 08);
-  test(@T09, 16, K09, 8 * SizeOf(K09), @I09, SizeOf(I09), @H09, SizeOf(H09),
-       @C09, SizeOf(C09), @P09, 09);
-  test(@T10, 16, K10, 8 * SizeOf(K10), @I10, SizeOf(I10), nil, 0,
-       @C10, SizeOf(C10), @P10, 10);
-  test(@T11, 16, K11, 8 * SizeOf(K11), @I11, SizeOf(I11), @H11, SizeOf(H11),
-       @C11, SizeOf(C11), @P11, 11);
+  TestRef(@T01, 16, K01, 8 * SizeOf(K01), @I01, SizeOf(I01), nil, 0,
+          @C01, SizeOf(C01), @P01, 01);
+  TestRef(@T02, 16, K02, 8 * SizeOf(K02), @I02, SizeOf(I02), @H02, SizeOf(H02),
+          nil, 0, nil, 02);
+  TestRef(@T03, 16, K03, 8 * SizeOf(K03), @I03, SizeOf(I03), @H03, SizeOf(H03),
+          @C03, SizeOf(C03), @P03, 03);
+  TestRef(@T04, 16, K04, 8 * SizeOf(K04), @I04, SizeOf(I04), nil, 0,
+          @C04, SizeOf(C04), @P04, 04);
+  TestRef(@T05, 16, K05, 8 * SizeOf(K05), @I05, SizeOf(I05), @H05, SizeOf(H05),
+          @C05, SizeOf(C05), @P05, 05);
+  TestRef(@T07, 16, K07, 8 * SizeOf(K07), @I07, SizeOf(I07), @H07, SizeOf(H07),
+          @C07, SizeOf(C07), @P07, 07);
+  TestRef(@T08, 16, K08, 8 * SizeOf(K08), @I08, SizeOf(I08), @H08, SizeOf(H08),
+          @C08, SizeOf(C08), @P08, 08);
+  TestRef(@T09, 16, K09, 8 * SizeOf(K09), @I09, SizeOf(I09), @H09, SizeOf(H09),
+          @C09, SizeOf(C09), @P09, 09);
+  TestRef(@T10, 16, K10, 8 * SizeOf(K10), @I10, SizeOf(I10), nil, 0,
+          @C10, SizeOf(C10), @P10, 10);
+  TestRef(@T11, 16, K11, 8 * SizeOf(K11), @I11, SizeOf(I11), @H11, SizeOf(H11),
+          @C11, SizeOf(C11), @P11, 11);
+  {$ifdef CPUAARCH64}
+  TestArmAggregated;
+  {$else}
+  TestAggregated;
+  {$endif CPUAARCH64}
   for n := 1 to SizeOf(buf) do // 64 bytes - AVX is used only if n mod 16 = 0
     for avx := false to HasAesGcmAvx do
     begin
@@ -5434,7 +5562,7 @@ begin
   {$ifdef USE_OPENSSL}
   else
   begin
-    // A valid request made with the wrong subject key must not be issued.
+    // A valid request made with the wrong subject key must not be issued
     priv := '';
     csr := crt.CreateSelfSignedCsr('csr.test', '', priv, [cuDigitalSignature]);
     Check(csr <> '', 'mixed csr');
@@ -5450,7 +5578,7 @@ begin
       Check(loaded.Verify(Issuer) = cvValidSigned, 'mixed csr chain');
     FillZero(priv);
     // OpenSSL accepts legacy non-KEM handles, but won't use them with a
-    // different pure signature algorithm.
+    // different pure signature algorithm
     wrong := Issuer.CertAlgo.FromHandle(LoadCertificate(der));
     Check(wrong.SetPrivateKey(c.GetPrivateKey), 'mixed wrong setpriv');
     Check(wrong.Verify(sig, data) = cvInvalidSignature, 'mixed wrong verify');
@@ -5820,7 +5948,7 @@ begin
       CheckEqual(plain, 'Hello, world!');
       Check(X509CmsKemDecrypt(x, key, Base64ToBin(UKM_CMS), plain), 'UKM/default tag');
       CheckEqual(plain, 'UKM and default tag');
-      // The factory accepts the raw SKI with no native TX509 dependency.
+      // The factory accepts the raw SKI with no native TX509 dependency
       ski := HumanHexToBin(x.Signed.Extension[xeSubjectKeyIdentifier]);
       Check(CmsKemDecrypt(key, '', ski, cms, plain, 128), 'CMS factory RFC 9936');
       CheckEqual(plain, 'Hello, world!');

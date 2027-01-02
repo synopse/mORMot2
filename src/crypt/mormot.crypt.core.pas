@@ -97,12 +97,17 @@ type
   {$ifdef ARMV8STATIC}
     // AARCH64 armv8.o arm/gcm opcode on Linux/Android/WinArm
     {$define USEARMCRYPTO}
+    {$define USEAESCTRHW}   // 4x interleaved ARMv8 AES
   {$endif ARMV8STATIC}
   {$ifdef OSLINUXANDROID}
     {$define USEARMSHA}
     // AARCH64 sha256armv8.o are only validated on Linux yet
   {$endif OSLINUXANDROID}
 {$endif CPUAARCH64}
+
+{$ifdef USEAESNICTR}
+  {$define USEAESCTRHW}
+{$endif USEAESNICTR}
 
 
 { ****************** Low-Level Memory Buffers Helper Functions }
@@ -446,7 +451,7 @@ type
     /// performs AES-CTR NIST encryption and decryption on whole blocks
     // - may be called instead of TAesCtr when only a raw TAes is available
     // - as used e.g. by mormot.db.raw.sqlite3.static.pas for its DB encryption
-    // - this method is thread-safe, and is optimized for AES-NI on x86_64
+    // - thread-safe on x86_64/ARM64, with interleaved AES hardware acceleration
     procedure DoBlocksCtr(piv: PAesBlock; src, dst: pointer;
       blockcount: PtrUInt);
       {$ifdef FPC}inline;{$endif}
@@ -464,7 +469,7 @@ type
   /// internal low-level static engine to handle raw AES-GCM processing
   // - implements standard AEAD (authenticated-encryption with associated-data)
   // algorithm, as defined by NIST Special Publication 800-38D
-  // - will use AES-NI and CLMUL Intel/AMD opcodes if available on x86_64/i386
+  // - will use AES-NI/CLMUL or ARMv8 AES/PMULL instructions if available
   // - do not use this raw data structure, but TAesFast[mGCM] with proper padding,
   // unless you work on small messages (a few bytes) and require
   {$ifdef USERECORDWITHMETHODS}
@@ -497,6 +502,7 @@ type
     /// 4KB lookup table for fast Galois Finite Field multiplication
     // - is defined as last field of the object for better code generation
     // - only first 256 bytes and last 32 bytes are used in flagAVX mode
+    // - ARM PMULL uses the first 64 bytes for reflected H, H^2, H^3, H^4
     gf_t4k: array[byte] of THash128Rec;
     /// build the gf_t4k[] internal table from current state.ghash_h
     procedure Make4K_Table;
@@ -507,6 +513,9 @@ type
     /// low-level GCM authentication
     procedure internal_auth(ctp: PByte; ILen: PtrUInt;
       var ghv: TAesBlock; var gcnt: TQWordRec);
+    {$ifdef USEARMCRYPTO}
+    procedure ArmProcess(src, dst: PByte; ILen: PtrUInt; Encrypt: boolean);
+    {$endif USEARMCRYPTO}
     {$ifdef USEGCMAVX}
     function txt_pending: PAesBlock; inline; // = @gf_t4k[254]
     function aad_pending: PAesBlock; inline; // = @gf_t4k[255]
@@ -1522,7 +1531,10 @@ var
     daAesNiSse41,
     daAesNiSse42,
     daAesGcmAvx,
-    daKeccakAvx2);
+    daKeccakAvx2,
+    daAesCtrArm,      // disable ARM bulk CTR (not single-block AES)
+    daAesGhashArm4,   // disable ARM aggregated GHASH (not single-block PMULL)
+    daAesGcmArmFused); // disable pipelined ARM GCM; also disabled by either above
 
 function HasKeccakAvx2: boolean;
 function HasAesGcmAvx: boolean;
@@ -3199,7 +3211,7 @@ end;
 
 {$endif CPU32}
 
-// computes Output = Left - Right, returning borrow. Can modify in place.
+// computes Output = Left - Right, returning borrow - can modify in place
 function _sub256(out Output: THash256Rec; const Left, Right: THash256Rec): PtrUInt;
 const
   HALFSHIFTSUB = SizeOf(pointer) * 8 - 1;  // 63 or 31
@@ -4020,8 +4032,18 @@ procedure aesdecryptarm192(const Ctxt, Source, Dest);
   external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesdecryptarm192'{$endif};
 procedure aesdecryptarm256(const Ctxt, Source, Dest);
   external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesdecryptarm256'{$endif};
+procedure aesctrarm32(src, dst: pointer; blocks: PtrUInt;
+  keys, iv: pointer; rounds: cardinal); cdecl;
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesctrarm32'{$endif};
 procedure gf_mul_h_arm(a, b: pointer);
   external {$ifdef WINARMDELPHI}'libarmv8.a' name 'gf_mul_h_arm'{$endif};
+procedure ghasharm_init(powers, h: pointer); cdecl;
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'ghasharm_init'{$endif};
+procedure ghasharm4(ghv, src: pointer; blocks: PtrUInt; powers: pointer); cdecl;
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'ghasharm4'{$endif};
+procedure aesgcmarm4(src, dst: pointer; groups: PtrUInt; keys, iv: pointer;
+  rounds: cardinal; ghv, powers: pointer; encrypt: cardinal); cdecl;
+  external {$ifdef WINARMDELPHI}'libarmv8.a' name 'aesgcmarm4'{$endif};
 
 {$ifdef USEARMSHA}
 {$L ..\..\static\aarch64-linux\sha256armv8.o}
@@ -4287,14 +4309,15 @@ begin
   offs := 14;
   repeat
     inc(iv[offs]);
-    if iv[offs] <> 0 then
+    if (iv[offs] <> 0) or
+       (offs = 0) then
       break;
     dec(offs);
-  until offs = 0;
+  until false;
 end;
 
 procedure DoBlocksCtrPas(iv: PAesBlock; src, dst: pointer;
-  blockcount: cardinal; const ctxt: TAes);
+  blockcount: PtrUInt; const ctxt: TAes);
 var
   tmp: TAesBlock;
 begin // sub-procedure for better code generation
@@ -4312,8 +4335,32 @@ begin // sub-procedure for better code generation
   FillZero(tmp);
 end;
 
-{$ifdef USEAESNICTR}
-// AES-NI + SSE 4.1 asm with 4x (CPUX86) or 8x (CPUX64) interleave factor
+{$ifdef USEAESCTRHW}
+// AES-NI + SSE 4.1 (4x/8x) or ARMv8 AES (4x) interleaved CTR
+
+function AesCtrAccelerated(ctxt: PAes): boolean;
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  {$ifdef USEAESNICTR}
+  result := aesNiSse41 in ctxt^.Flags;
+  {$else}
+  result := AesArmAvailable and
+            not (daAesCtrArm in DisabledAsm);
+  {$endif USEAESNICTR}
+end;
+
+// starting IV is the first block; caller manages the 32-bit counter afterwards:
+// the i386 asm may modify IV and ctxt^.buf
+procedure AesEncryptCtr32(src, dst: pointer; blocks: PtrUInt;
+  ctxt: PAes; iv: PHash128Rec);
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  {$ifdef USEAESNICTR}
+  AesNiEncryptCtrNist32(src, dst, blocks, ctxt, iv);
+  {$else}
+  aesctrarm32(src, dst, blocks, @ctxt^.RK, iv, ctxt^.Rounds);
+  {$endif USEAESNICTR}
+end;
 
 procedure CtrNistCarry12(ctr: PAesBlock); // not worth inlining
 var
@@ -4331,15 +4378,18 @@ begin
         (n = 0);
 end;
 
-// AesNiEncryptCtrNist32() asm expects the CTR in lowest 32-bit to never overflow
-procedure AesNiEncryptCtrNist(src, dest: PByte; len: cardinal;
-  ctxt: pointer; iv: PHash128Rec);
+// NIST CTR propagates carry into the upper 96 bits, unlike GCM inc32()
+procedure AesEncryptCtrNist(src, dest: PByte; blockcount: PtrUInt;
+  ctxt: PAes; iv: PHash128Rec);
 var
   ctr, blocks: cardinal;
 begin
+  if blockcount = 0 then
+    exit;
   ctr := bswap32(iv.c3);
   repeat
-    blocks := len shr AES_SHIFT;
+    // keep each call within the original AES-NI cardinal byte-count limit
+    blocks := MinPtrUInt(blockcount, high(cardinal) shr AES_SHIFT);
     inc(ctr, blocks);
     if ctr < blocks then
     begin
@@ -4347,28 +4397,27 @@ begin
       dec(blocks, ctr);
       ctr := 0;
     end;
-    AesNiEncryptCtrNist32(src, dest, blocks, ctxt, iv); // 32-bit CTR asm
+    AesEncryptCtr32(src, dest, blocks, ctxt, iv);
     iv.c3 := bswap32(ctr);
     if ctr = 0 then
-      CtrNistCarry12(@iv.b); // propagate carry
+      CtrNistCarry12(@iv.b);
+    dec(blockcount, blocks);
     blocks := blocks shl AES_SHIFT;
     inc(src, blocks);
     inc(dest, blocks);
-    dec(len, blocks);
-  until len = 0; // caller ensured len and 15 = 0
+  until blockcount = 0;
 end;
 
-{$endif USEAESNICTR}
+{$endif USEAESCTRHW}
 
 procedure TAes.DoBlocksCtr(piv: PAesBlock; src, dst: pointer;
   blockcount: PtrUInt);
 begin
-  {$ifdef USEAESNICTR}
-  if aesNiSse41 in Flags then
-    // AES-NI + SSE 4.1 asm with 4x (CPUX86) or 8x (CPUX64) interleave factor
-    AesNiEncryptCtrNist(src, dst, blockcount shl 4, @self, pointer(piv))
+  {$ifdef USEAESCTRHW}
+  if AesCtrAccelerated(@self) then
+    AesEncryptCtrNist(src, dst, blockcount, @self, pointer(piv))
   else
-  {$endif USEAESNICTR}
+  {$endif USEAESCTRHW}
     DoBlocksCtrPas(piv, src, dst, blockcount, self);
 end;
 
@@ -4657,9 +4706,10 @@ end;
 
 procedure TAesGcmEngine.internal_crypt(ptp, ctp: PByte; ILen: PtrUInt);
 var
-  b_pos: PtrUInt;
-  {$ifdef USEAESNICTR} ctr, {$endif USEAESNICTR}
-  blocks: cardinal;
+  b_pos, blocks: PtrUInt;
+  {$ifdef USEAESCTRHW}
+  ctr: cardinal;
+  {$endif USEAESCTRHW}
 begin
   if ILen = 0 then
     exit;
@@ -4680,21 +4730,22 @@ begin
     end;
   blocks := ILen shr AES_SHIFT;
   if blocks <> 0 then
-    {$ifdef USEAESNICTR}
-    if aesNiSse41 in aes.Flags then
+    {$ifdef USEAESCTRHW}
+    if AesCtrAccelerated(@aes) then
     begin
-      // AES-GCM has a 32-bit counter -> don't use 128-bit AesNiEncryptCtrNist()
-      ctr := bswap32(aes.iv.c3) + blocks;
-      GCM_IncCtr(aes.iv.b); // should be done before
-      AesNiEncryptCtrNist32(ptp, ctp, blocks, @aes, @aes.iv);
+      // GCM keeps the last-used counter and increments before encryption:
+      // its 32-bit counter wraps without any carry into the 96-bit nonce
+      ctr := bswap32(aes.iv.c3) + cardinal(blocks);
+      GCM_IncCtr(aes.iv.b);
+      AesEncryptCtr32(ptp, ctp, blocks, @aes, @aes.iv);
       aes.iv.c3 := bswap32(ctr);
       blocks := blocks shl AES_SHIFT;
       inc(ptp, blocks);
       inc(ctp, blocks);
-      ILen := Ilen and AES_MOD;
+      ILen := ILen and AES_MOD;
     end
     else
-    {$endif USEAESNICTR}
+    {$endif USEAESCTRHW}
     repeat
       GCM_IncCtr(aes.iv.b);
       aes.Encrypt(aes.iv.b, aes.buf.b); // maybe AES-NI
@@ -4728,45 +4779,97 @@ begin
     exit;
   b_pos := PPtrUInt(@gcnt)^ and AES_MOD;
   inc(gcnt.V, ILen);
-  if (b_pos = 0) and
-     (gcnt.V <> 0) then
-    gf_mul_h(self, ghv); // maybe CLMUL
-  tomove := SizeOf(TAesBlock) - b_pos;
-  if tomove <> 0 then
+  // complete any pending partial block without multiplying it yet
+  if b_pos <> 0 then
   begin
-    if tomove > ILen then
-      tomove := ILen;
+    tomove := MinPtrUInt(ILen, SizeOf(TAesBlock) - b_pos);
     XorMemory(@ghv[b_pos], pointer(ctp), tomove);
     dec(ILen, tomove);
     if ILen = 0 then
       exit;
-    inc(b_pos, tomove);
     inc(ctp, tomove);
   end;
+  // ghv is still the deferred accumulator: multiply BEFORE XORing each
+  // new block - ARM can aggregate four such steps using one reduction
+  {$ifdef USEARMCRYPTO}
+  if (ILen >= 4 * SizeOf(TAesBlock)) and
+     (flagCLMUL in state.flags) and
+     not (daAesGhashArm4 in DisabledAsm) then
+  begin
+    tomove := ILen and not PtrUInt(AES_MOD);
+    ghasharm4(@ghv, ctp, tomove shr AES_SHIFT, @gf_t4k);
+    inc(ctp, tomove);
+    dec(ILen, tomove);
+  end;
+  {$endif USEARMCRYPTO}
   while ILen >= SizeOf(TAesBlock) do
   begin
     gf_mul_h(self, ghv); // maybe CLMUL
     XorBlock16(@ghv, pointer(ctp));
     inc(PAesBlock(ctp));
     dec(ILen, SizeOf(TAesBlock));
-    if ILen = 0 then
-      exit;
   end;
   if ILen <> 0 then
-    repeat
-      if b_pos = SizeOf(TAesBlock) then
-      begin
-        gf_mul_h(self, ghv); // maybe CLMUL
-        b_pos := 0;
-      end;
-      ghv[b_pos] := ghv[b_pos] xor ctp^;
-      dec(ILen);
-      if ILen = 0 then
-        exit;
-      inc(b_pos);
-      inc(ctp);
-    until false;
+  begin
+    gf_mul_h(self, ghv);
+    XorMemory(@ghv, pointer(ctp), ILen);
+  end;
 end;
+
+{$ifdef USEARMCRYPTO}
+const
+  ARM_GCM_FUSED_MIN = 8 * SizeOf(TAesBlock); // prime + at least one overlap
+
+function AesGcmArmFused: boolean;
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  result := AesArmAvailable and
+            (DisabledAsm * [daAesCtrArm, daAesGhashArm4, daAesGcmArmFused] = []);
+end;
+
+procedure TAesGcmEngine.ArmProcess(src, dst: PByte; ILen: PtrUInt;
+  Encrypt: boolean);
+var
+  n: PtrUInt;
+  ctr: cardinal;
+begin
+  // at most three passes: complete a partial block, bulk groups of four,
+  // then the tail: reuse the generic byte/partial-block implementations
+  while ILen <> 0 do
+  begin
+    if (state.blen = 0) and
+       (ILen >= ARM_GCM_FUSED_MIN) then
+    begin
+      n := ILen and not PtrUInt(4 * SizeOf(TAesBlock) - 1);
+      ctr := bswap32(aes.iv.c3) + cardinal(n shr AES_SHIFT);
+      GCM_IncCtr(aes.iv.b);
+      aesgcmarm4(src, dst, n shr (AES_SHIFT + 2), @aes.RK, @aes.iv,
+        aes.Rounds, @state.txt_ghv, @gf_t4k, ord(Encrypt));
+      aes.iv.c3 := bswap32(ctr);
+      inc(state.atx_cnt.V, n);
+    end
+    else
+    begin
+      n := ILen;
+      if state.blen <> 0 then
+        n := MinPtrUInt(n, SizeOf(TAesBlock) - state.blen);
+      if Encrypt then
+      begin
+        internal_crypt(src, dst, n);
+        internal_auth(dst, n, state.txt_ghv, state.atx_cnt);
+      end
+      else
+      begin
+        internal_auth(src, n, state.txt_ghv, state.atx_cnt);
+        internal_crypt(src, dst, n);
+      end;
+    end;
+    inc(src, n);
+    inc(dst, n);
+    dec(ILen, n);
+  end;
+end;
+{$endif USEARMCRYPTO}
 
 {$ifdef USEGCMAVX}
 function TAesGcmEngine.txt_pending: PAesBlock;
@@ -4932,7 +5035,10 @@ begin
   {$endif USECLMUL}
   {$ifdef USEARMCRYPTO}
   if PmullArmAvailable then
-    include(state.flags, flagCLMUL) // no gf_t4k[] use
+  begin
+    include(state.flags, flagCLMUL);
+    ghasharm_init(@gf_t4k, @state.ghash_h); // keep ready if runtime flags change
+  end
   else
   {$endif USEARMCRYPTO}
     Make4K_Table;
@@ -5008,8 +5114,12 @@ begin // only copy what is really needed
   end
   else
   {$endif USEGCMAVX}
-  if flagCLMUL in state.flags then // USECLMUL or USEARMCRYPTO: no gf_t4k[] use
+  if flagCLMUL in state.flags then
+    {$ifdef USEARMCRYPTO} // copy the four precomputed PMULL powers
+    MoveFast(self, another^, PtrInt(@PAesGcmEngine(nil)^.gf_t4k[4]))
+    {$else} // USECLMUL: no gf_t4k[] use
     MoveFast(self, another^, PtrInt(@PAesGcmEngine(nil)^.gf_t4k))
+    {$endif USEARMCRYPTO}
   else
     MoveFast(self, another^, SizeOf(self));
 end;
@@ -5029,16 +5139,28 @@ begin
     AvxProcess(ptp, ctp, ILen, {encrypt=}true)
   else
   {$endif USEGCMAVX}
+  {$ifdef USEARMCRYPTO}
+  if AesGcmArmFused and
+     (flagCLMUL in state.flags) and
+     (ILen >= ARM_GCM_FUSED_MIN) then
+    ArmProcess(ptp, ctp, ILen, {encrypt=}true)
+  else
+  {$endif USEARMCRYPTO}
   if (ILen and AES_MOD = 0) and
-     {$ifdef USEAESNICTR} // faster with 4x/8x interleaved internal_crypt()
-     not (aesNiSse41 in aes.Flags) and
-     {$endif USEAESNICTR}
+     {$ifdef USEAESCTRHW} // faster with interleaved internal_crypt()
+     not AesCtrAccelerated(@aes) and
+     {$endif USEAESCTRHW}
+     {$ifdef USEARMCRYPTO} // aggregate GHASH even when only PMULL is available
+     ((ILen < 4 * SizeOf(TAesBlock)) or
+      not (flagCLMUL in state.flags) or
+      (daAesGhashArm4 in DisabledAsm)) and
+     {$endif USEARMCRYPTO}
      (state.blen = 0) then
   begin
     inc(state.atx_cnt.V, ILen);
     ILen := ILen shr AES_SHIFT;
     repeat
-      // single-pass loop e.g. for PKCS7 padding without SSE4.1 (e.g. on ARM)
+      // single-pass loop e.g. for PKCS7 padding without interleaved AES
       {%H-}GCM_IncCtr(aes.iv.b);
       aes.DoBlock(aes, aes.iv,
         aes.buf); // buf=AES(iv) maybe AES-NI
@@ -5077,17 +5199,32 @@ begin
     AvxProcess(ctp, ptp, ILen, {encrypt=}false) // single pass GMAC + AES-CTR
   else
   {$endif USEGCMAVX}
+  {$ifdef USEARMCRYPTO}
+  // any supplied tag must still be checked before writing any plaintext
+  if AesGcmArmFused and
+     (flagCLMUL in state.flags) and
+     (ILen >= ARM_GCM_FUSED_MIN) and
+     ((ptag = nil) or (tlen <= 0)) then
+    ArmProcess(ctp, ptp, ILen, {encrypt=}false)
+  else
+  {$endif USEARMCRYPTO}
   if (ILen <> 0) and
      (ILen and AES_MOD = 0) and
-     {$ifdef USEAESNICTR} // faster with 4x/8x interleaved internal_crypt()
-     not (aesNiSse41 in aes.Flags) and
-     {$endif USEAESNICTR}
+     {$ifdef USEAESCTRHW} // faster with interleaved internal_crypt()
+     not AesCtrAccelerated(@aes) and
+     {$endif USEAESCTRHW}
+     {$ifdef USEARMCRYPTO} // retain authenticate-before-decrypt with any flags
+     ((ptag = nil) or (tlen <= 0)) and
+     ((ILen < 4 * SizeOf(TAesBlock)) or
+      not (flagCLMUL in state.flags) or
+      (daAesGhashArm4 in DisabledAsm)) and
+     {$endif USEARMCRYPTO}
      (state.blen = 0) then
   begin
     inc(state.atx_cnt.V, ILen);
     ILen := ILen shr AES_SHIFT;
     repeat
-      // single-pass loop optimized e.g. for PKCS7 padding without SSE4.1
+      // single-pass loop optimized e.g. for PKCS7 padding without interleaved AES
       gf_mul_h(self, state.txt_ghv); // maybe CLMUL
       XorBlock16(@state.txt_ghv, ctp);
       GCM_IncCtr(aes.iv.b);
@@ -5240,6 +5377,10 @@ begin
   if flagFlushed in state.flags then
     exit;
   aes.Done;
+  {$ifdef USEARMCRYPTO}
+  if flagCLMUL in state.flags then
+    FillCharFast(gf_t4k[0], 4 * SizeOf(THash128Rec), 0);
+  {$endif USEARMCRYPTO}
   include(state.flags, flagFlushed);
 end;
 
@@ -6651,14 +6792,7 @@ procedure TAesCtr.Encrypt(BufIn, BufOut: pointer; Count: cardinal);
 begin
   if Count <> 0 then
     if Count and AES_MOD = 0 then
-      {$ifdef USEAESNICTR}
-      // AES-NI + SSE 4.1 asm with 4x (CPUX86) or 8x (CPUX64) interleave factor
-      if aesNiSse41 in fAes.Flags then
-        AesNiEncryptCtrNist(BufIn, BufOut, Count, @fAes, @fIV)
-      else
-      {$endif USEAESNICTR}
-        // dedicated pascal code for NIST CTR
-        DoBlocksCtrPas(@fIV, BufIn, BufOut, Count shr AES_SHIFT, fAes)
+      fAes.DoBlocksCtr(@fIV, BufIn, BufOut, Count shr AES_SHIFT)
     else
       // fallback to inherited TAesC64 code if our propertary padding is needed
       inherited Encrypt(BufIn, BufOut, Count);
@@ -7841,18 +7975,16 @@ end;
 procedure DoRnd(var ctx: TAes; dest: PByte; main, remain: PtrUInt);
 begin
   if main <> 0 then
-    {$ifdef USEAESNICTR}
-    if (aesNiSse41 in ctx.Flags) and
-       (main >= {$ifdef CPU32} 4 {$else} 8 {$endif}) then
+    {$ifdef USEAESCTRHW}
+    if AesCtrAccelerated(@ctx) and
+       (main >= {$ifdef USEAESNI64} 8 {$else} 4 {$endif}) then
     begin
-      // AES-NI + SSE 4.1 asm with 4x (CPUX86) or 8x (CPUX64) interleave factor
-      main := main shl AES_SHIFT;
-      FillCharFast(dest^, main, 0); // dst := 0 xor ctx(iv) -> PRNG
-      AesNiEncryptCtrNist(dest, dest, main, @ctx, @ctx.iv);
-      inc(PByte(dest), main);
+      FillCharFast(dest^, main shl AES_SHIFT, 0); // dst := 0 xor ctx(iv) -> PRNG
+      AesEncryptCtrNist(dest, dest, main, @ctx, @ctx.iv);
+      inc(PByte(dest), main shl AES_SHIFT);
     end
     else
-    {$endif USEAESNICTR}
+    {$endif USEAESCTRHW}
     repeat
       DoRndBlock(ctx, dest^);
       inc(PAesBlock(dest));

@@ -217,18 +217,22 @@ void crc32blocksarm64(uint32_t *crc128, uint32_t *data128, int count)
   store32(c + 12, crc3);
 }
 
-static void aesencrypt(uint8_t* keys, uint32_t rounds,
-                     const uint8_t* inBlock, uint8_t* outBlock)
+static inline uint8x16_t aesencryptblock(const uint8_t* keys, uint32_t rounds,
+                                       uint8x16_t block)
 {
-  uint8x16_t block = vld1q_u8(inBlock);
-
   while (rounds > 1) // will be properly inlined in 128/192/256 functions below
   {
     block = vaesmcq_u8(vaeseq_u8(block, vld1q_u8(keys)));
     keys += 16;
     rounds--;
   }
-  vst1q_u8(outBlock, veorq_u8(vaeseq_u8(block, vld1q_u8(keys)), vld1q_u8(keys+16)));
+  return veorq_u8(vaeseq_u8(block, vld1q_u8(keys)), vld1q_u8(keys+16));
+}
+
+static void aesencrypt(uint8_t* keys, uint32_t rounds,
+                     const uint8_t* inBlock, uint8_t* outBlock)
+{
+  vst1q_u8(outBlock, aesencryptblock(keys, rounds, vld1q_u8(inBlock)));
 }
 
 void aesencryptarm128(uint8_t* keys, const uint8_t* inBlock, uint8_t* outBlock)
@@ -244,6 +248,129 @@ void aesencryptarm192(uint8_t* keys, const uint8_t* inBlock, uint8_t* outBlock)
 void aesencryptarm256(uint8_t* keys, const uint8_t* inBlock, uint8_t* outBlock)
 {
   aesencrypt(keys, 14, inBlock, outBlock);
+}
+
+// Four independent AES states. Keep vector aggregates private to this C file;
+// exported entry points only take pointers and fixed-width integer arguments.
+typedef struct {
+  uint8x16_t b0, b1, b2, b3;
+} aesblocks4;
+
+static inline aesblocks4 load4(const uint8_t* src)
+{
+  aesblocks4 b;
+  b.b0 = vld1q_u8(src);
+  b.b1 = vld1q_u8(src + 16);
+  b.b2 = vld1q_u8(src + 32);
+  b.b3 = vld1q_u8(src + 48);
+  return b;
+}
+
+static inline void store4(uint8_t* dst, aesblocks4 b)
+{
+  vst1q_u8(dst,      b.b0);
+  vst1q_u8(dst + 16, b.b1);
+  vst1q_u8(dst + 32, b.b2);
+  vst1q_u8(dst + 48, b.b3);
+}
+
+static inline aesblocks4 xor4(aesblocks4 a, aesblocks4 b)
+{
+  a.b0 = veorq_u8(a.b0, b.b0);
+  a.b1 = veorq_u8(a.b1, b.b1);
+  a.b2 = veorq_u8(a.b2, b.b2);
+  a.b3 = veorq_u8(a.b3, b.b3);
+  return a;
+}
+
+// mORMot ARM64 targets are little-endian. Keep the 96-bit nonce unchanged.
+static inline uint8x16_t aesctr32block(uint32x4_t iv, uint32_t ctr)
+{
+  return vreinterpretq_u8_u32(vsetq_lane_u32(__builtin_bswap32(ctr), iv, 3));
+}
+
+// Four counter blocks and one AES round, shared by CTR and pipelined GCM.
+static inline aesblocks4 aesctr4_start(uint32x4_t iv, uint32_t ctr)
+{
+  aesblocks4 b;
+  b.b0 = aesctr32block(iv, ctr);
+  b.b1 = aesctr32block(iv, ctr + 1);
+  b.b2 = aesctr32block(iv, ctr + 2);
+  b.b3 = aesctr32block(iv, ctr + 3);
+  return b;
+}
+
+static inline void aes_round4(aesblocks4* b, uint8x16_t k)
+{
+  // Adjacent AESE/AESMC pairs may be fused on some ARM implementations.
+  b->b0 = vaesmcq_u8(vaeseq_u8(b->b0, k));
+  b->b1 = vaesmcq_u8(vaeseq_u8(b->b1, k));
+  b->b2 = vaesmcq_u8(vaeseq_u8(b->b2, k));
+  b->b3 = vaesmcq_u8(vaeseq_u8(b->b3, k));
+}
+
+// Finish an AES encryption starting at any full round; rounds >= 1.
+static inline aesblocks4 aesctr4_finish(const uint8_t* keys, uint32_t rounds,
+                                       aesblocks4 b)
+{
+  uint8x16_t k;
+  while (rounds > 1)
+  {
+    aes_round4(&b, vld1q_u8(keys));
+    keys += 16;
+    rounds--;
+  }
+  k = vld1q_u8(keys);
+  b.b0 = vaeseq_u8(b.b0, k);
+  b.b1 = vaeseq_u8(b.b1, k);
+  b.b2 = vaeseq_u8(b.b2, k);
+  b.b3 = vaeseq_u8(b.b3, k);
+  k = vld1q_u8(keys + 16);
+  b.b0 = veorq_u8(b.b0, k);
+  b.b1 = veorq_u8(b.b1, k);
+  b.b2 = veorq_u8(b.b2, k);
+  b.b3 = veorq_u8(b.b3, k);
+  return b;
+}
+
+// AES-CTR over the low 32 bits of a big-endian counter, like AES-NI.
+static inline aesblocks4 aesctr4(const uint8_t* keys, uint32_t rounds,
+                                uint32x4_t iv, uint32_t ctr)
+{
+  return aesctr4_finish(keys, rounds, aesctr4_start(iv, ctr));
+}
+
+// Encrypt/decrypt full blocks using the encryption schedule (rounds=10/12/14).
+// Like GCM inc32(), only the last 32 bits wrap; the first 12 bytes never change.
+// The input IV is not modified: Pascal owns counter advancement and NIST carry.
+// src/dst may be unaligned and identical, but not partially overlapping.
+// keys and iv must not overlap the destination. A zero count is a no-op.
+void aesctrarm32(const uint8_t* src, uint8_t* dst, uintptr_t blocks,
+                 const uint8_t* keys, const uint8_t* iv, uint32_t rounds)
+{
+  uint32x4_t prefix;
+  uint32_t ctr;
+  if (!blocks)
+    return;
+  prefix = vreinterpretq_u32_u8(vld1q_u8(iv));
+  ctr = __builtin_bswap32(load32(iv + 12));
+  while (blocks >= 4)
+  {
+    aesblocks4 b = aesctr4(keys, rounds, prefix, ctr);
+    store4(dst, xor4(b, load4(src)));
+    ctr += 4;
+    src += 64;
+    dst += 64;
+    blocks -= 4;
+  }
+  while (blocks)
+  {
+    uint8x16_t b = aesencryptblock(keys, rounds, aesctr32block(prefix, ctr++));
+    vst1q_u8(dst, veorq_u8(b, vld1q_u8(src)));
+    src += 16;
+    dst += 16;
+    blocks--;
+  }
 }
 
 // this function doesn't give the proper results -> use plain MakeDecrKeyPas
@@ -297,43 +424,191 @@ static inline poly128_t vmull_low_p64(poly64x2_t a, poly64x2_t b)
   return vmull_p64(vgetq_lane_p64(a, 0), vgetq_lane_p64(b, 0));
 }
 
-// GCM multiplication: a = a times b in GF(2^128)
-void gf_mul_h_arm(unsigned char* a, const unsigned char* b )
+// Keep the pre-existing little-little-endian GHASH representation: RBIT in
+// each byte maps GCM's bit ordering to the PMULL polynomial ordering. Split
+// multiplication and reduction so multiple unreduced products can be XORed.
+// The separate low/cross/high accumulators also avoid merging each product.
+// As in the original implementation, see [GCM-WP] algorithms 3 and 5.
+typedef struct {
+  uint8x16_t lo, mid, hi;
+} gf128prod;
+
+static inline gf128prod gf_product(uint8x16_t a, uint8x16_t b)
 {
-	/* vector variables */
-	uint8x16_t a_p, b_p; /* inputs */
-	uint8x16_t z, p; /* constants */
-	uint8x16_t r0, r1; /* full width multiply result (before reduction) */
-	uint8x16_t t0, t1; /* temps */
-	uint8x16_t c_p; /* output */
+  gf128prod p;
+  uint8x16_t swap = vextq_u8(b, b, 8);
+  p.lo = (uint8x16_t)vmull_low_p64((poly64x2_t)a, (poly64x2_t)b);
+  p.hi = (uint8x16_t)vmull_high_p64((poly64x2_t)a, (poly64x2_t)b);
+  p.mid = veorq_u8((uint8x16_t)vmull_low_p64((poly64x2_t)a, (poly64x2_t)swap),
+                   (uint8x16_t)vmull_high_p64((poly64x2_t)a, (poly64x2_t)swap));
+  return p;
+}
 
-	/* reverse bits in each byte to convert from gcm format to little-little endian */
-	a_p = vrbitq_u8( vld1q_u8( a ) );
-	b_p = vrbitq_u8( vld1q_u8( b ) );
+static inline void gf_accumulate(gf128prod* acc, uint8x16_t a, uint8x16_t b)
+{
+  gf128prod p = gf_product(a, b);
+  acc->lo = veorq_u8(acc->lo, p.lo);
+  acc->mid = veorq_u8(acc->mid, p.mid);
+  acc->hi = veorq_u8(acc->hi, p.hi);
+}
 
-	/* polynomial multiply (128*128->256bit). See [GCM-WP] algorithms 3. */
-	z = vdupq_n_u8( 0 );
-	r0 = (uint8x16_t)vmull_low_p64( (poly64x2_t)a_p, (poly64x2_t)b_p );
-	r1 = (uint8x16_t)vmull_high_p64( (poly64x2_t)a_p, (poly64x2_t)b_p );
-	t0 = vextq_u8( b_p, b_p, 8 );
-	t1 = (uint8x16_t)vmull_low_p64( (poly64x2_t)a_p, (poly64x2_t)t0 );
-	t0 = (uint8x16_t)vmull_high_p64( (poly64x2_t)a_p, (poly64x2_t)t0 );
-	t0 = veorq_u8( t0, t1 );
-	t1 = vextq_u8( z, t0, 8 );
-	r0 = veorq_u8( r0, t1 );
-	t1 = vextq_u8( t0, z, 8 );
-	r1 = veorq_u8( r1, t1 );
+static inline uint8x16_t gf_reduce(gf128prod p)
+{
+  // Merge the middle word, then reduce modulo x^128 + x^7 + x^2 + x + 1.
+  // Same two-PMULL reduction as the original gf_mul_h_arm().
+  uint8x16_t z = vdupq_n_u8(0);
+  uint8x16_t poly = (uint8x16_t)vdupq_n_u64(0x87);
+  uint8x16_t lo = veorq_u8(p.lo, vextq_u8(z, p.mid, 8));
+  uint8x16_t hi = veorq_u8(p.hi, vextq_u8(p.mid, z, 8));
+  uint8x16_t t = (uint8x16_t)vmull_high_p64((poly64x2_t)hi, (poly64x2_t)poly);
+  hi = veorq_u8(hi, vextq_u8(t, z, 8));
+  lo = veorq_u8(lo, vextq_u8(z, t, 8));
+  t = (uint8x16_t)vmull_low_p64((poly64x2_t)hi, (poly64x2_t)poly);
+  return veorq_u8(lo, t);
+}
 
-	/* polynomial reduction (256->128bit). See [GCM-WP] algorithms 5. */
-	p = (uint8x16_t)vdupq_n_u64( 0x0000000000000087 );
-	t0 = (uint8x16_t)vmull_high_p64( (poly64x2_t)r1, (poly64x2_t)p );
-	t1 = vextq_u8( t0, z, 8 );
-	r1 = veorq_u8( r1, t1 );
-	t1 = vextq_u8( z, t0, 8 );
-	r0 = veorq_u8( r0, t1 );
-	t0 = (uint8x16_t)vmull_low_p64( (poly64x2_t)r1, (poly64x2_t)p );
-	c_p = veorq_u8( r0, t0 );
+static inline uint8x16_t gf_mul_reflected(uint8x16_t a, uint8x16_t b)
+{
+  return gf_reduce(gf_product(a, b));
+}
 
-	/* reverse bits in each byte to convert from little-little endian to gcm format */
-	vst1q_u8( a, vrbitq_u8( c_p ) );
+static inline uint8x16_t gf_square_reflected(uint8x16_t a)
+{
+  // In characteristic two, the cross products cancel when squaring.
+  gf128prod p;
+  p.lo = (uint8x16_t)vmull_low_p64((poly64x2_t)a, (poly64x2_t)a);
+  p.hi = (uint8x16_t)vmull_high_p64((poly64x2_t)a, (poly64x2_t)a);
+  p.mid = vdupq_n_u8(0);
+  return gf_reduce(p);
+}
+
+// GCM multiplication: a = a times b in GF(2^128), external GCM byte order.
+void gf_mul_h_arm(unsigned char* a, const unsigned char* b)
+{
+  uint8x16_t x = vrbitq_u8(vld1q_u8(a));
+  uint8x16_t h = vrbitq_u8(vld1q_u8(b));
+  vst1q_u8(a, vrbitq_u8(gf_mul_reflected(x, h)));
+}
+
+// Precompute reflected H, H^2, H^3, H^4 into the first 64 bytes of gf_t4k.
+// The original H in TAesGcmEngine.state remains in normal GCM byte order.
+void ghasharm_init(uint8_t* powers, const uint8_t* h)
+{
+  aesblocks4 p;
+  p.b0 = vrbitq_u8(vld1q_u8(h));
+  p.b1 = gf_square_reflected(p.b0);
+  p.b2 = gf_mul_reflected(p.b1, p.b0);
+  p.b3 = gf_square_reflected(p.b1);
+  store4(powers, p);
+}
+
+// mORMot's accumulator D has its last multiplication deferred. Four calls
+// D <- D*H xor C therefore become:
+// D' = D*H^4 xor C0*H^3 xor C1*H^2 xor C2*H xor C3.
+// XOR four unreduced 256-bit products and perform just one reduction.
+// D and powers are reflected; input ciphertext remains in normal byte order.
+static inline uint8x16_t ghash4(uint8x16_t d, aesblocks4 c, aesblocks4 h)
+{
+  gf128prod p = gf_product(d, h.b3);
+  gf_accumulate(&p, vrbitq_u8(c.b0), h.b2);
+  gf_accumulate(&p, vrbitq_u8(c.b1), h.b1);
+  gf_accumulate(&p, vrbitq_u8(c.b2), h.b0);
+  return veorq_u8(gf_reduce(p), vrbitq_u8(c.b3));
+}
+
+// Authenticate full blocks, retaining the deferred GHASH state expected by
+// internal_auth() and Final(). src must not overlap the 16-byte accumulator.
+// Accept arbitrary full-block counts; short tails use the same multiplication.
+void ghasharm4(uint8_t* ghv, const uint8_t* src, uintptr_t blocks,
+               const uint8_t* powers)
+{
+  uint8x16_t d;
+  aesblocks4 h;
+  if (!blocks)
+    return;
+  d = vrbitq_u8(vld1q_u8(ghv));
+  h.b0 = vld1q_u8(powers);
+  if (blocks >= 4)
+  {
+    h.b1 = vld1q_u8(powers + 16);
+    h.b2 = vld1q_u8(powers + 32);
+    h.b3 = vld1q_u8(powers + 48);
+    do
+    {
+      d = ghash4(d, load4(src), h);
+      src += 64;
+      blocks -= 4;
+    } while (blocks >= 4);
+  }
+  while (blocks)
+  {
+    d = veorq_u8(gf_mul_reflected(d, h.b0), vrbitq_u8(vld1q_u8(src)));
+    src += 16;
+    blocks--;
+  }
+  vst1q_u8(ghv, vrbitq_u8(d));
+}
+
+// Encrypt four new counters while hashing the previous four ciphertext
+// blocks. Spread the independent unreduced products and reduction over
+// the first five AES rounds (AES-128/192/256 all have at least 9 full rounds).
+// Reuse the standalone CTR and GHASH arithmetic; only scheduling differs.
+static inline aesblocks4 aesctr4_ghash(const uint8_t* keys, uint32_t rounds,
+                                     uint32x4_t iv, uint32_t ctr,
+                                     uint8x16_t* d, aesblocks4 c, aesblocks4 h)
+{
+  aesblocks4 b = aesctr4_start(iv, ctr);
+  gf128prod p;
+  aes_round4(&b, vld1q_u8(keys));
+  p = gf_product(*d, h.b3);
+  aes_round4(&b, vld1q_u8(keys + 16));
+  gf_accumulate(&p, vrbitq_u8(c.b0), h.b2);
+  aes_round4(&b, vld1q_u8(keys + 32));
+  gf_accumulate(&p, vrbitq_u8(c.b1), h.b1);
+  aes_round4(&b, vld1q_u8(keys + 48));
+  gf_accumulate(&p, vrbitq_u8(c.b2), h.b0);
+  aes_round4(&b, vld1q_u8(keys + 64));
+  *d = veorq_u8(gf_reduce(p), vrbitq_u8(c.b3));
+  return aesctr4_finish(keys + 80, rounds - 5, b);
+}
+
+// Pipelined AES-GCM: four AES states + four previous ciphertext blocks.
+// IV is the FIRST counter to encrypt and is read-only. ghv is deferred.
+// encrypt is a 32-bit 0/1 (not Pascal Boolean); no vector ABI crosses language
+// boundaries. For in-place decryption retain ciphertext before storing.
+// Pascal handles partial blocks, AAD, counter advancement and tag verification.
+void aesgcmarm4(const uint8_t* src, uint8_t* dst, uintptr_t groups,
+                const uint8_t* keys, const uint8_t* iv, uint32_t rounds,
+                uint8_t* ghv, const uint8_t* powers, uint32_t encrypt)
+{
+  aesblocks4 h, c, in, b;
+  uint8x16_t d;
+  uint32x4_t prefix;
+  uint32_t ctr;
+  if (!groups)
+    return;
+  h = load4(powers);
+  d = vrbitq_u8(vld1q_u8(ghv));
+  prefix = vreinterpretq_u32_u8(vld1q_u8(iv));
+  ctr = __builtin_bswap32(load32(iv + 12));
+  // Prime the pipeline; keep the ciphertext in vectors for the next group.
+  b = aesctr4(keys, rounds, prefix, ctr);
+  in = load4(src);
+  b = xor4(b, in);
+  c = encrypt ? b : in;
+  store4(dst, b);
+  while (--groups)
+  {
+    ctr += 4;
+    src += 64;
+    dst += 64;
+    b = aesctr4_ghash(keys, rounds, prefix, ctr, &d, c, h);
+    in = load4(src);
+    b = xor4(b, in);
+    c = encrypt ? b : in;
+    store4(dst, b);
+  }
+  // Drain the pending ciphertext (also handles a single group).
+  d = ghash4(d, c, h);
+  vst1q_u8(ghv, vrbitq_u8(d));
 }
