@@ -27,8 +27,8 @@ Keep the static package and framework sources in sync.
   search paths. For command-line builds, use the matching
   `static/<TargetCPU>-<TargetOS>` directory for library (`-Fl`) and object
   (`-Fo`) searches.
-- **Delphi:** Win32/Win64 objects are in `static/delphi`; POSIX assembly
-  objects are in their target folders. For Windows ARM64EC, add
+- **Delphi:** Win32/Win64 objects are in `static/delphi`; POSIX objects are
+  in their target folders. For Windows ARM64EC, add
   `static/arm64ec-win64` to the object search path (`-O`, letter O).
   Do not mix ARM64 and ARM64EC objects.
 
