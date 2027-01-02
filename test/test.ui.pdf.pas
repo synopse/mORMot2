@@ -266,10 +266,74 @@ const
       end;
   end;
 
+  function ToAnsi(pdf: TPdfDocument; const Text: array of word): PdfString;
+  begin
+    pdf.Engine.UnicodeBufferToAnsiVar(@Text, length(Text),
+      RawByteString(result));
+  end;
+
+  // Expected is the number of chars of each word
+  procedure Words(CodePage: integer; const Text: array of word;
+    const Expected: RawUtf8);
+  var
+    pdf: TPdfDocument;
+    txt: PdfString;
+    s: RawUtf8;
+    i: integer;
+  begin
+    pdf := TPdfDocument.Create(false, CodePage);
+    try
+      txt := ToAnsi(pdf, Text);
+      i := 1;
+      while i <= length(txt) do
+        Append(s, [length(pdf.Engine.AnsiToUnicodeString(
+          pdf.Canvas.GetNextWord(txt, i))), ' ']);
+      CheckEqual(s, Expected, 'GetNextWord');
+    finally
+      pdf.Free;
+    end;
+  end;
+
+  // Expected is the number of chars of each line, in a rectangle of 5 kanjis
+  procedure NoSpace(CharSpace: single; const Text: array of word;
+    const Expected: RawUtf8);
+  var
+    pdf: TPdfDocument;
+    txt: PdfString;
+    s, lines: RawUtf8;
+    i, j: PtrInt;
+  begin
+    pdf := TPdfDocument.Create(false, 932);
+    try
+      pdf.AddPage;
+      pdf.Canvas.SetFont('MS Gothic', 10, []);
+      pdf.Canvas.SetLeading(12);
+      pdf.Canvas.SetCharSpace(CharSpace);
+      txt := ToAnsi(pdf, Text);
+      pdf.Canvas.MultilineTextRect(PdfRect(20, 700,
+        20 + pdf.Canvas.TextWidth(copy(txt, 1, 5 * 2)), 600), txt, true);
+      s := pdf.Canvas.Contents.Writer.ToPdfString;
+    finally
+      pdf.Free;
+    end;
+    i := PosEx('<', s);
+    while i > 0 do
+    begin
+      j := PosEx('>', s, i);
+      Append(lines, [(j - i) shr 2, ' ']);
+      i := PosEx('<', s, j);
+    end;
+    CheckEqual(lines, Expected, 'MultilineTextRect');
+  end;
+
+const
+  // the same wrapping of ideographs and punctuation in any of those code pages
+  CODEPAGES: array[0..3] of integer = (932, 936, 949, 950);
 var
   Pdf: TPdfDocumentGdi;
   PdfStream: TMemoryStream;
   PdfContent: RawByteString;
+  i: PtrInt;
 begin
   PdfStream := TMemoryStream.Create;
   try
@@ -297,6 +361,17 @@ begin
   end;
   Multiline(0);
   Multiline(2.8);
+  for i := 0 to high(CODEPAGES) do
+    Words(CODEPAGES[i], [$4e2d, $6587, $ff08, $50, $44, $46, $ff09, $3002, $20,
+      $6587, 13, 10, $41, $42, $20, $43], '1 1 7 3 3 1 ');
+  Words(1251, [$416, $416, $20, $416, $416], '3 2 ');
+  Words(1252, [$e9, $e9, $20, $e9, $e9], '3 2 ');
+  for i := -1 to 1 do // a CRLF or a space at the end of a line is not visible
+    NoSpace(i * 2.8, [$65e5, $672c, $65e5, $672c, $65e5, $672c, $65e5, $672c,
+      $65e5, $672c, 13, 10, $65e5, $672c, $65e5, $672c, $65e5, $20, $65e5],
+      '5 5 5 1 ');
+  NoSpace(0, [$65e5, $672c, $65e5, $672c, $65e5, $3002, $65e5, $672c, $65e5],
+    '4 5 ');
 end;
 
 const

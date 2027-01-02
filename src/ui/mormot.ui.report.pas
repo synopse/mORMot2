@@ -1739,7 +1739,7 @@ function GetTextExtentExPointNoPartialsW(DC: HDC; p2: PWideChar; p3, p4: integer
 procedure TrimLine(Canvas: TCanvas; var ls: SynUnicode; out rs: SynUnicode;
   LineWidthInPxls: integer);
 var
-  i, len, NumCharWhichFit: integer;
+  i, next, len, NumCharWhichFit: integer;
   dummy: TSize;
 
   function Fits: boolean;
@@ -1764,9 +1764,17 @@ begin
     exit; // if everything fits then stop here
   // find the end of the last whole word which will fit...
   i := NumCharWhichFit;
+  next := i + 1;
+  while (next < len) and
+        (ls[next] = ' ') do
+    inc(next); // the space after the last word will not be displayed
   while (NumCharWhichFit > 0) and
-        (ls[NumCharWhichFit] > ' ') do
+        (ls[NumCharWhichFit] > ' ') and
+        not Ucs4CanWrap(ord(ls[NumCharWhichFit]), ord(ls[next])) do
+  begin
+    next := NumCharWhichFit;
     dec(NumCharWhichFit);
+  end;
   if (NumCharWhichFit = 0) then
     NumCharWhichFit := i;
   i := NumCharWhichFit + 1;
@@ -4587,7 +4595,9 @@ procedure TGdiPages.DrawTextAcrossCols(
             sp := j; // mark space (=word delimiter) found
             if s[j] < ' ' then
               break; // #13,#10 will force word wrap here = next line
-          end;
+          end
+          else if Ucs4CanWrap(ord(s[j]), ord(s[j + 1])) then
+            sp := j + 1; // no space between Chinese or Japanese words
           inc(j);
         end;
         if sp = 0 then

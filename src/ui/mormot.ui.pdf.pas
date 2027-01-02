@@ -1468,6 +1468,9 @@ type
     function GetTrueTypeFontIndex(const AName: RawUtf8): integer;
     // select the specified font object, then return the fDC value
     function GetDCWithFont(Ttf: TPdfFontTrueType): HDC;
+    /// decode one char of a PdfString, then move Index to the next one
+    // - is MBCS ready, following this document CodePage
+    function NextWideChar(const Text: PdfString; var Index: integer): WideChar;
     /// release the current document content
     procedure FreeDoc;
   public
@@ -2260,7 +2263,8 @@ type
       Alignment: TPdfAlignment; Clipping: boolean);
     /// show the text in the specified rectangle and alignment
     // - text can be multiline, separated by CR + LF (i.e. #13#10)
-    // - text can optionaly word wrap
+    // - text can optionaly word wrap, after a space or where Ucs4CanWrap() does
+    // allow it, i.e. between the ideographs of a Chinese or Japanese text
     procedure MultilineTextRect(ARect: TPdfRect; const Text: PdfString;
       WordWrap: boolean);
     /// draw the specified object (typicaly an image) with stretching
@@ -2291,6 +2295,8 @@ type
     /// get the index of the next word in the supplied text
     // - this function is compatible with MBCS strings, and returns
     // the index in Text, not the glyphs index
+    // - a word ends after a space or CR + LF, or where Ucs4CanWrap() does allow
+    // it, i.e. after almost each ideograph of a Chinese or Japanese text
     function GetNextWord(const S: PdfString; var Index: integer): PdfString;
     // starts optional content (layer)
     // - Group must be registered with TPdfDocument.CreateOptionalContentGroup
@@ -3198,34 +3204,6 @@ begin
 end;
 
 {$endif FPC}
-
-// we define here basic MBCS low-level Ansi functions for FPC and Unicode Delphi
-
-function ByteType(P: PAnsiChar; Index: PtrInt): TMbcsByteType;
-var
-  i: PtrInt;
-begin
-  result := mbSingleByte;
-  if (P = nil) or
-     (P[Index] = #0) then
-    exit;
-  if Index = 0 then
-  begin
-    if P[0] in LeadBytes then
-      result := mbLeadByte;
-  end
-  else
-  begin
-    i := Index - 1;
-    while (i >= 0) and
-          (P[i] in LeadBytes) do
-      dec(i);
-    if ((Index - i) and 1) = 0 then
-      result := mbTrailByte
-    else if P[Index] in LeadBytes then
-      result := mbLeadByte;
-  end;
-end;
 
 const
   MWT_IDENTITY      = 1;
@@ -6634,10 +6612,6 @@ end;
 
 function TPdfFontTrueType.NextAnsiCharWidth(const AText: PdfString;
   var APos: integer): integer;
-var
-  p: PAnsiChar;
-  n: integer;
-  w: array[0..3] of WideChar;
 begin
   if fUnicode then // only the WinAnsi font has fWinAnsiWidth[]
     result := WinAnsiFont.NextAnsiCharWidth(AText, APos)
@@ -6648,13 +6622,7 @@ begin
     inc(APos);
   end
   else
-  begin
-    p := PAnsiChar(pointer(AText)) + APos - 1;
-    n := windows.CharNextExA(fDoc.fCodePage, p, 0) - p;
-    fDoc.Engine.AnsiBufferToUnicode(@w, p, n);
-    result := GetShownCharWidth(w[0]);
-    inc(APos, n);
-  end;
+    result := GetShownCharWidth(fDoc.NextWideChar(AText, APos));
 end;
 
 type
@@ -7369,6 +7337,25 @@ begin
   end
   else
     result := -1;
+end;
+
+function TPdfDocument.NextWideChar(const Text: PdfString;
+  var Index: integer): WideChar;
+var
+  p: PAnsiChar;
+  n: integer;
+  w: array[0..3] of WideChar;
+begin
+  p := PAnsiChar(pointer(Text)) + Index - 1;
+  n := 1;
+  result := WideChar(ord(p^));
+  if p^ >= #128 then
+  begin
+    n := windows.CharNextExA(fCodePage, p, 0) - p;
+    fEngine.AnsiBufferToUnicode(@w, p, n);
+    result := w[0];
+  end;
+  inc(Index, n);
 end;
 
 function TPdfDocument.ToPdfString(const Value: RawUtf8): PdfString;
@@ -9339,10 +9326,16 @@ begin
     s1 := GetNextWord(txt, i);
     w := TextWidth(s1);
     xp2 := xp + w;
+    if WordWrap and
+       not newline and
+       (xp2 > ARect.Right) and
+       (s2[ln] <> ' ') and
+       not TooWide(Join([s2, s1])) then
+      xp2 := ARect.Right; // s1 fits without its last space or CRLF
     if (WordWrap and
         ((xp2 > ARect.Right) or
          ((fPage.CharSpace > 0) and
-          TooWide(s2 + s1)))) or
+          TooWide(Join([s2, s1]))))) or
        newline then
     begin
       if s2 <> '' then
@@ -9358,7 +9351,7 @@ begin
     if (s1 <> '') and
        (s1[Length(s1)] = ' ') then
       xp := xp + fPage.WordSpace;
-    s2 := s2 + s1;
+    Append(s2, s1); // FPC RTL may convert s2 + s1 to UTF-8
   end;
   if s2 <> '' then
     ShowTextClip(s2, ARect.Right - ARect.Left);
@@ -9841,48 +9834,29 @@ end;
 
 function TPdfCanvas.GetNextWord(const S: PdfString; var Index: integer): PdfString;
 var
-  ln, i: PtrInt;
+  i, n: integer;
+  last, next: WideChar;
 begin
   // getting a word from text
   result := '';
-  ln := Length(S);
-  if Index > ln then
+  if Index > length(S) then
     exit;
   i := Index;
-  while true do
-    if ((S[i] = #10) and
-        (S[i - 1] = #13)) or
-       (S[i] = ' ') then
-    begin
-      result := copy(S, Index, i - (Index - 1));
+  last := fDoc.NextWideChar(S, i);
+  while (i <= length(S)) and
+        (last <> ' ') and
+        ((last <> #10) or
+         (S[i - 2] <> #13)) do
+  begin
+    n := i;
+    next := fDoc.NextWideChar(S, n);
+    if Ucs4CanWrap(ord(last), ord(next)) then
       break;
-    end
-    else if i >= ln then
-    begin
-      result := copy(S, Index, i - (Index - 1));
-      break;
-    end
-    else if SysLocale.PriLangID = LANG_JAPANESE then
-      if ByteType(pointer(S), i - 1) = mbTrailByte then
-        if (S[i + 1] <> #129) or
-           not (S[i + 2] in [#65, #66]) then
-        begin
-          result := copy(S, Index, i - (Index - 1));
-          break;
-        end
-        else
-          inc(i)
-      else if (i < ln) and
-              (ByteType(pointer(S), i) = mbLeadByte) then
-      begin
-        result := copy(S, Index, i - (Index - 1));
-        break;
-      end
-      else
-        inc(i)
-    else
-      inc(i);
-  Index := i + 1;
+    last := next;
+    i := n;
+  end;
+  result := copy(S, Index, i - Index);
+  Index := i;
 end;
 
 function TPdfCanvas.GetDoc: TPdfDocument;
