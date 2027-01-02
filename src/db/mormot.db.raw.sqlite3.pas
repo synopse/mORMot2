@@ -4068,13 +4068,13 @@ type
     // - Otherwise, this API returns a negative value if P1 refers to an older snapshot than P2, zero
     // if the two handles refer to the same database snapshot, and a positive value if P1 is a newer
     // snapshot than P2.
-    snapshot_cmp: function(DB: TSqlite3DB; P1, P2: PSqlite3Snapshot): integer; cdecl;
+    snapshot_cmp: function(P1, P2: PSqlite3Snapshot): integer; cdecl;
 
     /// Destroys a TSqlite3Snapshot
     // - The application must eventually free every TSqlite3Snapshot object using this routine
     // to avoid a memory leak.
     // - When dynamically loaded, is checked that is indeed the last linked function.
-    snapshot_free: function(DB: TSqlite3DB; Snapshot: PSqlite3Snapshot): integer; cdecl;
+    snapshot_free: procedure(Snapshot: PSqlite3Snapshot); cdecl;
 
     /// Initialize the internal version numbers and call AfterInitialization
     constructor Create; override;
