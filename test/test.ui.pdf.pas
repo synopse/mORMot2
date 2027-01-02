@@ -219,17 +219,19 @@ const
   function Lines(const Text, Fit: RawUtf8; CharSpace, Delta: single): RawUtf8;
   var
     pdf: TPdfDocument;
+    txt: PdfString;
     s: RawUtf8;
     i, j: PtrInt;
   begin
     result := '';
+    FastSetStringCP(txt, pointer(Text), length(Text), 1252);
     pdf := TPdfDocument.Create(false, 1252);
     try
       pdf.AddPage;
       pdf.Canvas.SetFont('Arial', 10, []);
       pdf.Canvas.SetCharSpace(CharSpace);
       pdf.Canvas.MultilineTextRect(PdfRect(20, 700,
-        20 + pdf.Canvas.TextWidth(Fit) + Delta, 600), Text, true);
+        20 + pdf.Canvas.TextWidth(Fit) + Delta, 600), txt, true);
       s := pdf.Canvas.Contents.Writer.ToPdfString;
     finally
       pdf.Free;
@@ -257,6 +259,10 @@ const
       CheckEqual(Lines(CLIP, first, CharSpace, 0), Join(['(', first, ')']));
     end;
     CheckEqual(Lines(WRAP, WRAP, CharSpace, -1), '(IJ KL MN OP QR ST )(UV)');
+    first := StringReplaceChars('E E E E E E E E E E E E', 'E', #233);
+    CheckEqual(
+      Lines(Join([first, ' ', first, ' ', first]), first, CharSpace, 6),
+      Join(['(', first, ' )(', first, ' )(', first, ')']), 'accents');
     if CharSpace > 0 then
       for i := 4 to 6 do // the space after the last word is not visible
       begin
